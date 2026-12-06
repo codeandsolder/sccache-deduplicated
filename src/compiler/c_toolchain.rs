@@ -270,12 +270,13 @@ fn select_verified_search(
         if rejected.contains(&id) {
             return None;
         }
-        if let Some(selected) = equivalent(path.as_deref().map(OsStr::from_bytes)) {
-            Some((path, selected))
-        } else {
-            rejected.insert(id);
-            None
-        }
+        equivalent(path.as_deref().map(OsStr::from_bytes)).map_or_else(
+            || {
+                rejected.insert(id);
+                None
+            },
+            |selected| Some((path, selected)),
+        )
     };
     if let Some(selected) = attempt(None) {
         return Ok(selected);
