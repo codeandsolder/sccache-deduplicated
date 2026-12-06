@@ -8949,7 +8949,7 @@ c:/foo/bar.rs:
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     fn verify_link_metadata_observations(files: &[PathBuf], deps: &Path) -> Result<()> {
-        let selected = rust_selected_binary_inputs(files, std::slice::from_ref(deps), true)?;
+        let selected = rust_selected_binary_inputs(files, &[deps.to_path_buf()], true)?;
         let expected = [
             deps.join("libmiddle-2345.rmeta"),
             deps.join("libleaf-1234.rmeta"),
