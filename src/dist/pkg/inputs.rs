@@ -329,6 +329,96 @@ mod tests {
     }
 
     #[test]
+    fn relocated_parent_traversal_preserves_the_workers_actual_coordinates() -> Result<()> {
+        use crate::build_runtime::NativeStore;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let nested = workspace.join("sub/deep");
+        fs::create_dir_all(&nested)?;
+        let source = workspace.join("source");
+        fs::write(&source, b"source")?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/build");
+        transformer.add_root_mapping(workspace.join("sub"), "/other/nested");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&nested.join("../../source"), None)?;
+        inputs.file(&source, None)?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let entries = &prepared.manifest().entries;
+        for path in [
+            "other/nested/deep",
+            "other/nested",
+            "other/source",
+            "build/source",
+        ] {
+            assert!(entries.contains_key(path.as_bytes()), "missing {path}");
+        }
+        let store = NativeStore::open(&root.join("store"))?;
+        let view = prepared.import(&store)?.materialize(&root)?;
+        assert_eq!(
+            fs::read(view.root().join("other/nested/deep/../../source"))?,
+            b"source"
+        );
+        assert_eq!(fs::read(view.root().join("build/source"))?, b"source");
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_parent_traversal_across_root_keeps_logical_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("project");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(root.join("sibling"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/nested/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        assert_eq!(
+            inputs.directory(&workspace.join("../sibling"))?,
+            "/nested/sibling"
+        );
+        let tree = inputs.into_native_mapping()?.prepare()?;
+        assert!(
+            tree.manifest()
+                .entries
+                .contains_key(b"nested/build".as_slice())
+        );
+        assert!(
+            tree.manifest()
+                .entries
+                .contains_key(b"nested/sibling".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_parent_traversal_rejects_missing_or_ambiguous_host_directories() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("real"))?;
+        fs::write(root.join("source"), b"source")?;
+        symlink("real", root.join("alias"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(root.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        let missing = inputs
+            .file(&root.join("missing/../source"), None)
+            .expect_err("missing traversal directory");
+        assert!(
+            missing
+                .to_string()
+                .contains("Missing compiler input directory")
+        );
+        let symlink = inputs
+            .file(&root.join("alias/../source"), None)
+            .expect_err("ambiguous symlink traversal");
+        assert!(symlink.to_string().contains("symlinks in parent paths"));
+        Ok(())
+    }
+
+    #[test]
     fn physical_and_identity_relocated_declarations_share_a_source() -> Result<()> {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir()?;

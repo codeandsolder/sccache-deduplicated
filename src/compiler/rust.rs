@@ -5859,26 +5859,6 @@ pub(super) struct RustInputsPackager {
 }
 
 #[test]
-#[cfg(feature = "dist-client")]
-fn test_lexical_parent_traversal_dirs() {
-    let path = Path::new(
-        "/cargo/libc/src/new/glibc/sysdeps/nptl/bits/../../x86/nptl/bits/struct_mutex.rs",
-    );
-    assert_eq!(
-        pkg::lexical_parent_traversal_dirs(path),
-        vec![
-            PathBuf::from("/cargo/libc/src/new/glibc/sysdeps/nptl/bits"),
-            PathBuf::from("/cargo/libc/src/new/glibc/sysdeps/nptl"),
-        ]
-    );
-
-    assert_eq!(
-        pkg::lexical_parent_traversal_dirs(Path::new("/cargo/libc/src/lib.rs")),
-        [] as [std::path::PathBuf; 0]
-    );
-}
-
-#[test]
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn test_rust_inputs_packager_preserves_manifest_at_canonical_path() -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
