@@ -99,11 +99,13 @@ fn get_clap_command() -> ClapCommand {
             .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2").help("Maximum parallel package acquisitions")),
     ).subcommand(
         ClapCommand::new("native-attest-installation")
-            .about("Verify installed files against original package manifests for reuse by compiler clients")
+            .about("Attest verified package files or explicitly trusted local installation files")
             .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
             .arg(flag_infer_long("manifest").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append))
             .arg(flag_infer_long("recipe").value_parser(clap::value_parser!(PathBuf)))
-            .group(ArgGroup::new("installation_input").args(["manifest", "recipe"]).required(true))
+            .arg(flag_infer_long("local-path").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append)
+                .help("Trusted relative file or directory under root; capture actual bytes without package provenance"))
+            .group(ArgGroup::new("installation_input").args(["manifest", "recipe", "local-path"]).required(true))
             .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
     );
     let command = identity_commands(command, &config_with_help_message);
@@ -620,6 +622,12 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .cloned()
                 .collect(),
             recipe: matches.get_one::<PathBuf>("recipe").cloned(),
+            local_paths: matches
+                .get_many::<PathBuf>("local-path")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
             output: matches
                 .get_one::<PathBuf>("output")
                 .context("missing catalog output")?

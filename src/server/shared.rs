@@ -63,7 +63,6 @@ struct Job {
     activity_id: String,
     compile: Compile,
     aliases: CompilerAliases,
-    catalogs: Vec<std::path::PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,7 +80,8 @@ pub(super) struct SharedExecutor {
     #[cfg(feature = "dist-client")]
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
-    catalogs: Vec<std::path::PathBuf>,
+    #[cfg(feature = "dist-client")]
+    attestations: Arc<crate::build_runtime::SourceDigestCache>,
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
@@ -257,7 +257,12 @@ impl SharedExecutor {
             preparations,
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
-            catalogs: config.dist.native_installation_catalogs.clone(),
+            #[cfg(feature = "dist-client")]
+            attestations: Arc::new(
+                crate::build_runtime::SourceDigestCache::default().with_catalogs(
+                    digests::trusted_catalogs(&config.dist.native_installation_catalogs),
+                ),
+            ),
             result_byte_limit: config
                 .dist
                 .native
@@ -342,7 +347,10 @@ impl SharedExecutor {
             drop(digest_helper);
             let scope = digests::scope(&peer)?;
             let memo = Arc::clone(&self.digest_memo);
-            tokio::task::spawn_blocking(move || digests::serve(digest_broker, scope, &memo))
+            let attestations = Arc::clone(&self.attestations);
+            tokio::task::spawn_blocking(move || {
+                digests::serve(digest_broker, scope, &memo, &attestations)
+            })
         };
         #[cfg(feature = "dist-client")]
         let preparation_task = {
@@ -372,7 +380,6 @@ impl SharedExecutor {
             activity_id: activity.snapshot().id,
             compile,
             aliases: self.aliases.clone(),
-            catalogs: self.catalogs.clone(),
         };
         input.write_all(&frame(&peer.credentials)?).await?;
         input.write_all(&frame(&job)?).await?;

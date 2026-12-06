@@ -375,8 +375,9 @@ unsafe fn run(command: Command) -> Result<i32> {
             root,
             manifests,
             recipe,
+            local_paths,
             output,
-        } => attest_installation(&root, &manifests, recipe, &output),
+        } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
         Command::NativeAudit {
             index,
             schema,
@@ -575,9 +576,16 @@ fn attest_installation(
     root: &Path,
     manifests: &[PathBuf],
     recipe: Option<PathBuf>,
+    local_paths: &[PathBuf],
     output: &Path,
 ) -> Result<i32> {
     use sccache::build_runtime::{InstallationCatalog, InstallationManifest, InstallationRecipe};
+    if !local_paths.is_empty() {
+        let (catalog, report) = local_installation(root, local_paths)?;
+        write_installation_metadata(output, |file| catalog.write(file))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(0);
+    }
     let manifests = if let Some(recipe) = recipe {
         InstallationRecipe::read(std::fs::File::open(recipe)?)?.selected_manifests()?
     } else {
@@ -590,6 +598,100 @@ fn attest_installation(
     write_installation_metadata(output, |file| catalog.write(file))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
+}
+
+/// Capture actual, administrator-selected installation bytes. This path
+/// deliberately makes no claim of upstream package provenance.
+#[cfg(target_os = "linux")]
+fn local_installation(
+    root: &Path,
+    paths: &[PathBuf],
+) -> Result<(
+    sccache::build_runtime::InstallationCatalog,
+    sccache::build_runtime::InstallationReport,
+)> {
+    use sccache::build_runtime::{
+        InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+    };
+    use std::{collections::BTreeSet, os::unix::ffi::OsStrExt, path::Component};
+    let root = root.canonicalize()?;
+    anyhow::ensure!(root.is_dir(), "installation root is not a directory");
+    let mut files = BTreeSet::new();
+    for path in paths {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+            "local installation selection must be relative to its root"
+        );
+        let selected = root.join(path).canonicalize()?;
+        anyhow::ensure!(
+            selected.starts_with(&root),
+            "local selection escapes installation root"
+        );
+        for entry in walkdir::WalkDir::new(selected).follow_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let physical = entry.path().canonicalize()?;
+            anyhow::ensure!(
+                physical.starts_with(&root),
+                "local file escapes installation root"
+            );
+            files.insert(physical);
+        }
+    }
+    anyhow::ensure!(
+        !files.is_empty(),
+        "local installation selection contains no regular files"
+    );
+    let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    for physical in files {
+        let relative = physical.strip_prefix(&root)?;
+        mapping.add_file(
+            TreePath::new(relative.as_os_str().as_bytes().to_vec())?,
+            physical,
+            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+        )?;
+    }
+    let (catalog, report) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+    anyhow::ensure!(report.verified_files > 0, "no mature local files to attest");
+    Ok((catalog, report))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn local_attestation_selects_regular_files_without_following_external_links() -> Result<()> {
+    use sccache::build_runtime::SourceDigestCache;
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("install");
+    fs::create_dir_all(root.join("bin"))?;
+    let tool = root.join("bin/tool");
+    fs::write(&tool, b"compiler")?;
+    let external = temp.path().join("external");
+    fs::write(&external, b"outside")?;
+    symlink(&external, root.join("bin/external"))?;
+    std::thread::sleep(Duration::from_secs(3));
+    let (catalog, report) =
+        local_installation(&root, &[PathBuf::from("bin"), PathBuf::from("bin/tool")])?;
+    assert_eq!(report.verified_files, 1);
+    assert_eq!(report.verified_bytes, 8);
+    assert!(local_installation(&root, &[PathBuf::from("bin/external")]).is_err());
+    assert!(local_installation(&root, &[PathBuf::from("../external")]).is_err());
+    let path = temp.path().join("installation.catalog");
+    catalog.write(fs::File::create(&path)?)?;
+    let cache = SourceDigestCache::default().with_catalogs(vec![path]);
+    assert_eq!(
+        cache.file_digest(&tool)?.id,
+        sccache::build_runtime::ContentId::of(b"compiler")
+    );
+    assert_eq!(cache.catalog_hits(), (1, 8));
+    cache.file_digest(&external)?;
+    assert_eq!(cache.catalog_hits(), (1, 8));
+    Ok(())
 }
 
 fn audit_index(
