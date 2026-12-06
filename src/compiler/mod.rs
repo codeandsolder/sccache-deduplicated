@@ -39,6 +39,8 @@ mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(crate) mod preparation;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use native::{CompilerPackagingPolicy, NativeCompilerClient};
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod packaging;

@@ -396,43 +396,44 @@ fn dependency_probe_arguments(
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 async fn normalized_dependency_query<T: CommandCreatorSync>(
     request: &RustDepInfoRequest<'_, T>,
-    prepared: &super::rust_response::PreparedArguments<'_>,
-    private: &Path,
-) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    prepared: super::rust_response::PreparedArguments<'_>,
+    private: tempfile::TempDir,
+) -> Result<(
+    process::Output,
+    super::discovery::DiscoveryPaths,
+    tempfile::TempDir,
+)> {
     // The native prepass observes the actual environment and successful
     // metadata probes. Keep all scratch paths alive for the blocking query.
     let cwd = request.cwd.to_owned();
     let executable = request.executable.to_owned();
-    let arguments = prepared.args.to_vec();
+    let prepared = prepared.into_owned();
     let environment = request.env_vars.iter().cloned().collect();
-    let private = private.to_owned();
-    let response_scratch = prepared.scratch_path().map(Path::to_owned);
     let stdin = request.stdin.map(<[u8]>::to_vec);
     let mode = if request.trace_reads {
         crate::build_runtime::DiscoveryMode::NormalizeAndObserve
     } else {
         crate::build_runtime::DiscoveryMode::NormalizeOnly
     };
-    request
-        .pool
-        .spawn_blocking(move || {
-            let excluded = response_scratch.iter().cloned().collect();
-            let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
-                &executable,
-                &arguments,
-                &cwd,
-                &environment,
-                &private,
-                &excluded,
-                stdin.as_deref(),
-                mode,
-            )?;
-            if let Some(scratch) = response_scratch {
-                paths.exclude_scratch(&scratch);
-            }
-            Ok((output, paths))
-        })
-        .await?
+    super::preparation::blocking(request.pool, move || {
+        let response_scratch = prepared.scratch_path().map(Path::to_owned);
+        let excluded = response_scratch.iter().cloned().collect();
+        let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
+            &executable,
+            &prepared.args,
+            &cwd,
+            &environment,
+            private.path(),
+            &excluded,
+            stdin.as_deref(),
+            mode,
+        )?;
+        if let Some(scratch) = response_scratch {
+            paths.exclude_scratch(&scratch);
+        }
+        Ok((output, paths, private))
+    })
+    .await?
 }
 
 /// Run `rustc --emit=dep-info` to discover source files and env-deps.
@@ -478,18 +479,19 @@ where
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
     );
-    let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
+    let (discovery, observed_files, observed_dirs, temp_dir) = if trace_reads || normalize_metadata
+    {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
-            let (output, paths) =
-                normalized_dependency_query(&request, &prepared, temp_dir.path()).await?;
+            let (output, paths, temp_dir) =
+                normalized_dependency_query(&request, prepared, temp_dir).await?;
             if !output.status.success() {
                 return Err(crate::errors::ProcessError(output).into());
             }
             if trace_reads {
-                (output, paths.files, paths.directories)
+                (output, paths.files, paths.directories, temp_dir)
             } else {
-                (output, BTreeSet::new(), BTreeSet::new())
+                (output, BTreeSet::new(), BTreeSet::new(), temp_dir)
             }
         }
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
@@ -505,6 +507,7 @@ where
             run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
             BTreeSet::new(),
             BTreeSet::new(),
+            temp_dir,
         )
     };
 
@@ -516,23 +519,22 @@ where
     );
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
-    let parsed = pool
-        .spawn_blocking(move || {
-            let mut parsed = parse_dep_file(&dep_file, &cwd, link_names)
-                .with_context(|| format!("Failed to parse dep info for {name}"))?;
-            // Retain distinct lexical aliases so the worker can reproduce
-            // the actual path traversal, not merely reopen the target inode.
-            parsed.files.extend(observed_files);
-            parsed.files.sort();
-            parsed.files.dedup();
-            let libraries = if probe.expands_libraries() {
-                super::rust_native_library::expanded_libraries(&discovery.stdout)?
-            } else {
-                Vec::new()
-            };
-            Ok::<_, anyhow::Error>((parsed, libraries, temp_dir))
-        })
-        .await?;
+    let parsed = crate::util::blocking_input_work(pool, move || {
+        let mut parsed = parse_dep_file(&dep_file, &cwd, link_names)
+            .with_context(|| format!("Failed to parse dep info for {name}"))?;
+        // Retain distinct lexical aliases so the worker can reproduce
+        // the actual path traversal, not merely reopen the target inode.
+        parsed.files.extend(observed_files);
+        parsed.files.sort();
+        parsed.files.dedup();
+        let libraries = if probe.expands_libraries() {
+            super::rust_native_library::expanded_libraries(&discovery.stdout)?
+        } else {
+            Vec::new()
+        };
+        Ok::<_, anyhow::Error>((parsed, libraries, temp_dir))
+    })
+    .await?;
     parsed.map(move |(parsed, libraries, temp_dir)| {
         trace!(
             "[{crate_name}]: got {} source files and {} env-deps from dep-info in {}",
@@ -3538,7 +3540,7 @@ where
             let files = {
                 use crate::server::activity::{IntervalKind, TraceInterval};
                 let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
-                pool.spawn_blocking(move || {
+                super::preparation::blocking(pool, move || {
                     native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
                 })
                 .await??
@@ -4242,8 +4244,10 @@ where
                 let _interval = crate::server::activity::TraceInterval::new(
                     crate::server::activity::IntervalKind::CargoMetadataDiscovery,
                 );
-                pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
-                    .await??
+                super::preparation::blocking(pool, move || {
+                    workspace::discover(&cargo, &cwd, environment)
+                })
+                .await??
             } else {
                 workspace::Inputs::default()
             };
@@ -4568,16 +4572,15 @@ where
             let _interval = crate::server::activity::TraceInterval::new(
                 crate::server::activity::IntervalKind::CargoMetadataProjection,
             );
-            let verified = pool
-                .spawn_blocking(move || {
-                    graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
-                })
-                .await?
-                .map_err(|error| {
-                    debug!("Cargo workspace projection rejected: {error:#}");
-                    error
-                })
-                .ok();
+            let verified = super::preparation::blocking(pool, move || {
+                graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
+            })
+            .await?
+            .map_err(|error| {
+                debug!("Cargo workspace projection rejected: {error:#}");
+                error
+            })
+            .ok();
             if verified.is_none()
                 && !paths.preserve_workspace_namespace(
                     std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),

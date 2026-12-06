@@ -1778,7 +1778,7 @@ where
             let language = parsed_args.language;
             let external_assembler = parsed_args.uses_external_assembler;
             Some(
-                pool.spawn_blocking(move || {
+                super::preparation::blocking(pool, move || {
                     packager.compiler_identity(language, external_assembler, &digests)
                 })
                 .await??,
@@ -1879,18 +1879,17 @@ where
             let directory = cwd.clone();
             let query_environment = environment.clone();
             let stdin = self.stdin.clone();
-            let (output, paths) = pool
-                .spawn_blocking(move || {
-                    super::gcc::trace_source_preprocessing(
-                        kind,
-                        &executable,
-                        &args,
-                        &directory,
-                        &query_environment,
-                        stdin.as_deref(),
-                    )
-                })
-                .await??;
+            let (output, paths) = super::preparation::blocking(pool, move || {
+                super::gcc::trace_source_preprocessing(
+                    kind,
+                    &executable,
+                    &args,
+                    &directory,
+                    &query_environment,
+                    stdin.as_deref(),
+                )
+            })
+            .await??;
             let opaque_executable = known_executables.as_ref().is_some_and(|known| {
                 paths.executed_files.iter().any(|path| {
                     path.canonicalize()
@@ -2020,18 +2019,17 @@ where
             let directory = cwd.clone();
             let query_environment = env_vars.clone();
             let stdin = self.stdin.clone();
-            let (output, _) = pool
-                .spawn_blocking(move || {
-                    super::gcc::trace_source_preprocessing(
-                        CCompilerKind::Gcc,
-                        &executable,
-                        &args,
-                        &directory,
-                        &query_environment,
-                        stdin.as_deref(),
-                    )
-                })
-                .await??;
+            let (output, _) = super::preparation::blocking(pool, move || {
+                super::gcc::trace_source_preprocessing(
+                    CCompilerKind::Gcc,
+                    &executable,
+                    &args,
+                    &directory,
+                    &query_environment,
+                    stdin.as_deref(),
+                )
+            })
+            .await??;
             (Some(output), None, env_vars)
         } else {
             (None, None, env_vars)

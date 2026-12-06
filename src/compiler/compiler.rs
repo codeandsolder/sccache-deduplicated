@@ -475,8 +475,8 @@ where
             let invocation = super::native::NativePreparation::new(Arc::clone(native));
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
-            let result = self
-                .generate_hash_key(GenerateHashKeyContext {
+            let result = preparation
+                .scope(self.generate_hash_key(GenerateHashKeyContext {
                     intent: DiscoveryIntent::Native(invocation.clone()),
                     creator: &creator,
                     cwd: cwd.clone(),
@@ -484,7 +484,7 @@ where
                     pool: &pool,
                     session,
                     cache_control,
-                })
+                }))
                 .await;
             debug!(
                 "[{out_pretty}]: generate_hash_key took {}",

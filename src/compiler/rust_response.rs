@@ -83,6 +83,14 @@ impl<'a> PreparedArguments<'a> {
         }
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn into_owned(self) -> PreparedArguments<'static> {
+        PreparedArguments {
+            args: Cow::Owned(self.args.into_owned()),
+            directory: self.directory,
+        }
+    }
+
     pub(super) fn scratch_path(&self) -> Option<&Path> {
         self.directory.as_ref().map(tempfile::TempDir::path)
     }
