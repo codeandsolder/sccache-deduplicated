@@ -68,7 +68,7 @@ fn verify_leaf_identity(
 
 // A persisted expired credential is only a key-bound enrollment hint; it
 // must never be returned as an active TLS credential.
-pub(super) enum RestoredLeaf {
+pub enum RestoredLeaf {
     Current(TlsCredentials),
     Reenroll(Identity),
 }
