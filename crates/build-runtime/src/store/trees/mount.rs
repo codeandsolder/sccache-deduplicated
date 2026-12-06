@@ -731,17 +731,17 @@ mod tests {
 
     #[test]
     fn virtual_read_range_rejects_late_frame_failure_and_clamps_only_at_eof() -> Result<()> {
+        use std::io::Write as _;
         let (mut reader, input) = crate::blob_codec::corrupt_second_frame_fixture()?;
         let first = read_file_range(&mut reader, 0, 64)?;
         assert_eq!(first, input[..64]);
         assert!(read_file_range(&mut reader, 0, u32::try_from(input.len())?).is_err());
         assert_eq!(read_file_range(&mut reader, 0, 64)?, first);
         let mut file = tempfile::tempfile()?;
-        use std::io::Write as _;
         file.write_all(b"abcdefgh")?;
         let mut reader = BlobReader::open(file.try_clone()?, crate::BlobEncoding::Raw)?;
         assert_eq!(read_file_range(&mut reader, 6, 8)?, b"gh");
-        assert!(read_file_range(&mut reader, 9, 8)?.is_empty());
+        assert_eq!(read_file_range(&mut reader, 9, 8)?, [] as [u8; 0]);
         file.set_len(4)?;
         assert!(read_file_range(&mut reader, 0, 8).is_err());
         Ok(())
