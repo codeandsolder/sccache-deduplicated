@@ -228,8 +228,8 @@ mod tests {
         assert_eq!(input.workspace_packages[1].features, ["no-feature"]);
         assert!(!serde_json::to_string(&input)?.contains("/private/"));
         let first = metadata.clippy_input(0)?;
-        assert!(first.wildcard_dependencies.is_empty());
-        assert!(first.duplicate_versions.is_empty());
+        assert_eq!(first.wildcard_dependencies, [] as [String; 0]);
+        assert_eq!(first.duplicate_versions, BTreeMap::new());
         assert_eq!(first.workspace_packages, input.workspace_packages);
         assert!(metadata.clippy_input(99).is_err());
         Ok(())
