@@ -487,6 +487,8 @@ const fn hex_nibble(byte: u8) -> char {
     }
 }
 
+/// Historical sccache key encoding: low nibble precedes high nibble.
+/// This is not standard hexadecimal and must not encode external checksums.
 #[must_use = "the encoded hexadecimal text is returned rather than modifying the bytes"]
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

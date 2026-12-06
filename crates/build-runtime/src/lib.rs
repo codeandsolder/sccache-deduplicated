@@ -60,7 +60,8 @@ pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
     PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
-    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, validate_upstream_name,
+    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, sha256_hex,
+    validate_upstream_name,
 };
 mod recipe;
 mod residency;

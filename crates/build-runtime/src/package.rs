@@ -47,6 +47,17 @@ pub struct PackageIdentity {
     pub compression: PackageCompression,
 }
 
+/// Standard lowercase SHA-256 text, independent of historical cache-key codecs.
+#[must_use = "use the standard checksum text"]
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
+
 impl PackageIdentity {
     /// Parse the upstream checksum and archive codec.
     /// # Errors
@@ -69,12 +80,7 @@ impl PackageIdentity {
     /// The standard lowercase hexadecimal checksum used by upstream tooling.
     #[must_use = "the checksum names the original package"]
     pub fn checksum_hex(self) -> String {
-        use std::fmt::Write as _;
-        let mut hash = String::with_capacity(64);
-        for byte in self.sha256 {
-            let _ = write!(hash, "{byte:02x}");
-        }
-        hash
+        sha256_hex(&self.sha256)
     }
 }
 
