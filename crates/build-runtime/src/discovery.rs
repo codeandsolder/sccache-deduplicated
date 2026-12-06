@@ -748,7 +748,7 @@ impl Drop for Tracees {
     }
 }
 
-/// Resolve an observed name in one kernel pathname walk. An O_PATH file
+/// Resolve an observed name in one kernel pathname walk. An `O_PATH` file
 /// does not open its contents (including retained files on FUSE), and its
 /// descriptor supplies metadata without a second pathname traversal.
 struct ResolvedPath {
