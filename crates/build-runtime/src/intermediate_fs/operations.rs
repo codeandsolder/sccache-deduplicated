@@ -84,12 +84,14 @@ impl IntermediateFs {
     fn read_file(&self, ino: INodeNo, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>> {
         let node = self.node(ino)?;
         let guard = lock(&node.mutation)?;
-        let file = match node.reference()? {
-            Some(reference) => self.spool(reference)?,
-            None => self.file(fh)?,
-        };
         let mut bytes = vec![0; size as usize];
-        let n = file.read_at(&mut bytes, offset)?;
+        let n = match node.reference()? {
+            Some(reference) => self
+                .pin_spool(ino, fh, reference)?
+                .reader()?
+                .read_at(&mut bytes, offset)?,
+            None => self.file(fh)?.read_at(&mut bytes, offset)?,
+        };
         bytes.truncate(n);
         drop(guard);
         Ok(bytes)
@@ -399,6 +401,7 @@ impl Filesystem for IntermediateFs {
                 Handle::File {
                     ino,
                     file: Arc::new(file.into()),
+                    spool: None,
                 },
             )?;
             Ok((attr, fh))
