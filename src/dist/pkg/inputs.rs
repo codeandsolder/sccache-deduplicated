@@ -91,7 +91,7 @@ impl CompilerInputs {
                 entry
                     .get_mut()
                     .source
-                    .merge(input.source)
+                    .merge(&input.source)
                     .with_context(|| {
                         format!("conflicting compiler input paths at {}", entry.key())
                     })?;
@@ -188,7 +188,6 @@ impl CompilerInputs {
         use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
-        self.paths.physical.validate_links()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
@@ -223,16 +222,9 @@ impl CompilerInputs {
         for directory in &self.paths.directories {
             mapping.add_directory(relative(Path::new(directory))?)?;
         }
-        for directory in self.paths.physical.directories {
-            mapping.add_directory(relative(&directory)?)?;
-        }
-        for (path, target) in self.paths.physical.links {
-            mapping.add_symlink(
-                relative(&path)?,
-                target.as_os_str().as_bytes().to_vec(),
-                directories.modified,
-            )?;
-        }
+        self.paths
+            .physical
+            .append_native_topology(&mut mapping, None)?;
         Ok(super::NativeInputPlan {
             mapping,
             codegen_only,
