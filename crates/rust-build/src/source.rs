@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
@@ -214,6 +214,7 @@ pub struct Sources<'a> {
     manifests: Memo<PathBuf, Arc<LocatedManifest>>,
     source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
     local_observations: Mutex<LocalObservations>,
+    git_pins: OnceLock<Result<git::PinIndex, String>>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
     git_packages: Memo<String, Arc<GitManifestIndex>>,
@@ -250,6 +251,7 @@ impl<'a> Sources<'a> {
             manifests: Memo::default(),
             source_workspaces: Memo::default(),
             local_observations: Mutex::default(),
+            git_pins: OnceLock::new(),
             git_checkouts: Memo::default(),
             git_resolutions: Memo::default(),
             git_packages: Memo::default(),
@@ -262,6 +264,7 @@ impl<'a> Sources<'a> {
     }
 
     pub fn replace_lock(&mut self, lock: Lockfile) {
+        self.git_pins = OnceLock::new();
         self.lock_index = LockIndex::new(&lock);
         self.lock = lock;
     }
@@ -572,10 +575,7 @@ impl<'a> Sources<'a> {
 
     fn matches_source(&self, dep: &Dependency, package: &LockedPackage) -> Result<bool> {
         let original = if dep.git.is_some() {
-            package
-                .source
-                .as_deref()
-                .is_some_and(|source| matches_git_source(dep, source))
+            self.matches_git_source(dep, package.source.as_deref())?
         } else {
             let registry = self.registries.get(dep.registry.as_deref())?;
             package
@@ -593,12 +593,7 @@ impl<'a> Sources<'a> {
             if patch.path.is_some() && package.source.is_none() {
                 return Ok(true);
             }
-            if patch.git.is_some()
-                && package
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| matches_git_source(&patch, source))
-            {
+            if patch.git.is_some() && self.matches_git_source(&patch, package.source.as_deref())? {
                 return Ok(true);
             }
             if patch.registry.is_some() {
@@ -697,28 +692,30 @@ impl<'a> Sources<'a> {
     /// # Errors
     /// Ambiguous Git pin, invalid reference or source resolution failure.
     pub fn git_source(&self, dep: &Dependency) -> Result<String> {
-        let prefix = git_source_prefix(dep)?;
-        let mut pinned = self
-            .lock
-            .packages
-            .iter()
-            .filter_map(|p| p.source.as_deref())
-            .filter(|source| {
-                source
-                    .split_once('#')
-                    .is_some_and(|(source, _)| source == prefix)
-            })
-            .collect::<BTreeSet<_>>();
-        if pinned.len() == 1 {
-            return Ok(pinned.pop_first().context("missing git pin")?.to_owned());
+        let request = git::SourceRequest::from_dependency(dep)?;
+        let prefix = request.prefix();
+        if let Some(source) = self.git_pin_index()?.unique(&prefix)? {
+            return Ok(source.to_owned());
         }
-        ensure!(
-            pinned.is_empty(),
-            "ambiguous existing Git source pins for {}",
-            dep.alias
-        );
         self.git_resolutions
-            .get(prefix.clone(), || git::resolve(self, dep, &prefix))
+            .get(prefix.clone(), || git::resolve(self, &request, &prefix))
+    }
+
+    fn git_pin_index(&self) -> Result<&git::PinIndex> {
+        self.git_pins
+            .get_or_init(|| {
+                git::PinIndex::from_lock(&self.lock).map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| LockMismatch(error.clone()).into())
+    }
+
+    fn matches_git_source(&self, dep: &Dependency, source: Option<&str>) -> Result<bool> {
+        let Some(source) = source.filter(|source| source.starts_with("git+")) else {
+            return Ok(false);
+        };
+        let prefix = git_source_prefix(dep)?;
+        Ok(self.git_pin_index()?.matches(&prefix, source))
     }
 
     pub(crate) fn git_checkout(&self, source: &str) -> Result<PathBuf> {
@@ -786,16 +783,9 @@ impl<'a> Sources<'a> {
     }
 
     fn git_checkout_uncached(&self, source: &str) -> Result<PathBuf> {
-        let (url, commit) = source
-            .strip_prefix("git+")
-            .context("not a git source")?
-            .rsplit_once('#')
-            .context("git lock lacks commit")?;
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid git commit"
-        );
-        let url = url.split('?').next().context("missing git URL")?;
+        let pin = git::PinnedSource::parse(source)?;
+        let url = pin.repository.as_str();
+        let commit = pin.commit.as_str();
         let root = self
             .scratch
             .join("git")
@@ -899,24 +889,7 @@ impl<'a> Sources<'a> {
 }
 
 pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
-    let url = dep.git.as_deref().context("missing git source")?;
-    let mut source = format!("git+{url}");
-    if let Some((key, value)) = &dep.git_reference {
-        ensure!(!value.contains(['#', '&', '?']), "ambiguous git reference");
-        source.push('?');
-        source.push_str(key);
-        source.push('=');
-        source.push_str(value);
-    }
-    Ok(source)
-}
-
-fn matches_git_source(dep: &Dependency, source: &str) -> bool {
-    git_source_prefix(dep).is_ok_and(|prefix| {
-        source
-            .split_once('#')
-            .is_some_and(|(source, _)| source == prefix)
-    })
+    Ok(git::SourceRequest::from_dependency(dep)?.prefix())
 }
 
 pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
