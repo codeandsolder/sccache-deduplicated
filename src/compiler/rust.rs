@@ -474,6 +474,10 @@ where
     } else {
         super::rust_response::prepare(executable, &spawn_arguments)?
     };
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    let compiler_interval = crate::server::activity::TraceInterval::new(
+        crate::server::activity::IntervalKind::RustDiscoveryCompiler,
+    );
     let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
@@ -504,6 +508,12 @@ where
         )
     };
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    drop(compiler_interval);
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    let _parse_interval = crate::server::activity::TraceInterval::new(
+        crate::server::activity::IntervalKind::RustDiscoveryParse,
+    );
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
     let parsed = pool
@@ -3977,6 +3987,7 @@ where
         let custom_backend = effective_arguments.iter().any(|arg| {
             matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if option_is(opt, "codegen-backend"))
         });
+        let known_opaque = has_dynamic_extern || custom_backend;
         let needs_native_libraries = self.parsed_args.emit.contains("link")
             && self.parsed_args.native_libraries.source_directives
             && !self.parsed_args.static_link_paths.is_empty();
@@ -4001,6 +4012,7 @@ where
             let discover =
                 async |environment: &[(OsString, OsString)],
                        trace_reads,
+                       expand_libraries,
                        clippy_source: Option<&clippy::Invocation>| {
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
                     let _interval = crate::server::activity::TraceInterval::new(
@@ -4021,7 +4033,7 @@ where
                         probe: DependencyProbe::new(
                             binary_dependencies,
                             self.parsed_args.emit.contains("link"),
-                            discover_native_libraries,
+                            expand_libraries,
                         ),
                         link_names: if !trace_reads && clippy_source.is_none() {
                             link_names
@@ -4043,7 +4055,15 @@ where
                 },
                 mut libraries,
                 mut observed_dirs,
-            ) = discover(&env_vars, false, None).await?;
+            ) = discover(
+                &env_vars,
+                false,
+                // A known opaque invocation always replaces its original
+                // library observations with those from the normalized probe.
+                discover_native_libraries && !(native_discovery && known_opaque),
+                None,
+            )
+            .await?;
             let mut observed = env_deps
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4054,8 +4074,7 @@ where
                 Vec::new()
             };
             observed.extend(declared_environment.iter().map(|(name, _)| name.clone()));
-            let mut opaque = has_dynamic_extern
-                || custom_backend
+            let mut opaque = known_opaque
                 || (binary_dependencies
                     && source_files.iter().any(|path| {
                         !path.starts_with(&self.sysroot)
@@ -4087,7 +4106,7 @@ where
                         },
                         discovered_libraries,
                         directories,
-                    ) = discover(&execution, true, None).await?;
+                    ) = discover(&execution, true, discover_native_libraries, None).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
@@ -4114,7 +4133,8 @@ where
             // same effective frontend arguments. Opaque macros can inspect
             // the entire process environment without reporting env! deps.
             if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
-                match discover(&env_vars, false, Some(clippy)).await {
+                // This comparison consumes only source and environment dependencies.
+                match discover(&env_vars, false, false, Some(clippy)).await {
                     Ok((
                         ParsedDepFile {
                             files: source_inputs,
@@ -8944,6 +8964,112 @@ c:/foo/bar.rs:
         let (forced, _, _) = inspect(true, false, true)?;
         assert!(forced.files.contains(&deps.join("libleaf-9999.rmeta")));
         assert!(forced.files.contains(&deps.join("libleaf-9999.rlib")));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn opaque_initial_dep_info_does_not_require_expanded_source() -> Result<()> {
+        let rustc = std::env::var_os("RUSTC")
+            .or_else(|| option_env!("RUSTC").map(OsString::from))
+            .map(PathBuf::from)
+            .or_else(|| which::which("rustc").ok())
+            .context("rustc not found")?;
+        let sysroot = process::Command::new(&rustc)
+            .args(["--print", "sysroot"])
+            .output()?;
+        anyhow::ensure!(sysroot.status.success(), "rustc sysroot query failed");
+        let rustc = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin/rustc");
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        prepare_opaque_probe_fixture(&rustc, root)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
+            &crate::jobserver::Client::new_num(1),
+        );
+        let args = [
+            "--crate-name",
+            "main",
+            "--crate-type",
+            "bin",
+            "--edition=2024",
+            "--extern",
+            "probe_macro=libprobe_macro.so",
+            "-Lnative=.",
+            "main.rs",
+        ]
+        .map(OsString::from);
+        let mut env = std::env::vars_os().collect::<Vec<_>>();
+        env.retain(|(key, _)| key != "SCCACHE_PROBE_LINK");
+        env.push(("SCCACHE_PROBE_LINK".into(), "original".into()));
+        let inspect = |environment: &[(OsString, OsString)], expanded, trace_reads| {
+            runtime.block_on(get_source_files_and_env_deps(RustDepInfoRequest {
+                stdin: None,
+                creator: &creator,
+                crate_name: "main",
+                executable: &rustc,
+                arguments: &args,
+                probe: DependencyProbe::new(true, true, expanded),
+                link_names: Some(LinkOutputNames {
+                    omit_dep_info_target: false,
+                }),
+                trace_reads,
+                normalize_metadata: true,
+                clippy_source: None,
+                cwd: root,
+                env_vars: environment,
+                pool: runtime.handle(),
+            }))
+        };
+        let (initial, unused, _) = inspect(&env, false, false)?;
+        let (expanded, original, _) = inspect(&env, true, false)?;
+        assert_eq!(unused, []);
+        assert_eq!(initial.files, expanded.files);
+        assert_eq!(initial.env_deps, expanded.env_deps);
+        assert_eq!(initial.linked_outputs, expanded.linked_outputs);
+        assert_eq!(initial.linked_outputs, Some(vec!["main".into()]));
+        let archives =
+            |libraries| NativeLibraries::default().archive_requests(libraries, true, false, false);
+        assert_eq!(archives(original)[0].name, "original");
+        let observed = initial
+            .env_deps
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let execution = compiler_execution_environment(&env, &observed, "main", false);
+        let (normalized, libraries, _) = inspect(&execution, true, true)?;
+        assert_eq!(archives(libraries)[0].name, "normalized");
+        assert!(normalized.files.contains(&root.join("macro-input.txt")));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn prepare_opaque_probe_fixture(rustc: &Path, root: &Path) -> Result<()> {
+        fs::write(root.join("macro-input.txt"), "normalized")?;
+        fs::write(
+            root.join("main.rs"),
+            "probe_macro::emit!(); fn main() { let _ = option_env!(\"SCCACHE_TEST_ENV\"); }",
+        )?;
+        fs::write(
+            root.join("macro.rs"),
+            include_str!("../../tests/fixtures/opaque-probe-macro.rs"),
+        )?;
+        let output = process::Command::new(rustc)
+            .current_dir(root)
+            .args([
+                "--edition=2024",
+                "--crate-name",
+                "probe_macro",
+                "--crate-type",
+                "proc-macro",
+                "macro.rs",
+            ])
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "rustc oracle: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

@@ -182,6 +182,8 @@ pub(crate) enum IntervalKind {
     RustCompilerClosure,
     CargoMetadataDiscovery,
     CargoMetadataProjection,
+    RustDiscoveryCompiler,
+    RustDiscoveryParse,
 }
 
 impl IntervalKind {
@@ -202,6 +204,8 @@ impl IntervalKind {
             Self::RustCompilerClosure => "rust_compiler_closure",
             Self::CargoMetadataDiscovery => "cargo_metadata_discovery",
             Self::CargoMetadataProjection => "cargo_metadata_projection",
+            Self::RustDiscoveryCompiler => "rust_discovery_compiler",
+            Self::RustDiscoveryParse => "rust_discovery_parse",
         }
     }
 }
