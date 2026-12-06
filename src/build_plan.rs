@@ -172,11 +172,10 @@ pub fn execute_node(
                 anyhow::bail!("process exited with {status}");
             }
         }
-        PlanAction::Publish {
-            source,
-            destination,
-        } => {
-            publish(source.as_path(), destination.as_path())?;
+        PlanAction::Publish { artifacts } => {
+            for artifact in artifacts {
+                publish(artifact.source.as_path(), artifact.destination.as_path())?;
+            }
         }
     }
     for output in &node.required_outputs {

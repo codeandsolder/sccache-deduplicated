@@ -36,11 +36,14 @@ pub enum PlanAction {
         stderr: Option<BuildPath>,
         inherit_stdin: bool,
     },
-    /// Materialize a final output from a completed predecessor.
-    Publish {
-        source: BuildPath,
-        destination: BuildPath,
-    },
+    /// Materialize the final outputs of one completed predecessor.
+    Publish { artifacts: Vec<ArtifactPublication> },
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactPublication {
+    pub source: BuildPath,
+    pub destination: BuildPath,
 }
 
 #[derive(Debug, Clone)]
@@ -140,18 +143,23 @@ impl PlanNode {
                     );
                 }
             }
-            PlanAction::Publish {
-                source,
-                destination,
-            } => {
-                source.validate()?;
+            PlanAction::Publish { artifacts } => {
+                ensure!(!artifacts.is_empty(), "empty artifact publication");
+                let mut destinations = BTreeSet::new();
+                for artifact in artifacts {
+                    artifact.source.validate()?;
+                    ensure!(
+                        artifact.source != artifact.destination,
+                        "publication source equals destination"
+                    );
+                    ensure!(
+                        destinations.insert(&artifact.destination),
+                        "duplicate publication destination"
+                    );
+                }
                 ensure!(
-                    source != destination,
-                    "publication source equals destination"
-                );
-                ensure!(
-                    self.required_outputs.contains(destination),
-                    "publication destination must be a declared output"
+                    destinations == outputs,
+                    "publication destinations must match declared outputs"
                 );
             }
         }
@@ -165,6 +173,45 @@ mod tests {
 
     fn path(bytes: &[u8]) -> Result<BuildPath> {
         BuildPath::new(bytes.to_vec())
+    }
+
+    #[test]
+    fn publication_requires_exact_nonempty_destination_set() -> Result<()> {
+        let first = ArtifactPublication {
+            source: path(b"/intermediate/first")?,
+            destination: path(b"/final/first")?,
+        };
+        let second = ArtifactPublication {
+            source: path(b"/intermediate/second")?,
+            destination: path(b"/final/second")?,
+        };
+        let mut node = PlanNode {
+            label: "publish".into(),
+            dependencies: vec![0],
+            estimated_cost: 1,
+            directories: Vec::new(),
+            required_outputs: vec![first.destination.clone(), second.destination.clone()],
+            action: PlanAction::Publish {
+                artifacts: vec![first.clone(), second.clone()],
+            },
+        };
+        node.validate_action(&node.action)?;
+        for artifacts in [
+            vec![],
+            vec![first.clone()],
+            vec![first.clone(), first.clone()],
+            vec![
+                first,
+                ArtifactPublication {
+                    source: second.source.clone(),
+                    destination: second.source,
+                },
+            ],
+        ] {
+            node.action = PlanAction::Publish { artifacts };
+            assert!(node.validate_action(&node.action).is_err());
+        }
+        Ok(())
     }
 
     #[test]

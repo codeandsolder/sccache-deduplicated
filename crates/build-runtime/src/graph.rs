@@ -128,7 +128,9 @@ impl BuildGraph {
 
     /// The validated selected nodes in consumer-before-dependency order.
     /// Independent of dispatch priority or the mutable readiness frontier.
-    pub fn reverse_topological(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+    pub fn reverse_topological(
+        &self,
+    ) -> impl ExactSizeIterator<Item = usize> + DoubleEndedIterator + '_ {
         self.reverse_order.iter().copied()
     }
 
