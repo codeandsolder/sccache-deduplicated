@@ -495,10 +495,10 @@ impl CommandChild for MockChild {
         self.stderr.take()
     }
 
-    async fn wait(self) -> io::Result<ExitStatus> {
+    fn wait(self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
         self.waited
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.wait_result
+        std::future::ready(self.wait_result)
     }
 
     async fn wait_with_output(self) -> io::Result<Output> {
