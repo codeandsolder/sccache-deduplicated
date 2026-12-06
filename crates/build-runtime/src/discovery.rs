@@ -44,6 +44,8 @@ use std::{
 };
 
 mod executable;
+mod witness;
+pub use witness::ProbeWitness;
 
 /// Successful observations of immutable filesystem objects during a query.
 #[derive(Default, Debug)]
@@ -60,6 +62,8 @@ pub struct DiscoveryPaths {
     /// spelling retained, in `SelectExecutable` mode. Unlike the executable
     /// closure, this is ordered.
     pub first_followup_exec: Option<PathBuf>,
+    /// Optional physical lookup evidence, populated only in witness mode.
+    pub probe_witness: Option<ProbeWitness>,
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -150,6 +154,7 @@ impl Operation {
             _ => {}
         }
         Some(match number {
+            libc::SYS_execve => Self::Execute(named(0)),
             libc::SYS_execveat => Self::Execute(at(0, 1)),
             libc::SYS_openat => Self::Open {
                 path: at(0, 1),
@@ -495,7 +500,10 @@ impl StatBuffer {
 
 impl DiscoveryMode {
     const fn observes(self) -> bool {
-        matches!(self, Self::Observe | Self::NormalizeAndObserve)
+        matches!(
+            self,
+            Self::Observe | Self::NormalizeAndObserve | Self::Witness
+        )
     }
 
     const fn normalizes(self) -> bool {
@@ -608,6 +616,11 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
         ]);
         #[cfg(target_arch = "x86_64")]
         calls.extend([libc::SYS_access, libc::SYS_readlink]);
+    }
+    if mode == DiscoveryMode::Witness {
+        // Failed execve searches matter too: a new earlier PATH entry may
+        // change the selected host compiler without changing the old image.
+        calls.push(libc::SYS_execve);
     }
     for call in calls {
         rules.push(equal(u32::try_from(call)?));
@@ -769,7 +782,7 @@ impl<'a> Tracees<'a> {
         self.newborn.remove(&pid);
     }
 
-    fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
+    fn enter_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
@@ -802,6 +815,16 @@ impl<'a> Tracees<'a> {
             // their normal event handling.
             ptrace::cont(pid, None)?;
             return Ok(());
+        }
+        if observations.mode == DiscoveryMode::Witness {
+            match (&path, &flags) {
+                (Ok(path), Ok(flags)) => observations.witness_lookup(pid, path.as_deref(), *flags),
+                _ => {
+                    if let Some(witness) = &mut observations.paths.probe_witness {
+                        witness.invalidate();
+                    }
+                }
+            }
         }
         // Invalid user pointers are a normal failing syscall. Defer
         // propagating errors until the kernel reports success.
@@ -853,7 +876,18 @@ impl<'a> Tracees<'a> {
                 .context("missing discovery syscall entry")?;
             // SAFETY: the kernel reports an exit event.
             let exit = unsafe { info.u.exit };
-            if exit.is_error == 0 {
+            if observations.mode == DiscoveryMode::Witness {
+                match (path, flags) {
+                    (Ok(path), Ok(flags)) => {
+                        observations.witness_lookup(pid, path.as_deref(), flags)
+                    }
+                    _ => {
+                        if let Some(witness) = &mut observations.paths.probe_witness {
+                            witness.invalidate();
+                        }
+                    }
+                }
+            } else if exit.is_error == 0 {
                 observations.successful(pid, operation, path?, flags?)?;
             }
             ptrace::cont(pid, None)?;
@@ -991,8 +1025,35 @@ impl Observations<'_> {
 
     fn excludes_path(&self, path: &Path) -> bool {
         path.starts_with(self.private)
-            || virtual_path(path)
+            || (self.mode != DiscoveryMode::Witness && virtual_path(path))
             || self.excluded.iter().any(|root| path.starts_with(root))
+    }
+
+    fn witness_lookup(&mut self, pid: Pid, path: Option<&Path>, flags: Option<u64>) {
+        let Some(path) = path else { return };
+        if self.excludes_path(path) {
+            return;
+        }
+        let Some(witness) = &mut self.paths.probe_witness else {
+            return;
+        };
+        if flags.is_some_and(writable_open) {
+            witness.invalidate();
+            return;
+        }
+        // The exec stop separately records the actual process image and
+        // interpreter. These links only expose that already captured image.
+        if path == Path::new("/proc/self/exe")
+            || path == Path::new("/proc/thread-self/exe")
+            || path == Path::new(&format!("/proc/{pid}/exe"))
+        {
+            return;
+        }
+        if virtual_path(path) && path != Path::new("/etc/ld.so.cache") {
+            witness.invalidate();
+            return;
+        }
+        witness.observe(path);
     }
 
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
@@ -1021,6 +1082,9 @@ impl Observations<'_> {
         chain.insert(image);
         for path in chain {
             if !virtual_path(&path) && !path.starts_with(self.private) {
+                if let Some(witness) = &mut self.paths.probe_witness {
+                    witness.observe(&path);
+                }
                 self.paths.executed_files.insert(path);
             }
         }
@@ -1032,6 +1096,9 @@ impl Observations<'_> {
                     "executed ELF interpreter is unavailable: {}",
                     path.display()
                 );
+                if let Some(witness) = &mut self.paths.probe_witness {
+                    witness.observe(&path);
+                }
                 self.paths.interpreter_files.insert(path);
             }
         }
@@ -1377,7 +1444,10 @@ fn query_on_tracer(
         excluded,
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
-        paths: DiscoveryPaths::default(),
+        paths: DiscoveryPaths {
+            probe_witness: (mode == DiscoveryMode::Witness).then(ProbeWitness::default),
+            ..DiscoveryPaths::default()
+        },
         mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {

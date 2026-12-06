@@ -14,7 +14,7 @@
 
 use crate::compiler::{
     CacheCompileContext, CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher,
-    CompilerKind, CompilerProxy, Language, get_compiler_info,
+    CompilerKind, Language, get_compiler_info,
 };
 #[cfg(feature = "dist-client")]
 use crate::config;
@@ -30,7 +30,7 @@ use crate::session::CompilationSession;
 use crate::util;
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
-use fs::metadata;
+#[cfg(windows)]
 use fs_err as fs;
 use futures::channel::mpsc;
 use futures::future::FutureExt;
@@ -54,9 +54,8 @@ use std::pin::Pin;
 use std::process::{ExitStatus, Output};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::Mutex;
-use tokio::sync::RwLock;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::Runtime,
@@ -735,18 +734,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     }
 }
 
-/// Maps a compiler proxy path to a compiler proxy and it's last modification time
-type CompilerProxyMap<C> = HashMap<PathBuf, (Arc<dyn CompilerProxy<C>>, SystemTime)>;
-type CompilerMap<C> = HashMap<PathBuf, Option<CompilerCacheEntry<C>>>;
-
-/// entry of the compiler cache
-struct CompilerCacheEntry<C> {
-    /// compiler argument trait obj
-    pub compiler: Box<dyn Compiler<C>>,
-    /// modification time of the compilers executable file
-    pub mtime: SystemTime,
-}
-
 /// Service implementation for sccache
 #[derive(Clone)]
 pub struct SccacheService<C>
@@ -771,15 +758,15 @@ where
     /// Explicit transparent launcher mappings from the local configuration.
     compiler_aliases: Arc<CompilerAliases>,
 
-    /// A cache of known compiler info.
-    compilers: Arc<RwLock<CompilerMap<C>>>,
-
-    /// map the cwd with compiler proxy path to a proxy resolver, which
-    /// will dynamically resolve the input compiler for the current context
-    /// (usually file or current working directory)
-    /// the associated `SystemTime` is the modification time of
-    /// the compiler proxy, in order to track updates of the proxy itself
-    compiler_proxies: Arc<RwLock<CompilerProxyMap<C>>>,
+    /// Bounded memo of verified native compiler query results. No compiler
+    /// object or proxy resolver survives independently of its observations.
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    compiler_probes: Arc<crate::compiler::probe_memo::ProbeMemo>,
 
     /// Task pool for blocking (used mostly for disk I/O-bound tasks) and
     // non-blocking tasks
@@ -1030,8 +1017,13 @@ where
             native_client,
             session,
             compiler_aliases: Arc::new(compiler_aliases),
-            compilers: Arc::default(),
-            compiler_proxies: Arc::default(),
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            compiler_probes: Arc::default(),
             rt,
             creator: C::new(client),
             tx,
@@ -1053,8 +1045,13 @@ where
             native_client,
             session,
             compiler_aliases: Arc::default(),
-            compilers: Arc::default(),
-            compiler_proxies: Arc::default(),
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            compiler_probes: Arc::default(),
             rt,
             creator: C::new(&client),
             tx,
@@ -1500,19 +1497,23 @@ where
         }
     }
 
-    async fn detect_and_cache_compiler(
+    /// Determine the compiler in the current request context. Native probe
+    /// results are reusable only with a validated filesystem witness; the
+    /// resolved compiler and proxy are constructed anew for each request.
+    /// # Errors
+    /// Returns an error if alias resolution or compiler detection fails.
+    pub async fn compiler_info(
         &self,
         path: PathBuf,
-        cwd: &Path,
+        cwd: PathBuf,
         args: &[OsString],
         env: &[(OsString, OsString)],
-        resolved: (PathBuf, SystemTime),
     ) -> Result<Box<dyn Compiler<C>>> {
-        let (resolved_compiler_path, mtime) = resolved;
-        let info = get_compiler_info::<C>(
+        let path = self.compiler_aliases.resolve(path)?;
+        let (compiler, _) = get_compiler_info::<C>(
             self.creator.clone(),
             &path,
-            cwd,
+            &cwd,
             args,
             env,
             &self.rt,
@@ -1521,118 +1522,19 @@ where
                 native_digests: self
                     .native_compiler()
                     .map(|client| client.toolchain_digests()),
+                #[cfg(all(
+                    feature = "dist-client",
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                native_probes: self
+                    .native_compiler()
+                    .map(|_| Arc::clone(&self.compiler_probes)),
             },
         )
-        .await;
-
-        let (compiler, proxy) = match info {
-            Ok((compiler, proxy)) => (compiler.clone(), proxy.clone()),
-            Err(error) => {
-                trace!(
-                    "Inserting PLAIN cache map info for {}",
-                    util::debug_display(&path)
-                );
-                self.compilers.write().await.insert(path, None);
-                return Err(error);
-            }
-        };
-
-        if let Some(proxy) = proxy {
-            trace!(
-                "Inserting new path proxy {} @ {} -> {}",
-                util::debug_display(&path),
-                util::debug_display(cwd),
-                util::debug_display(&resolved_compiler_path)
-            );
-            self.compiler_proxies
-                .write()
-                .await
-                .insert(path, (Arc::from(proxy), mtime));
-        }
-
-        let map_info = CompilerCacheEntry {
-            compiler: compiler.clone(),
-            mtime,
-        };
-        trace!(
-            "Inserting POSSIBLY PROXIED cache map info for {}",
-            util::debug_display(&resolved_compiler_path)
-        );
-        self.compilers
-            .write()
-            .await
-            .insert(resolved_compiler_path, Some(map_info));
+        .await?;
         Ok(compiler)
-    }
-
-    /// Look up compiler info from the cache for the compiler `path`.
-    /// If not cached, determine the compiler type and cache the result.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if compiler proxy resolution, metadata lookup, compiler
-    /// detection, or compiler-cache population fails.
-    pub async fn compiler_info(
-        &self,
-        path: PathBuf,
-        cwd: PathBuf,
-        args: &[OsString],
-        env: &[(OsString, OsString)],
-    ) -> Result<Box<dyn Compiler<C>>> {
-        trace!("compiler_info");
-        let path = self.compiler_aliases.resolve(path)?;
-
-        let compiler_proxy = {
-            let compiler_proxies = self.compiler_proxies.read().await;
-            compiler_proxies
-                .get(&path)
-                .map(|(compiler_proxy, _)| Arc::clone(compiler_proxy))
-        };
-        let resolved_with_proxy = match compiler_proxy {
-            Some(compiler_proxy) => compiler_proxy
-                .resolve_proxied_executable(self.creator.clone(), cwd.clone(), env)
-                .await
-                .ok(),
-            None => None,
-        };
-
-        let (resolved_compiler_path, mtime) = if let Some(resolved) = resolved_with_proxy {
-            resolved
-        } else {
-            let attr = metadata(&path).with_context(|| {
-                format!("failed to read compiler metadata at {}", path.display())
-            })?;
-            (
-                path.clone(),
-                attr.modified().with_context(|| {
-                    format!(
-                        "failed to read compiler modification time at {}",
-                        path.display()
-                    )
-                })?,
-            )
-        };
-
-        // Follow symlinks without breaking clang-style multicall names.
-        let resolved_compiler_path = match resolved_compiler_path.canonicalize() {
-            Ok(canonical) if matches!(canonical.file_name(), Some(name) if resolved_compiler_path.file_name() == Some(name)) => {
-                canonical
-            }
-            _ => resolved_compiler_path,
-        };
-
-        let cached = match self.compilers.read().await.get(&resolved_compiler_path) {
-            Some(Some(entry)) if entry.mtime == mtime => Some(entry.compiler.box_clone()),
-            _ => None,
-        };
-        if let Some(compiler) = cached {
-            trace!("compiler_info cache hit");
-            return Ok(compiler);
-        }
-
-        trace!("compiler_info cache miss");
-        self.detect_and_cache_compiler(path, &cwd, args, env, (resolved_compiler_path, mtime))
-            .await
     }
 
     /// Check that we can handle and cache `cmd` when run with `compiler`.

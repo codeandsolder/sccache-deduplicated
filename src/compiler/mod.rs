@@ -32,6 +32,13 @@ mod discovery;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod probe;
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod probe_memo;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;

@@ -27,6 +27,9 @@ pub enum DiscoveryMode {
     /// Capture bounded process output and own descendant lifetime, without
     /// observing filesystem or executable inputs.
     CaptureOnly,
+    /// Capture physical lookup evidence for a reusable deterministic probe,
+    /// including unsuccessful pathname lookups.
+    Witness,
     /// Collect observations and normalize metadata to the worker contract.
     NormalizeAndObserve,
     /// Normalize metadata when the compiler itself reports the input closure.
@@ -176,6 +179,11 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+mod file_version;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

@@ -14,8 +14,8 @@
 // limitations under the License.
 
 use crate::compiler::args::{
-    ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
-    NormalizedDisposition, PathTransformerFn,
+    ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, FromArg, IntoArg, NormalizedDisposition,
+    PathTransformerFn,
 };
 use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
@@ -44,7 +44,6 @@ use crate::util::{
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
-use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::env;
@@ -821,9 +820,89 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
 pub struct CompilerDiscovery {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub native_digests: Option<Arc<crate::build_runtime::SourceDigestCache>>,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) native_probes: Option<Arc<super::probe_memo::ProbeMemo>>,
 }
 
 impl CompilerDiscovery {
+    /// A native query has explicit invocation and lifetime ownership. Test
+    /// command creators and non-native configurations use the ordinary
+    /// command path, but no longer retain unvalidated compiler objects.
+    async fn native_probe(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        arguments: Vec<OsString>,
+        source: Option<Vec<u8>>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Option<process::Output>> {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(memo) = &self.native_probes {
+            let invocation =
+                super::probe_memo::Invocation::new(executable, cwd, environment, arguments, source);
+            return memo.run(invocation, pool).await.map(Some);
+        }
+        let _ = (executable, cwd, environment, arguments, source, pool);
+        Ok(None)
+    }
+
+    const fn uses_native_identity(&self) -> bool {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            self.native_digests.is_some()
+        }
+        #[cfg(not(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            false
+        }
+    }
+
+    async fn probe_sysroot<T: CommandCreatorSync>(
+        &self,
+        creator: T,
+        executable: &Path,
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        pool: &tokio::runtime::Handle,
+    ) -> Result<PathBuf> {
+        if let Some(output) = self
+            .native_probe(
+                executable,
+                cwd,
+                env,
+                vec!["--print=sysroot".into()],
+                None,
+                pool,
+            )
+            .await?
+        {
+            if !output.status.success() {
+                return Err(ProcessError(output).into());
+            }
+            return Ok(PathBuf::from(String::from_utf8(output.stdout)?.trim_end()));
+        }
+        discover_rust_sysroot(creator, executable, cwd, env).await
+    }
+
     /// Hash one installed tool with the same verified content memo used
     /// by native toolchain capture. Legacy discovery keeps its digest format.
     pub async fn hash_toolchain_file(
@@ -1038,27 +1117,34 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut child = creator.clone().new_command_sync(executable);
-    // We're wrapping rustc if the executable doesn't match the detected rustc_executable. In this case the wrapper
-    // expects rustc as the first argument.
+    // A wrapper operand belongs to the actual query; other compilation
+    // arguments do not participate in compiler version discovery.
+    let mut probe_arguments = Vec::new();
     if rustc_executable != executable {
-        child.arg(&rustc_executable);
+        probe_arguments.push(rustc_executable.as_os_str().to_owned());
     }
-
-    child
-        .current_dir(&cwd)
-        .env_clear()
-        .envs(env.to_vec())
-        .args(&["-vV"]);
-
-    let rustc_vv = run_input_output(child, None).await.map(|output| {
-        if let Ok(stdout) = String::from_utf8(output.stdout.clone())
-            && stdout.starts_with("rustc ")
-        {
-            return Ok(stdout);
-        }
-        Err(ProcessError(output))
-    })?;
+    probe_arguments.push("-vV".into());
+    let output = if let Some(output) = discovery
+        .native_probe(executable, &cwd, env, probe_arguments.clone(), None, &pool)
+        .await?
+    {
+        output
+    } else {
+        let mut child = creator.clone().new_command_sync(executable);
+        child
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(env.to_vec())
+            .args(&probe_arguments);
+        run_input_output(child, None).await?
+    };
+    if !output.status.success() {
+        return Err(ProcessError(output).into());
+    }
+    let rustc_vv = String::from_utf8(output.stdout.clone())
+        .ok()
+        .filter(|stdout| stdout.starts_with("rustc "))
+        .ok_or(ProcessError(output));
 
     // rustc -vV verification status
     match rustc_vv {
@@ -1066,8 +1152,9 @@ where
             // The sysroot is required for compiler construction anyway.
             // A direct installed member needs no behavioral +stable probe
             // (which a real compiler interprets as a source filename).
-            let reported =
-                discover_rust_sysroot(creator.clone(), &rustc_executable, &cwd, env).await;
+            let reported = discovery
+                .probe_sysroot(creator.clone(), &rustc_executable, &cwd, env, &pool)
+                .await;
             let direct = reported
                 .as_ref()
                 .is_ok_and(|root| direct_rust_toolchain_member(&rustc_executable, root));
@@ -1079,7 +1166,9 @@ where
             let sysroot = if resolved_rustc == rustc_executable {
                 reported?
             } else {
-                discover_rust_sysroot(creator, &resolved_rustc, &cwd, env).await?
+                discovery
+                    .probe_sysroot(creator, &resolved_rustc, &cwd, env, &pool)
+                    .await?
             };
             debug!(
                 "Using rustc at path: {}",
@@ -1152,6 +1241,22 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     ),
     take_arg!("-ccbin", OsString, CanBeSeparated(b'='), Detect_PassThrough),
 ];
+
+// Use the same typed projection to construct the actual vendor query and
+// its memo key. Ordinary compilation arguments never enter this query.
+fn vendor_detection_arguments(arguments: &[OsString]) -> Vec<OsString> {
+    let mut required = Vec::new();
+    for argument in ArgsIter::new(arguments.iter().cloned(), ARGS).flatten() {
+        if let Some(Detect_PassThrough(_)) = argument.get_data() {
+            required.extend(
+                argument
+                    .normalize(NormalizedDisposition::Concatenated)
+                    .iter_os_strings(),
+            );
+        }
+    }
+    required
+}
 
 /// Ask `executable` for the version of the assembler it would run.
 ///
@@ -1353,37 +1458,44 @@ compiler_id=unknown
 compiler_version=__VERSION__
 "
     .to_vec();
-    let (tempdir, src) = write_temp_file(&pool, "testfile.c".as_ref(), test).await?;
-
-    // Resolve compiler avoiding ccache wrappers to prevent double-caching.
+    // Resolve the executable in the actual caller context before forming
+    // the probe. The memo records this executable and every executed helper.
     let executable = executable.as_ref();
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env);
-
-    let mut cmd = creator.clone().new_command_sync(&resolved_executable);
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)));
-
-    // Iterate over all the arguments for compilation and extract
-    // any that are required for any valid execution of the compiler.
-    // Allowing our compiler vendor detection to always properly execute
-    for arg in ArgsIter::new(arguments.iter().cloned(), ARGS) {
-        let arg = arg.unwrap_or_else(|_| Argument::Raw(OsString::from("")));
-        if let Some(Detect_PassThrough(_)) = arg.get_data() {
-            let required_arg = arg.normalize(NormalizedDisposition::Concatenated);
-            cmd.args(&required_arg.iter_os_strings().collect_vec());
-        }
-    }
-
-    cmd.arg("-E").arg(src);
-    trace!("compiler {cmd:?}");
-    let child = cmd.spawn().await?;
-    let output = child
-        .wait_with_output()
-        .await
-        .context("failed to read child output")?;
-
-    drop(tempdir);
+    let mut probe_arguments = vendor_detection_arguments(arguments);
+    probe_arguments.push("-E".into());
+    let output = if let Some(output) = discovery
+        .native_probe(
+            &resolved_executable,
+            cwd,
+            &env,
+            probe_arguments.clone(),
+            Some(test.clone()),
+            &pool,
+        )
+        .await?
+    {
+        output
+    } else {
+        let (tempdir, src) = write_temp_file(&pool, "testfile.c".as_ref(), test).await?;
+        let mut cmd = creator.clone().new_command_sync(&resolved_executable);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .current_dir(cwd)
+            .args(&probe_arguments)
+            .arg(src);
+        trace!("compiler {cmd:?}");
+        let output = cmd
+            .spawn()
+            .await?
+            .wait_with_output()
+            .await
+            .context("failed to read child output")?;
+        drop(tempdir);
+        output
+    };
 
     let Ok(stdout) = str::from_utf8(&output.stdout) else {
         bail!("Failed to parse output")
@@ -1403,16 +1515,22 @@ compiler_version=__VERSION__
         match kind {
             "clang" | "clang++" | "apple-clang" | "apple-clang++" => {
                 debug!("Found {kind}");
-                let assembler_digest = detect_assembler(
-                    &creator,
-                    &executable,
-                    &["-fno-integrated-as"],
-                    cwd,
-                    &env,
-                    &pool,
-                    discovery,
-                )
-                .await;
+                let assembler_digest = if discovery.uses_native_identity() {
+                    // Native C identity resolves the actual assembler with
+                    // the action's arguments and verified input inventory.
+                    None
+                } else {
+                    detect_assembler(
+                        &creator,
+                        &executable,
+                        &["-fno-integrated-as"],
+                        cwd,
+                        &env,
+                        &pool,
+                        discovery,
+                    )
+                    .await
+                };
                 return CCompiler::new(
                     Clang {
                         clangplusplus: kind.ends_with("++"),
@@ -1442,8 +1560,11 @@ compiler_version=__VERSION__
             }
             "gcc" | "g++" => {
                 debug!("Found {kind}");
-                let assembler_digest =
-                    detect_assembler(&creator, &executable, &[], cwd, &env, &pool, discovery).await;
+                let assembler_digest = if discovery.uses_native_identity() {
+                    None
+                } else {
+                    detect_assembler(&creator, &executable, &[], cwd, &env, &pool, discovery).await
+                };
                 return CCompiler::new(
                     Gcc {
                         gplusplus: kind == "g++",
@@ -1598,6 +1719,7 @@ mod test {
         let pool = runtime.handle();
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::new(crate::build_runtime::SourceDigestCache::default())),
+            ..CompilerDiscovery::default()
         };
         for contents in [
             b"library contents".as_slice(),
