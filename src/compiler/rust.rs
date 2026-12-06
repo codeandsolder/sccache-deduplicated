@@ -5456,10 +5456,7 @@ impl Compilation for RustCompilation {
             ..
         } = *self;
 
-        anyhow::ensure!(
-            ref eligibility,
-            "Rust invocation has no resolved native execution plan"
-        );
+        eligibility.require_ready()?;
         #[cfg(feature = "dist-client")]
         let dlltool_search_dirs = &self.dlltool_search_dirs;
         #[cfg(not(feature = "dist-client"))]
