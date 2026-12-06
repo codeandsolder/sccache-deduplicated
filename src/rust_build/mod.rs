@@ -371,6 +371,19 @@ impl OutputDirectory {
     }
 }
 
+impl Drop for OutputDirectory {
+    fn drop(&mut self) {
+        // This guard owns the directory lock, not the lifetime of every
+        // transient CLOEXEC copy inherited by unrelated concurrent forks.
+        if let Err(error) = self.lock.unlock() {
+            log::warn!(
+                "release native output directory lock {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Execute,
@@ -1140,8 +1153,12 @@ mod tests {
         assert_eq!(fs::metadata(&target)?.ino(), before);
         assert!(target.join(OUTPUT_MARKER).is_file());
         assert_eq!(fs::read_dir(&target)?.count(), 1);
+        // Model a transient descriptor inherited during an unrelated fork.
+        // Explicit owner unlock must release the lock despite that copy.
+        let inherited = output.lock.try_clone()?;
         drop(output);
         waiter.try_lock()?;
+        drop(inherited);
         Ok(())
     }
 }
