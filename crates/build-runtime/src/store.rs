@@ -2231,7 +2231,7 @@ impl NativeStore {
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
                 let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
-                history::remember(&write, action, manifest, None, limit)?;
+                history::remember(&write, action, manifest, None, limit, None)?;
             } else {
                 duplicate_results::forget(&write, action)?;
             }

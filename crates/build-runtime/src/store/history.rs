@@ -1,8 +1,10 @@
 //! Bounded, durable action-result metadata. No content pins or payloads.
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -26,6 +28,60 @@ const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_r
 const BYTES: u8 = 0;
 const NEXT: u8 = 1;
 const LIMIT: u8 = 2;
+
+// Only proven hits affect eviction. Keep the working-set evidence bounded and
+// avoid a durable write transaction on the hit path.
+const RECENT_HITS_CAPACITY: usize = 16_384;
+const EVICTION_CANDIDATES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct HitRecency {
+    generation: u64,
+    order: u64,
+}
+
+#[derive(Default)]
+pub(super) struct RecentHits {
+    actions: BTreeMap<ActionKey, HitRecency>,
+    order: BTreeMap<u64, ActionKey>,
+    next: u64,
+}
+
+impl RecentHits {
+    fn record(&mut self, action: ActionKey, generation: u64) {
+        if self
+            .actions
+            .get(&action)
+            .is_some_and(|hit| hit.generation > generation)
+        {
+            return;
+        }
+        if self.next == u64::MAX {
+            *self = Self::default();
+        }
+        let order = self.next;
+        self.next += 1;
+        if let Some(old) = self
+            .actions
+            .insert(action, HitRecency { generation, order })
+        {
+            self.order.remove(&old.order);
+        }
+        self.order.insert(order, action);
+        if self.order.len() > RECENT_HITS_CAPACITY
+            && let Some((_, oldest)) = self.order.pop_first()
+        {
+            self.actions.remove(&oldest);
+        }
+    }
+
+    fn last_use(&self, action: ActionKey, generation: u64) -> Option<u64> {
+        self.actions
+            .get(&action)
+            .filter(|hit| hit.generation == generation)
+            .map(|hit| hit.order)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
@@ -88,7 +144,46 @@ pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> 
     Ok(())
 }
 
-fn trim(write: &WriteTransaction, limit: u64) -> Result<()> {
+fn eviction_candidate(
+    write: &WriteTransaction,
+    recent: Option<&Mutex<RecentHits>>,
+    protected: Option<ActionKey>,
+) -> Result<ActionKey> {
+    let age = write.open_table(AGE)?;
+    let Some(recent) = recent else {
+        let (_, key) = age.first()?.context("missing result history age entry")?;
+        return Ok(ActionKey(*key.value()));
+    };
+    let recent = recent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut victim: Option<(u64, ActionKey)> = None;
+    for entry in age.iter()?.take(EVICTION_CANDIDATES) {
+        let (generation, key) = entry?;
+        let action = ActionKey(*key.value());
+        if protected == Some(action) {
+            continue;
+        }
+        let Some(last_use) = recent.last_use(action, generation.value()) else {
+            drop(recent);
+            return Ok(action);
+        };
+        if victim.is_none_or(|(oldest, _)| last_use < oldest) {
+            victim = Some((last_use, action));
+        }
+    }
+    drop(recent);
+    victim
+        .map(|(_, action)| action)
+        .context("missing unprotected result history age entry")
+}
+
+fn trim(
+    write: &WriteTransaction,
+    limit: u64,
+    recent: Option<&Mutex<RecentHits>>,
+    protected: Option<ActionKey>,
+) -> Result<()> {
     loop {
         let bytes = write
             .open_table(STATE)?
@@ -98,11 +193,7 @@ fn trim(write: &WriteTransaction, limit: u64) -> Result<()> {
         if bytes <= limit {
             return Ok(());
         }
-        let action = {
-            let age = write.open_table(AGE)?;
-            let (_, key) = age.first()?.context("missing result history age entry")?;
-            ActionKey(*key.value())
-        };
+        let action = eviction_candidate(write, recent, protected)?;
         forget(write, action)?;
         duplicate_results::forget(write, action)?;
     }
@@ -114,6 +205,7 @@ pub(super) fn remember(
     manifest: ResultManifest,
     producer: Option<PeerId>,
     limit: u64,
+    recent: Option<&Mutex<RecentHits>>,
 ) -> Result<bool> {
     if limit == 0 {
         return Ok(false);
@@ -155,7 +247,7 @@ pub(super) fn remember(
         .open_table(MANIFESTS)?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
-    trim(write, limit)?;
+    trim(write, limit, recent, Some(action))?;
     Ok(true)
 }
 
@@ -190,7 +282,7 @@ impl NativeStore {
     pub(crate) fn enable_result_history(&self, limit: u64) -> Result<()> {
         let _mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
-        trim(&write, limit)?;
+        trim(&write, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
         self.inner
@@ -271,6 +363,7 @@ pub struct ResultCatalog {
     db: Database,
     path: PathBuf,
     limit: u64,
+    recent_hits: Mutex<RecentHits>,
 }
 
 impl ResultCatalog {
@@ -297,10 +390,15 @@ impl ResultCatalog {
         let write = db.begin_write()?;
         initialize(&write)?;
         duplicate_results::initialize(&write, false)?;
-        trim(&write, limit)?;
+        trim(&write, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
-        Ok(Self { db, path, limit })
+        Ok(Self {
+            db,
+            path,
+            limit,
+            recent_hits: Mutex::default(),
+        })
     }
 
     /// Look up a receipt without claiming a cache hit. The scheduler must
@@ -313,6 +411,14 @@ impl ResultCatalog {
         lookup_receipt(&read.open_table(MANIFESTS)?, action)?
             .map(ResultReceipt::try_from)
             .transpose()
+    }
+
+    /// Mark a verified live owner hit, not a metadata-only lookup.
+    pub(crate) fn record_hit(&self, action: ActionKey, generation: u64) {
+        self.recent_hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(action, generation);
     }
 
     /// Publish metadata after acquiring the worker's exact result lease.
@@ -364,7 +470,14 @@ impl ResultCatalog {
             mode == ActionMode::Reuse,
         )?;
         ensure!(
-            remember(&write, action, manifest, Some(producer), self.limit)?,
+            remember(
+                &write,
+                action,
+                manifest,
+                Some(producer),
+                self.limit,
+                Some(&self.recent_hits)
+            )?,
             "result receipt exceeds metadata catalog capacity"
         );
         write.commit()?;
@@ -543,6 +656,101 @@ mod tests {
         let catalog = ResultCatalog::open(dir.path(), 12, 4096)?;
         assert_eq!(catalog.stats()?.entries, 0);
         assert_eq!(catalog.duplicate_misses()?, DuplicateMisses::default());
+        Ok(())
+    }
+
+    fn two_receipt_catalog(
+        path: &Path,
+        actions: [&ActionFingerprint; 2],
+        manifest: &ResultManifest,
+    ) -> Result<ResultCatalog> {
+        let catalog = ResultCatalog::open(path, 11, 4096)?;
+        for fingerprint in actions {
+            catalog.publish(
+                fingerprint,
+                manifest.clone(),
+                peer(1),
+                None,
+                ActionMode::Reuse,
+            )?;
+        }
+        let limit = catalog.stats()?.metadata_bytes;
+        drop(catalog);
+        ResultCatalog::open(path, 11, limit)
+    }
+
+    #[test]
+    fn catalog_retains_proven_recent_hits_under_pressure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = result(b"object");
+        let (first, second, third) = (action("first"), action("second"), action("third"));
+        let catalog = two_receipt_catalog(dir.path(), [&first, &second], &manifest)?;
+        let first_key = first.key()?;
+        let second_key = second.key()?;
+        let first_receipt = catalog
+            .lookup(first_key)?
+            .context("missing first receipt")?;
+        let second_receipt = catalog
+            .lookup(second_key)?
+            .context("missing second receipt")?;
+        // Both existing receipts are hot; the less recently hit one is
+        // evicted, never the just-published result.
+        catalog.record_hit(second_key, second_receipt.generation);
+        catalog.record_hit(first_key, first_receipt.generation);
+        catalog.publish(&third, manifest, peer(1), None, ActionMode::Reuse)?;
+        assert_eq!(catalog.lookup(first_key)?, Some(first_receipt));
+        assert!(catalog.lookup(second_key)?.is_none());
+        assert!(catalog.lookup(third.key()?)?.is_some());
+        assert_eq!(catalog.stats()?.entries, 2);
+        assert_eq!(
+            catalog.stats()?.metadata_bytes,
+            catalog.stats()?.metadata_limit
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_lookups_and_mismatched_generations_do_not_protect_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = result(b"object");
+        let (first, second, third) = (action("first"), action("second"), action("third"));
+        let catalog = two_receipt_catalog(dir.path(), [&first, &second], &manifest)?;
+        let first_key = first.key()?;
+        let second_key = second.key()?;
+        let first_receipt = catalog
+            .lookup(first_key)?
+            .context("missing first receipt")?;
+        catalog.record_hit(first_key, first_receipt.generation.saturating_add(100));
+        assert!(catalog.lookup(first_key)?.is_some());
+        catalog.publish(&third, manifest, peer(1), None, ActionMode::Reuse)?;
+        assert!(catalog.lookup(first_key)?.is_none());
+        assert!(catalog.lookup(second_key)?.is_some());
+        assert!(catalog.lookup(third.key()?)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_hit_index_is_bounded_and_rejects_late_generations() -> Result<()> {
+        let mut recent = RecentHits::default();
+        let first = ActionKey([0; 32]);
+        recent.record(first, 1);
+        for n in 1..=RECENT_HITS_CAPACITY {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&u64::try_from(n)?.to_le_bytes());
+            recent.record(ActionKey(key), 2);
+        }
+        assert_eq!(recent.actions.len(), RECENT_HITS_CAPACITY);
+        assert_eq!(recent.order.len(), RECENT_HITS_CAPACITY);
+        assert!(recent.last_use(first, 1).is_none());
+        recent.record(first, 3);
+        let hit = recent.last_use(first, 3).context("missing recent hit")?;
+        recent.record(first, 2);
+        assert_eq!(recent.last_use(first, 3), Some(hit));
+        assert!(recent.last_use(first, 2).is_none());
+        recent.record(first, 3);
+        assert!(recent.last_use(first, 3).is_some_and(|new| new > hit));
+        assert_eq!(recent.actions.len(), RECENT_HITS_CAPACITY);
+        assert_eq!(recent.order.len(), RECENT_HITS_CAPACITY);
         Ok(())
     }
 
