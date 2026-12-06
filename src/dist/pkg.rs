@@ -817,27 +817,32 @@ pub fn lexical_parent_traversal_dirs(path: &Path) -> Vec<PathBuf> {
 
 /// A physical source has already been resolved through the observed topology;
 /// a relocated source keeps its lexical identity until final capture.
-#[derive(PartialEq, Eq)]
-enum InputSource {
-    #[cfg(unix)]
-    Physical(PathBuf),
-    Relocated(PathBuf),
+struct InputSource {
+    path: PathBuf,
+    // At least one declaration observed this file at its physical path.
+    // Identity root mappings can make a relocated declaration share it.
+    physical_observation: bool,
 }
 
 impl InputSource {
+    fn merge(&mut self, other: Self) -> Result<()> {
+        anyhow::ensure!(
+            self.path == other.path,
+            "conflicting compiler input sources"
+        );
+        self.physical_observation |= other.physical_observation;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn resolve(self) -> Result<PathBuf> {
-        match self {
-            Self::Physical(path) => {
-                anyhow::ensure!(
-                    path.canonicalize()? == path,
-                    "physical compiler input changed after discovery: {}",
-                    path.display()
-                );
-                Ok(path)
-            }
-            Self::Relocated(path) => Ok(path.canonicalize()?),
-        }
+        let resolved = self.path.canonicalize()?;
+        anyhow::ensure!(
+            !self.physical_observation || resolved == self.path,
+            "physical compiler input changed after discovery: {}",
+            self.path.display()
+        );
+        Ok(resolved)
     }
 }
 
@@ -909,11 +914,23 @@ impl InputTreePaths {
             // A physical symlink can point into a relocated source root.
             // Its literal target must exist independently of the mapped copy.
             let remote = Self::physical_tree_path(&path)?;
-            return Ok((InputSource::Physical(path), remote));
+            return Ok((
+                InputSource {
+                    path,
+                    physical_observation: true,
+                },
+                remote,
+            ));
         }
         let path = self.resolve_mapped(path)?;
         let remote = self.tree_path(&path)?;
-        Ok((InputSource::Relocated(path), remote))
+        Ok((
+            InputSource {
+                path,
+                physical_observation: false,
+            },
+            remote,
+        ))
     }
 
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {

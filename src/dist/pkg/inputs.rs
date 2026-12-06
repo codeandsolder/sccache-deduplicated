@@ -10,7 +10,7 @@ use fs_err as fs;
 use super::{InputSource, InputTreePaths};
 use crate::{
     dist::PathTransformer,
-    errors::{Result, anyhow},
+    errors::{Context, Result, anyhow},
 };
 
 /// Independent link consumption wins over any narrower frontend role.
@@ -31,7 +31,6 @@ impl InputRole {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct InputFile {
     source: InputSource,
     generated: Option<Vec<u8>>,
@@ -83,12 +82,19 @@ impl CompilerInputs {
                 entry.insert(input);
             }
             Entry::Occupied(mut entry) => {
-                if entry.get().source != input.source || entry.get().generated != input.generated {
+                if entry.get().generated != input.generated {
                     return Err(anyhow!(
                         "conflicting compiler input paths at {}",
                         entry.key()
                     ));
                 }
+                entry
+                    .get_mut()
+                    .source
+                    .merge(input.source)
+                    .with_context(|| {
+                        format!("conflicting compiler input paths at {}", entry.key())
+                    })?;
                 entry.get_mut().role = entry.get().role.merge(role);
             }
         }
@@ -327,6 +333,47 @@ mod tests {
             Some(crate::build_runtime::TreeEntry::Symlink { target, .. })
                 if target == workspace.join("source.rs").as_os_str().as_encoded_bytes()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_and_identity_relocated_declarations_share_a_source() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace)?;
+        let file = workspace.join("source");
+        fs::write(&file, b"source")?;
+        let alias = root.join("alias");
+        symlink(&file, &alias)?;
+        for physical_first in [false, true] {
+            let mut transformer = PathTransformer::new();
+            transformer.add_root_mapping(
+                workspace.clone(),
+                workspace.to_str().context("fixture path")?,
+            );
+            let mut inputs = CompilerInputs::new(transformer);
+            let order = if physical_first {
+                [&alias, &file]
+            } else {
+                [&file, &alias]
+            };
+            inputs.codegen_file(order[0])?;
+            inputs.file(order[1], None)?;
+            assert_eq!(inputs.files.len(), 1);
+            let entry = inputs
+                .files
+                .values()
+                .next()
+                .context("missing merged source")?;
+            assert!(entry.source.physical_observation);
+            let plan = inputs.into_native_input_plan()?;
+            assert!(plan.codegen_only.is_empty());
+            let prepared = plan.mapping.prepare()?;
+            let relative = file.strip_prefix("/")?.as_os_str().as_encoded_bytes();
+            assert!(prepared.manifest().entries.contains_key(relative));
+        }
         Ok(())
     }
 
