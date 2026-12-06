@@ -159,15 +159,16 @@ impl Record {
         if !Self::eligible(output) {
             return Update::Discard;
         }
-        let record = if let Some(witness) = witness.filter(ProbeWitness::is_current) {
-            Self::Observed(Entry {
-                stdout: output.stdout.clone(),
-                stderr: output.stderr.clone(),
-                witness,
-            })
-        } else {
-            Self::CaptureSince(SystemTime::now())
-        };
+        let record = witness.filter(ProbeWitness::is_current).map_or_else(
+            || Self::CaptureSince(SystemTime::now()),
+            |witness| {
+                Self::Observed(Entry {
+                    stdout: output.stdout.clone(),
+                    stderr: output.stderr.clone(),
+                    witness,
+                })
+            },
+        );
         match crate::ipc::encode(&record) {
             Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
             _ => Update::Discard,

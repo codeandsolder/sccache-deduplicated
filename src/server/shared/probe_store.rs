@@ -32,13 +32,15 @@ struct Slot {
 
 impl Slot {
     fn lease(&self) -> Result<Option<Lease<'_>>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
         let (mut state, _) = self
             .ready
-            .wait_timeout_while(state, COALESCE_WAIT, |state| state.active)
+            .wait_timeout_while(
+                self.state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?,
+                COALESCE_WAIT,
+                |state| state.active,
+            )
             .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
         if state.active {
             return Ok(None);
@@ -67,6 +69,7 @@ impl Drop for Lease<'_> {
             state.entry = self.entry.take();
         }
         state.active = false;
+        drop(state);
         self.slot.ready.notify_one();
     }
 }

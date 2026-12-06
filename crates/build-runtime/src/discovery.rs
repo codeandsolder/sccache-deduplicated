@@ -1405,6 +1405,12 @@ fn trace(
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC,
     )?;
+    if let Some(witness) = &mut observations.paths.probe_witness {
+        witness.verify_launch(
+            &PathBuf::from(format!("/proc/{root}/exe")),
+            &PathBuf::from(format!("/proc/{root}/cwd")),
+        );
+    }
     if observations.mode.observes() {
         observations.executed(root, None)?;
     }
@@ -1611,6 +1617,15 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
+    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
+        let mut witness = ProbeWitness::default();
+        if let Some(cwd) = command.get_current_dir() {
+            witness.bind_launch(Path::new(command.get_program()), cwd);
+        } else {
+            witness.invalidate();
+        }
+        witness
+    });
     let rules = filter(mode)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
@@ -1651,7 +1666,7 @@ fn query_on_tracer(
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
         paths: DiscoveryPaths {
-            probe_witness: (mode == DiscoveryMode::Witness).then(ProbeWitness::default),
+            probe_witness,
             ..DiscoveryPaths::default()
         },
         mode,

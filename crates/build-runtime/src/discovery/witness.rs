@@ -9,7 +9,7 @@ use rustix::{
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsString, path::Path};
+use std::{collections::BTreeMap, ffi::OsString, os::unix::fs::MetadataExt, path::Path};
 
 const MAX_PATHS: usize = 2048;
 const MAX_PATH_BYTES: usize = 128 * 1024;
@@ -86,18 +86,92 @@ fn access_result(path: &Path, mode: u32, flags: u32) -> Option<i32> {
     )
 }
 
+// A cwd lookup binds directory identity and canonical spelling, not
+// unrelated directory contents. If the compiler actually stats or reads the
+// directory, its stronger ordinary observations still apply.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkingDirectory {
+    requested: OsString,
+    canonical: OsString,
+    device: u64,
+    inode: u64,
+}
+
+impl WorkingDirectory {
+    fn capture(path: &Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        Some(Self {
+            requested: path.as_os_str().to_owned(),
+            canonical: canonical.into_os_string(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::capture(Path::new(&self.requested)).as_ref() == Some(self)
+    }
+
+    fn matches_descriptor(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode
+        }) && std::fs::read_link(path).is_ok_and(|actual| actual.as_os_str() == self.canonical)
+    }
+}
+
 /// Physical filesystem evidence of one compiler query.
 ///
 /// A witness is reusable only if every observed path still denotes the same
 /// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
+    program: Option<OsString>,
+    cwd: Option<WorkingDirectory>,
     paths: BTreeMap<OsString, Lookup>,
     path_bytes: usize,
     volatile: bool,
 }
 
 impl ProbeWitness {
+    pub(super) fn bind_launch(&mut self, program: &Path, cwd: &Path) {
+        if !program.is_absolute() {
+            self.invalidate();
+            return;
+        }
+        self.observe(program);
+        self.program = Some(program.as_os_str().to_owned());
+        self.cwd = WorkingDirectory::capture(cwd);
+        if self.cwd.is_none() {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn verify_launch(&mut self, program: &Path, cwd: &Path) {
+        if self.volatile {
+            return;
+        }
+        if !self
+            .cwd
+            .as_ref()
+            .is_some_and(|binding| binding.matches_descriptor(cwd))
+        {
+            self.invalidate();
+            return;
+        }
+        if let Some(requested) = self.program.clone() {
+            self.verify_open(Path::new(&requested), program);
+        } else {
+            self.invalidate();
+        }
+    }
+
     pub(super) const fn viable(&self) -> bool {
         !self.volatile
     }
@@ -203,6 +277,7 @@ impl ProbeWitness {
     #[must_use = "reuse requires a current filesystem witness"]
     pub fn is_current(&self) -> bool {
         !self.volatile
+            && self.cwd.as_ref().is_none_or(WorkingDirectory::is_current)
             && !self.paths.is_empty()
             && self.paths.len() <= MAX_PATHS
             && self.path_bytes <= MAX_PATH_BYTES
