@@ -2622,21 +2622,13 @@ fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
             pos += 1;
         }
         if bytes.get(pos..pos + 2) == Some(b"/*") {
-            pos += 2;
-            while pos + 1 < bytes.len() && bytes.get(pos..pos + 2) != Some(b"*/") {
-                pos += 1;
-            }
-            pos = (pos + 2).min(bytes.len());
-            continue;
+            pos = memchr::memmem::find(&bytes[pos + 2..], b"*/")
+                .map_or(bytes.len(), |end| pos + end + 4);
+        } else if bytes.get(pos..pos + 2) == Some(b"//") {
+            pos = memchr::memchr(b'\n', &bytes[pos + 2..]).map_or(bytes.len(), |end| pos + end + 2);
+        } else {
+            return pos;
         }
-        if bytes.get(pos..pos + 2) == Some(b"//") {
-            pos += 2;
-            while bytes.get(pos).is_some_and(|byte| *byte != b'\n') {
-                pos += 1;
-            }
-            continue;
-        }
-        return pos;
     }
 }
 
@@ -2673,17 +2665,17 @@ fn skip_c_quoted(bytes: &[u8], pos: usize, quote: u8) -> usize {
 
 fn skip_plain_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
     pos += 1;
-    while let Some(&byte) = bytes.get(pos) {
-        if byte == b'\\' {
-            pos = (pos + 2).min(bytes.len());
-        } else {
-            pos += 1;
-            if byte == quote {
-                break;
-            }
+    while let Some(tail) = bytes.get(pos..) {
+        let Some(next) = memchr::memchr2(b'\\', quote, tail) else {
+            break;
+        };
+        pos += next + 1;
+        if bytes[pos - 1] == quote {
+            return pos;
         }
+        pos += 1;
     }
-    pos
+    bytes.len()
 }
 
 fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
@@ -2843,75 +2835,97 @@ pub(super) fn inline_assembler_file_dependencies(
     Ok(files)
 }
 
+fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, usize)> {
+    let mut cursor = skip_c_space_and_comments(bytes, after_ident);
+    loop {
+        let start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| is_c_identifier_char(*byte))
+        {
+            cursor += 1;
+        }
+        if matches!(
+            &bytes[start..cursor],
+            b"volatile"
+                | b"__volatile"
+                | b"__volatile__"
+                | b"inline"
+                | b"__inline"
+                | b"__inline__"
+                | b"goto"
+        ) {
+            cursor = skip_c_space_and_comments(bytes, cursor);
+        } else {
+            cursor = start;
+            break;
+        }
+    }
+    Some((cursor + 1, matching_c_paren(bytes, cursor)?))
+}
+
+/// Skip comments and literals before a potential assembly keyword.
+/// Return the first unexamined byte, which can be past the candidate.
+fn inline_assembly_code_before(bytes: &[u8], mut pos: usize, candidate: usize) -> usize {
+    while pos < candidate {
+        let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate]) else {
+            return candidate;
+        };
+        pos += next;
+        pos = match bytes[pos] {
+            b'"' | b'\'' => skip_c_quoted(bytes, pos, bytes[pos]),
+            b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
+                skip_c_space_and_comments(bytes, pos)
+            }
+            _ => pos + 1,
+        };
+    }
+    pos
+}
+
 /// A GNU inline-assembly operand can contain assembler directives as well as
-/// instructions. Inspect its operand rather than searching unrelated C++ text.
+/// instructions. Search for keyword candidates and inspect lexical context
+/// only up to the last candidate, rather than tokenize unrelated C++ text.
 pub(super) fn inline_assembly_matches(
     bytes: &[u8],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     let mut pos = 0;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'"' | b'\'' => {
-                pos = skip_c_quoted(bytes, pos, bytes[pos]);
+    for candidate in memchr::memmem::find_iter(bytes, b"asm") {
+        if candidate < pos {
+            continue;
+        }
+        let code = inline_assembly_code_before(bytes, pos, candidate);
+        if code > candidate {
+            pos = code;
+            continue;
+        }
+        // Recover the original identifier boundaries without visiting every
+        // identifier in the translation unit. The scanner starts identifiers
+        // at ASCII letters or underscores, not at leading digits.
+        let mut start = candidate;
+        while start > pos && is_c_identifier_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        while bytes[start].is_ascii_digit() {
+            start += 1;
+        }
+        let mut end = candidate + b"asm".len();
+        while bytes
+            .get(end)
+            .is_some_and(|byte| is_c_identifier_char(*byte))
+        {
+            end += 1;
+        }
+        pos = end;
+        if !matches!(&bytes[start..end], b"asm" | b"__asm" | b"__asm__") {
+            continue;
+        }
+        if let Some((start, close)) = inline_assembly_operand(bytes, end) {
+            if predicate(&bytes[start..close]) {
+                return true;
             }
-            b'/' if bytes.get(pos + 1) == Some(&b'*') || bytes.get(pos + 1) == Some(&b'/') => {
-                pos = skip_c_space_and_comments(bytes, pos);
-            }
-            byte if byte == b'_' || byte.is_ascii_alphabetic() => {
-                let start = pos;
-                pos += 1;
-                while bytes
-                    .get(pos)
-                    .is_some_and(|byte| is_c_identifier_char(*byte))
-                {
-                    pos += 1;
-                }
-                let ident = &bytes[start..pos];
-                if !matches!(ident, b"asm" | b"__asm" | b"__asm__") {
-                    continue;
-                }
-
-                let mut cursor = skip_c_space_and_comments(bytes, pos);
-                loop {
-                    let qualifier_start = cursor;
-                    while bytes
-                        .get(cursor)
-                        .is_some_and(|byte| is_c_identifier_char(*byte))
-                    {
-                        cursor += 1;
-                    }
-                    let qualifier = &bytes[qualifier_start..cursor];
-                    if matches!(
-                        qualifier,
-                        b"volatile"
-                            | b"__volatile"
-                            | b"__volatile__"
-                            | b"inline"
-                            | b"__inline"
-                            | b"__inline__"
-                            | b"goto"
-                    ) {
-                        cursor = skip_c_space_and_comments(bytes, cursor);
-                    } else {
-                        cursor = qualifier_start;
-                        break;
-                    }
-                }
-                if bytes.get(cursor) != Some(&b'(') {
-                    continue;
-                }
-                let Some(close) = matching_c_paren(bytes, cursor) else {
-                    // Malformed C is the compiler's problem; it cannot yield a valid
-                    // stale cache entry, so there is no external-input dependency to track.
-                    continue;
-                };
-                if predicate(&bytes[cursor + 1..close]) {
-                    return true;
-                }
-                pos = close + 1;
-            }
-            _ => pos += 1,
+            pos = close + 1;
         }
     }
     false
@@ -4390,6 +4404,206 @@ mod test {
             std::fs::read(view.root().join("work/empty/../data.bin"))?,
             b"binary dependency"
         );
+        Ok(())
+    }
+
+    // Scalar lexical traversal is the independent candidate-discovery
+    // reference, not an alternative production path.
+    fn scalar_inline_operands(bytes: &[u8], mut visit: impl FnMut(&[u8])) {
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' | b'\'' => pos = skip_c_quoted(bytes, pos, bytes[pos]),
+                b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
+                    pos = skip_c_space_and_comments(bytes, pos);
+                }
+                byte if byte == b'_' || byte.is_ascii_alphabetic() => {
+                    let start = pos;
+                    pos += 1;
+                    while bytes
+                        .get(pos)
+                        .is_some_and(|byte| is_c_identifier_char(*byte))
+                    {
+                        pos += 1;
+                    }
+                    if matches!(&bytes[start..pos], b"asm" | b"__asm" | b"__asm__")
+                        && let Some((start, close)) = inline_assembly_operand(bytes, pos)
+                    {
+                        visit(&bytes[start..close]);
+                        pos = close + 1;
+                    }
+                }
+                _ => pos += 1,
+            }
+        }
+    }
+
+    fn assert_inline_candidate_equivalence(bytes: &[u8]) {
+        let mut expected = Vec::new();
+        scalar_inline_operands(bytes, |operand| expected.push(operand.to_vec()));
+        let mut actual = Vec::new();
+        assert!(!inline_assembly_matches(bytes, |operand| {
+            actual.push(operand.to_vec());
+            false
+        }));
+        assert_eq!(
+            actual,
+            expected,
+            "source: {}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert_eq!(
+            inline_assembly_matches(bytes, |_| true),
+            !expected.is_empty()
+        );
+    }
+
+    #[test]
+    fn inline_assembly_candidates_match_scalar_lexical_traversal() {
+        let fragments: &[&[u8]] = &[
+            b"asm",
+            b"__asm",
+            b"__asm__",
+            b"fooasm",
+            b"__asm_suffix",
+            b"99",
+            b"(",
+            b")",
+            b" volatile ",
+            b" goto ",
+            b"inline",
+            b"\n",
+            b";",
+            br#""asm(ignored)""#,
+            br#"R"delim(asm("x"))delim""#,
+            b"'a'",
+            b"/* asm */",
+            b"// asm\n",
+            b"/",
+            b"*",
+            b"\\",
+            b"\"",
+            br#"asm("nop")"#,
+            br#"asm(".incbin \"data.bin\"")"#,
+            b"\xff",
+            b"\0",
+        ];
+        for first in fragments {
+            for second in fragments {
+                for third in fragments {
+                    let input = [*first, *second, *third].concat();
+                    assert_inline_candidate_equivalence(&input);
+                }
+            }
+        }
+        let source = br#"
+            int asm_suffix;
+            asm volatile("nop");
+            const char *literal = "asm(\"ignored\")";
+            /* asm("ignored"); */
+            __asm__ goto ("branch" : : : : target);
+            __asm__("final");
+        "#;
+        let mut operands = Vec::new();
+        inline_assembly_matches(source, |operand| {
+            operands.push(operand.to_vec());
+            false
+        });
+        assert_eq!(
+            operands,
+            [
+                br#""nop""#.to_vec(),
+                br#""branch" : : : : target"#.to_vec(),
+                br#""final""#.to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_and_comment_skip_handles_escapes_and_unterminated_input() {
+        for input in [
+            br#""ordinary" rest"#.as_slice(),
+            br#""escaped \" quote and \\ slash" end"#,
+            br#""unterminated"#,
+            b"\"trailing escape\\",
+        ] {
+            let mut end = 1;
+            while let Some(&byte) = input.get(end) {
+                end += 1;
+                if byte == b'\\' {
+                    end = (end + 1).min(input.len());
+                } else if byte == b'"' {
+                    break;
+                }
+            }
+            assert_eq!(skip_plain_quoted(input, 0, b'"'), end);
+        }
+        for (input, rest) in [
+            (
+                b" /* text */ // text\n token".as_slice(),
+                b"token".as_slice(),
+            ),
+            (b"/* unterminated", b""),
+            (b"// unterminated", b""),
+            (b"/operator", b"/operator"),
+        ] {
+            assert_eq!(&input[skip_c_space_and_comments(input, 0)..], rest);
+        }
+    }
+
+    #[test]
+    #[ignore = "controlled lexical traversal benchmark"]
+    fn inline_assembly_candidate_benchmark() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+
+        let template = br#"
+            namespace example { template<class T> struct container {
+                T value; T get() const { return value; }
+            }; }
+            const char *text = "ordinary text with \"escaped quotes\"";
+            // harmless comment
+        "#;
+        let no_candidates = template.repeat(32_768);
+        let mut sparse = no_candidates.clone();
+        sparse.extend_from_slice(br#"__asm__("nop");"#);
+        let dense = [template.as_slice(), br#"__asm__("nop");"#]
+            .concat()
+            .repeat(32_768);
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("headers.cc");
+        fs::write(&source, b"#include <iostream>\n#include <vector>\n#include <map>\n#include <ranges>\n#include <thread>\n")?;
+        let preprocessed = process::Command::new("c++")
+            .args(["-std=c++23", "-E"])
+            .arg(&source)
+            .output()?;
+        ensure!(preprocessed.status.success(), "C++ preprocessing failed");
+        for (label, bytes) in [
+            ("no candidates", no_candidates.as_slice()),
+            ("sparse candidate", sparse.as_slice()),
+            ("dense candidates", dense.as_slice()),
+            ("real standard headers", preprocessed.stdout.as_slice()),
+        ] {
+            assert_inline_candidate_equivalence(bytes);
+            let start = Instant::now();
+            for _ in 0..4 {
+                scalar_inline_operands(black_box(bytes), |operand| {
+                    black_box(operand);
+                });
+            }
+            let scalar = start.elapsed() / 4;
+            let start = Instant::now();
+            for _ in 0..4 {
+                black_box(inline_assembly_matches(black_box(bytes), |operand| {
+                    black_box(operand);
+                    false
+                }));
+            }
+            let candidates = start.elapsed() / 4;
+            println!(
+                "{label}, {} bytes: scalar {scalar:?}, candidate scan {candidates:?}",
+                bytes.len()
+            );
+        }
         Ok(())
     }
 
