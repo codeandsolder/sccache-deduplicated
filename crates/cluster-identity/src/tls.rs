@@ -9,10 +9,25 @@ use btls::{
 };
 use std::time::{Duration, SystemTime};
 
-fn validate_purpose(ca: &X509Ref, leaf: &X509Ref, purpose: X509Purpose) -> Result<()> {
+fn validate_purpose(
+    ca: &X509Ref,
+    leaf: &X509Ref,
+    purpose: X509Purpose,
+    at: SystemTime,
+) -> Result<()> {
     let mut store = X509StoreBuilder::new()?;
     store.add_cert(ca)?;
-    store.verify_param_mut().set_purpose(purpose)?;
+    let param = store.verify_param_mut();
+    param.set_purpose(purpose)?;
+    // Use the same wall-clock instant for every validation in this decision.
+    let seconds = match at.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(offset) => i64::try_from(offset.as_secs())?,
+        Err(error) => {
+            let offset = error.duration();
+            i64::try_from(-i128::from(offset.as_secs()) - i128::from(offset.subsec_nanos() != 0))?
+        }
+    };
+    param.set_time(seconds);
     let store = store.build();
     let chain = Stack::new()?;
     let mut context = X509StoreContext::new()?;
@@ -25,7 +40,7 @@ fn validate_purpose(ca: &X509Ref, leaf: &X509Ref, purpose: X509Purpose) -> Resul
 
 /// Verify the persisted identity and issuer independently of certificate
 /// lifetime. Only renewal recovery uses this without the full TLS checks.
-pub fn verify_leaf_identity(
+fn verify_leaf_identity(
     identity: &Identity,
     certificate: &X509Ref,
     ca: &X509Ref,
@@ -51,6 +66,13 @@ pub fn verify_leaf_identity(
     Ok(())
 }
 
+// A persisted expired credential is only a key-bound enrollment hint; it
+// must never be returned as an active TLS credential.
+pub(super) enum RestoredLeaf {
+    Current(TlsCredentials),
+    Reenroll(Identity),
+}
+
 /// A local TLS leaf and key, restricted to its enrolled role and cluster.
 pub struct TlsCredentials {
     pub(crate) identity: Identity,
@@ -66,12 +88,30 @@ impl TlsCredentials {
     /// # Errors
     /// Rejects a leaf with an unexpected key, identity, role or issuer signature.
     pub fn new(identity: Identity, certificate: X509, ca: X509, role: Role) -> Result<Self> {
-        verify_leaf_identity(&identity, &certificate, &ca, role)?;
-        validate_purpose(&ca, &certificate, X509Purpose::TlsClient)?;
-        if role != Role::Client {
-            validate_purpose(&ca, &certificate, X509Purpose::TlsServer)?;
-        }
+        let now = SystemTime::now();
         let expires = certificate_expiry(certificate.not_after())?;
+        ensure!(now < expires, "expired cluster leaf");
+        let credentials = Self::validated_at(identity, certificate, ca, role, expires, now)?;
+        ensure!(
+            !credentials.renewal_due(Duration::ZERO),
+            "expired cluster leaf"
+        );
+        Ok(credentials)
+    }
+
+    fn validated_at(
+        identity: Identity,
+        certificate: X509,
+        ca: X509,
+        role: Role,
+        expires: SystemTime,
+        at: SystemTime,
+    ) -> Result<Self> {
+        verify_leaf_identity(&identity, &certificate, &ca, role)?;
+        validate_purpose(&ca, &certificate, X509Purpose::TlsClient, at)?;
+        if role != Role::Client {
+            validate_purpose(&ca, &certificate, X509Purpose::TlsServer, at)?;
+        }
         Ok(Self {
             identity,
             certificate,
@@ -79,6 +119,54 @@ impl TlsCredentials {
             role,
             expires,
         })
+    }
+
+    pub(super) fn restore(
+        identity: Identity,
+        certificate: X509,
+        ca: X509,
+        role: Role,
+    ) -> Result<RestoredLeaf> {
+        Self::restore_with_clock(identity, certificate, ca, role, SystemTime::now)
+    }
+
+    fn restore_with_clock(
+        identity: Identity,
+        certificate: X509,
+        ca: X509,
+        role: Role,
+        mut now: impl FnMut() -> SystemTime,
+    ) -> Result<RestoredLeaf> {
+        let first = now();
+        let expires = certificate_expiry(certificate.not_after())?;
+        let valid_from = certificate_expiry(certificate.not_before())?;
+        ensure!(
+            valid_from < expires && valid_from <= first,
+            "invalid persisted cluster leaf validity interval"
+        );
+        ensure!(
+            certificate_expiry(ca.not_before())? <= first
+                && first < certificate_expiry(ca.not_after())?,
+            "cluster trust anchor is not currently valid"
+        );
+        // If expired, verify at the last whole second of the leaf's validity
+        // interval. This still checks the issuer, signature, role and both TLS
+        // purposes; disabling time checking globally would hide other errors.
+        let at = if first >= expires {
+            expires
+                .checked_sub(Duration::from_secs(1))
+                .context("invalid cluster leaf expiry")?
+        } else {
+            first
+        };
+        let credentials = Self::validated_at(identity, certificate, ca, role, expires, at)?;
+        // Verification itself can cross the expiry boundary. In that case
+        // re-enroll under the same bootstrap policy rather than return it.
+        if first >= expires || now() >= expires {
+            Ok(RestoredLeaf::Reenroll(credentials.identity))
+        } else {
+            Ok(RestoredLeaf::Current(credentials))
+        }
     }
 
     /// Load the persisted leaf for an existing identity and provisioned trust.
@@ -166,6 +254,77 @@ mod tests {
             };
             assert_eq!(certificate_expiry(&time)?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_leaf_expiry_boundary_and_verification_handoff() -> Result<()> {
+        use crate::ClusterCa;
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let path = directory.path().join("worker.pem");
+        let identity = Identity::open(&path)?;
+        let id = identity.id()?;
+        let leaf = ca.issue(&identity.request()?, Role::Worker, 7)?;
+        let expiry = certificate_expiry(leaf.not_after())?;
+        let before = expiry - Duration::from_millis(1);
+        let current = TlsCredentials::restore_with_clock(
+            Identity::open(&path)?,
+            leaf.clone(),
+            ca.certificate().clone(),
+            Role::Worker,
+            || before,
+        )?;
+        assert!(matches!(current, RestoredLeaf::Current(_)));
+        let equal = TlsCredentials::restore_with_clock(
+            Identity::open(&path)?,
+            leaf.clone(),
+            ca.certificate().clone(),
+            Role::Worker,
+            || expiry,
+        )?;
+        assert!(matches!(equal, RestoredLeaf::Reenroll(identity) if identity.id()? == id));
+        let mut instants = [before, expiry].into_iter();
+        let crossed = TlsCredentials::restore_with_clock(
+            Identity::open(&path)?,
+            leaf.clone(),
+            ca.certificate().clone(),
+            Role::Worker,
+            || instants.next().unwrap_or(expiry),
+        )?;
+        assert!(matches!(crossed, RestoredLeaf::Reenroll(identity) if identity.id()? == id));
+        // Expiry does not turn a foreign key or role into enrollment authority.
+        assert!(
+            TlsCredentials::restore_with_clock(
+                Identity::open(&directory.path().join("wrong.pem"))?,
+                leaf.clone(),
+                ca.certificate().clone(),
+                Role::Worker,
+                || expiry
+            )
+            .is_err()
+        );
+        assert!(
+            TlsCredentials::restore_with_clock(
+                Identity::open(&path)?,
+                leaf.clone(),
+                ca.certificate().clone(),
+                Role::Client,
+                || expiry
+            )
+            .is_err()
+        );
+        let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
+        assert!(
+            TlsCredentials::restore_with_clock(
+                Identity::open(&path)?,
+                leaf,
+                foreign.certificate().clone(),
+                Role::Worker,
+                || expiry
+            )
+            .is_err()
+        );
         Ok(())
     }
 
