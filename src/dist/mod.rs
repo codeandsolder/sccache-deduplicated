@@ -92,7 +92,7 @@ mod path_transform {
     /// Root coordinates shared by command, input and output planning.
     /// Exact invocation observations are intentionally not part of this layout.
     #[derive(Clone, Debug, Default)]
-    pub(crate) struct PathLayout {
+    pub struct PathLayout {
         roots: Arc<Vec<(PathBuf, String)>>,
     }
 
