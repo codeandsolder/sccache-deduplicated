@@ -156,9 +156,7 @@ fn expand(
     output: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for path in reader.glob(root, pattern)? {
-        if reader.is_file(&path.join("Cargo.toml"))? {
-            output.push(reader.canonicalize(&path)?);
-        }
+        output.push(reader.canonicalize(&path)?);
     }
     Ok(())
 }

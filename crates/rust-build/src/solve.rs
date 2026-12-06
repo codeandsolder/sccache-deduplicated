@@ -415,12 +415,20 @@ struct Search<'a, 'b> {
 
 impl Search<'_, '_> {
     fn path(&mut self, root: &Path, source: Option<String>) -> Result<Arc<Candidate>> {
-        let root = root.canonicalize()?;
+        let root = if source.is_none() {
+            self.sources.observe_local_path(root)?
+        } else {
+            root.canonicalize()?
+        };
         let key = (root.clone(), source.clone());
         if let Some(candidate) = self.paths.get(&key) {
             return Ok(Arc::clone(candidate));
         }
-        let manifest = self.sources.manifest(&root)?;
+        let manifest = if source.is_none() {
+            self.sources.manifest(&root)?
+        } else {
+            self.sources.immutable_manifest(&root)?
+        };
         let lock = LockedPackage {
             name: manifest.package.name.clone(),
             version: manifest.package.version.clone(),

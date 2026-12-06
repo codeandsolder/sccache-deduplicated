@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
     BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolveOptions, Settings, Sources,
-    TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceSnapshot,
+    TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceInputs, WorkspaceSnapshot,
 };
 use std::{
     collections::BTreeSet,
@@ -382,7 +382,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
     let WorkspaceSnapshot {
         workspace,
         settings,
-        ..
+        inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
         &cwd,
@@ -441,6 +441,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
     let request = BuildRequest {
         args: &args,
         workspace: &workspace,
+        inputs,
         settings: &settings,
         toolchain: &toolchain,
         registries,
@@ -495,6 +496,7 @@ fn selected_toolchain(
 struct BuildRequest<'a> {
     args: &'a RustBuildArgs,
     workspace: &'a Workspace,
+    inputs: WorkspaceInputs,
     settings: &'a Settings,
     toolchain: &'a Toolchain,
     registries: sccache_rust_build::Registries,
@@ -509,6 +511,7 @@ impl BuildRequest<'_> {
         let Self {
             args,
             workspace,
+            mut inputs,
             toolchain,
             registries,
             import,
@@ -534,6 +537,7 @@ impl BuildRequest<'_> {
             sources.download = Some(&download);
         }
         let lock = sources.resolve_lock(&toolchain.version)?;
+        validate_resolution_inputs(&mut inputs, &mut sources)?;
         lock.commit(&lock_path, &previous)?;
         Ok(0)
     }
@@ -589,6 +593,7 @@ impl BuildRequest<'_> {
         let Self {
             args,
             workspace,
+            mut inputs,
             settings,
             toolchain,
             registries,
@@ -638,6 +643,7 @@ impl BuildRequest<'_> {
         };
         let graph = resolve_graph(
             &mut sources,
+            &mut inputs,
             options,
             toolchain,
             args.locked,
@@ -706,8 +712,21 @@ fn runtime_request(
     Ok(false)
 }
 
+fn validate_resolution_inputs(
+    inputs: &mut WorkspaceInputs,
+    sources: &mut Sources<'_>,
+) -> Result<()> {
+    inputs.merge(sources.local_inputs()?)?;
+    ensure!(
+        inputs.validate()?,
+        "workspace, configuration or local dependency inputs changed during native resolution"
+    );
+    Ok(())
+}
+
 fn resolve_graph(
     sources: &mut Sources<'_>,
+    inputs: &mut WorkspaceInputs,
     options: ResolveOptions,
     toolchain: &Toolchain,
     locked: bool,
@@ -734,8 +753,14 @@ fn resolve_graph(
         }
         Err(error) => return Err(error),
     };
+    validate_resolution_inputs(inputs, sources)?;
     if changed {
         sources.lock().commit(lock_path, previous)?;
+    } else {
+        ensure!(
+            Lockfile::load(lock_path)? == *sources.lock(),
+            "workspace lockfile changed during native resolution"
+        );
     }
     Ok(graph)
 }

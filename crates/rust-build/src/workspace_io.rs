@@ -81,7 +81,23 @@ fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         require_literal_separator: true,
         require_literal_leading_dot: true,
     };
-    Ok(glob::glob_with(&pattern, options)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    // Only directories with manifests participate in workspace membership.
+    // Raw glob matches also include target dirs, logs and other build output.
+    let mut manifests = Vec::new();
+    for path in glob::glob_with(&pattern, options)? {
+        let path = path?;
+        match fs::metadata(path.join("Cargo.toml")) {
+            Ok(metadata) if metadata.is_file() => manifests.push(path),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(manifests)
 }
 
 /// The exact namespace and content queries used to construct a workspace.
@@ -96,7 +112,37 @@ pub struct WorkspaceInputs {
     globs: BTreeMap<(PathBuf, String), Vec<PathBuf>>,
 }
 
+fn merge_observations<K: Ord + Clone + std::fmt::Debug, V: Eq + Clone>(
+    target: &mut BTreeMap<K, V>,
+    source: &BTreeMap<K, V>,
+) -> Result<()> {
+    for (key, value) in source {
+        match target.entry(key.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(value.clone());
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => anyhow::ensure!(
+                entry.get() == value,
+                "workspace input changed during resolution: {:?}",
+                entry.key()
+            ),
+        }
+    }
+    Ok(())
+}
+
 impl WorkspaceInputs {
+    /// Combine observations from independent readers, rejecting inconsistent
+    /// reads rather than accepting whichever reader finished last.
+    /// # Errors
+    /// A shared input was observed with two different values.
+    pub fn merge(&mut self, other: &Self) -> Result<()> {
+        merge_observations(&mut self.files, &other.files)?;
+        merge_observations(&mut self.paths, &other.paths)?;
+        merge_observations(&mut self.directories, &other.directories)?;
+        merge_observations(&mut self.globs, &other.globs)
+    }
+
     /// Content-bearing manifest and configuration inputs.
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         self.files.keys().map(PathBuf::as_path)
