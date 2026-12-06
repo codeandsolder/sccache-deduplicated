@@ -248,11 +248,11 @@ fn command(
 }
 
 impl<'a> Planner<'a> {
-    /// Construct the selected build action graph and its output locations.
+    /// Construct the selected build actions and their initialized readiness frontier.
     ///
     /// # Errors
     /// Invalid target selection, profile, toolchain output or dependency graph.
-    pub fn new(
+    pub fn plan(
         graph: &'a Graph,
         workspace: &'a Workspace,
         settings: &'a Settings,
@@ -260,7 +260,7 @@ impl<'a> Planner<'a> {
         options: &'a PlanOptions,
         intermediate: PathBuf,
         final_root: PathBuf,
-    ) -> Result<Self> {
+    ) -> Result<(Self, BuildGraph)> {
         let mut planner = Self {
             graph,
             workspace,
@@ -284,8 +284,10 @@ impl<'a> Planner<'a> {
         };
         planner.allocate()?;
         planner.dependencies()?;
-        planner.resolve_lto()?;
-        Ok(planner)
+        let readiness = planner.build_graph()?;
+        planner.validate_selected_closure(&readiness)?;
+        planner.resolve_lto(&readiness);
+        Ok((planner, readiness))
     }
 
     fn uses_clippy(&self, unit: usize, script: bool) -> bool {
@@ -909,18 +911,13 @@ impl<'a> Planner<'a> {
             }
             self.nodes[index].deps = deps;
         }
-        self.validate_selected_closure()
+        Ok(())
     }
 
-    fn validate_selected_closure(&mut self) -> Result<()> {
-        // Validate destinations only in the actual selected dependency closure.
+    fn validate_selected_closure(&mut self, readiness: &BuildGraph) -> Result<()> {
+        // Use the exact closure already validated by the execution graph.
         let mut paths = BTreeSet::new();
-        let mut active = BTreeSet::new();
-        let mut pending = self.requested.iter().copied().collect::<Vec<_>>();
-        while let Some(index) = pending.pop() {
-            if !active.insert(index) {
-                continue;
-            }
+        for index in readiness.reverse_topological() {
             let node = &self.nodes[index];
             match node.action {
                 Action::Compile { unit, .. }
@@ -941,7 +938,6 @@ impl<'a> Planner<'a> {
                     source.display()
                 );
             }
-            pending.extend(node.deps.iter().copied());
             for path in &node.outputs {
                 ensure!(
                     paths.insert(path),
@@ -950,21 +946,14 @@ impl<'a> Planner<'a> {
                 );
             }
         }
-        self.active_count = active.len();
-        self.graph()?;
+        self.active_count = readiness.reverse_topological().len();
         Ok(())
     }
 
-    fn resolve_lto(&mut self) -> Result<()> {
-        let mut graph = self.graph()?;
-        let mut order = Vec::new();
-        while let Some(node) = graph.take_ready() {
-            order.push(node);
-            graph.complete(node)?;
-        }
+    fn resolve_lto(&mut self, readiness: &BuildGraph) {
         let mut demand = vec![0_u8; self.nodes.len()];
         let mut policies = vec![LtoPolicy::Object; self.nodes.len()];
-        for &index in order.iter().rev() {
+        for index in readiness.reverse_topological() {
             let node = &self.nodes[index];
             if let Action::Compile {
                 unit,
@@ -999,14 +988,9 @@ impl<'a> Planner<'a> {
             }
         }
         self.lto = policies;
-        Ok(())
     }
 
-    /// Construct the executable dependency frontier.
-    ///
-    /// # Errors
-    /// Invalid selected action dependencies or a cycle.
-    pub fn graph(&self) -> Result<BuildGraph> {
+    fn build_graph(&self) -> Result<BuildGraph> {
         let deps = self
             .nodes
             .iter()
@@ -1913,7 +1897,7 @@ default-run = "shared"
             flags: BTreeSet::from([crate::PlanFlag::AllTargets]),
             ..PlanOptions::default()
         };
-        let planner = Planner::new(
+        let (planner, _) = Planner::plan(
             &graph,
             &workspace,
             &settings,
@@ -1940,7 +1924,7 @@ default-run = "shared"
             mode: Mode::Run,
             ..PlanOptions::default()
         };
-        let planner = Planner::new(
+        let (planner, _) = Planner::plan(
             &graph,
             &workspace,
             &settings,
@@ -1966,7 +1950,8 @@ default-run = "shared"
             .canonicalize()?;
         let temp = tempfile::tempdir()?;
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.document = toml::from_str("[profile.dev]\nlto = \"thin\"\n")?;
         let toolchain = Toolchain::discover(&fixture, None, None, None, false, false, &settings)?;
         let sources = Sources::new(
             &workspace,
@@ -2006,7 +1991,7 @@ default-run = "shared"
                 },
                 ..PlanOptions::default()
             };
-            let planner = Planner::new(
+            let (planner, mut ready) = Planner::plan(
                 &graph,
                 &workspace,
                 &settings,
@@ -2015,7 +2000,34 @@ default-run = "shared"
                 temp.path().join("intermediate"),
                 final_root.clone(),
             )?;
-            let mut ready = planner.graph()?;
+            let active = ready.reverse_topological().collect::<BTreeSet<_>>();
+            assert_eq!(active.len(), planner.len());
+            if mode == Mode::Build {
+                let policy = |package: &str, kind: TargetKind| {
+                    ready.reverse_topological().find_map(|index| {
+                        if let Action::Compile { unit, target, .. } = planner.nodes[index].action
+                            && planner.unit_manifest(unit).package.name == package
+                            && planner.target(unit, target).kind == kind
+                        {
+                            Some(&planner.lto[index])
+                        } else {
+                            None
+                        }
+                    })
+                };
+                assert_eq!(
+                    policy("native-plan-fixture", TargetKind::Binary),
+                    Some(&LtoPolicy::Run("thin".into()))
+                );
+                assert_eq!(
+                    policy("native-lib", TargetKind::Library),
+                    Some(&LtoPolicy::Bitcode)
+                );
+                assert_eq!(
+                    policy("fixture-derive", TargetKind::Library),
+                    Some(&LtoPolicy::Object)
+                );
+            }
             let mut seen = BTreeSet::new();
             while let Some(index) = ready.take_ready() {
                 let node = &planner.nodes[index];
@@ -2046,6 +2058,7 @@ default-run = "shared"
                 ready.complete(index)?;
             }
             assert!(ready.is_complete());
+            assert_eq!(seen, active);
             if mode != Mode::Check {
                 assert!(planner.nodes.iter().any(|node| matches!(&node.action,
                     Action::Publish { destination, .. } if destination == &final_root.join("native-plan-fixture"))));
