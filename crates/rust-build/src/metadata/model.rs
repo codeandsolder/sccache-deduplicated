@@ -74,6 +74,10 @@ pub struct DependencyMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent target capabilities are serialized as metadata fields"
+)]
 pub struct TargetMetadata {
     pub name: String,
     pub kind: Vec<String>,
@@ -148,10 +152,10 @@ fn map_location(
     map: &impl Fn(&Path) -> Result<PathBuf>,
 ) -> Result<()> {
     map_path(physical, map)?;
-    *source_path = physical
+    physical
         .strip_prefix(projected_root)
         .unwrap_or(physical)
-        .to_owned();
+        .clone_into(source_path);
     Ok(())
 }
 

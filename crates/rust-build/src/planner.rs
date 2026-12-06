@@ -1305,7 +1305,9 @@ impl<'a> Planner<'a> {
             .collect::<Vec<_>>();
         args.extend([
             "--check-cfg".into(),
-            format!("cfg(feature, values({}))", cfg_features.join(",")).into(),
+            "cfg(docsrs,test)".into(),
+            "--check-cfg".into(),
+            format!("cfg(feature, values({}))", cfg_features.join(", ")).into(),
         ]);
         let mut dependency_dir = OsString::from("dependency=");
         dependency_dir.push(self.output_dir(host));
@@ -1975,6 +1977,9 @@ default-run = "shared"
                     fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
                 }
                 let prepared = planner.prepare(index)?;
+                if let PlanAction::Compile { command } = &prepared.action {
+                    assert!(command.arguments.windows(2).any(|pair| pair[0] == b"--check-cfg" && pair[1] == b"cfg(docsrs,test)"));
+                }
                 assert_eq!(
                     prepared.dependencies,
                     node.deps.iter().copied().collect::<Vec<_>>()
