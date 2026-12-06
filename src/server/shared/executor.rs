@@ -189,7 +189,7 @@ async fn compile(
     job: Job,
     broker: UnixStream,
     permit: UnixStream,
-    #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
@@ -209,7 +209,7 @@ async fn compile(
         &catalogs,
         None,
         aliases.clone(),
-        Some(digest_provider),
+        Some(memos.digest_provider()),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
         Some(Arc::new(
             crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
@@ -233,6 +233,14 @@ async fn compile(
         aliases,
     );
 
+    #[cfg(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let service = service.with_compiler_probes(Arc::new(
+        crate::compiler::probe_memo::ProbeMemo::shared(memos),
+    ));
     let (response, finished) = service.compile_direct(compile.clone()).await?;
     let result = match response {
         CompileResponse::CompileStarted => finished.context("accepted compile has no result"),
@@ -325,7 +333,7 @@ pub(super) fn run() -> Result<()> {
         UnixStream::from(permit),
         &mut io::stdout().lock(),
         #[cfg(feature = "dist-client")]
-        super::digests::provider(UnixStream::from(digest)),
+        super::digests::MemoTransport::new(UnixStream::from(digest)),
         #[cfg(feature = "dist-client")]
         UnixStream::from(preparation),
         #[cfg(feature = "dist-client")]
@@ -360,7 +368,7 @@ async fn report_compile(
     broker: UnixStream,
     permit: UnixStream,
     output: &mut impl Write,
-    #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<()> {
@@ -376,7 +384,7 @@ async fn report_compile(
             broker,
             permit,
             #[cfg(feature = "dist-client")]
-            digest_provider,
+            memos,
             #[cfg(feature = "dist-client")]
             preparation,
             #[cfg(feature = "dist-client")]

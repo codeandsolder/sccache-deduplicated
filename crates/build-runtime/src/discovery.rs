@@ -104,7 +104,15 @@ enum Operation {
         path: PathArgument,
         how: usize,
     },
-    Observe(PathArgument),
+    Readlink {
+        path: PathArgument,
+        buffer: usize,
+    },
+    Access {
+        path: PathArgument,
+        mode: u64,
+        flags: u64,
+    },
     Execute(PathArgument),
     Metadata {
         path: PathArgument,
@@ -150,7 +158,19 @@ impl Operation {
                     result: Metadata::Stat(address(1)),
                 });
             }
-            libc::SYS_access | libc::SYS_readlink => return Some(Self::Observe(named(0))),
+            libc::SYS_access => {
+                return Some(Self::Access {
+                    path: named(0),
+                    mode: args[1],
+                    flags: 0,
+                });
+            }
+            libc::SYS_readlink => {
+                return Some(Self::Readlink {
+                    path: named(0),
+                    buffer: address(1),
+                });
+            }
             _ => {}
         }
         Some(match number {
@@ -176,9 +196,20 @@ impl Operation {
                 path: at(0, 1),
                 result: Metadata::Statx(address(4)),
             },
-            libc::SYS_faccessat | libc::SYS_faccessat2 | libc::SYS_readlinkat => {
-                Self::Observe(at(0, 1))
-            }
+            libc::SYS_faccessat => Self::Access {
+                path: at(0, 1),
+                mode: args[2],
+                flags: 0,
+            },
+            libc::SYS_faccessat2 => Self::Access {
+                path: at(0, 1),
+                mode: args[2],
+                flags: args[3],
+            },
+            libc::SYS_readlinkat => Self::Readlink {
+                path: at(0, 1),
+                buffer: address(2),
+            },
             _ => return None,
         })
     }
@@ -188,7 +219,8 @@ impl Operation {
             Self::Open { path, .. }
             | Self::OpenAt2 { path, .. }
             | Self::Metadata { path, .. }
-            | Self::Observe(path)
+            | Self::Readlink { path, .. }
+            | Self::Access { path, .. }
             | Self::Execute(path) => path,
         }
     }
@@ -475,6 +507,24 @@ impl StatBuffer {
             }
         };
         ObservedKind::from_mode(mode)
+    }
+
+    fn version(&self) -> Option<crate::file_version::FileVersion> {
+        use crate::file_version::FileVersion;
+        match self {
+            Self::Stat(_, bytes) => {
+                // SAFETY: the kernel filled an exact native stat buffer;
+                // all fields are integers or padding, and alignment is not required.
+                let stat = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::stat>()) };
+                Some(FileVersion::from_native(&stat))
+            }
+            Self::Statx(_, bytes) => {
+                // SAFETY: same native ABI and integer-only buffer contract.
+                let stat =
+                    unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::statx>()) };
+                FileVersion::from_statx(&stat)
+            }
+        }
     }
 
     fn normalize(self, pid: Pid) -> Result<()> {
@@ -862,24 +912,11 @@ impl<'a> Tracees<'a> {
                 }
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
-                if let Some(Pending {
-                    operation,
-                    path,
-                    flags,
-                }) = self.pending.remove(&pid)
-                {
+                if let Some(pending) = self.pending.remove(&pid) {
                     // SAFETY: kernel discriminant identifies the exit member.
                     let exit = unsafe { info.u.exit };
-                    observations.witness_pending(pid, &path, &flags);
-                    if exit.is_error == 0 && flags.as_ref().is_ok_and(Option::is_some) {
-                        if let Ok(Some(path)) = path {
-                            observations.verify_witness_open(pid, &path, exit.sval);
-                        }
-                    } else if let Ok(Some(path)) = path {
-                        if !matches!(operation, Operation::Observe(_)) && exit.is_error != 0 {
-                            observations.verify_witness_failure(&path, exit.sval);
-                        }
-                    }
+                    observations.witness_pending(pid, &pending.path, &pending.flags);
+                    observations.verify_witness_exit(pid, pending, exit.sval, exit.is_error != 0);
                 }
             }
             _ => anyhow::bail!("unexpected witness syscall stop"),
@@ -1026,6 +1063,45 @@ impl ResolvedPath {
     }
 }
 
+// Compare the actual kernel readlink output, including truncation. A
+// renamed/replaced link must not establish a witness for an old result.
+fn readlink_result_matches(
+    pid: Pid,
+    path: &Path,
+    address: usize,
+    result: i64,
+    failed: bool,
+) -> bool {
+    match fs::read_link(path) {
+        Err(error) => {
+            failed
+                && error
+                    .raw_os_error()
+                    .is_some_and(|errno| -i64::from(errno) == result)
+        }
+        Ok(target) if !failed => {
+            let Ok(length) = usize::try_from(result) else {
+                return false;
+            };
+            let bytes = target.as_os_str().as_bytes();
+            if length > bytes.len() || length > libc::PATH_MAX as usize {
+                return false;
+            }
+            let mut observed = vec![0; length];
+            process_vm_readv(
+                pid,
+                &mut [IoSliceMut::new(&mut observed)],
+                &[RemoteIoVec {
+                    base: address,
+                    len: length,
+                }],
+            )
+            .is_ok_and(|count| count == length && observed == bytes[..length])
+        }
+        Ok(_) => false,
+    }
+}
+
 struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
@@ -1084,21 +1160,38 @@ impl Observations<'_> {
         }
     }
 
-    fn verify_witness_open(&mut self, pid: Pid, path: &Path, fd: i64) {
-        if self.excludes_path(path) || virtual_path(path) {
+    fn verify_witness_exit(&mut self, pid: Pid, pending: Pending, result: i64, failed: bool) {
+        let Ok(Some(path)) = pending.path else {
+            return;
+        };
+        if self.excludes_path(&path)
+            || (virtual_path(&path) && path != Path::new("/etc/ld.so.cache"))
+        {
             return;
         }
-        if let Some(witness) = &mut self.paths.probe_witness {
-            witness.verify_open(path, &PathBuf::from(format!("/proc/{pid}/fd/{fd}")));
-        }
-    }
-
-    fn verify_witness_failure(&mut self, path: &Path, result: i64) {
-        if self.excludes_path(path) || virtual_path(path) {
+        let Some(witness) = &mut self.paths.probe_witness else {
             return;
-        }
-        if let Some(witness) = &mut self.paths.probe_witness {
-            witness.verify_failure(path, result);
+        };
+        match pending.operation {
+            Operation::Access { mode, flags, .. } => {
+                witness.verify_access(&path, mode, flags, result)
+            }
+            Operation::Readlink { buffer, .. } => {
+                if !readlink_result_matches(pid, &path, buffer, result, failed) {
+                    witness.invalidate();
+                }
+            }
+            _ if failed => witness.verify_failure(&path, result),
+            Operation::Metadata { result, .. } => {
+                witness.verify_version(
+                    &path,
+                    result.read(pid).ok().and_then(|buffer| buffer.version()),
+                );
+            }
+            Operation::Open { .. } | Operation::OpenAt2 { .. } => {
+                witness.verify_open(&path, &PathBuf::from(format!("/proc/{pid}/fd/{result}")));
+            }
+            Operation::Execute(_) => {}
         }
     }
 
@@ -1152,7 +1245,7 @@ impl Observations<'_> {
             return Ok(());
         }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
-        chain.insert(image);
+        chain.insert(image.clone());
         for path in chain {
             if !virtual_path(&path) && !path.starts_with(self.private) {
                 if let Some(witness) = &mut self.paths.probe_witness {
@@ -1160,6 +1253,9 @@ impl Observations<'_> {
                 }
                 self.paths.executed_files.insert(path);
             }
+        }
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.verify_open(&image, &PathBuf::from(format!("/proc/{pid}/exe")));
         }
         if let Some(loader) = executable::elf_interpreter(pid)? {
             let path = cwd.join(loader);

@@ -25,6 +25,55 @@ impl From<&Stat> for FileVersion {
     }
 }
 
+// These are the kernel's native stat buffers captured at a ptrace
+// syscall-exit stop, not metadata re-read from a potentially replaced path.
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl FileVersion {
+    pub(crate) fn from_native(stat: &libc::stat) -> Self {
+        Self([
+            stat.st_dev.into(),
+            stat.st_ino.into(),
+            stat.st_mode.into(),
+            stat.st_nlink.into(),
+            stat.st_size.into(),
+            stat.st_mtime.into(),
+            stat.st_mtime_nsec.into(),
+            stat.st_ctime.into(),
+            stat.st_ctime_nsec.into(),
+            stat.st_uid.into(),
+        ])
+    }
+
+    pub(crate) fn from_statx(stat: &libc::statx) -> Option<Self> {
+        let needed = libc::STATX_TYPE
+            | libc::STATX_MODE
+            | libc::STATX_NLINK
+            | libc::STATX_UID
+            | libc::STATX_INO
+            | libc::STATX_SIZE
+            | libc::STATX_MTIME
+            | libc::STATX_CTIME;
+        (stat.stx_mask & needed == needed).then(|| {
+            Self([
+                libc::makedev(stat.stx_dev_major, stat.stx_dev_minor).into(),
+                stat.stx_ino.into(),
+                stat.stx_mode.into(),
+                stat.stx_nlink.into(),
+                stat.stx_size.into(),
+                stat.stx_mtime.tv_sec.into(),
+                stat.stx_mtime.tv_nsec.into(),
+                stat.stx_ctime.tv_sec.into(),
+                stat.stx_ctime.tv_nsec.into(),
+                stat.stx_uid.into(),
+            ])
+        })
+    }
+}
+
 /// Metadata digests cannot safely be memoized while a write can share the
 /// same filesystem timestamp tick. ZFS and other Linux filesystems may report
 /// equal ctime/mtime for two different same-size writes within one tick.

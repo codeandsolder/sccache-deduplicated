@@ -5,21 +5,19 @@
 //! a recently mutated inode cannot establish a reusable observation.
 use crate::file_version::{FileVersion, version_is_mature};
 use rustix::{
-    fs::{Stat, lstat, stat},
+    fs::{Access, AtFlags, CWD, Stat, accessat, lstat, stat},
     io::Errno,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, ffi::OsString, path::Path};
 
 const MAX_PATHS: usize = 2048;
 const MAX_PATH_BYTES: usize = 128 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
     Present(FileVersion),
-    Absent(Errno),
+    Absent(i32),
 }
 
 impl Stamp {
@@ -36,16 +34,17 @@ impl Stamp {
             {
                 Some(Self::Present(FileVersion::from(&stat)))
             }
-            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error)),
+            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error.raw_os_error())),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Lookup {
     followed: Stamp,
     lexical: Stamp,
+    accesses: BTreeMap<(u32, u32), i32>,
 }
 
 impl Lookup {
@@ -53,16 +52,46 @@ impl Lookup {
         Some(Self {
             followed: Stamp::capture(stat(path))?,
             lexical: Stamp::capture(lstat(path))?,
+            accesses: BTreeMap::new(),
         })
     }
+    fn same_identity(&self, other: &Self) -> bool {
+        self.followed == other.followed && self.lexical == other.lexical
+    }
+
+    fn is_current(&self, path: &Path) -> bool {
+        Self::capture(path).is_some_and(|current| self.same_identity(&current))
+            && self.accesses.len() <= 16
+            && self
+                .accesses
+                .iter()
+                .all(|(&(mode, flags), &result)| access_result(path, mode, flags) == Some(result))
+    }
+}
+
+fn access_result(path: &Path, mode: u32, flags: u32) -> Option<i32> {
+    let access = Access::from_bits_retain(mode);
+    let at = AtFlags::from_bits_retain(flags);
+    // Unknown access semantics are not reusable. The actual descriptor
+    // path is absolute, so an original AT_EMPTY_PATH needs no empty name.
+    if mode & !(Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK).bits() != 0
+        || flags & !(AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW | AtFlags::EMPTY_PATH).bits() != 0
+    {
+        return None;
+    }
+    Some(
+        accessat(CWD, path, access, at - AtFlags::EMPTY_PATH)
+            .err()
+            .map_or(0, |error| -error.raw_os_error()),
+    )
 }
 
 /// Physical filesystem evidence of one compiler query. A witness is reusable
 /// only if every observed path still denotes the same mature inode or the
 /// same absence. Unreconstructible and externally mutable inputs disqualify it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
-    paths: BTreeMap<PathBuf, Lookup>,
+    paths: BTreeMap<OsString, Lookup>,
     path_bytes: usize,
     volatile: bool,
 }
@@ -81,8 +110,8 @@ impl ProbeWitness {
             self.invalidate();
             return;
         };
-        if let Some(previous) = self.paths.get(path) {
-            if *previous != observation {
+        if let Some(previous) = self.paths.get(path.as_os_str()) {
+            if !previous.same_identity(&observation) {
                 self.invalidate();
             }
             return;
@@ -95,30 +124,22 @@ impl ProbeWitness {
             return;
         }
         self.path_bytes = bytes;
-        self.paths.insert(path.to_owned(), observation);
+        self.paths.insert(path.as_os_str().to_owned(), observation);
     }
 
     pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
-        if self.volatile {
-            return;
-        }
-        let observed = Stamp::capture(stat(descriptor));
-        if self
-            .paths
-            .get(path)
-            .is_none_or(|lookup| observed.as_ref() != Some(&lookup.followed))
-        {
-            self.invalidate();
-        }
+        let version = stat(descriptor).ok().map(|stat| FileVersion::from(&stat));
+        self.verify_version(path, version);
     }
 
-    pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
+    pub(super) fn verify_version(&mut self, path: &Path, version: Option<FileVersion>) {
         if self.volatile {
             return;
         }
-        let consistent = self.paths.get(path).is_some_and(|lookup| {
-            [&lookup.followed, &lookup.lexical].into_iter().any(|stamp| {
-                matches!(stamp, Stamp::Absent(error) if -i64::from(error.raw_os_error()) == result)
+        let consistent = version.is_some_and(|version| {
+            self.paths.get(path.as_os_str()).is_some_and(|lookup| {
+                lookup.followed == Stamp::Present(version)
+                    || lookup.lexical == Stamp::Present(version)
             })
         });
         if !consistent {
@@ -126,15 +147,70 @@ impl ProbeWitness {
         }
     }
 
+    pub(super) fn verify_access(&mut self, path: &Path, mode: u64, flags: u64, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
+        let Some((mode, flags)) = key else {
+            self.invalidate();
+            return;
+        };
+        let Some(result) = i32::try_from(result)
+            .ok()
+            .filter(|result| access_result(path, mode, flags) == Some(*result))
+        else {
+            self.invalidate();
+            return;
+        };
+        let Some(lookup) = self.paths.get_mut(path.as_os_str()) else {
+            self.invalidate();
+            return;
+        };
+        let key = (mode, flags);
+        if lookup
+            .accesses
+            .get(&key)
+            .is_some_and(|previous| *previous != result)
+            || (lookup.accesses.len() >= 16 && !lookup.accesses.contains_key(&key))
+        {
+            self.invalidate();
+            return;
+        }
+        lookup.accesses.insert(key, result);
+    }
+
+    pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let consistent = self.paths.get(path.as_os_str()).is_some_and(|lookup| {
+            [&lookup.followed, &lookup.lexical]
+                .into_iter()
+                .any(|stamp| matches!(stamp, Stamp::Absent(error) if -i64::from(*error) == result))
+        });
+        if !consistent {
+            self.invalidate();
+        }
+    }
+
     /// Check every recorded success and failure against the current namespace.
-    #[must_use]
+    #[must_use = "reuse requires a current filesystem witness"]
     pub fn is_current(&self) -> bool {
         !self.volatile
             && !self.paths.is_empty()
+            && self.paths.len() <= MAX_PATHS
+            && self.path_bytes <= MAX_PATH_BYTES
+            && self
+                .paths
+                .keys()
+                .map(|path| path.as_encoded_bytes().len())
+                .sum::<usize>()
+                == self.path_bytes
             && self
                 .paths
                 .iter()
-                .all(|(path, original)| Lookup::capture(path).as_ref() == Some(original))
+                .all(|(path, original)| original.is_current(Path::new(path)))
     }
 }
 

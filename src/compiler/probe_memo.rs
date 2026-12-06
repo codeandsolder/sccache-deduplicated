@@ -1,24 +1,27 @@
 //! Cache observations of explicit compiler queries, never constructed
 //! compiler/proxy objects. Every reuse verifies the actual filesystem inputs
 //! (including absent lookups and selected executable/interpreter images).
+use crate::build_runtime::ContentId;
 use crate::build_runtime::{DiscoveryMode, discovery::ProbeWitness};
-use anyhow::{Context, Result, ensure};
-use lru::LruCache;
+use crate::server::shared::{
+    digests::MemoTransport,
+    probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    num::NonZeroUsize,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
-use tokio::sync::Mutex as AsyncMutex;
 
-const ENTRY_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(127);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ProbeKey(blake3::Hash);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ProbeKey([u8; 32]);
 
 /// Only the actual probe operands participate in identity. The private
 /// source has a fixed basename and content; its random scratch root is not
@@ -74,10 +77,16 @@ impl Invocation {
         } else {
             hash.update(&[0]);
         }
-        ProbeKey(hash.finalize())
+        ProbeKey(*hash.finalize().as_bytes())
     }
 
-    fn execute(self) -> Result<(Output, Option<ProbeWitness>)> {
+    fn witnessable(&self) -> bool {
+        self.executable.is_absolute()
+            && crate::build_runtime::executable::script_interpreter(&self.executable)
+                .is_ok_and(|script| script.is_none())
+    }
+
+    fn execute(self, mode: DiscoveryMode) -> Result<(Output, Option<ProbeWitness>)> {
         let private = tempfile::Builder::new()
             .prefix("sccache-probe-")
             .tempdir()?;
@@ -92,69 +101,88 @@ impl Invocation {
             fs_err::write(&path, source)?;
             command.arg(path);
         }
-        // A PATH search for the initial process happens before ptrace owns
-        // it. An opaque script is likewise not a declared deterministic
-        // compiler probe. Execute either with bounded capture, without memo.
-        let witness = self.executable.is_absolute()
-            && crate::build_runtime::executable::script_interpreter(&self.executable)
-                .is_ok_and(|script| script.is_none());
-        let mode = if witness {
-            DiscoveryMode::Witness
-        } else {
-            DiscoveryMode::CaptureOnly
-        };
         let (output, observed) =
             super::probe::run(command, private.path(), &BTreeSet::new(), None, mode)?;
         Ok((output, observed.probe_witness))
     }
 }
 
+/// Successful compiler probe output and its byte-exact lookup evidence.
+/// The shared supervisor only retains encoded bytes. The executor checks
+/// their bounds and witnesses before using anything in the record.
+#[derive(Serialize, Deserialize)]
 struct Entry {
-    output: Output,
+    #[serde(with = "serde_bytes")]
+    stdout: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    stderr: Vec<u8>,
     witness: ProbeWitness,
 }
 
-type Slot = Arc<AsyncMutex<Option<Entry>>>;
+impl Entry {
+    fn decode_current(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
+        let entry: Self = crate::ipc::decode(bytes).ok()?;
+        (entry.stdout.len().saturating_add(entry.stderr.len()) <= OUTPUT_LIMIT
+            && entry.witness.is_current())
+        .then_some(entry)
+    }
 
-/// The retained index has fixed entry, evidence, and output bounds. A
-/// per-query slot coalesces simultaneous misses without serializing unrelated
-/// compiler queries. Cancelled or failed work never publishes a result.
+    fn output(self) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+
+    fn publication(output: &Output, witness: Option<ProbeWitness>) -> Update {
+        if !output.status.success()
+            || output.stdout.len().saturating_add(output.stderr.len()) > OUTPUT_LIMIT
+        {
+            return Update::Discard;
+        }
+        let Some(witness) = witness.filter(ProbeWitness::is_current) else {
+            return Update::Discard;
+        };
+        let entry = Self {
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+            witness,
+        };
+        match crate::ipc::encode(&entry) {
+            Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+            _ => Update::Discard,
+        }
+    }
+}
+
+enum Backend {
+    Local(ProbeStore),
+    Shared(MemoTransport),
+}
+
+/// Both daemon-local and shared-executor probes use the same bounded
+/// transaction contract. A private executor never accesses other callers'
+/// records, and every hit is validated under its own credentials.
 pub(crate) struct ProbeMemo {
-    slots: Mutex<LruCache<ProbeKey, Slot>>,
+    backend: Backend,
 }
 
 impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
-            slots: Mutex::new(LruCache::new(ENTRY_LIMIT)),
+            backend: Backend::Local(ProbeStore::default()),
         }
     }
 }
 
 impl ProbeMemo {
-    fn slot(&self, key: ProbeKey) -> Slot {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = slots.get(&key) {
-            return Arc::clone(slot);
-        }
-        let slot = Arc::new(AsyncMutex::new(None));
-        slots.put(key, Arc::clone(&slot));
-        slot
-    }
-
-    fn discard(&self, key: &ProbeKey, slot: &Slot) {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slots
-            .peek(key)
-            .is_some_and(|existing| Arc::ptr_eq(existing, slot))
-        {
-            slots.pop(key);
+    pub(crate) const fn shared(transport: MemoTransport) -> Self {
+        Self {
+            backend: Backend::Shared(transport),
         }
     }
 
@@ -163,47 +191,41 @@ impl ProbeMemo {
         invocation: Invocation,
         pool: &tokio::runtime::Handle,
     ) -> Result<Output> {
-        let key = invocation.key();
-        let slot = self.slot(key);
-        let mut guard = Arc::clone(&slot).lock_owned().await;
         let memo = Arc::clone(self);
-        // Keep ownership of the slot while blocking work actually runs.
-        // Aborting a waiter cannot publish a stale result or let another
-        // query race the still-running probe.
         super::preparation::blocking(pool, move || {
-            let result = Self::query_locked(invocation, &mut guard);
-            if !matches!(&result, Ok((_, true))) {
-                memo.discard(&key, &slot);
+            // An initial PATH search occurs before the tracer attaches.
+            // Opaque scripts may also reenter the managed daemon. Neither
+            // can hold a reusable query slot while executing.
+            if !invocation.witnessable() {
+                return invocation
+                    .execute(DiscoveryMode::CaptureOnly)
+                    .map(|(output, _)| output);
             }
-            result.map(|(output, _)| output)
+            let key = invocation.key().0;
+            let work = |candidate: Option<&[u8]>| Self::query(invocation, candidate);
+            match &memo.backend {
+                Backend::Local(store) => {
+                    store.transact(ContentId::of(b"local compiler probes"), key, work)
+                }
+                Backend::Shared(transport) => transport.probe(key, work),
+            }
         })
         .await?
     }
 
-    fn query_locked(invocation: Invocation, entry: &mut Option<Entry>) -> Result<(Output, bool)> {
+    fn query(invocation: Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
         let (_, _, cancellation) = super::preparation::discovery_limits();
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        if let Some(previous) = entry.as_ref()
-            && previous.witness.is_current()
-        {
+        if let Some(previous) = candidate.and_then(Entry::decode_current) {
             ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
             trace!("verified compiler probe memo hit");
-            return Ok((previous.output.clone(), true));
+            return Ok((previous.output(), Update::Keep));
         }
-        *entry = None;
-        let (output, witness) = invocation.execute()?;
+        let (output, witness) = invocation.execute(DiscoveryMode::Witness)?;
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        let retained = output.status.success()
-            && output.stdout.len().saturating_add(output.stderr.len()) <= OUTPUT_LIMIT
-            && witness.as_ref().is_some_and(ProbeWitness::is_current);
+        let update = Entry::publication(&output, witness);
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        if retained {
-            *entry = Some(Entry {
-                output: output.clone(),
-                witness: witness.context("missing reusable probe witness")?,
-            });
-        }
-        Ok((output, retained))
+        Ok((output, update))
     }
 }
 
@@ -215,6 +237,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires Linux ptrace and GCC"]
     async fn concurrent_probe_reuse_and_negative_lookup_invalidation() -> Result<()> {
+        verify_reuse(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Linux ptrace and GCC"]
+    async fn compiler_probe_reuse_across_executor_connections() -> Result<()> {
+        verify_reuse(true).await
+    }
+
+    async fn verify_reuse(shared: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let include = root.join("include");
@@ -232,9 +264,29 @@ mod tests {
             Some(b"#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\nMISSING_HEADER\n#endif\n".to_vec()),
         )
         };
-        let memo = Arc::new(ProbeMemo::default());
+        let store = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"compiler probe integration caller");
+        let mut brokers = Vec::new();
+        let local = Arc::new(ProbeMemo::default());
+        let mut open = || -> Result<Arc<ProbeMemo>> {
+            if shared {
+                let (transport, broker) =
+                    crate::server::shared::digests::test_transport(scope, Arc::clone(&store))?;
+                brokers.push(broker);
+                Ok(Arc::new(ProbeMemo::shared(transport)))
+            } else {
+                Ok(Arc::clone(&local))
+            }
+        };
+        let first_memo = open()?;
+        let second_memo = open()?;
         let pool = tokio::runtime::Handle::current();
-        let (first, second) = tokio::join!(memo.run(query(), &pool), memo.run(query(), &pool));
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(
+            first_memo.run(query(), &pool),
+            second_memo.run(query(), &pool)
+        );
+        let cold = started.elapsed();
         let first = first?;
         let second = second?;
         assert!(first.status.success());
@@ -242,17 +294,31 @@ mod tests {
         // GCC emits the randomly allocated source path. Equality proves
         // that both callers obtained the same physical probe result.
         assert_eq!(first.stdout, second.stdout);
+        drop(first_memo);
+        drop(second_memo);
+        let memo = open()?;
+        let started = std::time::Instant::now();
+        let warm = memo.run(query(), &pool).await?;
+        let warm_elapsed = started.elapsed();
+        assert_eq!(warm.stdout, first.stdout);
+        eprintln!("shared={shared}: concurrent cold pair {cold:?}, warm hit {warm_elapsed:?}");
         fs_err::write(include.join("optional.h"), b"FOUND_HEADER\n")?;
         let changed = memo.run(query(), &pool).await?;
         assert!(changed.status.success());
         let output = String::from_utf8_lossy(&changed.stdout);
         assert!(output.contains("FOUND_HEADER"));
         assert!(!output.contains("MISSING_HEADER"));
+        drop(memo);
+        for broker in brokers {
+            broker
+                .join()
+                .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        }
         Ok(())
     }
 
     #[test]
-    fn exact_effective_context_and_private_source_identity() -> Result<()> {
+    fn exact_effective_context_and_private_source_identity() {
         let executable = Path::new("/usr/bin/gcc");
         let cwd = Path::new("/project");
         let env = [
@@ -270,35 +336,30 @@ mod tests {
             .key()
         };
         let key = query(cwd, &env, &["-ccbin=/host/a", "-E"], b"source");
-        assert!(
-            key == query(
+        assert_eq!(
+            key,
+            query(
                 cwd,
                 &[env[1].clone(), env[0].clone()],
                 &["-ccbin=/host/a", "-E"],
                 b"source"
             )
         );
-        assert!(key != query(cwd, &env, &["-ccbin=/host/b", "-E"], b"source"));
-        assert!(
-            key != query(
+        assert_ne!(key, query(cwd, &env, &["-ccbin=/host/b", "-E"], b"source"));
+        assert_ne!(
+            key,
+            query(
                 Path::new("/another"),
                 &env,
                 &["-ccbin=/host/a", "-E"],
                 b"source"
             )
         );
-        assert!(key != query(cwd, &env, &["-ccbin=/host/a", "-E"], b"changed"));
-        let memo = ProbeMemo::default();
-        for index in 0..=ENTRY_LIMIT.get() {
-            let _slot = memo.slot(ProbeKey(blake3::hash(&index.to_le_bytes())));
-        }
-        assert_eq!(
-            memo.slots
-                .lock()
-                .map_err(|_| anyhow::anyhow!("memo poisoned"))?
-                .len(),
-            ENTRY_LIMIT.get()
+        assert_ne!(key, query(cwd, &env, &["-ccbin=/host/a", "-E"], b"changed"));
+        let changed_env = [("PATH".into(), "/another/bin".into()), env[1].clone()];
+        assert_ne!(
+            key,
+            query(cwd, &changed_env, &["-ccbin=/host/a", "-E"], b"source")
         );
-        Ok(())
     }
 }

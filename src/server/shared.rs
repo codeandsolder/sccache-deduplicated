@@ -3,9 +3,11 @@
 #[cfg(feature = "dist-client")]
 pub mod descriptor_wire;
 #[cfg(feature = "dist-client")]
-mod digests;
+pub(crate) mod digests;
 mod executor;
 mod peer;
+#[cfg(feature = "dist-client")]
+pub(crate) mod probe_store;
 pub use peer::Peer;
 
 use super::{Message, SccacheResponse, SccacheService, activity};
@@ -85,6 +87,8 @@ pub(super) struct SharedExecutor {
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
+    #[cfg(feature = "dist-client")]
+    probe_store: Arc<probe_store::ProbeStore>,
 }
 
 fn root_owned(metadata: &fs::Metadata) -> bool {
@@ -266,6 +270,8 @@ impl SharedExecutor {
                 .max_result_bytes,
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
+            #[cfg(feature = "dist-client")]
+            probe_store: Arc::default(),
         })
     }
 
@@ -342,7 +348,14 @@ impl SharedExecutor {
             drop(digest_helper);
             let scope = digests::scope(&peer)?;
             let memo = Arc::clone(&self.digest_memo);
-            tokio::task::spawn_blocking(move || digests::serve(digest_broker, scope, &memo))
+            let probes = Arc::clone(&self.probe_store);
+            let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
+                scope,
+                peer.credentials.umask,
+            ))?);
+            tokio::task::spawn_blocking(move || {
+                digests::serve(digest_broker, scope, &memo, probe_scope, &probes)
+            })
         };
         #[cfg(feature = "dist-client")]
         let preparation_task = {
