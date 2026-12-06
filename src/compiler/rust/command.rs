@@ -207,9 +207,9 @@ impl RustCompilation {
                 .context("Rust remap destination is not Unicode")?;
             // rustc scans from=to from right to left; '=' is allowed only in from.
             anyhow::ensure!(!local.contains('='), "Rust remap destination contains '='");
-            if !remapped.contains(&logical) {
-                arguments.push(format!("--remap-path-prefix={logical}={local}"));
-                remapped.insert(logical);
+            let argument = format!("--remap-path-prefix={logical}={local}");
+            if remapped.insert(logical) {
+                arguments.push(argument);
             }
         }
         Ok(())
