@@ -2191,9 +2191,7 @@ where
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
-        let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client"))
-            && !is_clippy_driver(&self.executable)
-        {
+        let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client")) {
             native_unstable_permission(&self.version, env_vars)
         } else {
             NativeLinkPolicy::Unsupported

@@ -6691,6 +6691,95 @@ fn verify_clippy_response_input(fixture: &DirectCompilerFixture<'_>, policy: &Pa
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
+fn native_clippy_linked_artifact_contract() -> Result<()> {
+    direct_compiler_fixture(None, verify_clippy_linked_artifacts)
+}
+
+fn verify_clippy_linked_artifacts(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let driver = fixture.rustc.with_file_name("clippy-driver");
+    fs::create_dir(cwd.join("target"))?;
+    fs::write(
+        cwd.join("derive.rs"),
+        b"extern crate proc_macro; #[proc_macro] pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream { if cfg!(clippy) { \"42\" } else { \"0\" }.parse().unwrap() }",
+    )?;
+    fs::write(
+        cwd.join("build.rs"),
+        b"fn main() { assert_eq!(derive::answer!(), 42); }",
+    )?;
+    let macro_args = [
+        "rustc",
+        "--crate-name",
+        "derive",
+        "--edition=2024",
+        "--crate-type=proc-macro",
+        "--emit=dep-info,link",
+        "--out-dir",
+        "target",
+        "derive.rs",
+    ];
+    let bin_args = [
+        "rustc",
+        "--crate-name",
+        "build_script_build",
+        "--edition=2024",
+        "--crate-type=bin",
+        "--emit=dep-info,link",
+        "--out-dir",
+        "target",
+        "--extern",
+        "derive=target/libderive.so",
+        "build.rs",
+    ];
+    let run = |args: &[&str]| {
+        fixture.run_configured(&driver, args, None, |command| {
+            command
+                .env_remove("CLIPPY_ARGS")
+                .env_remove("CARGO_PRIMARY_PACKAGE");
+        })
+    };
+    let compile = |args: &[&str], name: &str| -> Result<()> {
+        let first = run(args)?;
+        let reports = action_reports(&first)?;
+        assert!(
+            reports.len() >= 2 && reports.iter().all(|(_, origin)| origin == "worker"),
+            "{reports:?}"
+        );
+        let path = cwd.join("target").join(name);
+        let bytes = fs::read(&path)?;
+        assert!(!bytes.is_empty());
+        fs::remove_file(&path)?;
+        let second = run(args)?;
+        let replay = action_reports(&second)?;
+        assert!(
+            replay.iter().all(|(_, origin)| origin == "hit"),
+            "{replay:?}"
+        );
+        assert_eq!(
+            reports.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            replay.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    };
+    compile(&macro_args, "libderive.so")?;
+    compile(&bin_args, "build_script_build")?;
+    assert!(
+        Command::new(cwd.join("target/build_script_build"))
+            .status()?
+            .success()
+    );
+    let denied = fixture.run_raw(&driver, &macro_args, None, |command| {
+        command.env("CLIPPY_ARGS", "-Dclippy::unwrap_used");
+    })?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("clippy::unwrap-used"));
+    assert_eq!(fixture.service.stats()?.dist_errors, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_driver_observation_contract() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("policy-a");
