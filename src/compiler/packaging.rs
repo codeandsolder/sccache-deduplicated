@@ -130,6 +130,25 @@ mod tests {
     use crate::dist::pkg::NativeSearchEnvironment;
 
     #[test]
+    fn prebuilt_link_inventory_rejects_compiler_policy() -> Result<()> {
+        let mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        let toolchain = DeferredToolchain::Link(NativeToolchain {
+            mapping,
+            search: None,
+        });
+        let error = toolchain
+            .discover(CompilerPackagingPolicy::Rust, false)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("mismatched policy accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("does not match its packaging policy")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn direct_link_inventory_retains_trees_and_runtime_search() -> Result<()> {
         let metadata = TreeMetadata::COMPILER_DIRECTORY;
         let tree = |directory: &[u8]| -> Result<MappedTree> {
