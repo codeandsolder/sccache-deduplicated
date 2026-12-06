@@ -3698,6 +3698,8 @@ impl CToolchainPackager {
         self,
         scope: CToolchainScope,
     ) -> Result<pkg::ToolchainPackageBuilder> {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let inventory = TraceInterval::new(IntervalKind::CToolchainInventory);
         info!("Generating toolchain {}", self.executable.display());
         let mut package_builder = pkg::ToolchainPackageBuilder::new();
         package_builder.add_common()?;
@@ -3781,6 +3783,7 @@ impl CToolchainPackager {
             }
         }
 
+        drop(inventory);
         if scope == CToolchainScope::Preprocessed {
             super::c_toolchain::prepare_search(
                 &mut package_builder,

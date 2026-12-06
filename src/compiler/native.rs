@@ -1022,7 +1022,10 @@ fn prepare_toolchain(
             command.environment.insert(name.to_vec(), value.to_vec());
         }
     }
-    let prepared = package.mapping.prepare_with_cache(digests)?;
+    let prepared = {
+        let _interval = TraceInterval::new(IntervalKind::ToolchainDigestCapture);
+        package.mapping.prepare_with_cache(digests)?
+    };
     let after = digests.catalog_hits();
     debug!(
         "native toolchain preparation took {:.3}s; verified installation memo: {} files, {} bytes (process totals: {} files, {} bytes)",
