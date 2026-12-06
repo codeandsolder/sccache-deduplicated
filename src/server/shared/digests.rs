@@ -59,7 +59,7 @@ pub(super) struct Catalogs {
 }
 
 impl Catalogs {
-    pub(super) fn new(paths: Vec<PathBuf>) -> Self {
+    pub(super) const fn new(paths: Vec<PathBuf>) -> Self {
         Self {
             paths,
             current: Mutex::new(None),
@@ -102,6 +102,7 @@ impl Catalogs {
             versions,
             cache: Arc::clone(&cache),
         });
+        drop(current);
         Ok(cache)
     }
 }
