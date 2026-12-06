@@ -4,7 +4,7 @@ use crate::{
     BuildDomain, DependencyKind, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput,
     Target, TargetKind, Workspace,
 };
-use crate::{BuildMode as Mode, PlanOptions, Settings, Toolchain};
+use crate::{BuildMode as Mode, PlanOptions, Settings, Toolchain, profile::ProfileResolver};
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{BuildGraph, BuildPath, EnvironmentChange, PlanAction, PlanCommand, PlanNode};
 use std::{
@@ -150,6 +150,7 @@ pub struct Planner<'a> {
     settings: &'a Settings,
     toolchain: &'a Toolchain,
     options: &'a PlanOptions,
+    profiles: ProfileResolver,
     intermediate: PathBuf,
     final_root: PathBuf,
     nodes: Vec<Node>,
@@ -265,6 +266,7 @@ impl<'a> Planner<'a> {
             settings,
             toolchain,
             options,
+            profiles: ProfileResolver::new(&workspace.document, settings, options.profile_name())?,
             intermediate,
             final_root,
             nodes: Vec::new(),
@@ -304,10 +306,9 @@ impl<'a> Planner<'a> {
 
     fn profile(&self, unit: usize, script: bool) -> Result<Profile> {
         let manifest = self.unit_manifest(unit);
-        let mut profile = Profile::load(
-            &self.workspace.document,
-            self.options.profile_name(),
-            &manifest.package.name,
+        let mut profile = self.profiles.resolve(
+            manifest,
+            self.graph.sources[self.graph.units[unit].package].as_deref(),
             self.host(unit, script),
             !self.workspace.members.contains(&manifest.root),
         )?;
@@ -1587,14 +1588,7 @@ impl<'a> Planner<'a> {
         for (name, value) in [
             ("HOST", self.toolchain.host.triple.clone()),
             ("TARGET", platform.triple.clone()),
-            (
-                "PROFILE",
-                if self.options.profile_name() == "release" {
-                    "release".into()
-                } else {
-                    "debug".into()
-                },
-            ),
+            ("PROFILE", profile.script_profile().into()),
             (
                 "OPT_LEVEL",
                 profile
@@ -1789,6 +1783,7 @@ mod tests {
     fn lto_policy_distinguishes_final_links_and_library_consumers() {
         let profile = Profile {
             name: "release".into(),
+            release: true,
             options: BTreeMap::from([("lto".into(), "thin".into())]),
         };
         let lib = ["rlib".to_owned()];
