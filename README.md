@@ -13,7 +13,11 @@ sccache gcc -o foo.o -c foo.c
 ```
 
 For Cargo, configure the installed managed wrapper as `build.rustc-wrapper`.
-The fleet tooling provisions the pinned compiler and runtime inputs.
+The fleet tooling provisions the pinned compiler and runtime inputs. The workspace
+uses the dated nightly in `rust-toolchain.toml` and Rust 2024; its shared
+`rust-version` records the compiler release line, not a separate stable MSRV
+contract. Workspace crates are internal; deploy the verified GitHub release
+bundles, not crates.io packages.
 
 ## Documentation
 

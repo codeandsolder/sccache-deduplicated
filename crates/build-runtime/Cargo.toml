@@ -1,10 +1,12 @@
 [package]
 name = "sccache-build"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.91"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Content-addressed storage and execution environments for build infrastructure"
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 sccache-peer-identity = { path = "../peer-identity" }

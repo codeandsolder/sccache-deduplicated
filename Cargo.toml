@@ -1,27 +1,15 @@
 [package]
-# Should match .rustfmt.toml
-edition = "2024"
 name = "sccache"
-rust-version = "1.100"
 version = "0.18.0"
-
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 categories = ["command-line-utilities", "development-tools::build-utils"]
-description = "Sccache is a ccache-like tool. It is used as a compiler wrapper and avoids compilation when possible. Sccache has the capability to utilize caching in remote storage environments, including various cloud storage options, or alternatively, in local storage."
-keywords = ["ccache"]
-license = "Apache-2.0"
+description = "Native distributed compiler caching with worker-owned content-addressed storage"
+keywords = ["ccache", "distributed", "build-cache"]
 readme = "README.md"
-repository = "https://github.com/mozilla/sccache/"
-
-[package.metadata.binstall]
-bin-dir = "sccache-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-pkg-url = "{ repo }/releases/download/v{ version }/sccache-v{ version }-{ target }{ archive-suffix }"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
-
-[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
-pkg-fmt = "zip"
 
 [[bin]]
 name = "sccache"
@@ -213,7 +201,15 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
+members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+
+[workspace.package]
+edition = "2024"
+# Compiler release line of rust-toolchain.toml's pinned nightly; not a stable-toolchain promise.
+rust-version = "1.102"
+license = "Apache-2.0"
+repository = "https://github.com/codeandsolder/sccache-deduplicated"
+publish = false
 
 [workspace.dependencies]
 lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "f0d14b9d7d388090c4a25376b92eac1970e3e1a7" }

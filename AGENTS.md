@@ -44,19 +44,19 @@ restate the function signature. Match the density of the surrounding file.
 
 ## 4. Run what CI runs
 
-Before sending anything:
-
-```sh
-cargo fmt -- --check
-cargo clippy --locked --all-targets -- -D warnings -A unknown-lints \
-    -A clippy::type_complexity -A clippy::new-without-default
-cargo test --locked --lib --bins --tests
-```
+Use the dated nightly in `rust-toolchain.toml` and the existing managed sccache.
+Run formatting and the relevant regression tests locally; the required shared
+single-pass checks are defined in `.github/workflows/rust-skills2-strict.yml`
+and `.github/workflows/ci.yml`. Use their exact feature/target scopes for
+whole-workspace validation. Do not add blanket lint overrides or independent
+redundant compile lanes. Fix strict lint diagnostics or document a narrow
+`#[expect]` when a specific exception is justified.
 
 Also keep in mind:
 
-- MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
-  the CI toolchain). Do not use newer language or std features.
+- All product workspace crates inherit edition and compiler-release metadata.
+  The dated nightly is the supported toolchain; no independent stable MSRV is
+  promised. Advance the workspace compiler release line with a toolchain bump.
 - Native execution is mandatory for compilation. Preserve the supported
   client/peer feature combinations and the Windows response-file tests.
   The scheduler catalog and worker CAS are not interchangeable stores.
@@ -70,7 +70,7 @@ Also keep in mind:
 Before changing anything, look at the Markdown files here - they are the actual
 rules, this file is only a pointer:
 
-- `README.md` - usage, supported compilers, build and install, MSRV
+- `README.md` - usage, supported compilers, build and install, toolchain
 - `docs/Architecture.md` - client/server split, how a compilation is cached
 - `docs/Caching.md`, `docs/Configuration.md`, `docs/NativeCache.md` - cache
   layout and configuration; update these when you add or change a config knob

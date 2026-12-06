@@ -1,9 +1,11 @@
 [package]
 name = "sccache-rust-build"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = "1"
