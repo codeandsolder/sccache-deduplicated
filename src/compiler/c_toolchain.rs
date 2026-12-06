@@ -46,13 +46,11 @@ impl LoaderProbe {
 
     fn resolve(
         &self,
-        environment: &[(OsString, OsString)],
+        environment: &BTreeMap<OsString, OsString>,
         cwd: &Path,
-        loader_path: Option<&OsStr>,
         host_cache: bool,
     ) -> Result<Selection> {
-        let environment = loader_environment(environment, loader_path);
-        let mut selected = self.loader.resolve(&environment, cwd, host_cache)?;
+        let mut selected = self.loader.resolve(environment, cwd, host_cache)?;
         if let Some(plugins) = &self.plugins {
             let interpreter = self
                 .loader
@@ -60,7 +58,7 @@ impl LoaderProbe {
                 .as_ref()
                 .context("plugin linker has no dynamic ELF interpreter")?;
             let prefix = loader_prefix(interpreter, host_cache);
-            selected.extend(plugins.resolve(interpreter, &prefix, &environment, cwd)?);
+            selected.extend(plugins.resolve(interpreter, &prefix, environment, cwd)?);
         }
         Ok(selected)
     }
@@ -188,9 +186,10 @@ fn resolve(
     path: Option<&OsStr>,
     host_cache: bool,
 ) -> Result<Vec<Selection>> {
+    let environment = loader_environment(environment, path);
     probes
         .iter()
-        .map(|probe| probe.resolve(environment, cwd, path, host_cache))
+        .map(|probe| probe.resolve(&environment, cwd, host_cache))
         .collect()
 }
 
@@ -230,69 +229,100 @@ fn search_contract(
         .map(|(_, value)| value.as_os_str());
     let expected = resolve(probes, environment, cwd, caller, true)?;
     let canonical = canonical_selection(&expected)?;
-    let equivalent = |path: Option<&OsStr>| -> Option<Vec<Selection>> {
+    select_verified_search(&expected, caller, |path| {
         let actual = resolve(probes, environment, cwd, path, false).ok()?;
         (canonical_selection(&actual).ok()? == canonical && compatible(path)).then_some(actual)
+    })
+}
+
+type SearchSelection = (Option<Vec<u8>>, Vec<Selection>);
+
+fn selected_library_directories(expected: &[Selection]) -> Result<Vec<Vec<u8>>> {
+    let mut directories = BTreeSet::new();
+    for selection in expected {
+        for path in selection.values() {
+            directories.insert(path.parent().context("library has no parent")?);
+        }
+    }
+    Ok(directories
+        .into_iter()
+        .map(|path| path.as_os_str().as_bytes().to_vec())
+        .collect())
+}
+
+fn search_path(entries: &[Vec<u8>]) -> Option<Vec<u8>> {
+    (!entries.is_empty()).then(|| entries.join(&b':'))
+}
+
+/// Keep the actual resolution returned by the accepted candidate. Every
+/// rejected path is checked at most once during this reconstruction; nothing
+/// is retained between independent toolchain preparations.
+fn select_verified_search(
+    expected: &[Selection],
+    caller: Option<&OsStr>,
+    mut equivalent: impl FnMut(Option<&OsStr>) -> Option<Vec<Selection>>,
+) -> Result<SearchSelection> {
+    // Bound per-candidate rejection metadata to a content identity, rather
+    // than retaining a quadratic number of bytes of overlapping paths.
+    let mut rejected = BTreeSet::new();
+    let mut attempt = |path: Option<Vec<u8>>| -> Option<SearchSelection> {
+        let id = path.as_deref().map(crate::build_runtime::ContentId::of);
+        if rejected.contains(&id) {
+            return None;
+        }
+        equivalent(path.as_deref().map(OsStr::from_bytes)).map_or_else(
+            || {
+                rejected.insert(id);
+                None
+            },
+            |selected| Some((path, selected)),
+        )
     };
-    if let Some(selected) = equivalent(None) {
-        return Ok((None, selected));
+    if let Some(selected) = attempt(None) {
+        return Ok(selected);
     }
 
     // Only directories of selected dependency files can be relevant. The
     // loader's configured directories are represented explicitly, rather
     // than shipping a host-global cache or a Cargo-specific blacklist.
-    let mut selected_dirs = BTreeSet::new();
-    for selection in &expected {
-        for path in selection.values() {
-            selected_dirs.insert(path.parent().context("library has no parent")?.to_owned());
-        }
-    }
-    let mut entries = selected_dirs
-        .into_iter()
-        .map(|path| path.as_os_str().as_bytes().to_vec())
-        .collect::<Vec<_>>();
+    let mut entries = selected_library_directories(expected)?;
+    let mut selected = attempt(search_path(&entries));
+
     // Preserve selection precedence if different helper libraries have
     // colliding names, or the linker uses this same variable for DT_NEEDED
     // lookup. Consider the original caller search before adding directories.
-    let joined = |entries: &[Vec<u8>]| entries.join(&b':');
-    let equivalent_entries = |entries: &[Vec<u8>]| {
-        let path = joined(entries);
-        equivalent((!entries.is_empty()).then(|| OsStr::from_bytes(&path)))
-    };
-    if equivalent_entries(&entries).is_none() {
+    if selected.is_none() {
         let mut priority = caller.map_or_else(Vec::new, |path| {
             path.as_bytes()
                 .split(|&byte| matches!(byte, b':' | b';'))
                 .map(<[u8]>::to_vec)
                 .collect()
         });
-        if equivalent_entries(&priority).is_none() {
+        selected = attempt(search_path(&priority));
+        if selected.is_none() {
             priority.append(&mut entries);
+            selected = attempt(search_path(&priority));
         }
         entries = priority;
     }
-    if equivalent_entries(&entries).is_none() {
+    let Some(mut selected) = selected else {
         // An opaque consumer may require the exact original spelling,
         // including semicolon delimiters and duplicate/empty components.
-        let selected = equivalent(caller).context(
+        return attempt(caller.map(|path| path.as_bytes().to_vec())).context(
             "could not reconstruct caller ELF and linker selection without host loader cache",
-        )?;
-        return Ok((caller.map(|path| path.as_bytes().to_vec()), selected));
-    }
+        );
+    };
     // Remove redundant entries by comparing the actual loader output for
     // every selected executable, not by guessing from directory existence.
-    let mut index = entries.len();
-    while index != 0 {
-        index -= 1;
+    for index in (0..entries.len()).rev() {
         let removed = entries.remove(index);
-        if equivalent_entries(&entries).is_none() {
+        if let Some(candidate) = attempt(search_path(&entries)) {
+            selected = candidate;
+        } else {
             entries.insert(index, removed);
         }
     }
-    let selected = equivalent_entries(&entries).context(
-        "could not reconstruct caller ELF and linker selection without host loader cache",
-    )?;
-    Ok(((!entries.is_empty()).then(|| joined(&entries)), selected))
+    Ok(selected)
 }
 
 /// The native platform supplies the core language and OS runtime. All other
@@ -413,7 +443,11 @@ pub(super) fn prepare_loader_search_with(
             .context("selected plugin linker is absent from tool closure")?;
         probe.plugins = Some(plugins);
     }
-    let (libraries, selected) = search_contract(&probes, environment, cwd, compatible)?;
+    let (libraries, selected) = {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let _interval = TraceInterval::new(IntervalKind::NativeLoaderSearch);
+        search_contract(&probes, environment, cwd, compatible)?
+    };
     for (probe, closure) in probes.iter().zip(selected) {
         if let Some(config) = probe.loader.configuration_file() {
             builder.add_file(config)?;
@@ -445,6 +479,74 @@ pub(super) fn prepare_search(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn fixture_selection() -> Vec<Selection> {
+        vec![BTreeMap::from([
+            (b"liba.so".to_vec(), PathBuf::from("/a/liba.so")),
+            (b"libb.so".to_vec(), PathBuf::from("/b/libb.so")),
+        ])]
+    }
+
+    fn assert_search_attempts(
+        caller: Option<&OsStr>,
+        accepts: impl Fn(Option<&[u8]>) -> bool,
+        expected_path: Option<&[u8]>,
+        expected_attempts: &[Option<&[u8]>],
+    ) -> Result<()> {
+        let mut attempts = Vec::new();
+        let (path, selected) = select_verified_search(&fixture_selection(), caller, |path| {
+            let path = path.map(OsStrExt::as_bytes);
+            attempts.push(path.map(<[u8]>::to_vec));
+            accepts(path).then(|| {
+                vec![BTreeMap::from([(
+                    b"verified".to_vec(),
+                    PathBuf::from(OsStr::from_bytes(path.unwrap_or(b"<default>"))),
+                )])]
+            })
+        })?;
+        assert_eq!(path.as_deref(), expected_path);
+        assert_eq!(
+            selected[0][b"verified".as_slice()].as_os_str().as_bytes(),
+            expected_path.unwrap_or(b"<default>"),
+        );
+        assert_eq!(
+            attempts.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            expected_attempts,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loader_search_retains_verified_resolution_without_repeated_probes() -> Result<()> {
+        assert_search_attempts(None, |path| path.is_none(), None, &[None])?;
+        assert_search_attempts(
+            None,
+            |path| path.is_some_and(|p| p.starts_with(b"/a")),
+            Some(b"/a"),
+            &[None, Some(b"/a:/b"), Some(b"/a")],
+        )?;
+        // A consumer may only accept the caller's exact semicolon spelling.
+        assert_search_attempts(
+            Some(OsStr::new("/x;/y")),
+            |path| path == Some(b"/x;/y"),
+            Some(b"/x;/y"),
+            &[
+                None,
+                Some(b"/a:/b"),
+                Some(b"/x:/y"),
+                Some(b"/x:/y:/a:/b"),
+                Some(b"/x;/y"),
+            ],
+        )?;
+        // A redundant entry can produce the same rejected path twice.
+        assert_search_attempts(
+            Some(OsStr::new("/x:/x")),
+            |path| path == Some(b"/x:/x"),
+            Some(b"/x:/x"),
+            &[None, Some(b"/a:/b"), Some(b"/x:/x"), Some(b"/x")],
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn selected_compiler_code_includes_distribution_and_private_libraries() {

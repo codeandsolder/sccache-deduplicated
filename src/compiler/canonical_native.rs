@@ -7,6 +7,7 @@
 
 use super::Language;
 use super::c::{CCompilerKind, ParsedArguments, inline_assembly_matches};
+use super::c_tokens::word_len;
 use super::canonical_paths::{env_value, target_root_from_out_dir_path};
 use crate::util::Digest;
 use std::borrow::Cow;
@@ -652,26 +653,11 @@ impl LineContext {
                         at += 1;
                     }
                 }
-                Self::Code if tail[0].is_ascii_alphabetic() || tail[0] == b'_' => {
-                    at += tail
-                        .iter()
-                        .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                        .count();
-                }
-                Self::Code if tail[0].is_ascii_digit() => {
-                    // A preprocessing number may contain C++ digit separators.
-                    at += tail
-                        .iter()
-                        .take_while(|&&byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'\'')
-                        })
-                        .count();
-                }
                 Self::Code if matches!(tail[0], b'"' | b'\'') => {
                     *self = Self::Quoted(tail[0]);
                     at += 1;
                 }
-                Self::Code => at += 1,
+                Self::Code => at += word_len(tail).max(1),
             }
         }
     }
@@ -747,6 +733,32 @@ const char *other = u8R"(
                 .key_bytes
                 .as_ref(),
             expected
+        );
+    }
+
+    #[test]
+    fn preprocessing_numbers_preserve_following_line_markers() {
+        let input = br#"# 1 "/physical/main.cc"
+auto fraction = .5e-1'0;
+auto hex = 0x1.fp+1'0;
+auto raw = R"(
+# 9 "/physical/not-a-marker"
+)";
+char ch = 'a';
+# 8 "/physical/next.h" 1
+"#;
+        let expected = br#"# 1 "main.cc"
+auto fraction = .5e-1'0;
+auto hex = 0x1.fp+1'0;
+auto raw = R"(
+# 9 "/physical/not-a-marker"
+)";
+char ch = 'a';
+# 8 "next.h" 1
+"#;
+        assert_eq!(
+            NativeCargoPaths::native_line_marker_identity(input).as_ref(),
+            expected,
         );
     }
 

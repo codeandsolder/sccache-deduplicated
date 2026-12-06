@@ -115,6 +115,31 @@ impl SourceDigestCache {
         self
     }
 
+    /// Freeze installation attestations from already opened, trusted catalogs.
+    /// The caller validates their ownership and filesystem view. Never reopen
+    /// the labels, and reject catalogs changed in place during decoding.
+    #[must_use = "the returned cache owns the immutable installation snapshot"]
+    pub fn with_catalog_files(mut self, files: Vec<(PathBuf, File)>) -> Self {
+        let mut attested = BTreeMap::new();
+        for (path, file) in files {
+            let result = (|| {
+                let version = regular_source_stat(&file)?;
+                let incoming = installation::InstallationCatalog::load_reader(&file)?;
+                unchanged(&version, &fstat(&file)?)?;
+                merge_catalog(&mut attested, incoming, self.capacity.get())
+            })();
+            if let Err(error) = result {
+                log::warn!(
+                    "Native installation catalog {} unavailable: {error:#}",
+                    path.display()
+                );
+            }
+        }
+        self.catalog_paths.clear();
+        self.attested = OnceLock::from(attested);
+        self
+    }
+
     fn attestations(&self) -> &BTreeMap<PathBuf, AttestedFile> {
         self.attested.get_or_init(|| {
             let mut attested = BTreeMap::new();
@@ -361,7 +386,18 @@ fn load_catalog(
     path: &Path,
     capacity: usize,
 ) -> Result<()> {
-    let incoming = installation::InstallationCatalog::load(path)?;
+    merge_catalog(
+        attested,
+        installation::InstallationCatalog::load(path)?,
+        capacity,
+    )
+}
+
+fn merge_catalog(
+    attested: &mut BTreeMap<PathBuf, AttestedFile>,
+    incoming: BTreeMap<PathBuf, AttestedFile>,
+    capacity: usize,
+) -> Result<()> {
     for (path, record) in &incoming {
         anyhow::ensure!(
             attested.get(path).is_none_or(|previous| previous == record),
@@ -442,7 +478,11 @@ impl DescriptorProbe {
         path: &Path,
         file: &File,
     ) -> Result<Option<BlobRef>> {
-        if !self.mature || self.conflicted || cache.catalog_paths.is_empty() {
+        if !self.mature
+            || self.conflicted
+            || (cache.catalog_paths.is_empty()
+                && cache.attested.get().is_none_or(BTreeMap::is_empty))
+        {
             return Ok(None);
         }
         cache.catalog_digest(&DigestInput {

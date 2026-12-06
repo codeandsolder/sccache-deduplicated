@@ -13,47 +13,123 @@ use crate::build_runtime::{
 use anyhow::{Result, ensure};
 use rustix::net::{RecvFlags, SendFlags};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-/// Catalogs are supervisor-owned authority. Resolve only configured paths
-/// in the supervisor's namespace and reject caller-writable files or ancestors.
-pub(super) fn trusted_catalogs(paths: &[PathBuf]) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .filter_map(|path| {
-            let checked = (|| {
-                let canonical = path.canonicalize()?;
-                let metadata = fs::metadata(&canonical)?;
-                ensure!(
-                    metadata.is_file() && super::root_owned(&metadata),
-                    "installation catalog must be a root-owned regular file"
-                );
-                for ancestor in canonical.ancestors().skip(1) {
-                    let metadata = fs::metadata(ancestor)?;
-                    ensure!(
-                        metadata.is_dir() && super::root_owned(&metadata),
-                        "installation catalog has a writable or untrusted ancestor"
-                    );
-                }
-                Ok::<_, anyhow::Error>(canonical)
-            })();
-            match checked {
-                Ok(path) => Some(path),
+/// A catalog generation is identified by the actual open regular file, not
+/// just its pathname or modification time.
+#[derive(PartialEq, Eq)]
+struct CatalogVersion {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl CatalogVersion {
+    fn new(path: PathBuf, metadata: &fs::Metadata) -> Self {
+        Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+struct CatalogSnapshot {
+    versions: Vec<CatalogVersion>,
+    cache: Arc<SourceDigestCache>,
+}
+
+/// Catalog paths are supervisor-owned configuration, never peer input.
+/// Keep one decoded immutable generation and observe it at most once per
+/// broker connection that actually needs a catalog.
+pub(super) struct Catalogs {
+    paths: Vec<PathBuf>,
+    current: Mutex<Option<CatalogSnapshot>>,
+}
+
+impl Catalogs {
+    pub(super) const fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            current: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Result<Arc<SourceDigestCache>> {
+        self.snapshot_with(open_trusted_catalog)
+    }
+
+    fn snapshot_with(
+        &self,
+        open: impl Fn(&Path) -> Result<(CatalogVersion, File)>,
+    ) -> Result<Arc<SourceDigestCache>> {
+        let mut current = self
+            .current
+            .lock()
+            .map_err(|_| anyhow::anyhow!("catalog snapshot lock poisoned"))?;
+        let (versions, files): (Vec<_>, Vec<_>) = self
+            .paths
+            .iter()
+            .filter_map(|path| match open(path) {
+                Ok((version, file)) => Some((version, (path.clone(), file))),
                 Err(error) => {
-                    warn!(
-                        "Ignoring untrusted installation catalog {}: {error:#}",
+                    debug!(
+                        "Ignoring unavailable installation catalog {}: {error:#}",
                         path.display()
                     );
                     None
                 }
-            }
-        })
-        .collect()
+            })
+            .unzip();
+        if let Some(snapshot) = current.as_ref()
+            && snapshot.versions == versions
+        {
+            return Ok(Arc::clone(&snapshot.cache));
+        }
+        let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
+        *current = Some(CatalogSnapshot {
+            versions,
+            cache: Arc::clone(&cache),
+        });
+        drop(current);
+        Ok(cache)
+    }
+}
+
+fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
+    let canonical = path.canonicalize()?;
+    for ancestor in canonical.ancestors().skip(1) {
+        let metadata = fs::metadata(ancestor)?;
+        ensure!(
+            metadata.is_dir() && super::root_owned(&metadata),
+            "installation catalog has a writable or untrusted ancestor"
+        );
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&canonical)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && super::root_owned(&metadata),
+        "installation catalog must be a root-owned regular file"
+    );
+    Ok((CatalogVersion::new(canonical, &metadata), file))
 }
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
@@ -134,15 +210,20 @@ pub(super) fn serve(
     mut stream: UnixStream,
     scope: ContentId,
     memo: &DescriptorMemo,
-    attestations: &SourceDigestCache,
+    load_catalogs: impl Fn() -> Result<Arc<SourceDigestCache>>,
     probe_scope: ContentId,
     probes: &ProbeStore,
 ) -> Result<()> {
     let mut stats = DigestStats::default();
+    let mut attestations = None;
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
-                serve_descriptors(&mut stream, scope, memo, attestations, files, &mut stats)?;
+                let catalogs = match &attestations {
+                    Some(catalogs) => catalogs,
+                    None => attestations.insert(load_catalogs()?),
+                };
+                serve_descriptors(&mut stream, scope, memo, catalogs, files, &mut stats)?;
             }
             MemoRequest::Probe(key) => {
                 let result = probes.transact(probe_scope, key, |candidate| {
@@ -383,7 +464,7 @@ pub fn test_transport(
             server,
             scope,
             &DescriptorMemo::default(),
-            &SourceDigestCache::default(),
+            || Ok(Arc::default()),
             scope,
             &probes,
         )
@@ -480,7 +561,7 @@ mod tests {
                 server,
                 scope,
                 &DescriptorMemo::default(),
-                &SourceDigestCache::default(),
+                || Ok(Arc::default()),
                 scope,
                 &ProbeStore::default(),
             )
@@ -554,7 +635,7 @@ mod tests {
                     server,
                     scope,
                     &memo,
-                    &catalog,
+                    || Ok(Arc::clone(&catalog)),
                     scope,
                     &ProbeStore::default(),
                 )
@@ -603,7 +684,7 @@ mod tests {
                 server,
                 ContentId::of(b"namespace three"),
                 &memo,
-                &catalog,
+                || Ok(Arc::clone(&catalog)),
                 ContentId::of(b"namespace three"),
                 &ProbeStore::default(),
             )
@@ -620,6 +701,106 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
         assert_eq!(attestations.catalog_hits(), (2, 16));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_snapshot_observes_atomic_replacement_and_removal() -> Result<()> {
+        use crate::build_runtime::{
+            InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+        };
+        use std::io::Seek;
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("tool");
+        let catalog_path = dir.path().join("catalog");
+        fs::write(&source, b"compiler")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let source = source.canonicalize()?;
+        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        mapping.add_file(
+            TreePath::new(b"tool".to_vec())?,
+            source.clone(),
+            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+        )?;
+        let (catalog, _) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+        let catalogs = Catalogs::new(vec![catalog_path.clone()]);
+        // Exercise the reload logic as an ordinary test user; production
+        // always uses the root-owned file and directory validation.
+        let open = |path: &Path| -> Result<_> {
+            let file = File::open(path)?;
+            let version = CatalogVersion::new(path.to_owned(), &file.metadata()?);
+            Ok((version, file))
+        };
+        let empty = catalogs.snapshot_with(open)?;
+        let replacement = tempfile::NamedTempFile::new_in(dir.path())?;
+        catalog.write(replacement.as_file())?;
+        replacement.persist(&catalog_path)?;
+        let first = catalogs.snapshot_with(open)?;
+        assert!(!Arc::ptr_eq(&empty, &first));
+        assert!(Arc::ptr_eq(&first, &catalogs.snapshot_with(open)?));
+        let memo = DescriptorMemo::default();
+        let file = File::open(&source)?;
+        let (probe, _) = memo.probe(ContentId::of(b"scope"), &file)?;
+        let blob = probe
+            .attested(&first, &source, &file)?
+            .context("missing attestation")?;
+        assert_eq!(blob.id, ContentId::of(b"compiler"));
+        assert!(probe.attested(&empty, &source, &file)?.is_none());
+        let replacement = tempfile::NamedTempFile::new_in(dir.path())?;
+        catalog.write(replacement.as_file())?;
+        replacement.persist(&catalog_path)?;
+        let second = catalogs.snapshot_with(open)?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(probe.attested(&second, &source, &file)?, Some(blob));
+        fs::remove_file(&catalog_path)?;
+        let removed = catalogs.snapshot_with(open)?;
+        assert!(!Arc::ptr_eq(&second, &removed));
+        assert!(probe.attested(&removed, &source, &file)?.is_none());
+        // A request already holding a generation retains its snapshot.
+        assert_eq!(probe.attested(&first, &source, &file)?, Some(blob));
+        let mut file = file;
+        assert_eq!(file.stream_position()?, 0);
+        // A malformed replacement must not inherit the previous catalog.
+        fs::write(&catalog_path, b"invalid catalog")?;
+        let invalid = catalogs.snapshot_with(open)?;
+        assert!(probe.attested(&invalid, &source, &file)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_memo_hits_do_not_observe_catalogs() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        fs::write(&path, b"compiler")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let memo = Arc::new(DescriptorMemo::default());
+        let observations = Arc::new(AtomicUsize::new(0));
+        for expected in [1, 1] {
+            let (client, server) = UnixStream::pair()?;
+            let memo = Arc::clone(&memo);
+            let observations_for_server = Arc::clone(&observations);
+            let worker = std::thread::spawn(move || {
+                serve(server, ContentId::of(b"scope"), &memo, || {
+                    observations_for_server.fetch_add(1, Ordering::Relaxed);
+                    Ok(Arc::default())
+                })
+            });
+            let provider = MemoTransport::new(client).digest_provider();
+            for _ in 0..2 {
+                let file = File::open(&path)?;
+                assert_eq!(
+                    request(&provider, &[&file])?[0].id,
+                    ContentId::of(b"compiler")
+                );
+            }
+            drop(provider);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+            assert_eq!(observations.load(Ordering::Relaxed), expected);
+        }
         Ok(())
     }
 

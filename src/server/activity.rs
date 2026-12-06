@@ -191,6 +191,9 @@ pub(crate) enum IntervalKind {
     CPreprocessor,
     CInlineAssemblyScan,
     CSourceAnalysis,
+    NativeLoaderSearch,
+    CToolchainInventory,
+    ToolchainDigestCapture,
 }
 
 impl IntervalKind {
@@ -217,6 +220,9 @@ impl IntervalKind {
             Self::CPreprocessor => "c_preprocessor",
             Self::CInlineAssemblyScan => "c_inline_assembly_scan",
             Self::CSourceAnalysis => "c_source_analysis",
+            Self::NativeLoaderSearch => "native_loader_search",
+            Self::CToolchainInventory => "c_toolchain_inventory",
+            Self::ToolchainDigestCapture => "toolchain_digest_capture",
         }
     }
 }
