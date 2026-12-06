@@ -3278,7 +3278,8 @@ fn validate_automatic_c_toolchain(
     for (name, value) in env_vars {
         ensure!(
             !matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) || value.is_empty(),
-            "native C toolchain cannot automatically capture {name:?}"
+            "native C toolchain cannot automatically capture {}",
+            name.to_string_lossy()
         );
     }
     let mut magic = [0; 2];

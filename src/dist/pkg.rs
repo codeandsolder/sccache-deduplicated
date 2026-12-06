@@ -130,7 +130,7 @@ mod toolchain_imp {
         ///
         /// Returns an error if a required common path cannot be added.
         pub fn add_common(&mut self) -> Result<()> {
-            self.add_dir(PathBuf::from("/tmp"))
+            self.add_dir(Path::new("/tmp"))
         }
 
         /// Add an executable and the dynamic libraries required to run it.
@@ -227,7 +227,7 @@ mod toolchain_imp {
         /// # Errors
         ///
         /// Returns an error if `dir_path` is not an absolute directory or path processing fails.
-        pub fn add_dir(&mut self, dir_path: PathBuf) -> Result<()> {
+        pub fn add_dir(&mut self, dir_path: &Path) -> Result<()> {
             if !dir_path.is_absolute() {
                 bail!(
                     "toolchain directory path is not absolute: {}",
@@ -243,7 +243,7 @@ mod toolchain_imp {
             if matches!(dir_path.components().next_back(), Some(Component::RootDir)) {
                 return Ok(());
             }
-            let tree_path = self.resolve_tree_path(&dir_path)?;
+            let tree_path = self.resolve_tree_path(dir_path)?;
             self.dir_set.insert(tree_path);
             Ok(())
         }
@@ -726,11 +726,11 @@ impl InputTreePaths {
             .with_context(|| format!("Unable to transform compiler input {}", path.display()))
     }
 
-    fn add_mapped_directory(&mut self, directory: PathBuf) -> Result<()> {
+    fn add_mapped_directory(&mut self, directory: &Path) -> Result<()> {
         if !directory.is_dir() {
             bail!("Missing compiler input directory {}", directory.display());
         }
-        let remote = self.tree_path(&directory)?;
+        let remote = self.tree_path(directory)?;
         if remote == "/" {
             return Ok(());
         }
@@ -754,7 +754,7 @@ impl InputTreePaths {
 
     fn resolve_mapped(&mut self, path: &Path) -> Result<PathBuf> {
         for directory in lexical_parent_traversal_dirs(path) {
-            self.add_mapped_directory(directory)?;
+            self.add_mapped_directory(&directory)?;
         }
         simplify_path(path)
     }
@@ -780,7 +780,7 @@ impl InputTreePaths {
             return Self::physical_tree_path(&resolved);
         }
         let path = self.resolve_mapped(path)?;
-        self.add_mapped_directory(path.clone())?;
+        self.add_mapped_directory(&path)?;
         self.tree_path(&path)
     }
 }

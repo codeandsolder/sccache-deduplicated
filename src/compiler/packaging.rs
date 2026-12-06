@@ -49,8 +49,8 @@ impl NativePackaging {
             CompilerInventory::Link(mapping, toolchain) => (
                 NativeInputPlan {
                     mapping,
-                    codegen_only: Default::default(),
-                    link_metadata: Default::default(),
+                    codegen_only: std::collections::BTreeSet::new(),
+                    link_metadata: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
                 },
                 DeferredToolchain::Link(toolchain),
