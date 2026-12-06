@@ -97,7 +97,8 @@ rather than publishing a partial aggregate. Request and aggregate failures
 are reported separately. As ingestion is concurrent, a search is not a
 transactional snapshot of the database.
 The binary embeds the full Git SHA at build time (including commit-expanded
-Git archives); dirty compilation inputs carry a `-dirty-<SHA256>` fingerprint, archives with
+Git archives); dirty compilation inputs (including all product crates and native Cargo planner sources)
+carry a `-dirty-<SHA256>` fingerprint independently of the dashboard asset generation, archives with
 no provenance report `unknown`. Both binary `--version` and OTLP
 `service.version` identify the executing build, independently of deployment
 metadata. `sccache.package_version` retains the package version.
