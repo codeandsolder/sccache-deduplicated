@@ -1086,51 +1086,8 @@ impl Hasher for HashToDigest<'_> {
     }
 }
 
-/// Close every file descriptor we inherited from whoever spawned us, keeping
-/// stdin/out/err and anything in `preserve`.
 #[cfg(not(windows))]
-fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
-    use std::os::unix::io::RawFd;
-
-    let keep = |fd: RawFd| fd <= libc::STDERR_FILENO || preserve.contains(&fd);
-
-    // macOS/BSD: /dev/fd; Linux: /proc/self/fd
-    let listing = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"));
-    let victims: Option<Vec<RawFd>> = listing.ok().map(|entries| {
-        entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
-            .filter(|fd| !keep(*fd))
-            .collect()
-    });
-
-    if let Some(fds) = victims {
-        for fd in fds {
-            // SAFETY: these descriptor numbers came from the process fd table,
-            // and preserved descriptors were filtered out above.
-            unsafe { libc::close(fd) };
-        }
-    } else {
-        // No fd directory to enumerate, so fall back to sweeping the whole
-        // range. Bounded by the soft limit rather than the hard one to keep
-        // this from turning into a million syscalls.
-        // SAFETY: sysconf with _SC_OPEN_MAX takes no pointers and has no
-        // memory-safety preconditions.
-        let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-        let max = if max < 0 {
-            4096
-        } else {
-            max.min(65536) as RawFd
-        };
-        for fd in (libc::STDERR_FILENO + 1)..max {
-            if !keep(fd) {
-                // SAFETY: close accepts any integer descriptor; invalid or
-                // already-closed descriptors are reported as an OS error.
-                unsafe { libc::close(fd) };
-            }
-        }
-    }
-}
+mod inherited_fds;
 
 #[cfg(not(windows))]
 static PREV_SIGSEGV: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
@@ -1162,9 +1119,9 @@ extern "C" fn crash_signal_handler(
     }
 
     let previous = match signum {
-        libc::SIGBUS => PREV_SIGBUS.load(Ordering::Relaxed),
-        libc::SIGILL => PREV_SIGILL.load(Ordering::Relaxed),
-        _ => PREV_SIGSEGV.load(Ordering::Relaxed),
+        libc::SIGBUS => PREV_SIGBUS.load(Ordering::Acquire),
+        libc::SIGILL => PREV_SIGILL.load(Ordering::Acquire),
+        _ => PREV_SIGSEGV.load(Ordering::Acquire),
     };
 
     let _ = writeln!(Stderr, "signal {signum} received");
@@ -1180,66 +1137,81 @@ extern "C" fn crash_signal_handler(
     }
 }
 
-/// Pipe `cmd`'s stdio to `/dev/null`, unless a specific env var is set.
-///
-/// `preserve_fds` lists descriptors the caller opened before daemonizing and
-/// still needs afterwards; everything else inherited is closed.
 #[cfg(not(windows))]
-pub fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+fn install_crash_handler(signum: libc::c_int, previous: &AtomicPtr<libc::sigaction>) -> Result<()> {
+    // SAFETY: zero is a valid initial representation for sigaction; all
+    // pointers passed to libc refer to live objects of the correct type.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: query only, with writable storage for the old action.
+    if unsafe { libc::sigaction(signum, std::ptr::null(), &raw mut old) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("query crash signal action");
+    }
+    // Publish the fully initialized previous action before installing the
+    // handler. The storage intentionally lives until process exit.
+    previous.store(Box::into_raw(Box::new(old)), Ordering::Release);
+    // SAFETY: initialize the new action before passing it to libc.
+    let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
+    new.sa_sigaction = (crash_signal_handler as *const libc::c_void).expose_provenance();
+    new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    // SAFETY: the initialized action is borrowed only for this call.
+    if unsafe { libc::sigaction(signum, &raw const new, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("install crash signal handler");
+    }
+    Ok(())
+}
+
+/// Daemonize unless foreground startup was requested, then close inherited
+/// descriptors except standard I/O and explicitly preserved resources.
+///
+/// # Safety
+/// Call only once at single-threaded executable startup, before initializing any
+/// runtime or networking resources. Every descriptor above stderr outside
+/// `preserve_fds` must be inherited and unowned; no Rust resource may use it.
+///
+/// # Errors
+/// Returns an error if daemonization, descriptor cleanup or signal setup fails.
+#[cfg(not(windows))]
+pub unsafe fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
     use daemonix::Daemonize;
     use std::env;
-    use std::mem;
 
-    match env::var("SCCACHE_NO_DAEMON") {
-        Ok(ref val) if val == "1" => {}
-        _ => {
-            Daemonize::new().start().context("failed to daemonize")?;
-        }
+    if env::var("SCCACHE_NO_DAEMON").as_deref() != Ok("1") {
+        Daemonize::new().start().context("failed to daemonize")?;
     }
 
-    close_inherited_fds(preserve_fds);
+    // SAFETY: startup owns the unpreserved descriptors by contract.
+    unsafe { inherited_fds::close_inherited_fds(preserve_fds) }
+        .context("failed to close inherited descriptors")?;
 
-    // We don't have a parent process any more once we've reached this point,
-    // which means that no one's probably listening for our exit status.
-    // In order to assist with debugging crashes of the server we configure our
-    // rlimit to allow runtime dumps and we also install a signal handler for
-    // segfaults which at least prints out what just happened.
-    // SAFETY: the previous-handler storage is initialized before each handler is
-    // installed and intentionally leaked for process lifetime. All libc pointers
-    // below reference live local/static objects for the duration of each call.
-    unsafe {
-        match env::var("SCCACHE_ALLOW_CORE_DUMPS") {
-            Ok(ref val) if val == "1" => {
-                let rlim = libc::rlimit {
-                    rlim_cur: libc::RLIM_INFINITY,
-                    rlim_max: libc::RLIM_INFINITY,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &raw const rlim);
-            }
-            _ => {}
+    if env::var("SCCACHE_ALLOW_CORE_DUMPS").as_deref() == Ok("1") {
+        let rlim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: rlim is initialized and the pointer is borrowed for this call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const rlim) } != 0 {
+            warn!(
+                "failed to enable unlimited core dumps: {}",
+                std::io::Error::last_os_error()
+            );
         }
-
-        let prev_sigsegv = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        let prev_sigbus = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        let prev_sigill = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        PREV_SIGSEGV.store(prev_sigsegv, Ordering::Relaxed);
-        PREV_SIGBUS.store(prev_sigbus, Ordering::Relaxed);
-        PREV_SIGILL.store(prev_sigill, Ordering::Relaxed);
-
-        let mut new: libc::sigaction = mem::zeroed();
-        new.sa_sigaction = (crash_signal_handler as *const libc::c_void).expose_provenance();
-        new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-        libc::sigaction(libc::SIGSEGV, &raw const new, prev_sigsegv);
-        libc::sigaction(libc::SIGBUS, &raw const new, prev_sigbus);
-        libc::sigaction(libc::SIGILL, &raw const new, prev_sigill);
     }
-
+    for (signal, previous) in [
+        (libc::SIGSEGV, &PREV_SIGSEGV),
+        (libc::SIGBUS, &PREV_SIGBUS),
+        (libc::SIGILL, &PREV_SIGILL),
+    ] {
+        install_crash_handler(signal, previous)?;
+    }
     Ok(())
 }
 
 /// This is a no-op on Windows.
+///
+/// # Safety
+/// The executable startup contract is identical across platforms.
 #[cfg(windows)]
-pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
+pub unsafe fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
     Ok(())
 }
 

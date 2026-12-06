@@ -95,7 +95,12 @@ pub const RELEASE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/release-epoch
 /// logging for the client and peer services.
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 
-pub fn main() {
+/// Run the executable frontend.
+///
+/// # Safety
+/// Must be called at fresh single-threaded executable startup, before any
+/// runtime initialization or acquisition of owned nonstandard descriptors.
+pub unsafe fn main() {
     #[cfg(target_os = "linux")]
     if let Some(result) = server::shared::run_if_requested() {
         std::process::exit(match result {
@@ -145,7 +150,8 @@ pub fn main() {
         },
     };
 
-    std::process::exit(match commands::run_command(command) {
+    // SAFETY: the startup contract is unchanged by synchronous argument parsing.
+    std::process::exit(match unsafe { commands::run_command(command) } {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {e}");
