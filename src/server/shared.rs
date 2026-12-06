@@ -81,7 +81,7 @@ pub(super) struct SharedExecutor {
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
     #[cfg(feature = "dist-client")]
-    attestations: Arc<crate::build_runtime::SourceDigestCache>,
+    attestations: Arc<digests::Catalogs>,
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
@@ -258,11 +258,9 @@ impl SharedExecutor {
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
             #[cfg(feature = "dist-client")]
-            attestations: Arc::new(
-                crate::build_runtime::SourceDigestCache::default().with_catalogs(
-                    digests::trusted_catalogs(&config.dist.native_installation_catalogs),
-                ),
-            ),
+            attestations: Arc::new(digests::Catalogs::new(
+                config.dist.native_installation_catalogs.clone(),
+            )),
             result_byte_limit: config
                 .dist
                 .native
@@ -349,7 +347,7 @@ impl SharedExecutor {
             let memo = Arc::clone(&self.digest_memo);
             let attestations = Arc::clone(&self.attestations);
             tokio::task::spawn_blocking(move || {
-                digests::serve(digest_broker, scope, &memo, &attestations)
+                digests::serve(digest_broker, scope, &memo, || attestations.snapshot())
             })
         };
         #[cfg(feature = "dist-client")]
