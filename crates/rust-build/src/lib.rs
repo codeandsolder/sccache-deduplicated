@@ -1,6 +1,7 @@
 //! Independent Rust workspace planning. The on-disk manifest and lock formats
 //! are interchange formats; reusable Cargo schemas are linked directly, and
 //! no Cargo executable participates in native planning.
+mod filenames;
 mod options;
 mod planner;
 pub mod settings;
