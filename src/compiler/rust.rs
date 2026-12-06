@@ -54,6 +54,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{self, SystemTime};
 use walkdir::WalkDir;
 mod clippy;
+mod command;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
 mod input_evidence;
@@ -69,7 +70,7 @@ mod workspace;
 use crate::errors::{Context, Result, anyhow, bail};
 
 /// Resolve an environment path relative to the compiler cwd, preserving its
-/// lexical spelling until the archive layout has recorded its traversal.
+/// lexical spelling until the native layout has recorded its traversal.
 fn absolute_env_path(env_vars: &[(OsString, OsString)], name: &str, cwd: &Path) -> Option<PathBuf> {
     let value = env_vars
         .iter()
@@ -1509,17 +1510,6 @@ fn hash_observable_source_records(
         }
         super::c::hash_length_prefixed(digest, hash.as_bytes());
     }
-}
-
-fn native_cwd_remap(cwd: &Path) -> Argument<ArgData> {
-    let mut mapping = cwd.as_os_str().to_owned();
-    mapping.push("=");
-    mapping.push(NATIVE_REMAPPED_CWD);
-    Argument::WithValue(
-        "--remap-path-prefix",
-        ArgData::PassThrough(mapping),
-        ArgDisposition::Separated,
-    )
 }
 
 fn is_clippy_driver(executable: &Path) -> bool {
@@ -5484,211 +5474,34 @@ impl Compilation for RustCompilation {
         )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "native Rust command construction transforms argument and environment paths together"
-    )]
     fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<dist::CompileCommand> {
-        let Self {
-            ref executable,
-            ref arguments,
-            ref crate_name,
-            ref cwd,
-            ref env_vars,
-            ref env_dep_names,
-            ref sysroot,
-            ref eligibility,
-            ref canonical_paths,
-            ..
-        } = *self;
-
-        eligibility.require_ready()?;
-        #[cfg(feature = "dist-client")]
-        let dlltool_search_dirs = &self.dlltool_search_dirs;
-        #[cfg(not(feature = "dist-client"))]
-        let dlltool_search_dirs: &[PathBuf] = &[];
-        trace!("[{crate_name}]: compile");
-
-        if let Some(canonical) = canonical_paths {
+        self.eligibility.require_ready()?;
+        trace!("[{}]: compile", self.crate_name);
+        if let Some(canonical) = &self.canonical_paths {
             canonical.add_to_transformer(path_transformer);
         }
-
-        let local_env = &compiler_execution_environment(
-            env_vars,
-            env_dep_names,
-            crate_name,
-            is_clippy_driver(executable),
+        let mut arguments = self.native_arguments(path_transformer)?;
+        let env_vars = self.native_environment(path_transformer)?;
+        self.append_native_remaps(path_transformer, &mut arguments)?;
+        let sysroot_executable = self.sysroot.join(BINS_DIR).join(
+            self.executable
+                .file_name()
+                .context("missing Rust compiler executable name")?,
         );
-        let execution_arguments;
-        let arguments = if !self.exact_outputs
-            && native_normalizes_cwd(arguments)
-            && !native_coverage_enabled(arguments)
-        {
-            // rustc tracks its working directory even without debug information.
-            // Give the compiler a stable source-map directory, before user
-            // remaps so their explicit precedence is retained.
-            let logical_cwd = canonical_paths
-                .as_ref()
-                .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(cwd));
-            execution_arguments = std::iter::once(native_cwd_remap(&logical_cwd))
-                .chain(arguments.iter().cloned())
-                .collect::<Vec<_>>();
-            &execution_arguments
-        } else {
-            arguments
-        };
-        let command = (|| {
-            macro_rules! try_string_arg {
-                ($e:expr) => {
-                    match $e {
-                        Ok(s) => s,
-                        Err(e) => {
-                            debug!("Conversion failed for distributed compile argument: {}", e);
-                            return None;
-                        }
-                    }
-                };
-            }
-
-            // Native hashing already normalizes the delivery contract,
-            // including dependency files synthesized on the receiving client.
-            let mut dist_arguments = vec![];
-
-            // flat_map would be nice but the lifetimes don't work out
-            for argument in arguments {
-                let path_transformer_fn = &mut |p: &Path| path_transformer.as_dist(p);
-                if let Argument::Raw(input_path) = argument {
-                    // Need to explicitly handle the input argument as it's not parsed as a path
-                    let input_path = Path::new(input_path).to_owned();
-                    dist_arguments.push(try_string_arg!(
-                        input_path.into_arg_string(path_transformer_fn)
-                    ));
-                } else {
-                    for string_arg in argument.iter_strings(path_transformer_fn) {
-                        dist_arguments.push(try_string_arg!(string_arg));
-                    }
-                }
-            }
-
-            if let Some(canonical) = canonical_paths {
-                for value in &mut dist_arguments {
-                    *value = canonical
-                        .normalize_os_value(std::ffi::OsStr::new(value))
-                        .into_string()
-                        .ok()?;
-                }
-            }
-
-            let env_vars = local_env;
-            let mut changed_out_dir: Option<PathBuf> = None;
-            let mut env_vars = if let Some(canonical) = canonical_paths {
-                dist::osstring_tuples_to_strings(
-                    &canonical.env_to_canonical_preserving(env_vars, env_dep_names),
-                )?
-            } else {
-                let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
-                for (k, v) in &mut env_vars {
-                    if env_dep_names.contains(OsStr::new(k)) {
-                        continue;
-                    }
-                    match k.as_str() {
-                        "OUT_DIR" => {
-                            let dist_out_dir = path_transformer.as_dist(Path::new(v))?;
-                            if dist_out_dir != *v {
-                                changed_out_dir = Some(v.to_owned().into());
-                            }
-                            *v = dist_out_dir;
-                        }
-                        "TMPDIR"
-                            if !cfg!(unix) || !env_dep_names.contains(std::ffi::OsStr::new(k)) =>
-                        {
-                            v.clear();
-                        }
-                        "CARGO" => {
-                            // Cargo can export a site wrapper or rustup proxy that is outside
-                            // the packaged sysroot. Prefer the Cargo binary in the automatic
-                            // package when present. Toolchain validation rejects
-                            // the invocation if the required Cargo is absent.
-                            if let Some(cargo) = rust_dist_cargo_executable(sysroot) {
-                                *v = path_transformer.as_dist(&cargo)?;
-                            }
-                        }
-                        "CARGO_MANIFEST_DIR" => {
-                            *v = path_transformer.as_dist(Path::new(v))?;
-                        }
-                        // Unix physical-layout archives preserve both the
-                        // original spelling and the filesystem topology. On
-                        // other platforms retain the existing path transform.
-                        #[cfg(not(unix))]
-                        "CLIPPY_CONF_DIR" if is_clippy_driver(executable) => {
-                            let local_dir =
-                                absolute_env_path(&self.env_vars, "CLIPPY_CONF_DIR", cwd)?;
-                            *v = path_transformer.as_dist(&local_dir)?;
-                        }
-                        _ => (),
-                    }
-                }
-                env_vars
-            };
-
-            if !env_dep_names.contains(OsStr::new("PATH")) {
-                let bin = sysroot.join(BINS_DIR);
-                let search = std::iter::once(&bin)
-                    .chain(dlltool_search_dirs)
-                    .map(|dir| path_transformer.as_dist_abs(dir))
-                    .collect::<Option<Vec<_>>>()?;
-                let path = std::env::join_paths(search).ok()?.into_string().ok()?;
-                env_vars.retain(|(name, _)| name != "PATH");
-                env_vars.push(("PATH".into(), path));
-            }
-
-            if canonical_paths.is_none()
-                && let Some(out_dir) = changed_out_dir
-                && self.inputs.iter().any(|input| input.starts_with(&out_dir))
-            {
-                return None;
-            }
-
-            // Add any necessary path transforms - although we haven't packaged up inputs yet, we've
-            // probably seen all drives (e.g. on Windows), so let's just transform those rather than
-            // trying to do every single path.
-            let mut remapped_disks = HashSet::new();
-            for (local_path, dist_path) in get_path_mappings(path_transformer) {
-                if canonical_paths
-                    .as_ref()
-                    .is_some_and(|paths| paths.is_canonical_mapping(&local_path, &dist_path))
-                {
-                    continue;
-                }
-                let local_path = local_path.to_str()?;
-                // "The from=to parameter is scanned from right to left, so from may contain '=', but to may not."
-                if local_path.contains('=') {
-                    return None;
-                }
-                if remapped_disks.contains(&dist_path) {
-                    continue;
-                }
-                dist_arguments.push(format!("--remap-path-prefix={dist_path}={local_path}"));
-                remapped_disks.insert(dist_path);
-            }
-
-            let sysroot_executable = sysroot.join(BINS_DIR).join(executable.file_name()?);
-
-            Some(dist::CompileCommand {
-                umask: crate::util::current_umask(),
-                executable: path_transformer.as_dist(&sysroot_executable)?,
-                arguments: dist_arguments,
-                env_vars,
-                cwd: path_transformer.as_dist_abs(cwd)?,
-            })
-        })();
-
-        command.context(
-            "Rust compiler arguments cannot be represented in native worker paths or environment",
-        )
+        Ok(dist::CompileCommand {
+            umask: crate::util::current_umask(),
+            executable: path_transformer
+                .as_dist(&sysroot_executable)
+                .context("Rust compiler executable has no worker mapping")?,
+            arguments,
+            env_vars,
+            cwd: path_transformer
+                .as_dist_abs(&self.cwd)
+                .context("Rust compiler cwd has no worker mapping")?,
+        })
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5835,15 +5648,6 @@ impl RustCompilation {
         );
         Ok(())
     }
-}
-
-// TODO: we do end up with slashes facing the wrong way, but Windows is agnostic so it's
-// mostly ok. We currently don't get mappings for every single path because it means we need to
-// figure out all prefixes and send them over the wire.
-fn get_path_mappings(
-    path_transformer: &dist::PathTransformer,
-) -> impl Iterator<Item = (PathBuf, String)> {
-    path_transformer.path_mappings()
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -10229,6 +10033,60 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         }
         #[cfg(not(feature = "dist-client"))]
         let _ = policy;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_command_preserves_observed_environment_and_remap_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        compilation.canonical_paths = None;
+        let generated = compilation.cwd.join("target/generated");
+        compilation.inputs.push(generated.join("input.rs"));
+        compilation
+            .env_vars
+            .push(("OUT_DIR".into(), generated.clone().into_os_string()));
+        let mut transformer = dist::PathTransformer::new();
+        transformer.add_root_mapping(generated.clone(), "/generated");
+        let failure = compilation
+            .generate_native_command(&mut transformer)
+            .err()
+            .context("physical source inputs unexpectedly followed a relocated OUT_DIR")?;
+        assert!(failure.to_string().contains("relocated OUT_DIR"));
+
+        compilation.env_dep_names.insert("OUT_DIR".into());
+        compilation.env_dep_names.insert("PATH".into());
+        compilation
+            .env_vars
+            .push(("PATH".into(), "/explicit/search".into()));
+        let mut user_mapping = compilation.cwd.as_os_str().to_owned();
+        user_mapping.push("=/user-remap");
+        compilation.arguments.push(Argument::WithValue(
+            "--remap-path-prefix",
+            ArgData::PassThrough(user_mapping.clone()),
+            ArgDisposition::Separated,
+        ));
+        let command = compilation.generate_native_command(&mut transformer)?;
+        let cwd_mapping = format!("{}=/sccache/cwd", compilation.cwd.display());
+        assert_eq!(
+            &command.arguments[..2],
+            &["--remap-path-prefix", cwd_mapping.as_str()]
+        );
+        assert!(command.arguments.windows(2).skip(1).any(|pair| {
+            pair[0] == "--remap-path-prefix" && OsStr::new(&pair[1]) == user_mapping
+        }));
+        for (name, value) in [
+            ("OUT_DIR", generated.as_os_str()),
+            ("PATH", OsStr::new("/explicit/search")),
+        ] {
+            assert!(
+                command
+                    .env_vars
+                    .iter()
+                    .any(|(key, actual)| key == name && OsStr::new(actual) == value)
+            );
+        }
         Ok(())
     }
 
