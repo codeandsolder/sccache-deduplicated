@@ -42,6 +42,7 @@ use anyhow::ensure;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use super::DiscoveryIntent;
 use super::NativeEligibility;
+use super::c_tokens::{identifier_continue, word_at, word_len};
 use super::canonical_native::{NativeCargoPaths, PreprocessedAnalysis, relocatable_object};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -2665,10 +2666,6 @@ fn contains_assembler_file_directive(bytes: &[u8]) -> bool {
     !assembler_dependencies_in(bytes).is_empty()
 }
 
-const fn is_c_identifier_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
@@ -2754,7 +2751,7 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
                 }
                 pos += 1;
             }
-            _ => pos += 1,
+            _ => pos += word_len(&bytes[pos..]).max(1),
         }
     }
     None
@@ -2894,7 +2891,7 @@ fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, u
         let start = cursor;
         while bytes
             .get(cursor)
-            .is_some_and(|byte| is_c_identifier_char(*byte))
+            .is_some_and(|byte| identifier_continue(*byte))
         {
             cursor += 1;
         }
@@ -2922,15 +2919,17 @@ fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, u
 fn inline_assembly_code_before(bytes: &[u8], mut pos: usize, candidate: usize) -> usize {
     while pos < candidate {
         let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate]) else {
-            return candidate;
+            return pos;
         };
-        pos += next;
-        pos = match bytes[pos] {
-            b'"' | b'\'' => skip_c_quoted(bytes, pos, bytes[pos]),
-            b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
-                skip_c_space_and_comments(bytes, pos)
+        let event = pos + next;
+        pos = match bytes[event] {
+            b'\'' => word_at(bytes, pos, event)
+                .map_or_else(|| skip_c_quoted(bytes, event, b'\''), |word| word.end),
+            b'"' => skip_c_quoted(bytes, event, b'"'),
+            b'/' if matches!(bytes.get(event + 1), Some(b'*' | b'/')) => {
+                skip_c_space_and_comments(bytes, event)
             }
-            _ => pos + 1,
+            _ => event + 1,
         };
     }
     pos
@@ -2948,33 +2947,19 @@ pub(super) fn inline_assembly_matches(
         if candidate < pos {
             continue;
         }
-        let code = inline_assembly_code_before(bytes, pos, candidate);
-        if code > candidate {
-            pos = code;
+        pos = inline_assembly_code_before(bytes, pos, candidate);
+        if pos > candidate {
             continue;
         }
-        // Recover the original identifier boundaries without visiting every
-        // identifier in the translation unit. The scanner starts identifiers
-        // at ASCII letters or underscores, not at leading digits.
-        let mut start = candidate;
-        while start > pos && is_c_identifier_char(bytes[start - 1]) {
-            start -= 1;
-        }
-        while bytes[start].is_ascii_digit() {
-            start += 1;
-        }
-        let mut end = candidate + b"asm".len();
-        while bytes
-            .get(end)
-            .is_some_and(|byte| is_c_identifier_char(*byte))
-        {
-            end += 1;
-        }
-        pos = end;
-        if !matches!(&bytes[start..end], b"asm" | b"__asm" | b"__asm__") {
+        let Some(word) = word_at(bytes, pos, candidate) else {
+            pos = candidate + b"asm".len();
+            continue;
+        };
+        pos = word.end;
+        if !matches!(&bytes[word], b"asm" | b"__asm" | b"__asm__") {
             continue;
         }
-        if let Some((start, close)) = inline_assembly_operand(bytes, end) {
+        if let Some((start, close)) = inline_assembly_operand(bytes, pos) {
             if predicate(&bytes[start..close]) {
                 return true;
             }
@@ -4513,15 +4498,9 @@ mod test {
                 b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
                     pos = skip_c_space_and_comments(bytes, pos);
                 }
-                byte if byte == b'_' || byte.is_ascii_alphabetic() => {
+                _ => {
                     let start = pos;
-                    pos += 1;
-                    while bytes
-                        .get(pos)
-                        .is_some_and(|byte| is_c_identifier_char(*byte))
-                    {
-                        pos += 1;
-                    }
+                    pos += word_len(&bytes[pos..]).max(1);
                     if matches!(&bytes[start..pos], b"asm" | b"__asm" | b"__asm__")
                         && let Some((start, close)) = inline_assembly_operand(bytes, pos)
                     {
@@ -4529,7 +4508,6 @@ mod test {
                         pos = close + 1;
                     }
                 }
-                _ => pos += 1,
             }
         }
     }
@@ -4563,6 +4541,10 @@ mod test {
             b"fooasm",
             b"__asm_suffix",
             b"99",
+            b"1'000",
+            b"1e+",
+            b".5e-",
+            b"x$",
             b"(",
             b")",
             b" volatile ",
@@ -4613,6 +4595,64 @@ mod test {
                 br#""final""#.to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn preprocessing_numbers_do_not_hide_inline_assembly() {
+        let source = br#"
+            constexpr auto decimal = 1'000;
+            constexpr auto binary = 0b1010'0011;
+            constexpr auto exponent = 0x1'f.fp+2;
+            constexpr auto fraction = .5e-1'0;
+            const char ch = 'a';
+            asm(".incbin \"payload.bin\"");
+            asm volatile("nop" : : "i" (1'000));
+            __asm__("last");
+        "#;
+        let mut operands = Vec::new();
+        inline_assembly_matches(source, |operand| {
+            operands.push(operand.to_vec());
+            false
+        });
+        assert_eq!(
+            operands,
+            [
+                br#"".incbin \"payload.bin\"""#.to_vec(),
+                br#""nop" : : "i" (1'000)"#.to_vec(),
+                br#""last""#.to_vec(),
+            ]
+        );
+        assert!(contains_inline_assembler_file_directive(source));
+        assert!(!inline_assembly_matches(
+            br#"1e+asm("not a keyword"); 0x1p-asm("not a keyword"); x$asm("not a keyword");"#,
+            |_| true,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preprocessed_numeric_separators_preserve_real_file_dependencies() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.cc");
+        let dependency = directory.path().join("payload.bin");
+        fs::write(&dependency, b"external assembler data")?;
+        fs::write(
+            &source,
+            br#"constexpr auto count = 1'000;
+asm(".incbin \"payload.bin\"");
+"#,
+        )?;
+        let output = process::Command::new("c++")
+            .args(["-std=c++14", "-E"])
+            .arg(&source)
+            .output()?;
+        ensure!(output.status.success(), "C++ preprocessing failed");
+        assert!(contains_inline_assembler_file_directive(&output.stdout));
+        assert_eq!(
+            inline_assembler_file_dependencies(&output.stdout, directory.path(), &[])?,
+            vec![dependency],
+        );
+        Ok(())
     }
 
     #[test]
