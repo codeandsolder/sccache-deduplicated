@@ -95,17 +95,29 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 
 struct Node {
     fd: File,
+    // These describe the pinned descriptor, not mutable pathname metadata.
+    path: PathBuf,
+    kind: fs::FileType,
     mutation: Mutex<()>,
 }
 impl Node {
-    fn path(&self) -> PathBuf {
-        crate::source::descriptor_path(&self.fd)
+    fn new(fd: File, kind: fs::FileType) -> Self {
+        Self {
+            path: crate::source::descriptor_path(&fd),
+            fd,
+            kind,
+            mutation: Mutex::new(()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
     }
     fn open(&self, flags: OFlags) -> Result<File> {
         Ok(rfs::open(self.path(), flags | OFlags::CLOEXEC, Mode::empty())?.into())
     }
     fn reference(&self) -> Result<Option<IntermediateReference>> {
-        if !self.fd.metadata()?.is_file() {
+        if !self.kind.is_file() {
             return Ok(None);
         }
         let mut bytes = [0; 72];
@@ -116,7 +128,10 @@ impl Node {
         }
     }
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
-        let metadata = self.fd.metadata()?;
+        Self::observed_attr(ino, &self.fd.metadata()?)
+    }
+
+    fn observed_attr(ino: INodeNo, metadata: &fs::Metadata) -> Result<FileAttr> {
         Ok(FileAttr {
             ino,
             size: metadata.len(),
@@ -177,13 +192,10 @@ impl Namespace {
             ))
         }
     }
-    fn register(&mut self, fd: File) -> Result<(INodeNo, Arc<Node>)> {
-        let ino = self.inode(&fd.metadata()?)?;
+    fn register(&mut self, fd: File, metadata: &fs::Metadata) -> Result<(INodeNo, Arc<Node>)> {
+        let ino = self.inode(metadata)?;
         let entry = self.nodes.entry(ino).or_insert_with(|| Entry {
-            node: Arc::new(Node {
-                fd,
-                mutation: Mutex::new(()),
-            }),
+            node: Arc::new(Node::new(fd, metadata.file_type())),
             lookups: 0,
             opens: 0,
         });
@@ -246,7 +258,7 @@ impl IntermediateFs {
             .map(|e| Arc::clone(&e.node))
             .ok_or_else(missing)
     }
-    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>)> {
+    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>, fs::Metadata)> {
         let parent = self.node(parent)?;
         let file: File = rfs::openat(
             &parent.fd,
@@ -255,7 +267,9 @@ impl IntermediateFs {
             Mode::empty(),
         )?
         .into();
-        lock(&self.namespace)?.register(file)
+        let metadata = file.metadata()?;
+        let (ino, node) = lock(&self.namespace)?.register(file, &metadata)?;
+        Ok((ino, node, metadata))
     }
     fn file(&self, fh: FileHandle) -> Result<Arc<File>> {
         match lock(&self.namespace)?.handles.get(&fh) {
@@ -405,7 +419,8 @@ pub fn mount_intermediates(
         Mode::empty(),
     )?
     .into();
-    let root_inode = fd.metadata()?.ino();
+    let metadata = fd.metadata()?;
+    let root_inode = metadata.ino();
     let fs = IntermediateFs {
         session,
         content,
@@ -416,10 +431,7 @@ pub fn mount_intermediates(
             nodes: BTreeMap::from([(
                 INodeNo::ROOT,
                 Entry {
-                    node: Arc::new(Node {
-                        fd,
-                        mutation: Mutex::new(()),
-                    }),
+                    node: Arc::new(Node::new(fd, metadata.file_type())),
                     lookups: 1,
                     opens: 0,
                 },
