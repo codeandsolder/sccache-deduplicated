@@ -450,6 +450,34 @@ pub struct OwnerDirectory {
     max_parallel_probes: usize,
 }
 
+/// Exhaustive negative observations from one exact owner search. A live
+/// worker is a discovery hint, not proof that its content still exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerMissEvidence {
+    pub live_workers: usize,
+    pub preferred_live: Option<bool>,
+    pub missing_content: usize,
+    pub capacity: usize,
+    pub expired: usize,
+    pub probe_errors: usize,
+    pub task_errors: usize,
+}
+
+pub enum OwnerDiscovery<M: OwnerManifest> {
+    Hit(RemoteLease<M>),
+    Unavailable(OwnerMissEvidence),
+}
+
+impl<M: OwnerManifest> OwnerDiscovery<M> {
+    #[must_use = "a hit carries the acquired exact owner lease"]
+    pub fn into_lease(self) -> Option<RemoteLease<M>> {
+        match self {
+            Self::Hit(lease) => Some(lease),
+            Self::Unavailable(_) => None,
+        }
+    }
+}
+
 impl OwnerDirectory {
     /// # Errors
     /// Zero parallel discovery capacity.
@@ -477,10 +505,15 @@ impl OwnerDirectory {
         &self,
         preferred: Option<PeerId>,
         manifest: &Arc<VerifiedOwnerManifest<M>>,
-    ) -> Result<Option<RemoteLease<M>>> {
+    ) -> Result<OwnerDiscovery<M>> {
         let mut candidates = self.transport.live_workers()?;
         candidates.sort_unstable();
         candidates.dedup();
+        let mut evidence = OwnerMissEvidence {
+            live_workers: candidates.len(),
+            preferred_live: preferred.map(|peer| candidates.binary_search(&peer).is_ok()),
+            ..OwnerMissEvidence::default()
+        };
         let preferred = preferred
             .and_then(|worker| candidates.iter().position(|&peer| peer == worker))
             .map(|index| candidates.remove(index));
@@ -490,9 +523,9 @@ impl OwnerDirectory {
             self.start_probe(&mut active, worker, manifest);
             if let Ok(Some(outcome)) =
                 tokio::time::timeout(self.hedge_delay, active.join_next()).await
-                && let Some(lease) = probe_result(outcome)
+                && let Some(lease) = probe_result(outcome, &mut evidence)
             {
-                return Ok(Some(lease));
+                return Ok(OwnerDiscovery::Hit(lease));
             }
         }
         loop {
@@ -503,12 +536,12 @@ impl OwnerDirectory {
                 self.start_probe(&mut active, worker, manifest);
             }
             let Some(outcome) = active.join_next().await else {
-                return Ok(None);
+                return Ok(OwnerDiscovery::Unavailable(evidence));
             };
-            if let Some(lease) = probe_result(outcome) {
+            if let Some(lease) = probe_result(outcome, &mut evidence) {
                 // Dropping outstanding probes aborts their futures; their
                 // owner guards release any ambiguously created worker groups.
-                return Ok(Some(lease));
+                return Ok(OwnerDiscovery::Hit(lease));
             }
         }
     }
@@ -543,14 +576,25 @@ impl OwnerDirectory {
 
 fn probe_result<M: OwnerManifest>(
     outcome: Result<Result<Option<RemoteLease<M>>>, tokio::task::JoinError>,
+    evidence: &mut OwnerMissEvidence,
 ) -> Option<RemoteLease<M>> {
     match outcome {
-        Ok(Ok(lease)) => lease,
+        Ok(Ok(Some(lease))) => Some(lease),
+        Ok(Ok(None)) => {
+            evidence.missing_content += 1;
+            None
+        }
         Ok(Err(error)) => {
+            match error.downcast_ref::<OwnerLeaseError>() {
+                Some(OwnerLeaseError::Capacity) => evidence.capacity += 1,
+                Some(OwnerLeaseError::Expired) => evidence.expired += 1,
+                None => evidence.probe_errors += 1,
+            }
             log::debug!("native exact owner unavailable: {error:#}");
             None
         }
         Err(error) => {
+            evidence.task_errors += 1;
             log::warn!("native owner probe task failed: {error:#}");
             None
         }
@@ -609,6 +653,63 @@ mod tests {
             released: tokio::sync::Notify::new(),
             delay_open,
         }))
+    }
+
+    struct NegativeFleet;
+
+    impl OwnerLeaseTransport for NegativeFleet {
+        fn live_workers(&self) -> Result<Vec<PeerId>> {
+            Ok([1, 2, 3, 4, 1]
+                .map(|byte| PeerId::from_digest([byte; 32]))
+                .to_vec())
+        }
+
+        fn request(&self, worker: PeerId, request: OwnerLeaseRequest) -> OwnerLeaseFuture<'_> {
+            Box::pin(async move {
+                if matches!(request, OwnerLeaseRequest::Release { .. }) {
+                    return Ok(OwnerLeaseReply::Released);
+                }
+                if worker == PeerId::from_digest([1; 32]) {
+                    Ok(OwnerLeaseReply::Unavailable)
+                } else if worker == PeerId::from_digest([2; 32]) {
+                    Ok(OwnerLeaseReply::Capacity)
+                } else if worker == PeerId::from_digest([3; 32]) {
+                    Ok(OwnerLeaseReply::Expired)
+                } else {
+                    Err(anyhow!("simulated transport failure"))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_owner_evidence_counts_unique_workers_and_probe_outcomes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (_, manifest) = publish(&store, "test", b"data")?;
+        let verified = VerifiedOwnerManifest::new(manifest)?;
+        let directory = OwnerDirectory::new(Arc::new(NegativeFleet), Duration::from_secs(1), 2)?;
+        for (preferred, live) in [(1, true), (9, false)] {
+            let OwnerDiscovery::Unavailable(evidence) = directory
+                .discover(Some(PeerId::from_digest([preferred; 32])), &verified)
+                .await?
+            else {
+                anyhow::bail!("unexpected exact owner");
+            };
+            assert_eq!(
+                evidence,
+                OwnerMissEvidence {
+                    live_workers: 4,
+                    preferred_live: Some(live),
+                    missing_content: 1,
+                    capacity: 1,
+                    expired: 1,
+                    probe_errors: 1,
+                    task_errors: 0,
+                }
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

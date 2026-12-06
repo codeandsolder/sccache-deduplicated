@@ -1137,6 +1137,21 @@ async fn admit_response(
                             .to_string(),
                     );
                     span.attribute("sccache.admission_reason", decision.reason().name().into());
+                    if let Some(evidence) = decision.owner_miss() {
+                        for (name, count) in [
+                            ("sccache.owner_live_workers", evidence.live_workers),
+                            ("sccache.owner_missing_content", evidence.missing_content),
+                            ("sccache.owner_capacity", evidence.capacity),
+                            ("sccache.owner_expired", evidence.expired),
+                            ("sccache.owner_probe_errors", evidence.probe_errors),
+                            ("sccache.owner_task_errors", evidence.task_errors),
+                        ] {
+                            span.attribute(name, count.to_string());
+                        }
+                        if let Some(live) = evidence.preferred_live {
+                            span.attribute("sccache.owner_preferred_live", live.to_string());
+                        }
+                    }
                     span.succeed();
                 }
                 Err(error) => {
