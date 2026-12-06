@@ -175,10 +175,57 @@ struct Resolver<'a, 'b> {
     graph: Graph,
     packages: BTreeMap<(PathBuf, Option<String>), usize>,
     units: BTreeMap<(usize, BuildDomain), usize>,
-    requests: Vec<BTreeSet<String>>,
+    progress: Vec<UnitProgress>,
     work: BTreeSet<usize>,
     resolved_edges: BTreeMap<(usize, usize), usize>,
     waiting: BTreeMap<(usize, usize), BTreeSet<usize>>,
+}
+
+/// Feature requests grow monotonically. An acquisition reply can connect its
+/// own edge immediately using the most recently expanded forwarding set.
+/// Only a genuinely new feature request or root activation requires a rescan.
+#[derive(Default)]
+struct UnitProgress {
+    requested: BTreeSet<String>,
+    forwards: BTreeMap<String, BTreeSet<String>>,
+    // Retain the earliest declaration index for deterministic edge ordering,
+    // even when different platform declarations share an alias.
+    edges: BTreeMap<(DependencyKind, String), (usize, usize)>,
+}
+
+impl UnitProgress {
+    fn connect(
+        &mut self,
+        kind: DependencyKind,
+        alias: &str,
+        declaration: usize,
+        child: usize,
+    ) -> Result<()> {
+        match self.edges.entry((kind, alias.to_owned())) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((declaration, child));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let (index, previous) = slot.get_mut();
+                ensure!(
+                    *previous == child,
+                    "conflicting active dependency alias {alias}"
+                );
+                *index = (*index).min(declaration);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<Edge> {
+        let mut edges = self
+            .edges
+            .into_iter()
+            .map(|((kind, alias), (index, unit))| (index, Edge { alias, unit, kind }))
+            .collect::<Vec<_>>();
+        edges.sort_unstable_by_key(|(index, _)| *index);
+        edges.into_iter().map(|(_, edge)| edge).collect()
+    }
 }
 
 struct Acquisition {
@@ -192,7 +239,27 @@ struct Acquired {
     result: Result<(Arc<Manifest>, Option<String>)>,
 }
 
-impl Resolver<'_, '_> {
+impl<'a, 'b> Resolver<'a, 'b> {
+    fn new(sources: &'a Sources<'b>, options: ResolveOptions) -> Self {
+        Self {
+            sources,
+            options,
+            graph: Graph {
+                packages: Vec::new(),
+                sources: Vec::new(),
+                source_roots: Vec::new(),
+                units: Vec::new(),
+                roots: Vec::new(),
+            },
+            packages: BTreeMap::new(),
+            units: BTreeMap::new(),
+            progress: Vec::new(),
+            work: BTreeSet::new(),
+            resolved_edges: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+        }
+    }
+
     fn package(&mut self, manifest: Arc<Manifest>, source: Option<String>) -> usize {
         let key = (manifest.root.clone(), source.clone());
         if let Some(index) = self.packages.get(&key) {
@@ -213,9 +280,11 @@ impl Resolver<'_, '_> {
         root: bool,
     ) -> usize {
         if let Some(&index) = self.units.get(&(package, domain)) {
-            let previous = self.requests[index].len();
-            self.requests[index].extend(requested);
-            if previous != self.requests[index].len() || (root && !self.graph.units[index].root) {
+            let previous = self.progress[index].requested.len();
+            self.progress[index].requested.extend(requested);
+            if previous != self.progress[index].requested.len()
+                || (root && !self.graph.units[index].root)
+            {
                 self.work.insert(index);
             }
             self.graph.units[index].root |= root;
@@ -230,7 +299,10 @@ impl Resolver<'_, '_> {
             edges: Vec::new(),
             root,
         });
-        self.requests.push(requested);
+        self.progress.push(UnitProgress {
+            requested,
+            ..UnitProgress::default()
+        });
         self.work.insert(index);
         index
     }
@@ -264,12 +336,36 @@ impl Resolver<'_, '_> {
         let (manifest, source) = message.result?;
         let package = self.package(manifest, source);
         self.resolved_edges.insert(message.key, package);
-        self.work.extend(
-            self.waiting
-                .remove(&message.key)
-                .context("unexpected acquisition reply")?,
-        );
+        let waiters = self
+            .waiting
+            .remove(&message.key)
+            .context("unexpected acquisition reply")?;
+        for unit in waiters {
+            self.connect(unit, message.key.1, package)?;
+        }
         Ok(())
+    }
+
+    fn connect(&mut self, index: usize, declaration: usize, package: usize) -> Result<()> {
+        let unit = &self.graph.units[index];
+        let manifest = Arc::clone(&self.graph.packages[unit.package]);
+        let dependency = &manifest.dependencies[declaration];
+        let child_manifest = &self.graph.packages[package];
+        let domain = if unit.domain == BuildDomain::Host
+            || dependency.kind == DependencyKind::Build
+            || is_proc_macro(child_manifest)
+        {
+            BuildDomain::Host
+        } else {
+            BuildDomain::Target
+        };
+        let mut requested = dependency.features.clone();
+        default_feature(child_manifest, dependency.default_features, &mut requested);
+        if let Some(forwards) = self.progress[index].forwards.get(&dependency.alias) {
+            requested.extend(forwards.iter().cloned());
+        }
+        let child = self.unit(package, domain, requested, false);
+        self.progress[index].connect(dependency.kind, &dependency.alias, declaration, child)
     }
 
     fn expand(&mut self, index: usize, sender: &mpsc::Sender<Acquisition>) -> Result<()> {
@@ -278,9 +374,13 @@ impl Resolver<'_, '_> {
         let domain = unit.domain;
         let root = unit.root;
         let manifest = Arc::clone(&self.graph.packages[package]);
-        let features = feature_request(&manifest, &self.requests[index])?;
-        let mut edges = Vec::new();
-        let mut aliases = BTreeMap::new();
+        let features = feature_request(&manifest, &self.progress[index].requested)?;
+        self.progress[index].forwards = features.forwards;
+        self.graph.units[index].features = features.names;
+        let has_script = manifest
+            .targets
+            .iter()
+            .any(|target| target.kind == TargetKind::BuildScript);
         for (dep_index, dep) in manifest.dependencies.iter().enumerate() {
             if dep.optional && !features.optional.contains(&dep.alias) {
                 continue;
@@ -288,12 +388,7 @@ impl Resolver<'_, '_> {
             if dep.kind == DependencyKind::Dev && !(root && self.options.dev_dependencies) {
                 continue;
             }
-            if dep.kind == DependencyKind::Build
-                && !manifest
-                    .targets
-                    .iter()
-                    .any(|t| t.kind == TargetKind::BuildScript)
-            {
+            if dep.kind == DependencyKind::Build && !has_script {
                 continue;
             }
             let platform = if domain == BuildDomain::Host || dep.kind == DependencyKind::Build {
@@ -306,43 +401,24 @@ impl Resolver<'_, '_> {
             {
                 continue;
             }
-            let Some(child) = self.dependency(index, package, dep_index, sender)? else {
-                continue;
-            };
-            let child_manifest = &self.graph.packages[child];
-            let child_domain = if domain == BuildDomain::Host
-                || dep.kind == DependencyKind::Build
-                || is_proc_macro(child_manifest)
-            {
-                BuildDomain::Host
-            } else {
-                BuildDomain::Target
-            };
-            let mut requested = dep.features.clone();
-            default_feature(child_manifest, dep.default_features, &mut requested);
-            if let Some(forwards) = features.forwards.get(&dep.alias) {
-                requested.extend(forwards.iter().cloned());
-            }
-            let child = self.unit(child, child_domain, requested, false);
-            let key = (dep.kind, dep.alias.clone());
-            if let Some(previous) = aliases.insert(key, child) {
-                ensure!(
-                    previous == child,
-                    "conflicting active dependency alias {}",
-                    dep.alias
-                );
-            } else {
-                edges.push(Edge {
-                    alias: dep.alias.clone(),
-                    unit: child,
-                    kind: dep.kind,
-                });
+            if let Some(child) = self.dependency(index, package, dep_index, sender)? {
+                self.connect(index, dep_index, child)?;
             }
         }
-        self.graph.units[index].features = features.names;
-        self.graph.units[index].edges = edges;
         Ok(())
     }
+
+    fn finish_edges(&mut self) {
+        for (unit, progress) in self
+            .graph
+            .units
+            .iter_mut()
+            .zip(std::mem::take(&mut self.progress))
+        {
+            unit.edges = progress.finish();
+        }
+    }
+
     fn resolve_all(&mut self) -> Result<()> {
         let (requests, receive) = mpsc::channel::<Acquisition>();
         let (replies, results) = mpsc::channel::<Acquired>();
@@ -521,23 +597,7 @@ impl Graph {
     pub fn resolve(sources: &Sources<'_>, options: ResolveOptions) -> Result<Self> {
         ensure!(!options.selected.is_empty(), "no selected packages");
         sources.validate_workspace_lock()?;
-        let mut resolver = Resolver {
-            sources,
-            options,
-            graph: Self {
-                packages: Vec::new(),
-                sources: Vec::new(),
-                source_roots: Vec::new(),
-                units: Vec::new(),
-                roots: Vec::new(),
-            },
-            packages: BTreeMap::new(),
-            units: BTreeMap::new(),
-            requests: Vec::new(),
-            work: BTreeSet::new(),
-            resolved_edges: BTreeMap::new(),
-            waiting: BTreeMap::new(),
-        };
+        let mut resolver = Resolver::new(sources, options);
         let selected = resolver
             .options
             .selected
@@ -570,6 +630,7 @@ impl Graph {
         }
         resolver.graph.roots = roots;
         resolver.resolve_all()?;
+        resolver.finish_edges();
         resolver.graph.canonicalize();
         resolver.graph.source_roots = resolver
             .graph
@@ -762,6 +823,114 @@ mod tests {
         assert!(selected_features(&manifests, &BTreeSet::from(["alpha/beta".into()])).is_err());
         assert!(
             selected_features(&manifests, &BTreeSet::from(["missing/feature".into()])).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acquisition_replies_connect_only_their_own_edges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let (trees, lock) = parallel_source_fixture(&root)?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='root'\nversion='1.0.0'\n[dependencies]\na='1'\nb='1'\n[features]\nforward=['a/extra']\n",
+        )?;
+        let a = &trees["a"];
+        let mut a_manifest = fs::read_to_string(a.join("Cargo.toml"))?;
+        a_manifest.push_str("\n[features]\nextra=[]\n");
+        fs::write(a.join("Cargo.toml"), a_manifest)?;
+        let ws = Workspace::discover(&root.join("Cargo.toml"))?;
+        let sources = Sources::new(&ws, lock, None, root.join("scratch"));
+        let platform = Platform::parse("host".into(), "unix")?;
+        let mut resolver = Resolver::new(
+            &sources,
+            ResolveOptions {
+                selected: vec![root.clone()],
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: platform.clone(),
+                target: platform,
+                source_jobs: NonZeroUsize::MIN,
+            },
+        );
+        let package = resolver.package(ws.package(&root)?, None);
+        let parent = resolver.unit(package, BuildDomain::Target, BTreeSet::new(), true);
+        let (sender, receiver) = mpsc::channel();
+        assert_eq!(resolver.work.pop_first(), Some(parent));
+        resolver.expand(parent, &sender)?;
+        let first = receiver.recv()?;
+        let second = receiver.recv()?;
+        assert_eq!(first.parent.dependencies[first.key.1].name, "a");
+        assert_eq!(second.parent.dependencies[second.key.1].name, "b");
+        // B completes first. The parent must not be requeued.
+        resolver.acquired(Acquired {
+            key: second.key,
+            result: Ok((
+                sources.immutable_manifest(&trees["b"])?,
+                Some("registry".into()),
+            )),
+        })?;
+        assert!(!resolver.work.contains(&parent));
+        assert_eq!(resolver.progress[parent].edges.len(), 1);
+        // A feature request arrives before A's acquisition finishes.
+        assert_eq!(
+            resolver.unit(
+                package,
+                BuildDomain::Target,
+                BTreeSet::from(["forward".into()]),
+                true
+            ),
+            parent
+        );
+        assert!(resolver.work.remove(&parent));
+        resolver.expand(parent, &sender)?;
+        assert!(receiver.try_recv().is_err());
+        resolver.acquired(Acquired {
+            key: first.key,
+            result: Ok((sources.immutable_manifest(a)?, Some("registry".into()))),
+        })?;
+        assert!(!resolver.work.contains(&parent));
+        assert!(resolver.waiting.is_empty());
+        let a_unit = resolver.progress[parent].edges[&(DependencyKind::Normal, "a".into())].1;
+        assert_eq!(
+            resolver.progress[a_unit].requested,
+            BTreeSet::from(["extra".into()])
+        );
+        resolver.finish_edges();
+        assert_eq!(
+            resolver.graph.units[parent]
+                .edges
+                .iter()
+                .map(|edge| edge.alias.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_aliases_preserve_first_declaration_and_detect_conflicts() -> Result<()> {
+        let mut progress = UnitProgress::default();
+        progress.connect(DependencyKind::Normal, "shared", 8, 2)?;
+        progress.connect(DependencyKind::Normal, "other", 3, 5)?;
+        progress.connect(DependencyKind::Normal, "shared", 1, 2)?;
+        assert!(
+            progress
+                .connect(DependencyKind::Normal, "shared", 4, 3)
+                .is_err()
+        );
+        assert_eq!(
+            progress
+                .finish()
+                .iter()
+                .map(|edge| edge.alias.as_str())
+                .collect::<Vec<_>>(),
+            ["shared", "other"]
         );
         Ok(())
     }
