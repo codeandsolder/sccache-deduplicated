@@ -601,7 +601,13 @@ directories and physical symlink topology. Native capture consumes the
 preprocessed C bytes directly and retains complete Rust dependency
 artifacts rather than generating another, metadata-only variant of each
 rlib. The native input and toolchain trees use the same explicit directory
-normalization.
+normalization. Locally prepared trees retain their verified immutable
+identity, so composing the execution root does not rehash each constituent.
+Link preparation appends additional layers to the existing composition
+instead of rebuilding all preceding layers. The final root is validated
+and hashed once, including cross-layer content lengths and hardlinks.
+The worker still independently verifies the delivered input closure and
+composed root.
 
 For ordinary preprocessed C and C++ actions, the package owns its executable
 search path. The client resolves helpers using the requested driver and its

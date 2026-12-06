@@ -653,9 +653,8 @@ impl PreparedTree {
         manifest: TreeManifest,
         provider: &ReferenceBlobProvider,
     ) -> Result<Self> {
-        let id = manifest.id()?;
-        let references = manifest
-            .blobs()?
+        let (id, blobs) = manifest.identity_and_blobs()?;
+        let references = blobs
             .into_iter()
             .map(|(id, size)| (id, (size, vec![provider.clone()])))
             .collect();
@@ -732,8 +731,7 @@ impl PreparedTree {
                     .insert(path.clone(), TreeEntry::Directory(*metadata));
             }
         }
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = manifest.identity_and_blobs()?;
         let sources = self
             .sources
             .iter()

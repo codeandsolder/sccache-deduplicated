@@ -68,6 +68,8 @@ pub use residency::BlobResidency;
 mod space_policy;
 pub use space_policy::SpacePolicy;
 mod spec;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use recipe::PreparedComposition;
 pub use recipe::{TreeLayer, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,
