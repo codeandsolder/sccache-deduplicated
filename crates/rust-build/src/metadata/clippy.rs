@@ -1,162 +1,160 @@
-//! Project an already resolved native graph for one Clippy invocation.
-use super::{
-    PackageMetadata, WorkspaceMetadata,
-    clippy_input::{CLIPPY_METADATA_VERSION, ClippyPackage, NativeClippyInput},
-};
-use anyhow::{Context, Result, ensure};
+//! Project only the lint facts from the graph and its workspace snapshot.
+//! Public metadata serialization is a separate consumer, not an intermediate
+//! representation of the compiler action.
+use super::clippy_input::{CLIPPY_METADATA_VERSION, ClippyPackage, NativeClippyInput};
+use crate::{DependencyKind, Graph, Manifest, Workspace};
+use anyhow::{Context, Result};
 use semver::VersionReq;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-impl From<&PackageMetadata> for ClippyPackage {
-    fn from(package: &PackageMetadata) -> Self {
+impl From<&Manifest> for ClippyPackage {
+    fn from(manifest: &Manifest) -> Self {
+        let package = &manifest.package;
         Self {
             name: package.name.clone(),
-            publish: package.publish.clone(),
-            description: package.description.clone(),
-            license: package.license.clone(),
+            publish: package.publication.registries.clone(),
+            description: package.metadata.get("description").cloned(),
+            license: package.metadata.get("license").cloned(),
             has_license_file: package
-                .license_file
-                .as_ref()
-                .is_some_and(|path| !path.as_os_str().is_empty()),
-            repository: package.repository.clone(),
-            keywords: package.keywords.clone(),
-            categories: package.categories.clone(),
-            features: package.features.keys().cloned().collect(),
+                .metadata
+                .get("license-file")
+                .is_some_and(|path| !path.is_empty()),
+            repository: package.metadata.get("repository").cloned(),
+            keywords: package.publication.keywords.clone(),
+            categories: package.publication.categories.clone(),
+            features: manifest.effective_features().into_keys().collect(),
         }
     }
 }
 
-impl WorkspaceMetadata {
-    /// Construct the complete lint metadata for one selected compilation unit.
-    /// Common metadata and feature-name lints observe workspace members;
-    /// wildcard declarations belong to the actual compiled package (not the
-    /// first package returned by a workspace query). Duplicate versions are
-    /// grouped only after traversing the selected unit's normal dependencies.
-    ///
-    /// # Errors
-    /// Missing resolution, package identity, or invalid unit graph.
-    pub fn clippy_input(&self, unit: usize) -> Result<NativeClippyInput> {
-        let resolved = self
-            .resolve
-            .as_ref()
-            .context("Clippy requires a resolved workspace")?;
-        let selected = resolved
+/// Shared workspace lint facts are built once. Each selected unit contributes
+/// its own declarations and normal dependency closure using graph-owned IDs.
+/// No path resolution, lockfile lookup, or full metadata inventory is needed.
+pub(crate) struct ClippyProjection<'a> {
+    graph: &'a Graph,
+    input: NativeClippyInput,
+}
+
+impl<'a> ClippyProjection<'a> {
+    pub(crate) fn new(workspace: &Workspace, graph: &'a Graph) -> Result<Self> {
+        let workspace_packages = workspace
+            .members
+            .iter()
+            .map(|root| Ok(ClippyPackage::from(workspace.member_manifest(root)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            graph,
+            input: NativeClippyInput {
+                version: CLIPPY_METADATA_VERSION,
+                workspace_packages,
+                wildcard_dependencies: Vec::new(),
+                duplicate_versions: BTreeMap::new(),
+            },
+        })
+    }
+
+    fn package(&self, unit: usize) -> Result<&'a Manifest> {
+        let unit = self
+            .graph
             .units
             .get(unit)
-            .filter(|selected| selected.id == unit)
             .context("unknown Clippy compilation unit")?;
-        let packages = self
+        self.graph
             .packages
-            .iter()
-            .map(|package| (package.id.as_str(), package))
-            .collect::<BTreeMap<_, _>>();
-        ensure!(
-            packages.len() == self.packages.len(),
-            "duplicate metadata package identity"
-        );
-        let package = |id: &str| {
-            packages
-                .get(id)
-                .copied()
-                .context("unknown Clippy package identity")
-        };
-        let workspace_packages = self
-            .workspace_members
-            .iter()
-            .map(|id| Ok(ClippyPackage::from(package(id)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let wildcard_dependencies = package(&selected.package)?
-            .dependencies
-            .iter()
-            .filter(|dependency| {
-                dependency.req == VersionReq::STAR
-                    && dependency.source.as_ref().is_some_and(|source| {
-                        source.starts_with("registry+") || source.starts_with("sparse+")
-                    })
-            })
-            .map(|dependency| dependency.name.clone())
-            .collect();
-        let mut versions = BTreeMap::<String, Vec<semver::Version>>::new();
-        for id in resolved.normal_dependencies(unit)? {
-            let package = package(&id)?;
-            versions
-                .entry(package.name.clone())
-                .or_default()
-                .push(package.version.clone());
+            .get(unit.package)
+            .context("unknown Clippy package identity")
+    }
+
+    fn normal_dependency_packages(&self, root: usize) -> Result<BTreeSet<usize>> {
+        let mut pending = vec![root];
+        let mut visited = BTreeSet::from([root]);
+        let mut packages = BTreeSet::new();
+        while let Some(index) = pending.pop() {
+            let unit = self.graph.units.get(index).context("invalid Clippy unit")?;
+            for edge in &unit.edges {
+                if edge.kind == DependencyKind::Normal && visited.insert(edge.unit) {
+                    let dependency = self
+                        .graph
+                        .units
+                        .get(edge.unit)
+                        .context("invalid Clippy dependency unit")?;
+                    packages.insert(dependency.package);
+                    pending.push(edge.unit);
+                }
+            }
         }
-        let duplicate_versions = versions
+        Ok(packages)
+    }
+
+    /// The returned view borrows the shared facts rather than cloning them
+    /// per root. Serialize before projecting another unit.
+    pub(crate) fn input(&mut self, unit: usize) -> Result<&NativeClippyInput> {
+        let selected = self.package(unit)?;
+        let mut versions = BTreeMap::<&str, Vec<&semver::Version>>::new();
+        for id in self.normal_dependency_packages(unit)? {
+            let package = &self
+                .graph
+                .packages
+                .get(id)
+                .context("unknown Clippy package identity")?
+                .package;
+            versions
+                .entry(&package.name)
+                .or_default()
+                .push(&package.version);
+        }
+        self.input.wildcard_dependencies.clear();
+        self.input.wildcard_dependencies.extend(
+            selected
+                .dependencies
+                .iter()
+                .filter(|dependency| {
+                    dependency.requirement == VersionReq::STAR
+                        && dependency.path.is_none()
+                        && dependency.git.is_none()
+                })
+                .map(|dependency| dependency.name.clone()),
+        );
+        self.input.duplicate_versions = versions
             .into_iter()
             .filter(|(_, versions)| versions.len() > 1)
             .map(|(name, mut versions)| {
                 versions.sort_unstable();
                 (
-                    name,
-                    versions
-                        .into_iter()
-                        .map(|version| version.to_string())
-                        .collect(),
+                    name.to_owned(),
+                    versions.into_iter().map(ToString::to_string).collect(),
                 )
             })
             .collect();
-        Ok(NativeClippyInput {
-            version: CLIPPY_METADATA_VERSION,
-            workspace_packages,
-            wildcard_dependencies,
-            duplicate_versions,
-        })
+        Ok(&self.input)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        BuildDomain, DependencyKind, DependencyMetadata, EdgeMetadata, ResolvedMetadata,
-        UnitMetadata,
-    };
-    use std::{collections::BTreeSet, path::PathBuf};
+    use crate::{BuildDomain, Edge, Unit};
+    use std::{fs, path::Path};
 
-    fn package(id: &str, name: &str, version: &str) -> Result<PackageMetadata> {
-        Ok(PackageMetadata {
-            name: name.into(),
-            version: version.parse()?,
-            id: id.into(),
-            source: None,
-            checksum: None,
-            license: None,
-            license_file: None,
-            description: None,
-            dependencies: vec![],
-            targets: vec![],
-            features: BTreeMap::new(),
-            manifest_path: None,
-            source_path: PathBuf::from("/private/checkout"),
-            edition: "2024".into(),
-            default_run: None,
-            links: None,
-            repository: None,
-            homepage: None,
-            documentation: None,
-            authors: vec![],
-            keywords: vec![],
-            categories: vec![],
-            publish: None,
-            rust_version: None,
-            readme: None,
-            metadata: serde_json::Value::Null,
-        })
+    fn package(root: &Path, name: &str, body: &str) -> Result<()> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname={name:?}\nversion='1.0.0'\nedition='2024'\n{body}"),
+        )?;
+        Ok(())
     }
 
-    fn unit(id: usize, package: &str, edges: &[(usize, DependencyKind)]) -> UnitMetadata {
-        UnitMetadata {
-            id,
-            package: package.into(),
-            domain: BuildDomain::Target,
-            root: id < 2,
+    fn unit(package: usize, domain: BuildDomain, edges: &[(usize, DependencyKind)]) -> Unit {
+        Unit {
+            package,
+            domain,
+            root: package < 2,
             features: BTreeSet::new(),
-            dependencies: edges
+            edges: edges
                 .iter()
-                .map(|(unit, kind)| EdgeMetadata {
+                .map(|(unit, kind)| Edge {
                     alias: format!("edge{unit}"),
                     unit: *unit,
                     kind: *kind,
@@ -166,72 +164,86 @@ mod tests {
     }
 
     #[test]
-    fn selected_unit_lint_view_is_path_free_and_excludes_build_and_dev_edges() -> Result<()> {
+    fn direct_projection_preserves_snapshot_and_selected_normal_edges() -> Result<()> {
+        use BuildDomain::{Host, Target};
         use DependencyKind::{Build, Dev, Normal};
-        let first = package("first", "first", "1.0.0")?;
-        let mut selected = package("selected", "selected", "1.0.0")?;
-        selected.features.insert("no-feature".into(), vec![]);
-        selected.dependencies.push(DependencyMetadata {
-            name: "wild".into(),
-            source: Some("registry+https://example.invalid".into()),
-            git_reference: None,
-            req: VersionReq::STAR,
-            kind: None,
-            rename: Some("renamed".into()),
-            optional: false,
-            uses_default_features: true,
-            features: BTreeSet::new(),
-            target: None,
-            registry: None,
-            path: None,
-            source_path: None,
-        });
-        let metadata = WorkspaceMetadata {
-            packages: vec![
-                first,
-                selected,
-                package("dep1", "dep", "1.0.0")?,
-                package("dep2", "dep", "2.0.0")?,
-                package("dep3", "dep", "3.0.0")?,
-                package("dep4", "dep", "4.0.0")?,
-            ],
-            workspace_members: vec!["first".into(), "selected".into()],
-            workspace_default_members: vec!["selected".into()],
-            resolve: Some(ResolvedMetadata {
-                roots: vec![0, 1],
-                units: vec![
-                    unit(0, "first", &[]),
-                    unit(
-                        1,
-                        "selected",
-                        &[(2, Normal), (3, Normal), (4, Build), (5, Dev), (6, Normal)],
-                    ),
-                    unit(2, "dep1", &[]),
-                    unit(3, "dep2", &[]),
-                    unit(4, "dep3", &[]),
-                    unit(5, "dep4", &[]),
-                    unit(6, "dep1", &[]),
-                ],
-            }),
-            target_directory: "/private/target".into(),
-            build_directory: "/private/build".into(),
-            workspace_root: "/private/workspace".into(),
-            version: 1,
-            metadata: serde_json::Value::Null,
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers=['first','selected']\nresolver='3'\n[workspace.package]\npublish=false\nkeywords=['one','two']\n",
+        )?;
+        package(
+            &root.path().join("first"),
+            "first",
+            "publish.workspace=true\nkeywords.workspace=true\n",
+        )?;
+        package(
+            &root.path().join("selected"),
+            "selected",
+            "[dependencies]\nwild={package='registry-name',version='*',optional=true}\ngit-dep={git='https://example.invalid/repo',version='*',optional=true}\n[features]\nno-feature=[]\nhide-git=['dep:git-dep']\n",
+        )?;
+        let workspace = Workspace::discover(&root.path().join("Cargo.toml"))?;
+        let first = workspace.package(&root.path().join("first"))?;
+        let selected = workspace.package(&root.path().join("selected"))?;
+        let dependency = |version: &str| -> Result<Manifest> {
+            let mut manifest = first.clone();
+            manifest.root = root.path().join(format!("dep-{version}"));
+            manifest.package.name = "dep".into();
+            manifest.package.version = version.parse()?;
+            Ok(manifest)
         };
-        let input = metadata.clippy_input(1)?;
-        assert_eq!(input.wildcard_dependencies, ["wild"]);
+        let graph = Graph {
+            packages: vec![
+                first.clone(),
+                selected,
+                dependency("1.0.0")?,
+                dependency("2.0.0")?,
+                dependency("3.0.0")?,
+                dependency("4.0.0")?,
+            ],
+            sources: vec![None; 6],
+            source_roots: vec![root.path().to_owned(); 6],
+            roots: vec![0, 1],
+            units: vec![
+                unit(0, Target, &[]),
+                unit(
+                    1,
+                    Target,
+                    &[(2, Normal), (3, Normal), (4, Build), (5, Dev), (6, Normal)],
+                ),
+                unit(2, Target, &[]),
+                unit(3, Target, &[]),
+                unit(4, Host, &[]),
+                unit(5, Target, &[]),
+                unit(2, Host, &[]),
+            ],
+        };
+        // Changes to the disk after discovery must not produce a new view of
+        // the already-resolved graph or require external source paths.
+        fs::remove_dir_all(root.path().join("first"))?;
+        let mut projection = ClippyProjection::new(&workspace, &graph)?;
+        let input = projection.input(1)?.clone();
+        assert_eq!(input.wildcard_dependencies, ["registry-name"]);
         assert_eq!(
             input.duplicate_versions,
             BTreeMap::from([("dep".into(), vec!["1.0.0".into(), "2.0.0".into()])])
         );
-        assert_eq!(input.workspace_packages[1].features, ["no-feature"]);
-        assert!(!serde_json::to_string(&input)?.contains("/private/"));
-        let first = metadata.clippy_input(0)?;
+        assert_eq!(input.workspace_packages[0].publish, Some(Vec::new()));
+        assert_eq!(input.workspace_packages[0].keywords, ["one", "two"]);
+        assert_eq!(
+            input.workspace_packages[1].features,
+            ["hide-git", "no-feature", "wild"]
+        );
+        assert!(
+            !serde_json::to_string(&input)?
+                .contains(root.path().to_str().context("UTF-8 test path")?)
+        );
+        let first = projection.input(0)?;
         assert_eq!(first.wildcard_dependencies, [] as [String; 0]);
         assert_eq!(first.duplicate_versions, BTreeMap::new());
         assert_eq!(first.workspace_packages, input.workspace_packages);
-        assert!(metadata.clippy_input(99).is_err());
+        assert_eq!(projection.input(1)?, &input);
+        assert!(projection.input(99).is_err());
         Ok(())
     }
 }

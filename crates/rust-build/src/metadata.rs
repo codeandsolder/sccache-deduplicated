@@ -1,6 +1,7 @@
 //! Stable package and unit graph inspection. External sources are leased, so
 //! exported paths describe source-relative locations, never expired scratch.
 mod clippy;
+pub(crate) use clippy::ClippyProjection;
 mod clippy_input;
 mod model;
 pub use clippy_input::{
@@ -266,8 +267,8 @@ pub fn workspace_metadata(
     let mut members = BTreeMap::new();
     let mut workspace_members = Vec::new();
     for path in &workspace.members {
-        let manifest = workspace.package(path)?;
-        let package = package(&manifest, None, &manifest.root, None, registries)?;
+        let manifest = workspace.member_manifest(path)?;
+        let package = package(manifest, None, &manifest.root, None, registries)?;
         workspace_members.push(package.id.clone());
         members.insert(path, package.id.clone());
         packages.insert(package.id.clone(), package);
