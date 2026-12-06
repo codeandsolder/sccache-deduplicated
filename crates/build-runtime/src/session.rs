@@ -12,8 +12,8 @@ use bincode::Options;
 
 use crate::{
     ActionKey, ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit,
-    OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest,
-    TreeId, TreeIngressTransport, TreeManifest,
+    OwnerMissEvidence, OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers,
+    ResultManifest, TreeId, TreeIngressTransport, TreeManifest,
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
@@ -32,6 +32,7 @@ pub struct AdmissionDecision {
     action: ActionKey,
     reply: NativeAdmission,
     reason: AdmissionReason,
+    owner_miss: Option<OwnerMissEvidence>,
 }
 
 impl AdmissionDecision {
@@ -43,6 +44,11 @@ impl AdmissionDecision {
     #[must_use = "Classifies the actual scheduler decision"]
     pub const fn reason(&self) -> AdmissionReason {
         self.reason
+    }
+
+    #[must_use = "Classifies the negative owner discovery observations"]
+    pub const fn owner_miss(&self) -> Option<OwnerMissEvidence> {
+        self.owner_miss
     }
 
     #[must_use = "Contains the admission reply for the requester"]
@@ -936,10 +942,12 @@ impl NativeSessions {
         self.reap()?;
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
-        let (reply, reason) = match self.results.admit(trace, fingerprint, mode).await? {
+        let (reply, reason, owner_miss) = match self.results.admit(trace, fingerprint, mode).await?
+        {
             OwnerAdmission::InFlight(producer) => (
                 NativeAdmission::InFlight { producer },
                 AdmissionReason::InFlight,
+                None,
             ),
             OwnerAdmission::Hit(lease) => {
                 request.validate_result(lease.manifest())?;
@@ -955,20 +963,24 @@ impl NativeSessions {
                 (
                     NativeAdmission::Hit { ticket, manifest },
                     AdmissionReason::Hit,
+                    None,
                 )
             }
             OwnerAdmission::Compile(permit) => {
+                let owner_miss = permit.owner_miss();
                 let sessions = Arc::clone(self);
-                tokio::task::spawn_blocking(move || {
+                let (reply, reason) = tokio::task::spawn_blocking(move || {
                     sessions.prepare_pending_action(request, publisher, declared, permit)
                 })
-                .await??
+                .await??;
+                (reply, reason, owner_miss)
             }
         };
         Ok(AdmissionDecision {
             action: key,
             reply,
             reason,
+            owner_miss,
         })
     }
 

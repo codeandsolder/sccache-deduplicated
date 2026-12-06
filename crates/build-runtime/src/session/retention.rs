@@ -305,7 +305,13 @@ impl NativeSessions {
         };
         // Cold package lookups and worker discovery for unrelated packages
         // must not hold the build-wide publication gate.
-        let Some(provisional) = self.results.owners().discover(None, &verified).await? else {
+        let Some(provisional) = self
+            .results
+            .owners()
+            .discover(None, &verified)
+            .await?
+            .into_lease()
+        else {
             return Ok(false);
         };
         let _add = gate.lock().await;
