@@ -1390,10 +1390,62 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
         .unwrap_or(false)
 }
 
-/// Determine the compiler's actual source-map working directory. Rustc
-/// applies prefix mappings in reverse order, with an explicit cwd-prefix
-/// option taking precedence over all ordinary mappings. Only the realized
-/// directory is observable; an unmatched physical prefix is not an input.
+/// Ordered source-map prefixes used by the compiler's actual execution.
+/// The automatic cwd map precedes user maps; rustc appends the explicit
+/// unstable cwd map last and searches all entries in reverse order.
+struct RustPathRemapping {
+    prefixes: Vec<(PathBuf, PathBuf)>,
+}
+
+impl RustPathRemapping {
+    fn new(
+        cwd: &Path,
+        arguments: &[Argument<ArgData>],
+        canonical: Option<&CanonicalRustPaths>,
+        automatic: bool,
+    ) -> Self {
+        let normalize = |value: &OsStr| {
+            canonical.map_or_else(|| value.to_owned(), |paths| paths.normalize_os_value(value))
+        };
+        let mut prefixes = Vec::new();
+        if automatic {
+            prefixes.push((cwd.to_owned(), PathBuf::from(NATIVE_REMAPPED_CWD)));
+        }
+        for arg in arguments {
+            if let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg {
+                let value = normalize(value);
+                if let Some((from, to)) = value.to_str().and_then(|value| value.rsplit_once('=')) {
+                    prefixes.push((PathBuf::from(from), PathBuf::from(to)));
+                }
+            }
+        }
+        if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+            Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+                value.as_deref()
+            }
+            _ => None,
+        }) {
+            prefixes.push((cwd.to_owned(), PathBuf::from(normalize(OsStr::new(prefix)))));
+        }
+        Self { prefixes }
+    }
+
+    fn map<'a>(&'a self, path: &'a Path) -> Cow<'a, Path> {
+        for (from, to) in self.prefixes.iter().rev() {
+            if let Ok(rest) = path.strip_prefix(from) {
+                return if rest.as_os_str().is_empty() {
+                    Cow::Borrowed(to)
+                } else {
+                    Cow::Owned(to.join(rest))
+                };
+            }
+        }
+        Cow::Borrowed(path)
+    }
+}
+
+/// Determine the actual source-map working directory, not the physical
+/// checkout prefix hidden by the compiler's full remapping scope.
 fn native_cwd_identity(
     cwd: &Path,
     arguments: &[Argument<ArgData>],
@@ -1402,37 +1454,50 @@ fn native_cwd_identity(
     if !native_normalizes_cwd(arguments) {
         return cwd.to_owned();
     }
-    let normalize = |value: &OsStr| {
-        canonical.map_or_else(|| value.to_owned(), |paths| paths.normalize_os_value(value))
-    };
-    if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
-            value.as_deref()
-        }
-        _ => None,
-    }) {
-        return PathBuf::from(normalize(OsStr::new(prefix)));
-    }
-    for arg in arguments.iter().rev() {
-        let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg else {
-            continue;
-        };
-        let value = normalize(value);
-        let Some((from, to)) = value.to_str().and_then(|value| value.rsplit_once('=')) else {
-            continue;
-        };
-        if let Ok(rest) = cwd.strip_prefix(from) {
-            return if rest.as_os_str().is_empty() {
-                PathBuf::from(to)
+    RustPathRemapping::new(
+        cwd,
+        arguments,
+        canonical,
+        !native_coverage_enabled(arguments),
+    )
+    .map(cwd)
+    .into_owned()
+}
+
+/// Bind all discovered files to their observed execution coordinates.
+/// For a physical-layout native invocation with full automatic remapping,
+/// preserve the path relative to cwd and its effective embedded absolute
+/// spelling. Do not retain an arbitrary checkout prefix or collapse distinct
+/// relative locations that an explicit remap happens to map to one name.
+fn hash_observable_source_records(
+    digest: &mut Digest,
+    records: &[(PathBuf, String)],
+    cwd: &Path,
+    remapping: Option<&RustPathRemapping>,
+) {
+    let mut identities = records
+        .iter()
+        .map(|(path, hash)| {
+            if let Some(remapping) = remapping
+                && let Ok(relative) = path.strip_prefix(cwd)
+            {
+                (true, relative, remapping.map(path), hash)
             } else {
-                Path::new(to).join(rest)
-            };
+                (false, path.as_path(), Cow::Borrowed(path.as_path()), hash)
+            }
+        })
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    identities.dedup();
+    digest.delimiter(b"rust-observable-source-bindings-v1");
+    digest.update(&(identities.len() as u128).to_le_bytes());
+    for (relative, path, mapped, hash) in identities {
+        digest.update(&[u8::from(relative)]);
+        super::c::hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
+        if relative {
+            super::c::hash_length_prefixed(digest, mapped.as_os_str().as_encoded_bytes());
         }
-    }
-    if native_coverage_enabled(arguments) {
-        cwd.to_owned()
-    } else {
-        PathBuf::from(NATIVE_REMAPPED_CWD)
+        super::c::hash_length_prefixed(digest, hash.as_bytes());
     }
 }
 
@@ -4746,12 +4811,22 @@ where
         // 6. The digests of the native archives actually consumed by rustc.
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         m.audit_field("sccache.key.sources");
-        hash_rust_input_group(
-            &mut m,
-            b"rust-sources-v1",
-            source_records.iter().map(|(_, hash)| hash),
-        );
         let coverage = native_discovery && native_coverage_enabled(&effective_arguments);
+        if opaque || coverage || self.parsed_args.split_link {
+            // These result contracts already bind execution coordinates.
+            hash_rust_input_group(
+                &mut m,
+                b"rust-sources-v1",
+                source_records.iter().map(|(_, hash)| hash),
+            );
+        } else {
+            let remapping = (native_discovery
+                && canonical_paths.is_none()
+                && !self.parsed_args.exact_outputs
+                && native_normalizes_cwd(&effective_arguments))
+            .then(|| RustPathRemapping::new(&cwd, &effective_arguments, None, true));
+            hash_observable_source_records(&mut m, &source_records, &cwd, remapping.as_ref());
+        }
         if opaque || coverage {
             m.delimiter(if coverage {
                 b"native-coverage-source-observations-v1"
@@ -9155,11 +9230,18 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         hash_rust_argument_pairs(&mut m, args.len(), args.iter());
         // Source inputs, extern crates, archives and target JSON retain their
         // group identities even when their digest strings happen to match.
-        hash_rust_input_group(
-            &mut m,
-            b"rust-sources-v1",
-            &[empty_digest.clone(), empty_digest.clone()],
-        );
+        // Ordinary compilation binds the normalized source names as well as
+        // their contents. Encode the expected record format independently.
+        m.delimiter(b"rust-observable-source-bindings-v1");
+        m.update(&2u128.to_le_bytes());
+        for name in ["bar.rs", "foo.rs"] {
+            m.update(&[0]);
+            super::super::c::hash_length_prefixed(
+                &mut m,
+                f.tempdir.path().join(name).as_os_str().as_encoded_bytes(),
+            );
+            super::super::c::hash_length_prefixed(&mut m, empty_digest.as_bytes());
+        }
         hash_rust_extern_bindings(&mut m, &[("bar".into(), empty_digest)]);
         hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", &[libbaz_a_digest]);
         hash_rust_input_group(&mut m, b"rust-target-json-v1", &[]);
@@ -11653,6 +11735,43 @@ version='2.0.0'
                 None
             ),
             Path::new(NATIVE_REMAPPED_CWD)
+        );
+    }
+
+    #[test]
+    fn observable_source_bindings_preserve_paths_without_checkout_prefixes() {
+        let identity = |root: &str, module: &str, args: &[Argument<ArgData>], remap: bool| {
+            let cwd = Path::new(root);
+            let records = [
+                (cwd.join("lib.rs"), "root".into()),
+                (cwd.join(module), "child".into()),
+                (PathBuf::from("/rust/core.rmeta"), "core".into()),
+            ];
+            let remapping = remap.then(|| RustPathRemapping::new(cwd, args, None, true));
+            let mut digest = Digest::new();
+            hash_observable_source_records(&mut digest, &records, cwd, remapping.as_ref());
+            digest.finish()
+        };
+        assert_eq!(
+            identity("/a", "foo.rs", &[], true),
+            identity("/z", "foo.rs", &[], true)
+        );
+        assert_ne!(
+            identity("/a", "foo.rs", &[], true),
+            identity("/a", "foo/mod.rs", &[], true)
+        );
+        assert_ne!(
+            identity("/a", "foo.rs", &[], false),
+            identity("/z", "foo.rs", &[], false)
+        );
+        let maps = [Argument::WithValue(
+            "--remap-path-prefix",
+            PassThrough("/a/foo.rs=/specific".into()),
+            ArgDisposition::Separated,
+        )];
+        assert_ne!(
+            identity("/a", "foo.rs", &maps, true),
+            identity("/z", "foo.rs", &maps, true)
         );
     }
 
