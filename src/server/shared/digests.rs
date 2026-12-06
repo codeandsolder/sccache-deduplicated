@@ -4,16 +4,53 @@
 use super::{frame, peer, read_sync_frame};
 use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss,
-    MAX_DESCRIPTOR_DIGEST_BATCH,
+    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache,
 };
 use anyhow::{Result, ensure};
 use rustix::net::{RecvFlags, SendFlags};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Write,
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+/// Catalogs are supervisor-owned authority. Resolve only configured paths
+/// in the supervisor's namespace and reject caller-writable files or ancestors.
+pub(super) fn trusted_catalogs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let checked = (|| {
+                let canonical = path.canonicalize()?;
+                let metadata = fs::metadata(&canonical)?;
+                ensure!(
+                    metadata.is_file() && super::root_owned(&metadata),
+                    "installation catalog must be a root-owned regular file"
+                );
+                for ancestor in canonical.ancestors().skip(1) {
+                    let metadata = fs::metadata(ancestor)?;
+                    ensure!(
+                        metadata.is_dir() && super::root_owned(&metadata),
+                        "installation catalog has a writable or untrusted ancestor"
+                    );
+                }
+                Ok::<_, anyhow::Error>(canonical)
+            })();
+            match checked {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    warn!(
+                        "Ignoring untrusted installation catalog {}: {error:#}",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
     let mount = peer.mount.metadata()?;
@@ -61,24 +98,47 @@ fn reply<T: serde::Serialize>(stream: &mut UnixStream, result: Result<T>) -> Res
     Ok(())
 }
 
-pub(super) fn serve(mut stream: UnixStream, scope: ContentId, memo: &DescriptorMemo) -> Result<()> {
+pub(super) fn serve(
+    mut stream: UnixStream,
+    scope: ContentId,
+    memo: &DescriptorMemo,
+    attestations: &SourceDigestCache,
+) -> Result<()> {
     let mut hits = 0_u64;
     let mut bytes = 0_u64;
+    let mut attested_hits = 0_u64;
+    let mut attested_bytes = 0_u64;
     while let Some(files) = receive_descriptors(&stream)? {
+        // Labels are raw Unix pathname bytes, not UTF-8. Never open them
+        // in this namespace; only inspect the transferred descriptors.
+        let paths: Vec<Vec<u8>> = read_sync_frame(&mut stream)?;
+        ensure!(paths.len() == files.len(), "descriptor path count mismatch");
         let mut pending = Vec::new();
         let mut outcomes = Vec::with_capacity(files.len());
         let probes = memo.probe_batch(scope, &files)?;
-        for (file, probe) in files.into_iter().zip(probes) {
+        for ((file, probe), path) in files.into_iter().zip(probes).zip(paths) {
             match probe {
                 Ok((probe, value)) => {
                     if let Some(blob) = value {
                         hits = hits.saturating_add(1);
                         bytes = bytes.saturating_add(blob.size);
-                    } else {
-                        // Hold the original descriptor until publication.
-                        pending.push((file, probe));
+                        outcomes.push(Ok(Some(blob)));
+                        continue;
                     }
-                    outcomes.push(Ok(value));
+                    let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+                    match probe.attested(attestations, path, &file) {
+                        Ok(Some(blob)) => {
+                            attested_hits = attested_hits.saturating_add(1);
+                            attested_bytes = attested_bytes.saturating_add(blob.size);
+                            outcomes.push(Ok(Some(blob)));
+                        }
+                        Ok(None) => {
+                            // Hold the original descriptor until publication.
+                            pending.push((file, probe));
+                            outcomes.push(Ok(None));
+                        }
+                        Err(error) => outcomes.push(Err(format!("{error:#}"))),
+                    }
                 }
                 Err(error) => outcomes.push(Err(format!("{error:#}"))),
             }
@@ -100,7 +160,9 @@ pub(super) fn serve(mut stream: UnixStream, scope: ContentId, memo: &DescriptorM
             reply(&mut stream, result)?;
         }
     }
-    debug!("shared toolchain memo: reused {hits} files ({bytes} bytes)");
+    debug!(
+        "shared toolchain memo: reused {hits} files ({bytes} bytes), attested {attested_hits} files ({attested_bytes} bytes)"
+    );
     Ok(())
 }
 
@@ -123,7 +185,14 @@ pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
             return local_digests(files.len(), resolve);
         };
         let lookup = (|| {
-            send_descriptors(stream, files)?;
+            let descriptors = files.iter().map(|(_, file)| *file).collect::<Vec<_>>();
+            let paths = files
+                .iter()
+                .map(|(path, _)| path.as_os_str().as_bytes())
+                .collect::<Vec<_>>();
+            let labels = frame(&paths)?;
+            send_descriptors(stream, &descriptors)?;
+            stream.write_all(&labels)?;
             let outcomes = read_sync_frame::<Vec<Reply<Option<BlobRef>>>>(stream)?;
             ensure!(
                 outcomes.len() == files.len(),
@@ -187,7 +256,11 @@ mod tests {
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 
     fn request(provider: &DescriptorDigestProvider, files: &[&File]) -> Result<Vec<BlobRef>> {
-        provider(files, &mut |index| hash_descriptor(files[index]))
+        let inputs = files
+            .iter()
+            .map(|file| (Path::new("/test"), *file))
+            .collect::<Vec<_>>();
+        provider(&inputs, &mut |index| hash_descriptor(files[index]))
     }
 
     #[test]
@@ -222,7 +295,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(3));
         let (client, server) = UnixStream::pair()?;
         let scope = ContentId::of(b"test scope");
-        let worker = std::thread::spawn(move || serve(server, scope, &DescriptorMemo::default()));
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                scope,
+                &DescriptorMemo::default(),
+                &SourceDigestCache::default(),
+            )
+        });
         let provider = provider(client);
         let first = request(
             &provider,
@@ -250,6 +330,98 @@ mod tests {
         worker
             .join()
             .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_attests_across_scopes_without_opening_peer_paths() -> Result<()> {
+        use crate::build_runtime::{
+            InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+        };
+        use std::{io::Seek, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        let other_path = dir.path().join("other");
+        fs::write(&path, b"original")?;
+        fs::write(&other_path, b"distinct")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let path = path.canonicalize()?;
+        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        mapping.add_file(
+            TreePath::new(b"tool".to_vec())?,
+            path.clone(),
+            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+        )?;
+        let (catalog, report) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+        assert_eq!(report.verified_files, 1);
+        let catalog_path = dir.path().join("installation.catalog");
+        catalog.write(File::create(&catalog_path)?)?;
+        let attestations = Arc::new(SourceDigestCache::default().with_catalogs(vec![catalog_path]));
+        let memo = Arc::new(DescriptorMemo::default());
+        let expected = BlobRef {
+            id: ContentId::of(b"original"),
+            size: 8,
+        };
+        for scope in [b"namespace one".as_slice(), b"namespace two".as_slice()] {
+            let (client, server) = UnixStream::pair()?;
+            let catalog = Arc::clone(&attestations);
+            let memo = Arc::clone(&memo);
+            let scope = ContentId::of(scope);
+            let worker = std::thread::spawn(move || serve(server, scope, &memo, &catalog));
+            let provider = provider(client);
+            let mut matching = File::open(&path)?;
+            let mut wrong_label = File::open(&path)?;
+            let mut wrong_file = File::open(&other_path)?;
+            // A non-UTF8, nonexistent path label must survive transport but
+            // never be opened by the supervisor.
+            let nonexistent = Path::new(std::ffi::OsStr::from_bytes(b"/absent-\xff"));
+            let inputs = [
+                (path.as_path(), &matching),
+                (nonexistent, &wrong_label),
+                (path.as_path(), &wrong_file),
+            ];
+            let result = provider(&inputs, &mut |index| hash_descriptor(inputs[index].1))?;
+            assert_eq!(
+                result,
+                [
+                    expected,
+                    expected,
+                    BlobRef {
+                        id: ContentId::of(b"distinct"),
+                        size: 8,
+                    }
+                ]
+            );
+            assert_eq!(matching.stream_position()?, 0);
+            assert_eq!(wrong_label.stream_position()?, 8);
+            assert_eq!(wrong_file.stream_position()?, 8);
+            drop(provider);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        }
+        assert_eq!(attestations.catalog_hits(), (2, 16));
+
+        // A same-size edit invalidates the trusted record. The current
+        // descriptor is hashed normally even in a new namespace.
+        fs::write(&path, b"modified")?;
+        let (client, server) = UnixStream::pair()?;
+        let catalog = Arc::clone(&attestations);
+        let worker = std::thread::spawn(move || {
+            serve(server, ContentId::of(b"namespace three"), &memo, &catalog)
+        });
+        let provider = provider(client);
+        let mut modified = File::open(&path)?;
+        assert_eq!(
+            provider(&[(&path, &modified)], &mut |_| hash_descriptor(&modified))?[0].id,
+            ContentId::of(b"modified")
+        );
+        assert_eq!(modified.stream_position()?, 8);
+        drop(provider);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        assert_eq!(attestations.catalog_hits(), (2, 16));
         Ok(())
     }
 

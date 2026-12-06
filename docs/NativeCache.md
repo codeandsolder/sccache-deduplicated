@@ -999,30 +999,49 @@ sccache --peer native-attest-installation --root /path/to/installed/sysroot \
   --manifest rustfmt.manifest --output /path/to/installation.catalog
 ```
 
-Configure the local client (or the direct-mode daemon) with the catalog:
+For administrator-approved local installations, including custom compiler
+companions that are not upstream Rustup package members, attest the actual
+installed bytes instead. This captures only explicitly selected regular files
+and directories, without following nested symlinks or acquiring packages;
+it does not assert upstream provenance or place content in the CAS:
+
+```sh
+sccache --peer native-attest-installation --root /path/to/installed/sysroot \
+  --local-path bin --local-path lib --output /path/to/installation.catalog
+```
+
+Generate the catalog as the trusted installation administrator, using a
+quiescent installation and a root-owned output directory for shared mode.
+This mode is mutually exclusive with package manifests and recipes.
+
+Configure the local client (or the shared daemon) with the catalog:
 
 ```toml
 [dist]
 native_installation_catalogs = ["/path/to/installation.catalog"]
 ```
 
-The namespace executor reads its own catalog, not a daemon-side substitute.
-Catalog decoding is deferred until a shared descriptor miss requires a local
-digest. Warm shared memo hits neither open nor decode the catalogs. A cold
-miss first checks the executor's verified catalog, then hashes the pinned file
-only when its attested version is unavailable; either verified result is
-published through the same scoped descriptor memo.
+In shared mode the supervisor resolves configured catalogs in its own
+filesystem view, accepting only regular files in root-owned directories
+without group/world write permissions. A catalog is decoded at most once
+per supervisor lifetime, on the first shared descriptor miss. The private
+executor does not open catalog paths from its caller-controlled namespace.
+The supervisor checks the pinned descriptor's originally observed mature
+version against the matching catalog path label; it never opens a
+requester-supplied path. Verified attestation hits work across distinct
+runtime namespaces and do not occupy the scoped memo. Unattested files
+continue to use the ordinary credential-isolated content hash.
 The shared supervisor additionally retains a bounded metadata-only digest memo
 across credential-isolated executors. The key is the authenticated UID, GID,
-supplementary groups and mount/root identity plus the actual opened file's
-mature version. The root daemon inspects descriptor metadata without reading
-file content or opening a caller path. Installed-file discovery and mapped
-capture submit bounded batches of up to 64 pinned descriptors, preserving the
-individual stat versions and original input order. Warm batches require one
-lookup exchange; misses require one additional batched publication. Local
-resolution takes place under the caller's credentials; publication revalidates
-the descriptor and version. A conflicting digest disables reuse for that version. Public clients cannot use this private
-memo channel.
+supplementary groups and mount/root/PID namespace identity plus the actual
+opened file's mature version. Installed-file discovery and mapped capture
+submit bounded batches of up to 64 pinned descriptors and raw pathname
+labels, preserving individual stat versions and original input order.
+Warm batches require one lookup exchange; misses require one additional
+batched publication. Local resolution takes place under the caller's
+credentials; publication revalidates the descriptor and version.
+A conflicting digest disables reuse for that version. Public clients
+cannot use this private memo channel.
 Only files whose bytes verified against the expected BLAKE3 digest and whose
 current stat version matches the attestation and is mature reuse that digest.
 Maturity must also have been established before hashing, not afterward.
@@ -1030,8 +1049,8 @@ The catalog is scoped to the current Linux boot; reattest after reboot or
 installation changes. Catalog format v3 rejects older attestations because
 their digest acquisition could have crossed the maturity boundary. Missing, stale, changed and uncovered files use ordinary content
 hashing. Treat the catalog as trusted local installation metadata and store
-it with the same ownership and write controls as the installation. The
-command publishes it atomically. The compiler still discovers exact
+it in root-owned, non-writable directories for shared mode. The command
+publishes it atomically. The compiler still discovers exact
 libraries, executable paths, symlinks, target files and host dependencies.
 No action identity or sandbox tree identity changes solely because a catalog
 is present. Preseeding the scheduler with original package bytes lets the
