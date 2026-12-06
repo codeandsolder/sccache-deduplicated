@@ -453,6 +453,119 @@ mod tests {
         }
     }
 
+    fn assert_local_git_graph(graph: &crate::Graph, local: &Path, pin: &str) -> Result<()> {
+        let unit = &graph.units[graph.roots[0]];
+        assert_eq!(unit.edges.len(), 2);
+        for edge in &unit.edges {
+            let package = graph.units[edge.unit].package;
+            match edge.alias.as_str() {
+                "local" => {
+                    assert_eq!(graph.packages[package].root, local);
+                    assert!(graph.sources[package].is_none());
+                }
+                "remote" => {
+                    assert!(
+                        graph.sources[package]
+                            .as_deref()
+                            .is_some_and(|source| source.ends_with(pin))
+                    );
+                }
+                _ => bail!("unexpected dependency alias {}", edge.alias),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_lockfile_disambiguates_identical_path_and_git_package_versions() -> Result<()> {
+        use crate::{Graph, Platform, ResolveOptions};
+        let fixture = RepositoryFixture::new()?;
+        let root = fixture.temp.path().canonicalize()?;
+        let app = fixture.workspace.root.clone();
+        let local = root.join("local");
+        package(&local, "audit-dep")?;
+        let manifest = app.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "[package]\nname='audit-app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nlocal={{package='audit-dep',path='../local'}}\nremote={{package='audit-dep',git={:?}}}\n",
+                fixture.url
+            ),
+        )?;
+        // Independent, pinned Cargo oracle. No compiler actions are invoked.
+        let home = root.join("oracle-home");
+        fs::create_dir(&home)?;
+        let oracle = |args: &[&str]| -> Result<Vec<u8>> {
+            let result = crate::test_support::cargo_oracle(&app, &home)?
+                .args(args)
+                .output()?;
+            ensure!(
+                result.status.success(),
+                "Cargo lockfile oracle: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(result.stdout)
+        };
+        oracle(&["generate-lockfile"])?;
+        let locked = Lockfile::load(&app.join("Cargo.lock"))?;
+        let workspace = Workspace::discover(&manifest)?;
+        let mut sources = Sources::new(&workspace, locked, None, root.join("scratch"));
+        let online = |_: &str| -> Result<Vec<u8>> { bail!("no registry download in Git fixture") };
+        sources.download = Some(&online);
+        let platform = Platform::parse("host".into(), "unix")?;
+        let options = ResolveOptions {
+            selected: workspace.defaults.clone(),
+            features: std::collections::BTreeSet::new(),
+            default_features: true,
+            all_features: false,
+            dev_dependencies: false,
+            host: platform.clone(),
+            target: platform,
+            source_jobs: std::num::NonZeroUsize::MIN.saturating_add(1),
+        };
+        for generated in [false, true] {
+            if generated {
+                let lock = sources.resolve_lock(&semver::Version::parse("1.100.0-nightly")?)?;
+                let root_package = lock
+                    .packages
+                    .iter()
+                    .find(|p| p.name == "audit-app")
+                    .context("missing root package")?;
+                assert!(
+                    root_package.dependencies.iter().any(|edge| edge
+                        .starts_with("audit-dep 1.0.0 (git+")
+                        && !edge.contains('#'))
+                );
+                lock.commit(&app.join("Cargo.lock"), sources.lock())?;
+                let metadata: serde_json::Value = serde_json::from_slice(&oracle(&[
+                    "metadata",
+                    "--locked",
+                    "--offline",
+                    "--format-version",
+                    "1",
+                ])?)?;
+                let nodes = metadata["resolve"]["nodes"]
+                    .as_array()
+                    .context("missing Cargo resolve nodes")?;
+                let root = nodes
+                    .iter()
+                    .find(|node| node["id"] == metadata["resolve"]["root"])
+                    .context("missing Cargo root node")?;
+                assert_eq!(
+                    root["deps"]
+                        .as_array()
+                        .context("missing Cargo edges")?
+                        .len(),
+                    2
+                );
+                sources.replace_lock(lock);
+            }
+            let graph = Graph::resolve(&sources, options.clone())?;
+            assert_local_git_graph(&graph, &local, &fixture.second)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn resolves_git_objects_and_exact_refs_once() -> Result<()> {
         let fixture = RepositoryFixture::new()?;
