@@ -138,6 +138,13 @@ cat > "$root/bin/gh" <<'MOCK'
 set -eu
 case "$*" in
     "api repos/test/repo/commits/main --jq .sha") echo "$TEST_MAIN_SHA" ;;
+    "api repos/test/repo/commits/refs/tags/"*) echo "$TEST_TAG_SHA" ;;
+    "api repos/test/repo/git/matching-refs/tags/"*)
+        if [[ -n "$TEST_TAG_SHA" ]]; then echo "refs/tags/sccache-ci-$TEST_RELEASE_SHA"; fi ;;
+    "api repos/test/repo/git/trees/$TEST_RELEASE_SHA "*) echo release-github ;;
+    "api repos/test/repo/git/trees/$TEST_MAIN_SHA "*) echo main-github ;;
+    "api repos/test/repo/git/trees/release-github "*) echo "$TEST_SOURCE_TREE" ;;
+    "api repos/test/repo/git/trees/main-github "*) echo "$TEST_MAIN_TREE" ;;
     "api repos/test/repo/commits/"*" --jq .sha") echo "$TEST_RELEASE_SHA" ;;
     "api repos/test/repo/compare/"*" --jq .status") echo "$TEST_RELATION" ;;
     "api repos/test/repo/actions/workflows/"*)
@@ -154,6 +161,7 @@ export PATH="$root/bin:$PATH" GITHUB_REPOSITORY=test/repo RELEASE_REF="$new_sha"
 export GITHUB_OUTPUT="$root/gate-output" TEST_RELEASE_ARGS="$root/release-args"
 export TEST_RELEASE_SHA="$new_sha" TEST_MAIN_SHA="$new_sha" TEST_RELATION=identical
 export TEST_GATE_BRANCH=main TEST_GATE_RESULT=success RELEASE_TAG="sccache-ci-$new_sha"
+export TEST_TAG_SHA= TEST_SOURCE_TREE=workflow-tree TEST_MAIN_TREE=workflow-tree
 contrib/codeandsolder/release-promotion gates
 contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--latest' "$TEST_RELEASE_ARGS"
@@ -170,6 +178,27 @@ if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release
 fi
 if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release-promotion publish "$new_sha" "$release"; then
     echo 'Divergent release source published' >&2; exit 1
+fi
+[[ ! -e "$TEST_RELEASE_ARGS" ]]
+# Historical workflow drift must fail before building or publishing. A
+# correctly pinned, preexisting tag does not need to be created by Actions.
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed contrib/codeandsolder/release-promotion gates; then
+    echo 'Historical release with changed workflows accepted without a tag' >&2; exit 1
+fi
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed contrib/codeandsolder/release-promotion publish "$new_sha" "$release"; then
+    echo 'Historical release with changed workflows published without a tag' >&2; exit 1
+fi
+[[ ! -e "$TEST_RELEASE_ARGS" ]]
+TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion gates
+TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
+rg -Fxq -- '--verify-tag' "$TEST_RELEASE_ARGS"
+if rg -Fxq -- '--target' "$TEST_RELEASE_ARGS"; then exit 1; fi
+rm "$TEST_RELEASE_ARGS"
+if TEST_TAG_SHA="$old_sha" contrib/codeandsolder/release-promotion gates; then
+    echo 'Mismatched existing release tag accepted' >&2; exit 1
+fi
+if TEST_TAG_SHA="$old_sha" contrib/codeandsolder/release-promotion publish "$new_sha" "$release"; then
+    echo 'Mismatched existing release tag published' >&2; exit 1
 fi
 [[ ! -e "$TEST_RELEASE_ARGS" ]]
 if TEST_GATE_BRANCH=feature contrib/codeandsolder/release-promotion gates; then
