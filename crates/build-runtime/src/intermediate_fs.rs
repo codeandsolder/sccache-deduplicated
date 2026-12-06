@@ -184,12 +184,13 @@ struct Namespace {
 }
 impl Namespace {
     fn inode(&self, metadata: &fs::Metadata) -> Result<INodeNo> {
-        if metadata.ino() == self.root_inode {
+        Self::inode_number(self.root_inode, metadata.ino())
+    }
+    fn inode_number(root_inode: u64, inode: u64) -> Result<INodeNo> {
+        if inode == root_inode {
             Ok(INodeNo::ROOT)
         } else {
-            Ok(INodeNo(
-                metadata.ino().checked_add(2).context("inode overflow")?,
-            ))
+            Ok(INodeNo(inode.checked_add(2).context("inode overflow")?))
         }
     }
     fn register(&mut self, fd: File, metadata: &fs::Metadata) -> Result<(INodeNo, Arc<Node>)> {
@@ -223,10 +224,38 @@ impl Namespace {
     }
     fn handle(&mut self, ino: INodeNo, handle: Handle) -> Result<FileHandle> {
         let id = FileHandle(self.next);
-        self.next = self.next.checked_add(1).context("handle overflow")?;
-        self.nodes.get_mut(&ino).context("unknown inode")?.opens += 1;
+        let next = self.next.checked_add(1).context("handle overflow")?;
+        let entry = self.nodes.get_mut(&ino).context("unknown inode")?;
+        entry.opens = entry.opens.checked_add(1).context("open count overflow")?;
+        self.next = next;
         self.handles.insert(id, handle);
         Ok(id)
+    }
+    fn directory_handle(
+        &mut self,
+        ino: INodeNo,
+        node: Arc<Node>,
+        entries: Vec<(INodeNo, FileType, OsString)>,
+    ) -> Result<FileHandle> {
+        // The descriptor held during enumeration keeps the backing inode
+        // alive even if its final lookup is forgotten concurrently. Restore
+        // the namespace entry if needed, without inventing a lookup reference.
+        self.nodes.entry(ino).or_insert(Entry {
+            node,
+            lookups: 0,
+            opens: 0,
+        });
+        let result = self.handle(
+            ino,
+            Handle::Directory {
+                ino,
+                entries: Arc::new(entries),
+            },
+        );
+        if result.is_err() {
+            self.prune(ino);
+        }
+        result
     }
     fn release(&mut self, handle: FileHandle) {
         if let Some(handle) = self.handles.remove(&handle) {

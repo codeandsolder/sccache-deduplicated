@@ -76,6 +76,35 @@ fn verified_spool_counts_only_completed_writes_and_checks_exact_content() -> Res
     Ok(())
 }
 
+#[test]
+fn directory_snapshot_handle_survives_concurrent_final_forget() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fd: File = rfs::open(temp.path(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?.into();
+    let metadata = fd.metadata()?;
+    let mut namespace = Namespace {
+        root_inode: 0,
+        nodes: BTreeMap::new(),
+        handles: BTreeMap::new(),
+        next: 1,
+    };
+    let (ino, node) = namespace.register(fd, &metadata)?;
+    namespace.forget(ino, 1);
+    assert!(!namespace.nodes.contains_key(&ino));
+    // The pinned snapshot descriptor still owns the inode after forget.
+    let handle =
+        namespace.directory_handle(ino, node, vec![(ino, FileType::Directory, ".".into())])?;
+    let entry = namespace
+        .nodes
+        .get(&ino)
+        .context("missing pinned directory")?;
+    assert_eq!(entry.lookups, 0);
+    assert_eq!(entry.opens, 1);
+    namespace.release(handle);
+    assert!(!namespace.nodes.contains_key(&ino));
+    assert!(namespace.handles.is_empty());
+    Ok(())
+}
+
 fn blob(bytes: &[u8]) -> BlobRef {
     BlobRef {
         id: ContentId::of(bytes),
