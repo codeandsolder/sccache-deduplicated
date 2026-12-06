@@ -273,7 +273,7 @@ fn local_catalog_refresh_reads_only_changed_mature_files() -> Result<()> {
     std::thread::sleep(std::time::Duration::from_secs(3));
     let hashes = Cell::new(0);
     let (updated, report) = InstallationCatalog::attest_local_with(
-        selection.clone(),
+        selection,
         Some(&path),
         version_is_mature,
         |file, stat| {
