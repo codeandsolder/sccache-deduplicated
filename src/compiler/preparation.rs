@@ -1,0 +1,139 @@
+//! A preparation admission outlives every blocking operation started under
+//! it, including when its async caller is dropped. A per-operation token
+//! makes dropping the waiter observable to synchronous discovery.
+use crate::jobserver::remote::RemotePermit;
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{runtime::Handle, task::JoinError};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+
+#[derive(Clone)]
+pub(super) struct Admission {
+    _permit: Option<Arc<RemotePermit>>,
+    timeout: Duration,
+    output_limit: u64,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            _permit: None,
+            timeout: Duration::from_secs(7200),
+            output_limit: 1 << 30,
+        }
+    }
+}
+
+impl Admission {
+    pub(super) fn new(
+        permit: Option<RemotePermit>,
+        policy: &crate::protocol::NativeNamespacePolicy,
+    ) -> Self {
+        Self {
+            _permit: permit.map(Arc::new),
+            timeout: Duration::from_secs(policy.build_timeout_secs),
+            output_limit: policy.max_result_bytes,
+        }
+    }
+
+    pub(super) async fn scope<F: Future>(&self, future: F) -> F::Output {
+        ADMISSION.scope(self.clone(), future).await
+    }
+}
+
+tokio::task_local! {
+    static ADMISSION: Admission;
+    static CANCELLATION: CancellationToken;
+}
+
+pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
+    let (timeout, output_limit) = ADMISSION
+        .try_with(|admission| (admission.timeout, admission.output_limit))
+        .unwrap_or_else(|_| {
+            let default = Admission::default();
+            (default.timeout, default.output_limit)
+        });
+    let cancellation = CANCELLATION.try_with(Clone::clone).unwrap_or_default();
+    (timeout, output_limit, cancellation)
+}
+
+/// Hold admission until the blocking closure and its owned resources have
+/// been dropped, not until the `JoinHandle` stops being awaited.
+pub async fn blocking<F, R>(pool: &Handle, work: F) -> Result<R, JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let admission = ADMISSION.try_with(Clone::clone).unwrap_or_default();
+    let cancellation = CancellationToken::new();
+    let guard = cancellation.clone().drop_guard();
+    let work = crate::server::activity::inherit_blocking(work);
+    let result = AbortOnDropHandle::new(pool.spawn_blocking(move || {
+        ADMISSION.sync_scope(admission, || CANCELLATION.sync_scope(cancellation, work))
+    }))
+    .await;
+    drop(guard);
+    result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_waiter_keeps_scratch_and_admission_until_blocking_cleanup() -> anyhow::Result<()>
+{
+    use crate::jobserver::remote::{RemoteClient, serve_preparation};
+    use std::{os::unix::net::UnixStream, time::Instant};
+    use tokio::sync::{Semaphore, oneshot};
+
+    let permits = Arc::new(Semaphore::new(1));
+    let (socket, peer) = UnixStream::pair()?;
+    let broker = tokio::spawn(serve_preparation(peer, Arc::clone(&permits)));
+    let client = RemoteClient::new(socket)?;
+    let admission = Admission {
+        _permit: Some(Arc::new(client.acquire().await?)),
+        ..Admission::default()
+    };
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().to_owned();
+    let (started, running) = oneshot::channel();
+    let (observed, cancelled) = oneshot::channel();
+    let (release, cleanup) = std::sync::mpsc::channel();
+    let waiter = tokio::spawn(async move {
+        let pool = Handle::current();
+        admission
+            .scope(blocking(&pool, move || -> anyhow::Result<()> {
+                let _scratch = scratch;
+                started
+                    .send(())
+                    .map_err(|()| anyhow::anyhow!("waiter startup"))?;
+                let (_, _, token) = discovery_limits();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !token.is_cancelled() {
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "blocking cancellation not observed"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                observed
+                    .send(())
+                    .map_err(|()| anyhow::anyhow!("waiter cancellation"))?;
+                cleanup.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            }))
+            .await?
+    });
+    tokio::time::timeout(Duration::from_secs(5), running).await??;
+    waiter.abort();
+    assert!(waiter.await.is_err());
+    tokio::time::timeout(Duration::from_secs(5), cancelled).await??;
+    assert!(path.is_dir(), "scratch removed before blocking cleanup");
+    assert_eq!(permits.available_permits(), 0);
+    release.send(())?;
+    // The same remote broker cannot issue its next grant until cleanup.
+    let next = tokio::time::timeout(Duration::from_secs(5), client.acquire()).await??;
+    assert!(!path.exists());
+    drop(next);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(5), broker).await???;
+    assert_eq!(permits.available_permits(), 1);
+    Ok(())
+}

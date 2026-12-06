@@ -36,7 +36,7 @@ use crate::{
     protocol::{NativeNamespacePolicy, Request, Response},
     server::{
         DistInfo,
-        activity::{self, IntervalKind, TraceInterval},
+        activity::{IntervalKind, TraceInterval},
     },
 };
 
@@ -341,14 +341,14 @@ impl NativeCompilerClient {
         self
     }
 
-    pub(super) async fn acquire_preparation(
-        &self,
-    ) -> Result<Option<crate::jobserver::remote::RemotePermit>> {
-        let Some(budget) = &self.preparation else {
-            return Ok(None);
+    pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
+        let permit = if let Some(budget) = &self.preparation {
+            crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
+            Some(budget.acquire().await?)
+        } else {
+            None
         };
-        crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
-        Ok(Some(budget.acquire().await?))
+        Ok(super::preparation::Admission::new(permit, &self.policy))
     }
 
     #[must_use = "the returned native compiler client carries the observation configuration"]
@@ -562,10 +562,8 @@ impl NativePreparation {
             .collect();
         if !references.is_empty() {
             let client = Arc::clone(&self.client);
-            pool.spawn_blocking(activity::inherit_blocking(move || {
-                client.authorize_references(references)
-            }))
-            .await??;
+            super::preparation::blocking(pool, move || client.authorize_references(references))
+                .await??;
         }
         Ok(digests)
     }
@@ -1618,6 +1616,7 @@ struct NativeLink {
     layout: super::rust_link::NativeLinkLayout,
     expected: Vec<FileObjectSource>,
     physical_cwd: PathBuf,
+    _scratch: tempfile::TempDir,
 }
 
 impl NativeLink {
@@ -1625,7 +1624,6 @@ impl NativeLink {
         layout: super::rust_link::NativeLinkLayout,
         remote: &mut dist::CompileCommand,
         transformer: &dist::PathTransformer,
-        scratch: &Path,
         expected: Vec<FileObjectSource>,
         physical_cwd: PathBuf,
         aliases: &crate::config::CompilerAliases,
@@ -1663,7 +1661,10 @@ impl NativeLink {
                     .context("output path has no native mapping")?,
             ))
         })?;
-        let workspace = NativeLinkWorkspace::new(stages, scratch, |root| {
+        let scratch = tempfile::Builder::new()
+            .prefix("sccache-native-link-")
+            .tempdir()?;
+        let workspace = NativeLinkWorkspace::new(stages, scratch.path(), |root| {
             transformer.to_local(root.to_str().context("non-UTF8 output root")?)
         })?;
         remote.arguments = workspace
@@ -1686,6 +1687,7 @@ impl NativeLink {
             layout,
             expected,
             physical_cwd,
+            _scratch: scratch,
         })
     }
 
@@ -1789,7 +1791,6 @@ fn prepare_dispatch(
     remote: &mut dist::CompileCommand,
     mut transformer: dist::PathTransformer,
     cwd: &Path,
-    scratch: &mut Option<tempfile::TempDir>,
     split: &mut Option<NativeLink>,
     aliases: &crate::config::CompilerAliases,
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, NativePackaging)> {
@@ -1804,20 +1805,15 @@ fn prepare_dispatch(
     let generated_directories = compilation.native_generated_file_directories();
     let append_files = compilation.native_append_files();
     let mut outputs = if let Some(layout) = compilation.native_link_layout() {
-        let directory = tempfile::Builder::new()
-            .prefix("sccache-native-link-")
-            .tempdir()?;
         let link = NativeLink::prepare(
             layout.clone(),
             remote,
             &transformer,
-            directory.path(),
             expected,
             cwd.to_owned(),
             aliases,
         )?;
         let outputs = link.outputs();
-        *scratch = Some(directory);
         *split = Some(link);
         outputs
     } else if compilation.native_relocatable_output() {
@@ -1906,18 +1902,17 @@ async fn prepare_link_action(
 ) -> Result<Option<NativeBuildResult>> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let start = Instant::now();
-    let scratch = tempfile::Builder::new()
-        .prefix("sccache-link-capture-")
-        .tempdir()?;
-    let directory = scratch.path().to_owned();
     let client = &native.client;
     let preparation = native.clone();
     let discovery = Arc::clone(&inputs);
     let mut base = plan.clone();
-    let permit = client.acquire_preparation().await?;
+    let admission = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    let prepared = pool
-        .spawn_blocking(activity::inherit_blocking(move || {
+    let prepared = admission
+        .scope(super::preparation::blocking(pool, move || {
+            let scratch = tempfile::Builder::new()
+                .prefix("sccache-link-capture-")
+                .tempdir()?;
             let capture = discovery
                 .relay()?
                 .map(|(basename, expected)| {
@@ -1925,7 +1920,7 @@ async fn prepare_link_action(
                         base.clone(),
                         &basename,
                         expected,
-                        &directory,
+                        scratch.path(),
                         &preparation.client.toolchain_digests,
                     )
                 })
@@ -1938,11 +1933,11 @@ async fn prepare_link_action(
                     Some(&preparation),
                 )?;
             }
-            Ok::<_, anyhow::Error>((base, capture))
+            Ok::<_, anyhow::Error>((base, capture, scratch))
         }))
         .await??;
-    drop(permit);
-    let (base, capture) = prepared;
+    drop(admission);
+    let (base, capture, scratch) = prepared;
     *plan = base;
     let Some((capture, capture_plan)) = capture else {
         return Ok(None);
@@ -1964,10 +1959,11 @@ async fn prepare_link_action(
     }
     let preparation = native.clone();
     let mut completed = plan.clone();
-    let permit = client.acquire_preparation().await?;
+    let admission = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-    *plan = pool
-        .spawn_blocking(activity::inherit_blocking(move || {
+    *plan = admission
+        .scope(super::preparation::blocking(pool, move || {
+            let _scratch = scratch;
             completed.complete_link_inputs(
                 &inputs,
                 capture.read()?,
@@ -1977,7 +1973,7 @@ async fn prepare_link_action(
             Ok::<_, anyhow::Error>(completed)
         }))
         .await??;
-    drop(permit);
+    drop(admission);
     Ok(None)
 }
 
@@ -2026,15 +2022,15 @@ async fn execute_split_link(
             .manifest
             .take()
             .context("missing successful codegen manifest")?;
-        let preparation = client.acquire_preparation().await?;
+        let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
-        let (link, mut link_plan, artifact) = pool
-            .spawn_blocking(move || {
+        let (link, mut link_plan, artifact) = admission
+            .scope(super::preparation::blocking(pool, move || {
                 let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
                 Ok::<_, anyhow::Error>((link, link_plan, artifact))
-            })
+            }))
             .await??;
-        drop(preparation);
+        drop(admission);
         let failure = prepare_link_action(
             native,
             &mut link_plan,
@@ -2081,7 +2077,7 @@ async fn execute_split_link(
 
 pub(super) async fn compile(
     invocation: NativePreparation,
-    preparation: Option<crate::jobserver::remote::RemotePermit>,
+    preparation: super::preparation::Admission,
     cwd: PathBuf,
     compilation: Box<dyn Compilation>,
     identity: (CacheControl, &str),
@@ -2109,22 +2105,19 @@ pub(super) async fn compile(
     } else {
         ActionMode::Reuse
     };
-    // Hold the private delivery directories until split-link completion.
-    let mut scratch = None;
     let mut split = None;
     let (mut outputs, layout, packagers) = prepare_dispatch(
         compilation,
         &mut remote,
         transformer,
         &cwd,
-        &mut scratch,
         &mut split,
         &client.aliases,
     )?;
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
-    let plan = pool
-        .spawn_blocking(activity::inherit_blocking(move || {
+    let (plan, split, stdout_artifact) = preparation
+        .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &cwd,
@@ -2137,7 +2130,7 @@ pub(super) async fn compile(
             if let Some(stdin) = stdin {
                 plan.attach_stdin(&stdin)?;
             }
-            Ok::<_, anyhow::Error>(plan)
+            Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
         .await??;
     drop(preparation);
@@ -2169,7 +2162,6 @@ pub(super) async fn compile(
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
-    drop(scratch);
     Ok((
         CompileResult::Native(reports, start.elapsed()),
         deliver_compiler_messages(result.output, delivery),
@@ -2457,7 +2449,6 @@ mod tests {
                 layout,
                 &mut remote,
                 &transformer,
-                cwd,
                 expected,
                 cwd.to_path_buf(),
                 &config.compiler_aliases,
@@ -2845,7 +2836,6 @@ mod tests {
             &mut remote,
             transformer,
             &cwd,
-            &mut None,
             &mut None,
             &config.compiler_aliases,
         )?;

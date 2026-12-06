@@ -18,8 +18,10 @@ use nix::{
     unistd::Pid,
 };
 use rustix::{
-    event::{PollFd, PollFlags, poll},
+    event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{Mode, OFlags, open},
+    process::{PidfdFlags, pidfd_open, pidfd_send_signal},
+    time::Timespec,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,12 +30,17 @@ use std::{
     io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
     mem::{offset_of, size_of},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::ffi::{OsStrExt, OsStringExt},
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdout, Command, Output, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 mod executable;
@@ -608,14 +615,143 @@ struct Pending {
     flags: Result<Option<u64>>,
 }
 
-#[derive(Default)]
-struct Tracees {
+/// Absolute query deadline and total output budget. Cancellation is supplied
+/// by the request owner, independently of the blocking tracer thread.
+pub struct QueryControl<'a> {
+    pub deadline: Instant,
+    pub output_limit: u64,
+    pub cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl QueryControl<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(!(self.cancelled)(), "compiler discovery cancelled");
+        ensure!(
+            Instant::now() < self.deadline,
+            "compiler discovery timed out"
+        );
+        Ok(())
+    }
+}
+
+/// The reader monitors cancellation even if both output pipes are closed.
+/// Exact pidfds prevent signalling a reused numeric PID. The tracer still
+/// owns and reaps every tracee; the reader never consumes a ptrace event.
+struct QueryMonitor {
+    live: Mutex<BTreeMap<Pid, OwnedFd>>,
+    stopped: AtomicBool,
+    finished: AtomicBool,
+    failed: AtomicBool,
+    complete: OwnedFd,
+}
+
+impl QueryMonitor {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            live: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            complete: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
+        })
+    }
+
+    fn register(&self, pid: Pid) -> Result<()> {
+        // SIGKILL is process-wide. The ptrace-stopped thread pins its
+        // thread group while we open a process handle, even if its group
+        // leader has already exited. No thread-pidfd ABI is required.
+        let status = fs::read(format!("/proc/{pid}/status"))?;
+        let tgid = status
+            .split(|&byte| byte == b'\n')
+            .find_map(|line| line.strip_prefix(b"Tgid:"))
+            .context("missing tracee thread group")?;
+        let tgid: i32 = std::str::from_utf8(tgid)?.trim().parse()?;
+        let fd = pidfd_open(
+            rustix::process::Pid::from_raw(tgid).context("invalid tracee thread group")?,
+            PidfdFlags::empty(),
+        )?;
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| anyhow::anyhow!("discovery monitor poisoned"))?;
+        if self.stopped.load(Ordering::Acquire) {
+            let _ = pidfd_send_signal(&fd, rustix::process::Signal::KILL);
+        }
+        live.insert(pid, fd);
+        drop(live);
+        Ok(())
+    }
+
+    fn remove(&self, pid: Pid) {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pid);
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for fd in self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            let _ = pidfd_send_signal(fd, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn finish(&self, success: bool) {
+        self.failed.store(!success, Ordering::Relaxed);
+        self.finished.store(true, Ordering::Release);
+        // The atomic state is authoritative even if the wakeup is interrupted.
+        let _ = rustix::io::write(&self.complete, &1_u64.to_ne_bytes());
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.stopped.load(Ordering::Acquire),
+            "compiler discovery stopped"
+        );
+        Ok(())
+    }
+}
+
+struct Tracees<'a> {
+    monitor: &'a QueryMonitor,
     live: BTreeSet<Pid>,
     newborn: BTreeSet<Pid>,
     pending: BTreeMap<Pid, Pending>,
+    completed: bool,
 }
 
-impl Tracees {
+impl<'a> Tracees<'a> {
+    const fn new(monitor: &'a QueryMonitor) -> Self {
+        Self {
+            monitor,
+            live: BTreeSet::new(),
+            newborn: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            completed: false,
+        }
+    }
+
+    fn insert(&mut self, pid: Pid) -> Result<bool> {
+        if self.live.insert(pid) {
+            self.monitor.register(pid)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn remove(&mut self, pid: Pid) {
+        self.live.remove(&pid);
+        self.monitor.remove(pid);
+        self.pending.remove(&pid);
+        self.newborn.remove(&pid);
+    }
+
     fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         ensure!(
@@ -676,10 +812,10 @@ impl Tracees {
             Some(_) => anyhow::bail!("exec replaced an unrelated pending syscall"),
         };
         if old != pid {
-            self.live.remove(&old);
-            self.pending.remove(&pid);
+            self.remove(old);
+            self.remove(pid);
         }
-        self.live.insert(pid);
+        self.insert(pid)?;
         if observations.mode.observes() {
             observations.executed(pid, operand)?;
         }
@@ -711,40 +847,57 @@ impl Tracees {
     }
 }
 
-impl Drop for Tracees {
+impl Drop for Tracees<'_> {
     fn drop(&mut self) {
-        // On discovery error do not leave a stopped process or its children.
-        for pid in &self.live {
-            let _ = kill(*pid, Signal::SIGKILL);
-        }
-        while !self.live.is_empty() {
-            match next_wait() {
-                Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
-                    self.live.remove(&pid);
-                }
-                Ok(status) => {
-                    if let WaitStatus::PtraceEvent(
-                        pid,
-                        _,
-                        libc::PTRACE_EVENT_CLONE
-                        | libc::PTRACE_EVENT_FORK
-                        | libc::PTRACE_EVENT_VFORK,
-                    ) = status
-                        && let Ok(child) = ptrace::getevent(pid)
-                        && let Ok(child) = i32::try_from(child)
-                    {
-                        let child = Pid::from_raw(child);
-                        self.live.insert(child);
-                        let _ = kill(child, Signal::SIGKILL);
-                    }
-                    if let Some(pid) = status.pid() {
-                        let _ = kill(pid, Signal::SIGKILL);
-                        let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
+        if !self.completed {
+            // Signal registered processes by identity, not a possibly reused
+            // thread ID. A failed registration can still leave an unreaped
+            // stopped tracee; only that exact tracer-owned ID needs kill.
+            self.monitor.stop();
+            {
+                let registered = self
+                    .monitor
+                    .live
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for pid in &self.live {
+                    if !registered.contains_key(pid) {
+                        let _ = kill(*pid, Signal::SIGKILL);
                     }
                 }
-                Err(_) => break,
+            }
+            // This dedicated tracer has no other children. Drain through
+            // ECHILD: a fork stop can be pending before its parent event was
+            // processed and must not escape merely because live is empty.
+            loop {
+                match next_wait() {
+                    Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
+                        self.remove(pid);
+                    }
+                    Ok(status) => {
+                        if let WaitStatus::PtraceEvent(
+                            pid,
+                            _,
+                            libc::PTRACE_EVENT_CLONE
+                            | libc::PTRACE_EVENT_FORK
+                            | libc::PTRACE_EVENT_VFORK,
+                        ) = status
+                            && let Ok(child) = ptrace::getevent(pid)
+                            && let Ok(child) = i32::try_from(child)
+                        {
+                            let _ = kill(Pid::from_raw(child), Signal::SIGKILL);
+                        }
+                        if let Some(pid) = status.pid() {
+                            // This PID is stopped under our ptrace ownership.
+                            let _ = kill(pid, Signal::SIGKILL);
+                            let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
+        self.monitor.finish(self.completed);
     }
 }
 
@@ -908,11 +1061,17 @@ impl Observations<'_> {
     }
 }
 
-fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process::ExitStatus> {
-    let mut tracees = Tracees::default();
-    tracees.live.insert(root);
+fn trace(
+    root: Pid,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<std::process::ExitStatus> {
+    let initial = next_wait()?;
+    if let WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _) = initial {
+        tracees.remove(pid);
+    }
     ensure!(
-        next_wait()? == WaitStatus::Stopped(root, Signal::SIGTRAP),
+        initial == WaitStatus::Stopped(root, Signal::SIGTRAP),
         "missing discovery initial exec stop"
     );
     ptrace::setoptions(
@@ -931,17 +1090,16 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
     ptrace::cont(root, None)?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
+        tracees.monitor.check()?;
         match next_wait()? {
             WaitStatus::Exited(pid, code) => {
-                tracees.live.remove(&pid);
-                tracees.pending.remove(&pid);
+                tracees.remove(pid);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(code << 8));
                 }
             }
             WaitStatus::Signaled(pid, signal, core) => {
-                tracees.live.remove(&pid);
-                tracees.pending.remove(&pid);
+                tracees.remove(pid);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(
                         signal as i32 | if core { 128 } else { 0 },
@@ -954,7 +1112,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
                 let child = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
-                if tracees.live.insert(child) {
+                if tracees.insert(child)? {
                     tracees.newborn.insert(child);
                 }
                 ptrace::cont(pid, None)?;
@@ -969,7 +1127,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 tracees.leave_syscall(pid, observations)?;
             }
             WaitStatus::Stopped(pid, signal) => {
-                let newborn = tracees.newborn.remove(&pid) || tracees.live.insert(pid);
+                let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
                 let deliver = if newborn && signal == Signal::SIGSTOP {
                     None
                 } else {
@@ -984,7 +1142,10 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
         }
     }
-    root_status.context("missing discovery process exit")
+    tracees.monitor.check()?;
+    let status = root_status.context("missing discovery process exit")?;
+    tracees.completed = true;
+    Ok(status)
 }
 
 /// Run a source-level query, optionally with canonical snapshot metadata.
@@ -1001,64 +1162,99 @@ pub fn query(
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
     mode: DiscoveryMode,
+    control: &QueryControl<'_>,
 ) -> Result<(Output, DiscoveryPaths)> {
+    control.check()?;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("compiler-discovery".into())
             .spawn_scoped(scope, move || {
-                query_on_tracer(command, private, excluded, stdin, mode)
+                query_on_tracer(command, private, excluded, stdin, mode, control)
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("compiler discovery tracer panicked"))?
     })
 }
 
-/// Drain both blocking pipes on one reader thread. A successful poll allows
-/// one bounded read from each ready pipe, so neither compiler stream can
-/// deadlock behind the other. Once either reaches EOF, drain the survivor.
+/// Drain both pipes and monitor the entire query lifetime. The completion
+/// eventfd avoids adding a polling delay to normal compiler discovery.
 fn drain_output(
-    mut stdout: ChildStdout,
-    mut stderr: ChildStderr,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    monitor: &QueryMonitor,
+    control: &QueryControl<'_>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let mut remaining = control.output_limit;
     let mut buffer = [0; 8192];
     loop {
-        let ready = {
-            let mut fds = [
-                PollFd::new(&stdout, PollFlags::IN),
-                PollFd::new(&stderr, PollFlags::IN),
-            ];
-            match poll(&mut fds, None) {
+        let complete = monitor.finished.load(Ordering::Acquire);
+        if complete && monitor.failed.load(Ordering::Relaxed) {
+            return Ok((out, err));
+        }
+        control.check()?;
+        if complete && stdout.is_none() && stderr.is_none() {
+            return Ok((out, err));
+        }
+        let (out_ready, err_ready) = {
+            let mut fds = Vec::with_capacity(3);
+            let mut add = |fd: Option<_>| {
+                fd.map(|fd| {
+                    let index = fds.len();
+                    fds.push(fd);
+                    index
+                })
+            };
+            let oi = add(stdout.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
+            let ei = add(stderr.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
+            let _ = add((!complete).then(|| PollFd::new(&monitor.complete, PollFlags::IN)));
+            let interval = Timespec::try_from(
+                control
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            )?;
+            match poll(&mut fds, Some(&interval)) {
                 Err(rustix::io::Errno::INTR) => continue,
                 result => {
                     result?;
                 }
             }
-            fds.map(|fd| !fd.revents().is_empty())
+            let ready = |index: Option<usize>| index.is_some_and(|i| !fds[i].revents().is_empty());
+            (ready(oi), ready(ei))
         };
-        if ready[0] && !read_output_chunk(&mut stdout, &mut buffer, &mut out)? {
-            stderr.read_to_end(&mut err)?;
-            break;
+        if out_ready
+            && let Some(reader) = stdout.as_mut()
+            && !read_output_chunk(reader, &mut buffer, &mut out, &mut remaining)?
+        {
+            stdout = None;
         }
-        if ready[1] && !read_output_chunk(&mut stderr, &mut buffer, &mut err)? {
-            stdout.read_to_end(&mut out)?;
-            break;
+        if err_ready
+            && let Some(reader) = stderr.as_mut()
+            && !read_output_chunk(reader, &mut buffer, &mut err, &mut remaining)?
+        {
+            stderr = None;
         }
     }
-    Ok((out, err))
 }
 
 fn read_output_chunk(
     reader: &mut impl Read,
     buffer: &mut [u8],
     output: &mut Vec<u8>,
-) -> io::Result<bool> {
+    remaining: &mut u64,
+) -> Result<bool> {
     loop {
         match reader.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => {
                 let read = result?;
+                *remaining = remaining
+                    .checked_sub(u64::try_from(read)?)
+                    .context("compiler discovery output exceeded its budget")?;
                 output.extend_from_slice(&buffer[..read]);
                 return Ok(read != 0);
             }
@@ -1072,7 +1268,10 @@ fn query_on_tracer(
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
     mode: DiscoveryMode,
+    control: &QueryControl<'_>,
 ) -> Result<(Output, DiscoveryPaths)> {
+    control.check()?;
+    let monitor = QueryMonitor::new()?;
     if let Some(bytes) = stdin {
         let mut input = tempfile::tempfile_in(private)?;
         input.write_all(bytes)?;
@@ -1109,11 +1308,14 @@ fn query_on_tracer(
             Ok(())
         });
     }
+    control.check()?;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
+    let mut tracees = Tracees::new(&monitor);
+    tracees.insert(root)?;
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
     let mut observations = Observations {
@@ -1124,18 +1326,178 @@ fn query_on_tracer(
         mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
-        let reader = scope.spawn(move || drain_output(stdout, stderr));
-        let status = trace(root, &mut observations)?;
+        let reader = std::thread::Builder::new()
+            .name("discovery-output".into())
+            .spawn_scoped(scope, || {
+                // A panic or error in the reader must also wake the blocked tracer.
+                struct StopOnDrop<'a>(&'a QueryMonitor, bool);
+                impl Drop for StopOnDrop<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.stop();
+                        }
+                    }
+                }
+                let mut stop = StopOnDrop(&monitor, true);
+                let result = drain_output(stdout, stderr, &monitor, control);
+                stop.1 = result.is_err();
+                result
+            })?;
+        let status = trace(root, &mut observations, &mut tracees);
+        drop(tracees);
         let (stdout, stderr) = reader
             .join()
             .map_err(|_| anyhow::anyhow!("discovery output reader panicked"))??;
         Ok(Output {
-            status,
+            status: status?,
             stdout,
             stderr,
         })
     })?;
     Ok((output, observations.paths))
+}
+
+#[cfg(test)]
+fn test_query(
+    command: Command,
+    private: &Path,
+    excluded: &BTreeSet<PathBuf>,
+    stdin: Option<&[u8]>,
+    mode: DiscoveryMode,
+) -> Result<(Output, DiscoveryPaths)> {
+    query(
+        command,
+        private,
+        excluded,
+        stdin,
+        mode,
+        &QueryControl {
+            deadline: Instant::now() + Duration::from_secs(60),
+            output_limit: 1 << 30,
+            cancelled: &|| false,
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn cancelled_discovery_does_not_launch_a_process() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(directory.path())
+        .args(["-c", "touch launched"]);
+    let result = query(
+        command,
+        directory.path(),
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::Observe,
+        &QueryControl {
+            deadline: Instant::now() + Duration::from_secs(5),
+            output_limit: 1024,
+            cancelled: &|| true,
+        },
+    );
+    let error = result.err().context("cancelled query succeeded")?;
+    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    assert!(!directory.path().join("launched").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace, seccomp and pidfd support"]
+fn cancellation_stops_detached_descendants_after_pipes_close() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let marker = directory.path().join("child.pid");
+    let start = Instant::now();
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(directory.path()).args([
+        "-c",
+        "exec >/dev/null 2>&1; /usr/bin/setsid /bin/sh -c 'echo $$ > child.pid; exec /usr/bin/sleep 60' & wait",
+    ]);
+    // Cancel only after the actual descendant has started. Its session is
+    // independent of the compiler's process group and both pipes are closed.
+    let result = query(
+        command,
+        directory.path(),
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::Observe,
+        &QueryControl {
+            deadline: start + Duration::from_secs(5),
+            output_limit: 1024,
+            cancelled: &|| {
+                fs::read_to_string(&marker).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+            },
+        },
+    );
+    let error = result
+        .err()
+        .context("cancelled descendant query succeeded")?;
+    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    let pid: i32 = fs::read_to_string(marker)?.trim().parse()?;
+    let status = fs::read_to_string(format!("/proc/{pid}/stat"));
+    // A descendant reparented to init may briefly remain a zombie, but it
+    // cannot still be running or stopped under the tracer's ownership.
+    assert!(
+        status.is_err()
+            || status.as_ref().is_ok_and(|text| text
+                .rsplit_once(") ")
+                .is_some_and(|(_, fields)| fields.starts_with("Z ") || fields.starts_with("X "))),
+        "{status:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace, seccomp and pidfd support"]
+fn discovery_deadline_and_combined_capture_budget() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(directory.path())
+        .args(["-c", "exec >/dev/null 2>&1; exec /usr/bin/sleep 60"]);
+    let start = Instant::now();
+    let result = query(
+        command,
+        directory.path(),
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::Observe,
+        &QueryControl {
+            deadline: start + Duration::from_millis(200),
+            output_limit: 1024,
+            cancelled: &|| false,
+        },
+    );
+    let error = result.err().context("timed out query succeeded")?;
+    assert!(error.to_string().contains("timed out"), "{error:#}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(directory.path()).args([
+        "-c",
+        "printf 12345 >&2; exec 2>&-; printf 67890; exec /usr/bin/sleep 60",
+    ]);
+    let start = Instant::now();
+    let result = query(
+        command,
+        directory.path(),
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::Observe,
+        &QueryControl {
+            deadline: start + Duration::from_secs(5),
+            output_limit: 9,
+            cancelled: &|| false,
+        },
+    );
+    let error = result.err().context("over-budget query succeeded")?;
+    assert!(error.to_string().contains("output exceeded"), "{error:#}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    Ok(())
 }
 
 #[test]
@@ -1203,7 +1565,7 @@ fn stat_observations_classify_resolved_symlink_targets() -> Result<()> {
             command.arg("-L");
         }
         command.args(["-c", "%Y", "file-alias", "dir-alias"]);
-        let (output, paths) = query(
+        let (output, paths) = test_query(
             command,
             &private,
             &BTreeSet::new(),
@@ -1243,7 +1605,7 @@ fn discovery_drains_both_pipes_and_preserves_exit_status() -> Result<()> {
             "for i in 1 2 3; do head -c 131072 /dev/zero; head -c 131072 /dev/zero | tr '\\000' E >&2; done; exec {close}>&-; {} ; exit 17",
             if close == "1" { "printf tail >&2" } else { "printf tail" },
         )]);
-        let (output, _) = query(
+        let (output, _) = test_query(
             command,
             private,
             &BTreeSet::new(),
@@ -1384,7 +1746,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
             .env("TZ", "UTC")
             .env("SOURCE_DATE_EPOCH", "0")
             .args(["-E", "-P", "source.c"]);
-        let (output, observed) = query(
+        let (output, observed) = test_query(
             command,
             &private,
             &BTreeSet::new(),
@@ -1422,7 +1784,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     command
         .current_dir(temp.path())
         .args(["-c", "%Y %a", "source.c"]);
-    let (output, _) = query(
+    let (output, _) = test_query(
         command,
         &private,
         &BTreeSet::new(),
@@ -1442,7 +1804,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     command
         .current_dir(temp.path())
         .args(["-c", "%Y", "source.c"]);
-    let (output, observed) = query(
+    let (output, observed) = test_query(
         command,
         &private,
         &BTreeSet::from([source.clone()]),
@@ -1481,7 +1843,7 @@ fn normalization_only_preserves_writable_and_excluded_metadata() -> Result<()> {
             "-c",
             "test -r alias && readlink alias && exec 3<alias 4<>write-alias && exec /usr/bin/stat -Lc '%Y %a' source alias writable write-alias excluded private/scratch",
         ]);
-        query(command, &private, &excluded, None, mode)
+        test_query(command, &private, &excluded, None, mode)
     };
     let (observed, paths) = run(DiscoveryMode::NormalizeAndObserve)?;
     let (only, omitted) = run(DiscoveryMode::NormalizeOnly)?;
@@ -1540,7 +1902,7 @@ fn excluded_syscalls_preserve_physical_metadata_and_resolved_aliases() -> Result
         "private/source-alias",
         "source",
     ]);
-    let (output, observed) = query(
+    let (output, observed) = test_query(
         command,
         &private,
         &BTreeSet::from([excluded.clone()]),
@@ -1580,7 +1942,7 @@ fn successful_exec_observations_retain_aliases_and_actual_images() -> Result<()>
     command
         .current_dir(&root)
         .args(["-c", "cd nested; ./tool; exec ./tool"]);
-    let (output, observed) = query(
+    let (output, observed) = test_query(
         command,
         &private,
         &BTreeSet::new(),
@@ -1615,7 +1977,7 @@ fn successful_exec_retains_intermediate_shebang_aliases() -> Result<()> {
     symlink(&inner, &alias)?;
     fs::write(&outer, format!("#!{}\n", alias.display()))?;
     fs::set_permissions(&outer, fs::Permissions::from_mode(0o755))?;
-    let (output, observed) = query(
+    let (output, observed) = test_query(
         Command::new(&outer),
         &private,
         &BTreeSet::new(),
@@ -1684,7 +2046,7 @@ int main(int argc, char **argv) {
     for (path, relative) in [(&directory, Some("target")), (&alias, None)] {
         let mut command = Command::new(&helper);
         command.arg(path).args(relative);
-        let (output, observed) = query(
+        let (output, observed) = test_query(
             command,
             &private,
             &BTreeSet::new(),

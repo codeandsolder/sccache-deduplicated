@@ -497,6 +497,21 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Native preparation may own a remote admission across blocking work.
+pub(crate) async fn blocking_input_work<F, R>(
+    pool: &tokio::runtime::Handle,
+    work: F,
+) -> std::result::Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    return crate::compiler::preparation::blocking(pool, work).await;
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    pool.spawn_blocking(work).await
+}
+
 /// Execute one ordered blocking batch rather than one task/thread per input.
 /// Concurrent compile requests already provide file-level I/O concurrency.
 /// Keeping one task per independent dependency list also bounds archive
@@ -530,20 +545,19 @@ where
     // Dropping an async caller cannot interrupt an in-progress blocking
     // file read, but must not continue through the rest of the batch.
     let guard = CancelBatch(Arc::clone(&cancelled));
-    let hashes = pool
-        .spawn_blocking(move || {
-            inputs
-                .iter()
-                .map(|input| {
-                    anyhow::ensure!(
-                        !cancelled.load(Ordering::Relaxed),
-                        "input hash batch cancelled"
-                    );
-                    hash(input)
-                })
-                .collect()
-        })
-        .await?;
+    let hashes = blocking_input_work(pool, move || {
+        inputs
+            .iter()
+            .map(|input| {
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "input hash batch cancelled"
+                );
+                hash(input)
+            })
+            .collect()
+    })
+    .await?;
     drop(guard);
     hashes
 }
