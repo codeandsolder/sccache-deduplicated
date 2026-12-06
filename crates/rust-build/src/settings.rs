@@ -534,6 +534,12 @@ impl Settings {
         Ok(result)
     }
 
+    pub(crate) fn invocation_variable(&self, name: &str) -> Option<&OsStr> {
+        self.invocation_environment
+            .get(OsStr::new(name))
+            .map(OsString::as_os_str)
+    }
+
     /// Return the configured installation root, when present.
     pub fn toolchain_root(&self) -> Option<&Path> {
         self.document
