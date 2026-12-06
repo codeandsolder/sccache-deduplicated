@@ -1065,6 +1065,7 @@ where
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    #[must_use = "the returned service uses the shared probe memo"]
     pub(crate) fn with_compiler_probes(
         mut self,
         probes: Arc<crate::compiler::probe_memo::ProbeMemo>,
@@ -1524,7 +1525,7 @@ where
         env: &[(OsString, OsString)],
     ) -> Result<Box<dyn Compiler<C>>> {
         let path = self.compiler_aliases.resolve(path)?;
-        let (compiler, _) = get_compiler_info::<C>(
+        let detection = get_compiler_info::<C>(
             self.creator.clone(),
             &path,
             &cwd,
@@ -1546,8 +1547,17 @@ where
                     .native_compiler()
                     .map(|_| Arc::clone(&self.compiler_probes)),
             },
-        )
-        .await?;
+        );
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let result = if let Some(client) = self.native_compiler() {
+            crate::compiler::preparation::limit_detection(client.namespace_policy(), detection)
+                .await
+        } else {
+            detection.await
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let result = detection.await;
+        let (compiler, _) = result?;
         Ok(compiler)
     }
 

@@ -2378,7 +2378,11 @@ impl RustupProxy {
         let state = match state {
             Ok(ProxyPath::ToBeDiscovered) => {
                 // still no rustup found, use which crate to find one
-                match which::which(proxy_name) {
+                let paths = env
+                    .iter()
+                    .find(|(key, _)| key == "PATH")
+                    .map(|(_, value)| value);
+                match which::which_in(proxy_name, paths, cwd) {
                     Ok(proxy_candidate) => {
                         warn!(
                             "proxy: rustup found, but not where it was expected (next to rustc {})",
