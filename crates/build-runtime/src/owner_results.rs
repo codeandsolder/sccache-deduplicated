@@ -519,7 +519,13 @@ mod tests {
         let manifest = publish_worker(&worker, &first, b"object")?;
         let catalog = ResultCatalog::open(&scheduler, 11, 4096)?;
         for fingerprint in [&first, &second] {
-            catalog.publish(fingerprint, VerifiedOwnerManifest::new(manifest.clone())?.as_ref(), peer, None, ActionMode::Reuse)?;
+            catalog.publish(
+                fingerprint,
+                VerifiedOwnerManifest::new(manifest.clone())?.as_ref(),
+                peer,
+                None,
+                ActionMode::Reuse,
+            )?;
         }
         let limit = catalog.stats()?.metadata_bytes;
         drop(catalog);
