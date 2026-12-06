@@ -178,6 +178,8 @@ pub struct Planner<'a> {
     binary_publications: Vec<Vec<usize>>,
     file_names: BTreeMap<FilenameSignature, Vec<FilenamePattern>>,
     clippy_inputs: BTreeMap<usize, PathBuf>,
+    clippy: Option<PathBuf>,
+    rustdoc: Option<PathBuf>,
 }
 
 /// A validated logical selection. Only lowering may produce an executable planner.
@@ -197,6 +199,7 @@ impl<'a> SelectedPlan<'a> {
     /// # Errors
     /// Failed compiler output queries or conflicting destinations.
     pub fn lower(mut self) -> Result<(Planner<'a>, BuildGraph)> {
+        self.planner.resolve_companions(&self.readiness)?;
         self.planner.lower_outputs(&self.readiness)?;
         self.planner.resolve_lto(&self.readiness);
         Ok((self.planner, self.readiness))
@@ -310,6 +313,8 @@ impl<'a> Planner<'a> {
             binary_publications: vec![Vec::new(); graph.units.len()],
             file_names: BTreeMap::new(),
             clippy_inputs: BTreeMap::new(),
+            clippy: None,
+            rustdoc: None,
         };
         planner.allocate()?;
         planner.dependencies()?;
@@ -322,25 +327,39 @@ impl<'a> Planner<'a> {
         self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script
     }
 
+    // Select companions only after the actual reachable action closure is known.
+    // Provisioning and logical selection never need to execute Clippy or rustdoc.
+    fn resolve_companions(&mut self, readiness: &BuildGraph) -> Result<()> {
+        let mut clippy_units = BTreeSet::new();
+        let mut docs = false;
+        for index in readiness.reverse_topological() {
+            match self.nodes[index].action {
+                Action::Compile { unit, script, .. } if self.uses_clippy(unit, script) => {
+                    clippy_units.insert(unit);
+                }
+                Action::Rustdoc { .. } => docs = true,
+                _ => {}
+            }
+        }
+        if docs {
+            self.rustdoc = Some(self.toolchain.rustdoc()?);
+        }
+        if !clippy_units.is_empty() {
+            self.clippy = Some(self.toolchain.clippy()?);
+            self.install_clippy_inputs(clippy_units)?;
+        }
+        Ok(())
+    }
+
     /// Freeze one content-addressed lint input per active Clippy unit before
     /// dispatch. Multiple targets of that unit share the same immutable bytes.
     /// A native driver is never asked to resolve the workspace again.
     ///
     /// # Errors
     /// Missing graph metadata or inability to write the leased input.
-    pub fn install_clippy_inputs(&mut self) -> Result<()> {
-        ensure!(
-            self.toolchain.clippy.is_some(),
-            "native Clippy driver unavailable"
-        );
+    fn install_clippy_inputs(&mut self, units: BTreeSet<usize>) -> Result<()> {
         let directory = self.intermediate.join("clippy-inputs");
         std::fs::create_dir_all(&directory)?;
-        let units = self
-            .active_units
-            .iter()
-            .copied()
-            .filter(|unit| self.uses_clippy(*unit, false))
-            .collect::<Vec<_>>();
         let mut projection = crate::metadata::ClippyProjection::new(self.workspace, self.graph)?;
         let mut installed = BTreeSet::new();
         for unit in units {
@@ -1242,7 +1261,7 @@ impl<'a> Planner<'a> {
         );
         set("CARGO_TARGET_DIR", self.intermediate.as_os_str().to_owned());
         set("RUSTC", self.toolchain.rustc.as_os_str().to_owned());
-        if let Some(rustdoc) = &self.toolchain.rustdoc {
+        if let Some(rustdoc) = &self.rustdoc {
             set("RUSTDOC", rustdoc.as_os_str().to_owned());
         }
         env
@@ -1389,8 +1408,7 @@ impl<'a> Planner<'a> {
                     input.as_os_str().to_owned(),
                 ],
             );
-            self.toolchain
-                .clippy
+            self.clippy
                 .as_deref()
                 .context("clippy driver unavailable")?
         } else {
@@ -1563,10 +1581,7 @@ impl<'a> Planner<'a> {
         )?);
         Ok(PlanAction::Process {
             command: command(
-                self.toolchain
-                    .rustdoc
-                    .as_deref()
-                    .context("missing rustdoc")?,
+                self.rustdoc.as_deref().context("missing rustdoc")?,
                 &manifest.root,
                 args,
                 env,
@@ -1933,6 +1948,87 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn companion_selection_follows_reachable_actions_not_invocation_mode() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let installation = root.join("installation");
+        fs::create_dir_all(installation.join("bin"))?;
+        let compiler = installation.join("bin/rustc");
+        fs::write(
+            &compiler,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n--print=sysroot) printf '%s\\n' '{}' ;;\n-vV) printf 'rustc fixture\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.100.0-nightly\\n' ;;\n'--print cfg') printf 'unix\\n' ;;\n*) exit 42 ;;\nesac\n",
+                installation.display()
+            ),
+        )?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n[lib]\ndoctest=false\n",
+        )?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain = Toolchain::from_root(&root, &installation, None, &settings)?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: true,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        for mode in [Mode::Build, Mode::Test, Mode::Doc, Mode::Clippy] {
+            let options = PlanOptions {
+                mode,
+                ..PlanOptions::default()
+            };
+            let mut selected = Planner::select(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                root.join("intermediate"),
+                root.join("target"),
+            )?;
+            assert_eq!(selected.active_units().collect::<Vec<_>>(), [0]);
+            assert!(selected.planner.clippy.is_none());
+            assert!(selected.planner.rustdoc.is_none());
+            match mode {
+                Mode::Build | Mode::Test => {
+                    selected.planner.resolve_companions(&selected.readiness)?;
+                }
+                Mode::Doc | Mode::Clippy => {
+                    let error = selected
+                        .planner
+                        .resolve_companions(&selected.readiness)
+                        .err()
+                        .context("missing execution companion accepted")?;
+                    let expected = if mode == Mode::Doc {
+                        "rustdoc"
+                    } else {
+                        "native Clippy"
+                    };
+                    assert!(format!("{error:#}").contains(expected));
+                }
+                _ => bail!("unexpected fixture mode"),
+            }
+        }
+        assert!(!root.join("intermediate/clippy-inputs").exists());
+        Ok(())
+    }
+
     #[test]
     fn selection_is_independent_of_filename_probes_and_publication_cardinality() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1951,7 +2047,7 @@ crate-type = ["rlib", "staticlib"]
         )?;
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let mut toolchain = Toolchain::discover(&root, None, None, None, false, false, &settings)?;
+        let mut toolchain = Toolchain::discover(&root, None, None, None, &settings)?;
         let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
         let graph = Graph::resolve(
             &sources,
@@ -2048,7 +2144,7 @@ default-run = "shared"
         }
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let toolchain = Toolchain::discover(&root, None, None, None, false, false, &settings)?;
+        let toolchain = Toolchain::discover(&root, None, None, None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::default(),
@@ -2202,7 +2298,7 @@ default-run = "shared"
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
         let mut settings = Settings::default();
         settings.document = toml::from_str("[profile.dev]\nlto = \"thin\"\n")?;
-        let toolchain = Toolchain::discover(&fixture, None, None, None, false, false, &settings)?;
+        let toolchain = Toolchain::discover(&fixture, None, None, None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,

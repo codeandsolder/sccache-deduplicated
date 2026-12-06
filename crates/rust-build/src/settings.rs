@@ -15,8 +15,8 @@ use toml::{Table, Value};
 #[derive(Debug)]
 pub struct Toolchain {
     pub rustc: PathBuf,
-    pub clippy: Option<PathBuf>,
-    pub rustdoc: Option<PathBuf>,
+    sysroot: PathBuf,
+    probe_cwd: PathBuf,
     pub host: Platform,
     pub target: Platform,
     pub version: String,
@@ -120,12 +120,10 @@ impl Toolchain {
         rustc: Option<&Path>,
         toolchain: Option<&str>,
         target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
         settings: &Settings,
     ) -> Result<Self> {
         let rustc = tool("rustc", rustc, toolchain, cwd)?;
-        Self::from_compiler(cwd, rustc, target, clippy, docs, None, settings)
+        Self::from_compiler(cwd, rustc, target, None, settings)
     }
 
     /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
@@ -137,23 +135,19 @@ impl Toolchain {
         cwd: &Path,
         root: &Path,
         target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
         settings: &Settings,
     ) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
         let compiler = root
             .join("bin")
             .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        Self::from_compiler(cwd, compiler, target, clippy, docs, Some(&root), settings)
+        Self::from_compiler(cwd, compiler, target, Some(&root), settings)
     }
 
     fn from_compiler(
         cwd: &Path,
         rustc: PathBuf,
         target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
         root: Option<&Path>,
         settings: &Settings,
     ) -> Result<Self> {
@@ -197,16 +191,10 @@ impl Toolchain {
         } else {
             (host.clone(), host_flags.clone())
         };
-        let clippy = clippy
-            .then(|| native_clippy(&sysroot, cwd, &version))
-            .transpose()?;
-        let rustdoc = docs
-            .then(|| installation_tool(&sysroot, "rustdoc"))
-            .transpose()?;
         Ok(Self {
             rustc,
-            clippy,
-            rustdoc,
+            sysroot,
+            probe_cwd: cwd.to_owned(),
             host,
             target: target_platform,
             version,
@@ -214,6 +202,14 @@ impl Toolchain {
             host_flags,
             target_flags,
         })
+    }
+
+    pub(crate) fn clippy(&self) -> Result<PathBuf> {
+        native_clippy(&self.sysroot, &self.probe_cwd, &self.version)
+    }
+
+    pub(crate) fn rustdoc(&self) -> Result<PathBuf> {
+        installation_tool(&self.sysroot, "rustdoc")
     }
 
     /// Compiler flags used to derive this exact platform configuration.
