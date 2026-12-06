@@ -63,12 +63,22 @@ if timeout 10 env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
 fi
 rg -q 'native CAS configuration is required' "$root/missing-native.log"
 [[ ! -S "$root/missing.sock" ]]
-# Inherit an FD above the historical sweep cap and above the launcher's
-# lowered soft limit. Foreground startup must close it too.
+# Exercise a descriptor above the historical sweep cap whenever the
+# runner's inherited hard limit permits it. On restricted runners, use
+# the highest available descriptor, still above the lowered soft limit.
+hard_limit=$(ulimit -Hn)
+inherited_fd=70000
+if [[ $hard_limit != unlimited ]] && (( hard_limit <= inherited_fd )); then
+    inherited_fd=$((hard_limit - 1))
+fi
+(( inherited_fd >= 64 ))
+soft_limit=$((inherited_fd > 1024 ? 1024 : inherited_fd - 1))
 (
-    ulimit -Sn 131072
-    exec 70000>"$root/root-private/inherited-fd"
-    ulimit -Sn 1024
+    ulimit -Sn "$((inherited_fd + 1))"
+    # The descriptor number is computed from an integer limit; the
+    # pathname is expanded only within the quoted redirection.
+    eval 'exec '"$inherited_fd"'>"$root/root-private/inherited-fd"'
+    ulimit -Sn "$soft_limit"
     exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" SCCACHE_CONF="$root/server.json" \
         SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 \
         SCCACHE_IDLE_TIMEOUT=0 SCCACHE_LOG=info,sccache::server::shared::digests=debug "$root/sccache"
@@ -98,7 +108,7 @@ for ((i=0; i<200; i++)); do
 done
 [[ $(stat -c '%u:%g:%a' "$root/service.sock") == "0:$gid:660" ]]
 stats >/dev/null
-[[ ! -e /proc/$server_pid/fd/70000 ]]
+[[ ! -e /proc/$server_pid/fd/$inherited_fd ]]
 
 # An explicit preprocessing query may produce more than the maximum IPC
 # frame. Check byte-exact delivery through both the private executor and
