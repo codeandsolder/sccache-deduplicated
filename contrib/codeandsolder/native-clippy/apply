@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Apply the native lint-input consumer to the exact qualified upstream revision.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$here/../../.." && pwd)
+rust=${1:?usage: apply RUST_SOURCE_CHECKOUT}
+revision=6c709eb428d472a3c3d93681c1ba37d44a1c27cf
+if [[ $(git -C "$rust" rev-parse HEAD) != "$revision" ]]; then
+    echo "native Clippy patch requires Rust revision $revision" >&2
+    exit 1
+fi
+schema=src/tools/clippy/clippy_lints/src/cargo/native_metadata.rs
+if [[ -e "$rust/$schema" ]]; then
+    echo 'native Clippy input schema already exists' >&2
+    exit 1
+fi
+git -C "$rust" apply --check "$here/driver.patch"
+git -C "$rust" apply "$here/driver.patch"
+cp -- "$repo/crates/rust-build/src/metadata/clippy_input.rs" "$rust/$schema"

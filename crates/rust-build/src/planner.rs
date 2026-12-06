@@ -163,6 +163,7 @@ pub struct Planner<'a> {
     binaries: Vec<BTreeMap<String, (usize, PathBuf)>>,
     binary_publications: Vec<Vec<usize>>,
     file_names: BTreeMap<(bool, bool, Vec<String>), Vec<String>>,
+    clippy_inputs: BTreeMap<usize, PathBuf>,
 }
 
 fn bytes(value: &OsStr) -> Vec<u8> {
@@ -279,11 +280,50 @@ impl<'a> Planner<'a> {
             binaries: vec![BTreeMap::new(); graph.units.len()],
             binary_publications: vec![Vec::new(); graph.units.len()],
             file_names: BTreeMap::new(),
+            clippy_inputs: BTreeMap::new(),
         };
         planner.allocate()?;
         planner.dependencies()?;
         planner.resolve_lto()?;
         Ok(planner)
+    }
+
+    fn uses_clippy(&self, unit: usize, script: bool) -> bool {
+        self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script
+    }
+
+    /// Freeze one content-addressed lint input per active Clippy unit before
+    /// dispatch. Multiple targets of that unit share the same immutable bytes.
+    /// A native driver is never asked to resolve the workspace again.
+    ///
+    /// # Errors
+    /// Missing graph metadata or inability to write the leased input.
+    pub fn install_clippy_inputs(&mut self, metadata: &crate::WorkspaceMetadata) -> Result<()> {
+        ensure!(
+            self.toolchain.native_clippy_metadata(),
+            "driver lacks native metadata capability"
+        );
+        let directory = self.intermediate.join("clippy-inputs");
+        std::fs::create_dir_all(&directory)?;
+        let units = self
+            .active_units
+            .iter()
+            .copied()
+            .filter(|unit| self.uses_clippy(*unit, false))
+            .collect::<Vec<_>>();
+        let mut installed = BTreeSet::new();
+        for unit in units {
+            let input = serde_json::to_vec(&metadata.clippy_input(unit)?)?;
+            let digest = blake3::hash(&input);
+            let path = directory.join(format!("{digest}.json"));
+            // Every file is installed before any compiler request can read it.
+            // Identical views within the session share a single leased file.
+            if installed.insert(path.clone()) {
+                std::fs::write(&path, input)?;
+            }
+            self.clippy_inputs.insert(unit, path);
+        }
+        Ok(())
     }
 
     fn unit_manifest(&self, unit: usize) -> &Manifest {
@@ -1261,13 +1301,26 @@ impl<'a> Planner<'a> {
         self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
         args.extend_from_slice(self.toolchain.rustflags(host));
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
-        if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
+        if self.uses_clippy(unit, script) {
             args.extend(self.options.trailing.iter().cloned());
         }
         if !self.graph.units[unit].root {
             args.extend(["--cap-lints".into(), "allow".into()]);
         }
-        let exe = if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
+        let exe = if self.uses_clippy(unit, script) {
+            if self.toolchain.native_clippy_metadata() {
+                let input = self
+                    .clippy_inputs
+                    .get(&unit)
+                    .context("native Clippy input was not installed")?;
+                args.splice(
+                    0..0,
+                    [
+                        crate::CLIPPY_METADATA_ARGUMENT.into(),
+                        input.as_os_str().to_owned(),
+                    ],
+                );
+            }
             self.toolchain
                 .clippy
                 .as_deref()

@@ -654,7 +654,7 @@ impl BuildRequest<'_> {
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let planner = Planner::new(
+        let mut planner = Planner::new(
             &graph,
             workspace,
             settings,
@@ -671,6 +671,14 @@ impl BuildRequest<'_> {
                 writeln!(output, "{declaration}")?;
             }
             return Ok(0);
+        }
+        if toolchain.native_clippy_metadata() {
+            planner.install_clippy_inputs(&sccache_rust_build::workspace_metadata(
+                workspace,
+                target_root,
+                &sources.registries,
+                Some((&graph, &sources)),
+            )?)?;
         }
         execute_plan(&planner, &graph, args, lease)
     }
