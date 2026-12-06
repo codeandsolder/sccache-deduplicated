@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use crate::compiler::FileObjectSource;
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-use crate::compiler::NativePackaging;
 use crate::compiler::{
     ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
     CompilerKind, GenerateHashKeyContext, HashResult, Language,
 };
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::compiler::{NativePackaging, packaging::CToolchainScope};
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -3176,7 +3176,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         {
             CompilerPackagingPolicy::PreprocessedC
         } else {
-            CompilerPackagingPolicy::Default
+            CompilerPackagingPolicy::CFull
         }
     }
 
@@ -3465,7 +3465,7 @@ fn real_cross_gcc_package_preserves_executable_helper_search_path() -> Result<()
     };
     let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
     let tree = packager
-        .package_builder(pkg::ToolchainScope::Default)?
+        .package_builder(CToolchainScope::Full)?
         .into_native_toolchain()?
         .mapping
         .prepare()?
@@ -3519,7 +3519,7 @@ impl CToolchainPackager {
             };
             if let Some(name) = frontend {
                 let path = self
-                    .named_tool("prog", name, pkg::ToolchainScope::PreprocessedC)?
+                    .named_tool("prog", name, CToolchainScope::Preprocessed)?
                     .context("GCC selected frontend unavailable")?;
                 files.extend(super::c_toolchain::selected_compiler_libraries(
                     &path,
@@ -3530,9 +3530,7 @@ impl CToolchainPackager {
                 executables.insert(path.canonicalize()?);
                 files.push(path);
             }
-            if let Some(path) =
-                self.named_tool("file", "specs", pkg::ToolchainScope::PreprocessedC)?
-            {
+            if let Some(path) = self.named_tool("file", "specs", CToolchainScope::Preprocessed)? {
                 files.push(path);
             }
         }
@@ -3552,7 +3550,7 @@ impl CToolchainPackager {
             .collect();
         let assembler = if external_assembler {
             let path = self
-                .named_tool("prog", "as", pkg::ToolchainScope::PreprocessedC)?
+                .named_tool("prog", "as", CToolchainScope::Preprocessed)?
                 .context("selected assembler unavailable")?;
             executables.insert(path.canonicalize()?);
             let mut identity = Digest::new();
@@ -3583,7 +3581,7 @@ impl CToolchainPackager {
         &self,
         kind: &str,
         name: &str,
-        scope: pkg::ToolchainScope,
+        scope: CToolchainScope,
     ) -> Result<Option<PathBuf>> {
         use std::os::unix::ffi::OsStringExt;
         let output = process::Command::new(&self.executable)
@@ -3625,7 +3623,7 @@ impl CToolchainPackager {
         };
         // PATH aliases are not execution inputs. Package the selected
         // executable, rather than the spelling of the caller's search dir.
-        if scope == pkg::ToolchainScope::PreprocessedC {
+        if scope == CToolchainScope::Preprocessed {
             Ok(Some(path.canonicalize()?))
         } else {
             Ok(Some(path))
@@ -3641,7 +3639,7 @@ impl CToolchainPackager {
 impl CToolchainPackager {
     pub(super) fn package_builder(
         self,
-        scope: pkg::ToolchainScope,
+        scope: CToolchainScope,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         info!("Generating toolchain {}", self.executable.display());
         let mut package_builder = pkg::ToolchainPackageBuilder::new();
@@ -3651,7 +3649,7 @@ impl CToolchainPackager {
 
         let mut add_named_prog = |name: &str| -> Result<()> {
             if let Some(path) = self.named_tool("prog", name, scope)? {
-                if scope == pkg::ToolchainScope::PreprocessedC {
+                if scope == CToolchainScope::Preprocessed {
                     helpers.push((OsString::from(name), path.clone()));
                 }
                 executables.push(path);
@@ -3726,7 +3724,7 @@ impl CToolchainPackager {
             }
         }
 
-        if scope == pkg::ToolchainScope::PreprocessedC {
+        if scope == CToolchainScope::Preprocessed {
             super::c_toolchain::prepare_search(
                 &mut package_builder,
                 &executables,

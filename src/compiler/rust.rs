@@ -15,8 +15,6 @@
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
 use crate::compiler::FileObjectSource;
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-use crate::compiler::NativePackaging;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
     FromArg, IntoArg, NormalizedDisposition, PathTransformerFn, split_os_string_arg,
@@ -27,6 +25,8 @@ use crate::compiler::{
     CompilerKind, CompilerProxy, GenerateHashKeyContext, HashResult, Language,
     c::ArtifactDescriptor,
 };
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::compiler::{NativePackaging, packaging::RustToolchainScope};
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
@@ -5717,12 +5717,12 @@ impl Compilation for RustCompilation {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let runtime = Some(RustRuntimeSearch {
+        let runtime = RustRuntimeSearch {
             executable,
             cwd,
             environment: env_vars,
             preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
-        });
+        };
         let (codegen_only, link_metadata) = native_link.map_or_else(Default::default, |layout| {
             (layout.codegen_only, layout.link_metadata)
         });
@@ -5745,8 +5745,8 @@ impl Compilation for RustCompilation {
             sysroot,
             declared_inputs: toolchain_inputs,
             canonical,
-            host: Some(host),
-            target: Some(target),
+            host,
+            target,
             dlltool_files,
         };
 
@@ -6486,14 +6486,13 @@ pub(super) struct RustToolchainPackager {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    runtime: Option<RustRuntimeSearch>,
+    runtime: RustRuntimeSearch,
     sysroot: PathBuf,
     declared_inputs: Vec<PathBuf>,
     dlltool_files: Vec<PathBuf>,
     canonical: bool,
-    // Compiler-wide callers have no target; preserve full-package semantics.
-    host: Option<String>,
-    target: Option<String>,
+    host: String,
+    target: String,
 }
 
 #[cfg(all(
@@ -6686,6 +6685,35 @@ fn test_rustlib_entries_keep_host_requested_target_and_unknown_extensions() -> R
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn fixture_rust_toolchain(
+    sysroot: &Path,
+    host: &str,
+    target: &str,
+    executable: PathBuf,
+) -> RustToolchainPackager {
+    RustToolchainPackager {
+        runtime: RustRuntimeSearch {
+            executable,
+            cwd: sysroot.to_owned(),
+            environment: Vec::new(),
+            // Exercise the real observed-library-preservation path.
+            preserve_libraries: true,
+        },
+        sysroot: sysroot.to_owned(),
+        declared_inputs: Vec::new(),
+        canonical: true,
+        host: host.to_owned(),
+        target: target.to_owned(),
+        dlltool_files: Vec::new(),
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -6710,21 +6738,9 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     fs::write(lib.join("other_runtime"), b"needed")?;
     fs::copy("/bin/true", bin.join("rustc"))?;
     fs::copy("/bin/true", bin.join("clippy-driver"))?;
-    let packager = RustToolchainPackager {
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        runtime: None,
-        sysroot,
-        declared_inputs: Vec::new(),
-        canonical: true,
-        host: Some(host.to_owned()),
-        target: Some(target.to_owned()),
-        dlltool_files: Vec::new(),
-    };
-    let tree = packager
-        .package_builder(pkg::ToolchainScope::Default)?
+    fs::copy("/bin/true", bin.join("unrelated-tool"))?;
+    let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("clippy-driver"))
+        .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
         .prepare()?;
@@ -6740,6 +6756,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
             .any(|path| path.to_string_lossy().ends_with(fragment))
     };
     assert!(includes("rust/bin/clippy-driver"));
+    assert!(!includes("rust/bin/unrelated-tool"));
     assert!(includes("rust/lib/other_runtime"));
     assert!(includes(&format!(
         "rust/lib/rustlib/{host}/lib/libstd.rlib"
@@ -6761,7 +6778,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
 impl RustToolchainPackager {
     pub(super) fn package_builder(
         self,
-        scope: pkg::ToolchainScope,
+        scope: RustToolchainScope,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         info!(
             "Packaging Rust compiler for sysroot {}",
@@ -6788,68 +6805,52 @@ impl RustToolchainPackager {
         }
 
         let bins_path = sysroot.join(BINS_DIR);
-        let sysroot_executable = bins_path.join("rustc").with_extension(EXE_EXTENSION);
-        if scope == pkg::ToolchainScope::Default {
-            package_builder.add_executable_and_deps(sysroot_executable)?;
-            package_builder.add_dir_contents(&bins_path)?;
-        } else {
-            if let Some(runtime) = runtime {
-                runtime.prepare(
-                    &mut package_builder,
-                    &sysroot,
-                    canonical,
-                    scope == pkg::ToolchainScope::RustOpaque,
-                )?;
-            } else {
-                package_builder.add_executable_and_deps(sysroot_executable)?;
-            }
-            if scope == pkg::ToolchainScope::RustOpaque {
-                for executable in [
-                    rust_dist_cargo_executable(&sysroot),
-                    Some(bins_path.join("rustdoc")),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if executable.is_file() {
-                        package_builder.add_executable_and_deps(executable)?;
-                    }
+        runtime.prepare(
+            &mut package_builder,
+            &sysroot,
+            canonical,
+            scope == RustToolchainScope::Opaque,
+        )?;
+        if scope == RustToolchainScope::Opaque {
+            for executable in [
+                rust_dist_cargo_executable(&sysroot),
+                Some(bins_path.join("rustdoc")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if executable.is_file() {
+                    package_builder.add_executable_and_deps(executable)?;
                 }
             }
         }
-        if BINS_DIR != LIBS_DIR {
-            let libs_path = sysroot.join(LIBS_DIR);
-            let rustlib = libs_path.join("rustlib");
-            if let (Some(host), Some(target)) = (host.as_deref(), target.as_deref())
-                && rustlib.join(host).is_dir()
-            {
-                for entry in fs::read_dir(&libs_path)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    let entries = if path == rustlib {
-                        rustlib_entries_for_target(&rustlib, host, target)?
-                    } else {
-                        vec![path]
-                    };
-                    for path in entries {
-                        if scope != pkg::ToolchainScope::Default
-                            && path.parent() == Some(rustlib.as_path())
-                            && path.file_name().is_some_and(rustup_installation_ledger)
-                        {
-                            continue;
-                        }
-                        if path.is_dir() {
-                            package_builder.add_dir_contents(&path)?;
-                        } else if path.is_file() {
-                            package_builder.add_file(path)?;
-                        }
+        let libs_path = sysroot.join(LIBS_DIR);
+        let rustlib = libs_path.join("rustlib");
+        if rustlib.join(&host).is_dir() {
+            for entry in fs::read_dir(&libs_path)? {
+                let path = entry?.path();
+                let entries = if path == rustlib {
+                    rustlib_entries_for_target(&rustlib, &host, &target)?
+                } else {
+                    vec![path]
+                };
+                for path in entries {
+                    if path.parent() == Some(rustlib.as_path())
+                        && path.file_name().is_some_and(rustup_installation_ledger)
+                    {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        package_builder.add_dir_contents(&path)?;
+                    } else if path.is_file() {
+                        package_builder.add_file(path)?;
                     }
                 }
-            } else {
-                // Incomplete sysroot or compiler-wide
-                // packaging: preserve all potentially required runtimes.
-                package_builder.add_dir_contents(&libs_path)?;
             }
+        } else {
+            // A custom installation may not use rustup's per-target layout.
+            // Retain its complete library directory.
+            package_builder.add_dir_contents(&libs_path)?;
         }
 
         for dependency in declared_inputs {
@@ -6871,7 +6872,6 @@ impl RustToolchainPackager {
 ))]
 #[test]
 fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
-    use crate::dist::pkg::ToolchainScope;
     let temp = tempfile::tempdir()?;
     let sysroot = temp.path();
     let host = "x86_64-unknown-linux-gnu";
@@ -6896,33 +6896,25 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     for name in ledger {
         fs::write(rustlib.join(name), b"first")?;
     }
+    fs::copy("/bin/true", bins.join("cargo"))?;
+    fs::copy("/bin/true", bins.join("rustdoc"))?;
     let tree = |scope| -> Result<_> {
-        Ok(RustToolchainPackager {
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            runtime: None,
-            sysroot: sysroot.to_owned(),
-            declared_inputs: Vec::new(),
-            canonical: true,
-            host: Some(host.into()),
-            target: Some(host.into()),
-            dlltool_files: Vec::new(),
-        }
-        .package_builder(scope)?
-        .into_native_toolchain()?
-        .mapping
-        .prepare()?
-        .id())
+        fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"))
+            .package_builder(scope)?
+            .into_native_toolchain()?
+            .mapping
+            .prepare()
     };
-    let compiler = tree(ToolchainScope::RustCompiler)?;
-    let opaque = tree(ToolchainScope::RustOpaque)?;
-    let exact = tree(ToolchainScope::Default)?;
+    let compiler = tree(RustToolchainScope::Compiler)?;
+    let opaque = tree(RustToolchainScope::Opaque)?;
+    for path in [b"rust/bin/cargo".as_slice(), b"rust/bin/rustdoc".as_slice()] {
+        assert!(!compiler.manifest().entries.contains_key(path));
+        assert!(opaque.manifest().entries.contains_key(path));
+    }
     fs::write(bins.join("unrelated-tool"), b"unused")?;
     fs::write(rustlib.join("manifest-unrelated-tool"), b"unused")?;
-    assert_eq!(compiler, tree(ToolchainScope::RustCompiler)?);
-    assert_eq!(opaque, tree(ToolchainScope::RustOpaque)?);
+    assert_eq!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
+    assert_eq!(opaque.id(), tree(RustToolchainScope::Opaque)?.id());
     for name in ledger {
         fs::write(rustlib.join(name), b"changed")?;
     }
@@ -6933,10 +6925,9 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
         rustlib.join(format!("manifest-rust-std-{unused}")),
         b"installed",
     )?;
-    assert_eq!(compiler, tree(ToolchainScope::RustCompiler)?);
-    assert_ne!(exact, tree(ToolchainScope::Default)?);
+    assert_eq!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
     fs::write(std.join("libstd.rlib"), b"changed std")?;
-    assert_ne!(compiler, tree(ToolchainScope::RustCompiler)?);
+    assert_ne!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
     Ok(())
 }
 
