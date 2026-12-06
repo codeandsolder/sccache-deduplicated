@@ -13,11 +13,29 @@ use crate::{
     errors::{Result, anyhow},
 };
 
+/// Independent link consumption wins over any narrower frontend role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputRole {
+    CodegenOnly,
+    RustMetadata,
+    Shared,
+}
+
+impl InputRole {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Shared, _) | (_, Self::Shared) => Self::Shared,
+            (Self::RustMetadata, _) | (_, Self::RustMetadata) => Self::RustMetadata,
+            (Self::CodegenOnly, Self::CodegenOnly) => Self::CodegenOnly,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct InputFile {
     source: PathBuf,
     generated: Option<Vec<u8>>,
-    codegen_only: bool,
+    role: InputRole,
 }
 
 pub struct CompilerInputs {
@@ -38,27 +56,27 @@ impl CompilerInputs {
     }
 
     pub fn file(&mut self, path: &Path, generated: Option<Vec<u8>>) -> Result<()> {
-        self.file_with_role(path, generated, false)
+        self.file_with_role(path, generated, InputRole::Shared)
     }
 
     /// The frontend discovered this file through codegen-only dependency
     /// discovery. Any independent declaration as a link input overrides
     /// this role, even when two spellings resolve to the same file.
     pub fn codegen_file(&mut self, path: &Path) -> Result<()> {
-        self.file_with_role(path, None, true)
+        self.file_with_role(path, None, InputRole::CodegenOnly)
     }
 
     pub(crate) fn file_with_role(
         &mut self,
         path: &Path,
         generated: Option<Vec<u8>>,
-        codegen_only: bool,
+        role: InputRole,
     ) -> Result<()> {
         let (source, destination) = self.paths.file(path)?;
         let input = InputFile {
             source,
             generated,
-            codegen_only,
+            role,
         };
         match self.files.entry(destination) {
             Entry::Vacant(entry) => {
@@ -71,7 +89,7 @@ impl CompilerInputs {
                         entry.key()
                     ));
                 }
-                entry.get_mut().codegen_only &= codegen_only;
+                entry.get_mut().role = entry.get().role.merge(role);
             }
         }
         Ok(())
@@ -169,14 +187,21 @@ impl CompilerInputs {
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
+        let mut link_metadata = std::collections::BTreeSet::new();
         let relative = |path: &Path| -> Result<TreePath> {
             TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
         };
         for (destination, input) in self.files {
             let logical = Path::new(&destination);
             let path = relative(logical)?;
-            if input.codegen_only {
-                codegen_only.insert(path.clone());
+            match input.role {
+                InputRole::CodegenOnly => {
+                    codegen_only.insert(path.clone());
+                }
+                InputRole::RustMetadata => {
+                    link_metadata.insert(path.clone());
+                }
+                InputRole::Shared => {}
             }
             let source = input.source.canonicalize()?;
             if let Some(bytes) = input.generated {
@@ -206,6 +231,7 @@ impl CompilerInputs {
         Ok(super::NativeInputPlan {
             mapping,
             codegen_only,
+            link_metadata,
             source_prefix_maps: None,
         })
     }
@@ -230,7 +256,15 @@ mod tests {
         inputs.codegen_file(&root.join("sub/../shared"))?;
         inputs.file(&root.join("shared"), None)?;
         inputs.codegen_file(&root.join("shared"))?;
+        inputs.file_with_role(&root.join("sub/../shared"), None, InputRole::RustMetadata)?;
+        fs::write(root.join("metadata.rmeta"), b"metadata")?;
+        inputs.file_with_role(&root.join("metadata.rmeta"), None, InputRole::RustMetadata)?;
+        inputs.codegen_file(&root.join("metadata.rmeta"))?;
         let plan = inputs.into_native_input_plan()?;
+        assert_eq!(
+            plan.link_metadata,
+            std::iter::once(TreePath::new(b"workspace/metadata.rmeta".to_vec())?).collect()
+        );
         assert_eq!(
             plan.codegen_only,
             std::iter::once(TreePath::new(b"workspace/source.rs".to_vec())?).collect()

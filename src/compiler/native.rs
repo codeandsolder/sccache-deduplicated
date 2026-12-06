@@ -1075,6 +1075,7 @@ struct CompilerPlan {
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
     codegen_only: BTreeSet<TreePath>,
+    link_metadata: BTreeSet<TreePath>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_provenance: bool,
     codegen_provenance: bool,
@@ -1291,9 +1292,17 @@ impl CompilerPlan {
         native: Option<&NativePreparation>,
     ) -> Result<()> {
         let mut required = BTreeSet::new();
+        let mut project_metadata = !self.link_metadata.is_empty();
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
-            let additional = inputs.prepare_captured(&invocation, &generated, cache, native)?;
+            let (additional, compatible) = inputs.prepare_captured(
+                &invocation,
+                &generated,
+                cache,
+                native,
+                project_metadata,
+            )?;
+            project_metadata &= compatible;
             for tree in &additional {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
@@ -1303,7 +1312,7 @@ impl CompilerPlan {
             arg.windows(b"codegen-backend".len())
                 .any(|part| part == b"codegen-backend")
         }) {
-            self.project_link_sources(&required)?;
+            self.project_link_sources(&required, project_metadata)?;
         }
         Ok(())
     }
@@ -1311,8 +1320,12 @@ impl CompilerPlan {
     /// Preserve the actual linker dependency selection and all independently
     /// declared non-source inputs. Drop codegen-only file entries from the
     /// original compiler input layer without reopening or transferring them.
-    fn project_link_sources(&mut self, required: &BTreeSet<TreePath>) -> Result<()> {
-        if self.codegen_only.is_empty() {
+    fn project_link_sources(
+        &mut self,
+        required: &BTreeSet<TreePath>,
+        project_metadata: bool,
+    ) -> Result<()> {
+        if self.codegen_only.is_empty() && (!project_metadata || self.link_metadata.is_empty()) {
             return Ok(());
         }
         let source = &self.inputs[1];
@@ -1321,7 +1334,11 @@ impl CompilerPlan {
             .manifest()
             .entries
             .keys()
-            .filter(|path| !self.codegen_only.contains(*path) || required.contains(*path))
+            .filter(|path| {
+                required.contains(*path)
+                    || !(self.codegen_only.contains(*path)
+                        || project_metadata && self.link_metadata.contains(*path))
+            })
             .cloned()
             .collect::<Vec<_>>();
         let projected = source.select_paths(paths)?;
@@ -1468,6 +1485,7 @@ impl CompilerPlan {
         let pkg::NativeInputPlan {
             mapping: mapped,
             codegen_only,
+            link_metadata,
             source_prefix_maps,
         } = inputs.native_mapping()?;
         let inputs = if let Some(native) = native {
@@ -1519,6 +1537,7 @@ impl CompilerPlan {
             inputs,
             destinations,
             codegen_only,
+            link_metadata,
             coordinates,
             rust_provenance: matches!(
                 result_policy,
@@ -2353,10 +2372,12 @@ mod tests {
         name: &str,
         source: &str,
         split_link: bool,
+        setup: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cwd = temp.path().canonicalize()?;
         prepare_compiler_fixture(&cwd, args, name, source)?;
+        setup(&cwd)?;
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let rt = tokio::runtime::Runtime::new()?;
@@ -2374,6 +2395,16 @@ mod tests {
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
         verify_caller_dep_info(&cwd, &args, rust)?;
         let (plan, replay) = plan_fixture_compilation(hashed, &cwd, &config, split_link)?;
+        if split_link
+            && args
+                .iter()
+                .any(|arg| arg == "fixture_dep=deps/libfixture_dep.rmeta")
+        {
+            assert!(
+                !plan.link_metadata.is_empty(),
+                "missing compiler-selected metadata role"
+            );
+        }
         let store = NativeStore::open(&cwd.join("native-store"))?;
         let result = execute_fixture_plan(&plan, &store, &cwd)?;
         let replayed = replay
@@ -2540,6 +2571,7 @@ mod tests {
         });
         let cache = SourceDigestCache::default();
         let (mut link_plan, artifact) = link.plan(plan, manifest, &provider)?;
+        verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         // Exercise the capture action without the external linker closure.
         // No host linker is available to this execution.
@@ -2573,6 +2605,12 @@ mod tests {
                     .contains_key(&source_path)
             );
         }
+        for path in &plan.link_metadata {
+            assert!(
+                !link_plan.inputs[1].manifest().entries.contains_key(path),
+                "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
+            );
+        }
         let linked = execute_fixture_plan(&link_plan, store, cwd)?;
         publish_fixture_trees(&link_plan, &linked)?;
         link.publish(&artifact)?;
@@ -2589,6 +2627,23 @@ mod tests {
         );
         assert!(!cwd.join("build/input-stage.rlink").exists());
         Ok(replayed)
+    }
+
+    fn verify_metadata_retention(plan: &CompilerPlan) -> Result<()> {
+        if plan.link_metadata.is_empty() {
+            return Ok(());
+        }
+        for (required, compatible) in [(&plan.link_metadata, true), (&BTreeSet::new(), false)] {
+            let mut projected = plan.clone();
+            projected.project_link_sources(required, compatible)?;
+            for path in &plan.link_metadata {
+                assert_eq!(
+                    projected.inputs[1].manifest().entries.get(path),
+                    plan.inputs[1].manifest().entries.get(path)
+                );
+            }
+        }
+        Ok(())
     }
 
     fn verify_static_fixture_selection(
@@ -3020,6 +3075,7 @@ mod tests {
             "input.c",
             "int square(int x) { return x*x; }\n",
             false,
+            |_| Ok(()),
         )
     }
 
@@ -3032,13 +3088,20 @@ mod tests {
             .output()?;
         ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
         let sysroot = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim());
+        let rustc = sysroot.join("bin/rustc");
         verify_compilation(
-            &sysroot.join("bin/rustc"),
+            &rustc,
             &[
                 "--crate-name",
                 "input",
                 "--crate-type",
                 if split_link { "bin" } else { "rlib" },
+                "--edition=2024",
+                "--extern",
+                "fixture_dep=deps/libfixture_dep.rmeta",
+                "--extern",
+                "fixture_dep=deps/libfixture_dep.rlib",
+                "-Ldependency=deps",
                 "--emit=link,dep-info",
                 "--out-dir",
                 "build",
@@ -3047,12 +3110,39 @@ mod tests {
             ],
             "input.rs",
             if split_link {
-                "fn main() { println!(\"{}\", 7 * 7); }\n"
+                "fn main() { println!(\"{}\", fixture_dep::value()); }\n"
             } else {
-                "pub fn square(x: i32) -> i32 { x*x }\n"
+                "pub fn square(x: i32) -> i32 { x*x + fixture_dep::value() }\n"
             },
             split_link,
+            |cwd| prepare_rust_metadata_fixture(&rustc, cwd),
         )
+    }
+
+    fn prepare_rust_metadata_fixture(rustc: &Path, cwd: &Path) -> Result<()> {
+        std::fs::create_dir(cwd.join("deps"))?;
+        std::fs::write(cwd.join("fixture_dep.rs"), b"pub fn value() -> i32 { 49 }")?;
+        // Compiler oracle constructs the dependency of the actual managed fixture.
+        let output = process::Command::new(rustc)
+            .current_dir(cwd)
+            .args([
+                "--crate-name",
+                "fixture_dep",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,link",
+                "-Zembed-metadata=no",
+                "--out-dir",
+                "deps",
+                "fixture_dep.rs",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "metadata fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     #[test]
@@ -3083,6 +3173,7 @@ mod tests {
             "input.rs",
             "extern \"C\" { fn fixture() -> i32; } pub fn value() -> i32 { unsafe { fixture() } }\n",
             true,
+            |_| Ok(()),
         )
     }
 }

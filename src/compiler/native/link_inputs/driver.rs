@@ -43,6 +43,7 @@ pub(super) struct DriverPlan {
     pub linker: Option<PathBuf>,
     pub plugin_loader: PluginLoader,
     pub native_elf_linker: bool,
+    pub opaque_driver: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -556,6 +557,8 @@ impl DriverPlan {
         native: bool,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
+        let opaque_driver =
+            super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
         let ResolvedDriver {
             linker,
             arguments,
@@ -578,6 +581,7 @@ impl DriverPlan {
                 linker: None,
                 plugin_loader: PluginLoader::Deferred,
                 native_elf_linker: false,
+                opaque_driver,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -638,6 +642,7 @@ impl DriverPlan {
             linker: Some(linker),
             plugin_loader,
             native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
+            opaque_driver,
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,

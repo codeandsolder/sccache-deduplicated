@@ -310,9 +310,76 @@ fn required_unselected_externs(externs: &[PathBuf], hashes: &[String], opaque: b
         .collect()
 }
 
+/// A verified metadata dependency is compiler-only unless an independent
+/// native operand names that same file (including a different path spelling).
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn link_metadata_only(
+    mut metadata: BTreeSet<PathBuf>,
+    explicit_externs: &[PathBuf],
+    independent: &BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    if metadata.is_empty() {
+        return metadata;
+    }
+    let physical = independent
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect::<BTreeSet<_>>();
+    let mut selected = BTreeSet::new();
+    metadata.retain(|path| {
+        !independent.contains(path)
+            && path.canonicalize().is_ok_and(|resolved| {
+                if physical.contains(&resolved) {
+                    false
+                } else {
+                    selected.insert(resolved);
+                    true
+                }
+            })
+    });
+    // The dependency probe may report a resolved filename while an explicit
+    // extern names a symlink. Both roles must agree at the packager's path.
+    metadata.extend(
+        explicit_externs
+            .iter()
+            .filter(|path| {
+                !independent.contains(*path)
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|resolved| selected.contains(&resolved))
+            })
+            .cloned(),
+    );
+    metadata
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn independent_native_alias_retains_verified_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let shared = temp.path().join("shared.rmeta");
+        let exclusive = temp.path().join("exclusive.rmeta");
+        let alias = temp.path().join("native-operand");
+        let extern_alias = temp.path().join("extern-alias.rmeta");
+        for path in [&shared, &exclusive] {
+            std::fs::write(path, b"fixture")?;
+        }
+        std::os::unix::fs::symlink(&shared, &alias)?;
+        std::os::unix::fs::symlink(&exclusive, &extern_alias)?;
+        assert_eq!(
+            link_metadata_only(
+                BTreeSet::from([shared, exclusive.clone()]),
+                std::slice::from_ref(&extern_alias),
+                &BTreeSet::from([alias])
+            ),
+            BTreeSet::from([exclusive, extern_alias])
+        );
+        Ok(())
+    }
 
     #[test]
     fn opaque_and_unreported_extern_flavors_retain_contents() {
