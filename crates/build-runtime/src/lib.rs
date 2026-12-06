@@ -112,7 +112,7 @@ mod remote_owners;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_owners::{
     OwnerDirectory, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, OwnerManifest,
-    RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult, RemoteTree,
+    RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult, RemoteTree, VerifiedOwnerManifest,
 };
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;

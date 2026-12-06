@@ -5,7 +5,10 @@ use super::{
     NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
     anyhow, bail, ensure,
 };
-use crate::{PackageIdentity, PeerId, RemoteOwnerGroup, RemotePackage, ResultId, RetainedPackage};
+use crate::{
+    PackageIdentity, PeerId, RemoteOwnerGroup, RemotePackage, ResultId, RetainedPackage,
+    VerifiedOwnerManifest,
+};
 
 #[derive(Default)]
 pub(super) struct RetentionGroups {
@@ -208,7 +211,7 @@ impl NativeSessions {
             lease
         };
         ensure!(
-            lease.manifest().id()? == expected,
+            lease.id() == expected,
             "native retained result differs from observed result"
         );
         let gate = {
@@ -243,13 +246,13 @@ impl NativeSessions {
             result
         };
         let acquired = if let Some(worker_group) = worker_group {
-            worker_group.acquire(lease.manifest().clone()).await?
+            worker_group.acquire(lease.verified_manifest()).await?
         } else {
             // Each build owns independent remote groups. Do not retain an
             // action group shared by unrelated build consumers.
             self.results
                 .owners()
-                .acquire_on(lease.worker(), lease.manifest().clone())
+                .acquire_on(lease.worker(), lease.verified_manifest())
                 .await?
         }
         .context("retained result unavailable on its worker")?;
@@ -274,9 +277,10 @@ impl NativeSessions {
         package: RetainedPackage,
         owner: PeerId,
     ) -> Result<bool> {
-        let id = package.receipt.source.identity;
-        package.validate(id)?;
-        let blobs = package.manifest.blobs()?;
+        let verified = VerifiedOwnerManifest::new(package)?;
+        let id = verified.id();
+        let package = verified.manifest();
+        let blobs = verified.blobs();
         let gate = {
             let mut groups = self.retained.lock()?;
             let group = groups
@@ -291,8 +295,8 @@ impl NativeSessions {
                 return Ok(true);
             }
             group.admission_charge(
-                &package,
-                &blobs,
+                package,
+                blobs,
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
             let gate = Arc::clone(&group.add_gate);
@@ -301,7 +305,7 @@ impl NativeSessions {
         };
         // Cold package lookups and worker discovery for unrelated packages
         // must not hold the build-wide publication gate.
-        let Some(provisional) = self.results.owners().discover(None, &package).await? else {
+        let Some(provisional) = self.results.owners().discover(None, &verified).await? else {
             return Ok(false);
         };
         let _add = gate.lock().await;
@@ -319,8 +323,8 @@ impl NativeSessions {
                 return Ok(true);
             }
             let charge = group.admission_charge(
-                &package,
-                &blobs,
+                package,
+                blobs,
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
             let result = (group.workers.get(&provisional.worker()).cloned(), charge);
@@ -331,7 +335,7 @@ impl NativeSessions {
             // The discovery lease pins the verified package index until the
             // build's shared worker group has acquired it.
             existing
-                .acquire(package)
+                .acquire(verified)
                 .await?
                 .context("resident package lost during retention")?
         } else {

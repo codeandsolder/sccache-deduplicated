@@ -82,11 +82,11 @@ mod sealed {
 /// Typed immutable metadata accepted by the worker owner protocol.
 /// Implementations are closed to canonical immutable objects.
 pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
-    type Id: Copy + Eq + Send + Sync + 'static;
+    type Id: Copy + fmt::Debug + Eq + Send + Sync + 'static;
     /// # Errors
     /// Malformed manifest or inconsistent content references.
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
-    fn object(&self, id: Self::Id) -> OwnerObject;
+    fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject;
 }
 
 impl OwnerManifest for ResultManifest {
@@ -96,11 +96,8 @@ impl OwnerManifest for ResultManifest {
         Ok((self.id()?, self.blobs()?))
     }
 
-    fn object(&self, id: Self::Id) -> OwnerObject {
-        OwnerObject::Result {
-            id,
-            manifest: self.clone(),
-        }
+    fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
+        OwnerObject::Result { id, manifest }
     }
 }
 
@@ -111,11 +108,8 @@ impl OwnerManifest for TreeManifest {
         self.identity_and_blobs()
     }
 
-    fn object(&self, id: Self::Id) -> OwnerObject {
-        OwnerObject::Tree {
-            id,
-            manifest: self.clone(),
-        }
+    fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
+        OwnerObject::Tree { id, manifest }
     }
 }
 
@@ -128,8 +122,45 @@ impl OwnerManifest for RetainedPackage {
         Ok((self.receipt.source.identity, blobs))
     }
 
-    fn object(&self, _id: Self::Id) -> OwnerObject {
-        OwnerObject::Package(self.clone())
+    fn object(manifest: Arc<Self>, _id: Self::Id) -> OwnerObject {
+        OwnerObject::Package(manifest)
+    }
+}
+
+/// Verified immutable owner metadata. Verification happens once at the local
+/// trust boundary; each probe shares the same manifest and content closure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedOwnerManifest<M: OwnerManifest> {
+    manifest: Arc<M>,
+    id: M::Id,
+    blobs: BTreeMap<ContentId, u64>,
+}
+
+impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
+    /// # Errors
+    /// Malformed manifest or inconsistent content references.
+    pub fn new(manifest: M) -> Result<Arc<Self>> {
+        let (id, blobs) = manifest.verified_identity()?;
+        Ok(Arc::new(Self {
+            manifest: Arc::new(manifest),
+            id,
+            blobs,
+        }))
+    }
+
+    #[must_use = "the identity binds the verified manifest"]
+    pub const fn id(&self) -> M::Id {
+        self.id
+    }
+
+    #[must_use = "the manifest describes the verified content"]
+    pub fn manifest(&self) -> &M {
+        &self.manifest
+    }
+
+    #[must_use = "the closure describes every verified content reference"]
+    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+        &self.blobs
     }
 }
 
@@ -156,10 +187,9 @@ impl RemoteOwnerGroup {
     pub async fn open<M: OwnerManifest>(
         transport: Arc<dyn OwnerLeaseTransport>,
         worker: PeerId,
-        manifest: M,
+        manifest: Arc<VerifiedOwnerManifest<M>>,
     ) -> Result<Option<RemoteLease<M>>> {
         let runtime = tokio::runtime::Handle::try_current()?;
-        let (id, blobs) = manifest.verified_identity()?;
         let owner = Arc::new(Self {
             worker,
             ticket: Ticket(rand::random()),
@@ -176,7 +206,7 @@ impl RemoteOwnerGroup {
                 OwnerLeaseRequest::Acquire {
                     group: owner.ticket,
                     create: true,
-                    object: manifest.object(id),
+                    object: M::object(Arc::clone(&manifest.manifest), manifest.id),
                 },
             )
             .await?
@@ -188,12 +218,7 @@ impl RemoteOwnerGroup {
                     .map_err(|_| anyhow!("worker owner lease poisoned"))? =
                     Some(Window::from_reply(sent, renewal)?);
                 owner.runtime.spawn(Self::maintain(Arc::downgrade(&owner)));
-                Ok(Some(RemoteLease {
-                    owner,
-                    id,
-                    manifest,
-                    blobs,
-                }))
+                Ok(Some(RemoteLease { owner, manifest }))
             }
             OwnerLeaseReply::Unavailable => {
                 owner.release_on_drop.store(false, Ordering::Relaxed);
@@ -266,10 +291,9 @@ impl RemoteOwnerGroup {
     /// Invalid manifest, lease expiry, capacity or transport failure.
     pub async fn acquire<M: OwnerManifest>(
         self: &Arc<Self>,
-        manifest: M,
+        manifest: Arc<VerifiedOwnerManifest<M>>,
     ) -> Result<Option<RemoteLease<M>>> {
         self.window()?;
-        let (id, blobs) = manifest.verified_identity()?;
         let sent = Instant::now();
         match self
             .transport
@@ -278,7 +302,7 @@ impl RemoteOwnerGroup {
                 OwnerLeaseRequest::Acquire {
                     group: self.ticket,
                     create: false,
-                    object: manifest.object(id),
+                    object: M::object(Arc::clone(&manifest.manifest), manifest.id),
                 },
             )
             .await?
@@ -287,9 +311,7 @@ impl RemoteOwnerGroup {
                 self.observe(sent, renewal)?;
                 Ok(Some(RemoteLease {
                     owner: Arc::clone(self),
-                    id,
                     manifest,
-                    blobs,
                 }))
             }
             OwnerLeaseReply::Unavailable => Ok(None),
@@ -374,9 +396,7 @@ fn reply_error(reply: OwnerLeaseReply) -> anyhow::Error {
 /// No local file handles, action aliases or scheduler CAS copy are required.
 pub struct RemoteLease<M: OwnerManifest> {
     owner: Arc<RemoteOwnerGroup>,
-    id: M::Id,
-    manifest: M,
-    blobs: BTreeMap<ContentId, u64>,
+    manifest: Arc<VerifiedOwnerManifest<M>>,
 }
 
 pub type RemoteResult = RemoteLease<ResultManifest>;
@@ -385,18 +405,18 @@ pub type RemotePackage = RemoteLease<RetainedPackage>;
 
 impl<M: OwnerManifest> RemoteLease<M> {
     #[must_use = "the identifier binds the exact immutable manifest"]
-    pub const fn id(&self) -> M::Id {
-        self.id
+    pub fn id(&self) -> M::Id {
+        self.manifest.id()
     }
 
     #[must_use = "the manifest describes the leased content"]
-    pub const fn manifest(&self) -> &M {
-        &self.manifest
+    pub fn manifest(&self) -> &M {
+        self.manifest.manifest()
     }
 
     #[must_use = "the closure determines which blobs may be requested"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
-        &self.blobs
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+        self.manifest.blobs()
     }
 
     #[must_use = "the peer identifies the data owner"]
@@ -407,6 +427,12 @@ impl<M: OwnerManifest> RemoteLease<M> {
     #[must_use = "expired leases must not authorize delivery"]
     pub fn valid(&self) -> bool {
         self.owner.valid()
+    }
+
+    /// Reuse local verification when independently acquiring the same object.
+    #[must_use = "retain the verified immutable owner metadata"]
+    pub fn verified_manifest(&self) -> Arc<VerifiedOwnerManifest<M>> {
+        Arc::clone(&self.manifest)
     }
 
     /// Clone the shared remote retention group for subsequent acquisitions.
@@ -450,9 +476,8 @@ impl OwnerDirectory {
     pub async fn discover<M: OwnerManifest>(
         &self,
         preferred: Option<PeerId>,
-        manifest: &M,
+        manifest: &Arc<VerifiedOwnerManifest<M>>,
     ) -> Result<Option<RemoteLease<M>>> {
-        manifest.verified_identity()?;
         let mut candidates = self.transport.live_workers()?;
         candidates.sort_unstable();
         candidates.dedup();
@@ -492,10 +517,10 @@ impl OwnerDirectory {
         &self,
         active: &mut tokio::task::JoinSet<Result<Option<RemoteLease<M>>>>,
         worker: PeerId,
-        manifest: &M,
+        manifest: &Arc<VerifiedOwnerManifest<M>>,
     ) {
         let transport = Arc::clone(&self.transport);
-        let manifest = manifest.clone();
+        let manifest = Arc::clone(manifest);
         active.spawn(async move {
             RemoteOwnerGroup::open(transport, worker, manifest)
                 .await
@@ -510,7 +535,7 @@ impl OwnerDirectory {
     pub async fn acquire_on<M: OwnerManifest>(
         &self,
         worker: PeerId,
-        manifest: M,
+        manifest: Arc<VerifiedOwnerManifest<M>>,
     ) -> Result<Option<RemoteLease<M>>> {
         RemoteOwnerGroup::open(Arc::clone(&self.transport), worker, manifest).await
     }
@@ -594,12 +619,20 @@ mod tests {
         let (second, other) = publish(&store, "second", b"second")?;
         let worker = worker(store.clone(), Duration::from_secs(60), Duration::ZERO)?;
         let transport: Arc<dyn OwnerLeaseTransport> = worker.clone();
-        let a = RemoteOwnerGroup::open(transport, worker.peer, original.clone())
+        let verified = VerifiedOwnerManifest::new(original.clone())?;
+        let a = RemoteOwnerGroup::open(transport, worker.peer, Arc::clone(&verified))
             .await?
             .context("missing first result")?;
+        assert!(Arc::ptr_eq(&a.manifest, &verified));
+        let OwnerObject::Result { manifest, .. } =
+            ResultManifest::object(Arc::clone(&verified.manifest), verified.id())
+        else {
+            anyhow::bail!("incorrect verified owner object");
+        };
+        assert!(Arc::ptr_eq(&manifest, &verified.manifest));
         let group = a.group();
         let b = group
-            .acquire(other.clone())
+            .acquire(VerifiedOwnerManifest::new(other.clone())?)
             .await?
             .context("missing second result")?;
         assert_eq!(a.id(), original.id()?);
@@ -646,17 +679,30 @@ mod tests {
             stderr: None,
         };
         assert!(
-            RemoteOwnerGroup::open(Arc::clone(&transport), worker.peer, missing.clone())
-                .await?
-                .is_none()
-        );
-        let retained = RemoteOwnerGroup::open(transport, worker.peer, manifest.clone())
+            RemoteOwnerGroup::open(
+                Arc::clone(&transport),
+                worker.peer,
+                VerifiedOwnerManifest::new(missing.clone())?
+            )
             .await?
-            .context("missing resident result")?;
+            .is_none()
+        );
+        let retained = RemoteOwnerGroup::open(
+            transport,
+            worker.peer,
+            VerifiedOwnerManifest::new(manifest.clone())?,
+        )
+        .await?
+        .context("missing resident result")?;
         let group = retained.group();
         store.evict(action.key()?)?;
         store.collect_garbage(32)?;
-        assert!(group.acquire(missing).await?.is_none());
+        assert!(
+            group
+                .acquire(VerifiedOwnerManifest::new(missing)?)
+                .await?
+                .is_none()
+        );
         // Simulate worker-side group loss while the scheduler has a local
         // positive deadline (e.g. a worker restart).
         worker.service.handle(OwnerLeaseRequest::Release {
@@ -671,7 +717,12 @@ mod tests {
             Some(OwnerLeaseError::Expired)
         ));
         assert!(!group.valid());
-        assert!(group.acquire(manifest).await.is_err());
+        assert!(
+            group
+                .acquire(VerifiedOwnerManifest::new(manifest)?)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -682,7 +733,12 @@ mod tests {
         let (_, manifest) = publish(&store, "test", b"data")?;
         let worker = worker(store, Duration::from_millis(5), Duration::from_millis(50))?;
         let transport: Arc<dyn OwnerLeaseTransport> = worker.clone();
-        let result = RemoteOwnerGroup::open(transport, worker.peer, manifest).await;
+        let result = RemoteOwnerGroup::open(
+            transport,
+            worker.peer,
+            VerifiedOwnerManifest::new(manifest)?,
+        )
+        .await;
         assert!(matches!(result, Err(error) if error.is::<OwnerLeaseError>()));
         tokio::time::timeout(Duration::from_secs(5), worker.released.notified()).await?;
         Ok(())

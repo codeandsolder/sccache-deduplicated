@@ -319,7 +319,9 @@ impl RemoteTreeOffers {
         blob: BlobRef,
     ) -> Result<Option<RemoteTree>> {
         let manifest = crate::NativeStore::blob_retention_manifest(blob)?;
-        self.owners.acquire_on(worker, manifest).await
+        self.owners
+            .acquire_on(worker, crate::VerifiedOwnerManifest::new(manifest)?)
+            .await
     }
 
     fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {
@@ -350,12 +352,13 @@ impl RemoteTreeOffers {
     /// Invalid or oversized metadata, unavailable worker, or storage pressure.
     pub async fn offer(&self, sender: PeerId, manifest: TreeManifest) -> Result<RoutedTreeOffer> {
         self.reap()?;
-        let id = manifest.id()?;
+        let verified = crate::VerifiedOwnerManifest::new(manifest.clone())?;
+        let id = verified.id();
         let workers = self.transport.workers()?;
         ensure!(!workers.is_empty(), NativeServiceBusy);
         // Prefer a complete verified owner, even if it has no local tree alias.
         // Otherwise distribute cold trees deterministically over live workers.
-        let warm = self.owners.discover(None, &manifest).await?;
+        let warm = self.owners.discover(None, &verified).await?;
         let preferred = warm.as_ref().map(crate::RemoteTree::worker);
         let mut candidates: Vec<_> = workers.into_iter().collect();
         candidates.sort_unstable_by_key(|(peer, _)| {
