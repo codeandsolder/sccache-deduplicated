@@ -650,7 +650,9 @@ mod tests {
                 let descendants = (boundary >= 2)
                     .then(|| -> Result<File> {
                         let file = open_descendants(&path, true)?;
-                        file.lock()?;
+                        if boundary >= 3 {
+                            file.lock()?;
+                        }
                         Ok(file)
                     })
                     .transpose()?;
