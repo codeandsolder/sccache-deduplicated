@@ -3,15 +3,16 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 use tempfile::TempDir;
 
-use super::{Dependency, Sources};
+use super::{Dependency, Lockfile, Sources};
 
+#[derive(Clone, Copy)]
 enum Reference<'a> {
     Default,
     Branch(&'a str),
@@ -34,6 +35,15 @@ impl<'a> Reference<'a> {
                 Some((key, _)) => bail!("invalid Git reference type {key}"),
             },
         )
+    }
+
+    const fn pair(self) -> Option<(&'static str, &'a str)> {
+        match self {
+            Self::Default => None,
+            Self::Branch(value) => Some(("branch", value)),
+            Self::Tag(value) => Some(("tag", value)),
+            Self::Revision(value) => Some(("rev", value)),
+        }
     }
 
     fn exact_remote_ref(&self) -> Result<Option<String>> {
@@ -70,6 +80,137 @@ impl<'a> Reference<'a> {
 
     fn is_object_id(&self) -> bool {
         matches!(self, Self::Revision(rev) if object_id(rev))
+    }
+}
+
+/// A manifest's normalized transport URL and reference are distinct from
+/// the URL-encoded Cargo source identity used in lockfiles.
+pub(super) struct SourceRequest<'a> {
+    repository: url::Url,
+    reference: Reference<'a>,
+}
+
+impl<'a> SourceRequest<'a> {
+    pub(super) fn from_dependency(dep: &'a Dependency) -> Result<Self> {
+        let repository = url::Url::parse(dep.git.as_deref().context("missing Git URL")?)?;
+        ensure!(
+            repository.query().is_none() && repository.fragment().is_none(),
+            "Git repository URL must not contain a query or fragment; specify branch, tag or rev separately"
+        );
+        let reference = Reference::from_dependency(dep)?;
+        ensure!(
+            reference.pair().is_none_or(|(_, value)| !value.is_empty()),
+            "empty Git reference"
+        );
+        Ok(Self {
+            repository,
+            reference,
+        })
+    }
+
+    pub(super) fn prefix(&self) -> String {
+        let mut encoded = self.repository.clone();
+        if let Some((key, value)) = self.reference.pair() {
+            encoded.query_pairs_mut().append_pair(key, value);
+        }
+        format!("git+{encoded}")
+    }
+}
+
+/// The exact object ID is never part of the repository's transport URL.
+/// Validate the full lock identity at the boundary, rather than stripping
+/// arbitrary delimiters and accepting malformed selectors.
+pub(super) struct PinnedSource {
+    pub(super) repository: url::Url,
+    pub(super) commit: String,
+    pub(super) prefix: String,
+}
+
+impl PinnedSource {
+    pub(super) fn parse(source: &str) -> Result<Self> {
+        let mut repository =
+            url::Url::parse(source.strip_prefix("git+").context("not a Git source")?)?;
+        let commit = repository
+            .fragment()
+            .filter(|value| object_id(value))
+            .context("invalid or missing pinned Git commit")?
+            .to_ascii_lowercase();
+        repository.set_fragment(None);
+        if repository.query().is_some() {
+            let mut pairs = repository.query_pairs();
+            let (key, value) = pairs.next().context("missing Git source selector")?;
+            ensure!(
+                matches!(key.as_ref(), "branch" | "tag" | "rev")
+                    && !value.is_empty()
+                    && pairs.next().is_none(),
+                "invalid Git source selector"
+            );
+            let (key, value) = (key.into_owned(), value.into_owned());
+            repository.set_query(None);
+            let mut encoded = repository.clone();
+            encoded.query_pairs_mut().append_pair(&key, &value);
+            return Ok(Self {
+                repository,
+                commit,
+                prefix: format!("git+{encoded}"),
+            });
+        }
+        let prefix = format!("git+{repository}");
+        Ok(Self {
+            repository,
+            commit,
+            prefix,
+        })
+    }
+}
+
+/// Index unique pinned source strings by normalized selector. Multiple
+/// packages from one checkout share a pin; different pins for one selector
+/// are ambiguous during lock generation, not silently replaced by HEAD.
+#[derive(Default)]
+pub(super) struct PinIndex {
+    sources: BTreeMap<String, PinnedSource>,
+    selectors: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PinIndex {
+    pub(super) fn from_lock(lock: &Lockfile) -> Result<Self> {
+        let mut index = Self::default();
+        for source in lock
+            .packages
+            .iter()
+            .filter_map(|package| package.source.as_deref())
+            .filter(|source| source.starts_with("git+"))
+        {
+            if index.sources.contains_key(source) {
+                continue;
+            }
+            let pin = PinnedSource::parse(source)?;
+            index
+                .selectors
+                .entry(pin.prefix.clone())
+                .or_default()
+                .insert(source.to_owned());
+            index.sources.insert(source.to_owned(), pin);
+        }
+        Ok(index)
+    }
+
+    pub(super) fn unique(&self, prefix: &str) -> Result<Option<&str>> {
+        let Some(sources) = self.selectors.get(prefix) else {
+            return Ok(None);
+        };
+        ensure!(
+            sources.len() == 1,
+            "ambiguous existing Git source pins for {prefix}"
+        );
+        Ok(sources.first().map(String::as_str))
+    }
+
+    pub(super) fn matches(&self, prefix: &str, source: &str) -> bool {
+        self.sources
+            .get(source)
+            .is_some_and(|pin| pin.prefix == prefix)
     }
 }
 
@@ -289,18 +430,18 @@ fn resolve_imported(
     Ok(commits.pop_first())
 }
 
-pub(super) fn resolve(sources: &Sources<'_>, dep: &Dependency, prefix: &str) -> Result<String> {
-    let url = dep.git.as_deref().context("missing Git URL")?;
-    let reference = Reference::from_dependency(dep)?;
-    ensure!(
-        !matches!(reference, Reference::Revision("")),
-        "empty Git revision"
-    );
+pub(super) fn resolve(
+    sources: &Sources<'_>,
+    request: &SourceRequest<'_>,
+    prefix: &str,
+) -> Result<String> {
+    let url = request.repository.as_str();
+    let reference = &request.reference;
     // A complete object ID is immutable. Reuse an already imported
     // object even when online acquisition is permitted. Mutable ref names
     // and abbreviated IDs must resolve against the current remote online.
     if (sources.download.is_none() || reference.is_object_id())
-        && let Some(commit) = resolve_imported(sources, url, &reference)?
+        && let Some(commit) = resolve_imported(sources, url, reference)?
     {
         return Ok(format!("{prefix}#{commit}"));
     }
@@ -308,7 +449,7 @@ pub(super) fn resolve(sources: &Sources<'_>, dep: &Dependency, prefix: &str) -> 
         sources.download.is_some(),
         "cannot uniquely resolve offline Git reference"
     );
-    resolve_online(sources, url, prefix, &reference)
+    resolve_online(sources, url, prefix, reference)
 }
 
 #[cfg(test)]
@@ -562,6 +703,152 @@ mod tests {
             }
             let graph = Graph::resolve(&sources, options.clone())?;
             assert_local_git_graph(&graph, &local, &fixture.second)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encoded_git_references_match_cargo_and_checkout_transport_url() -> Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        let app = &fixture.workspace.root;
+        let home = fixture.temp.path().join("oracle-home");
+        fs::create_dir(&home)?;
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        ensure!(sysroot.status.success(), "locate pinned Cargo oracle");
+        let bin = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin");
+        let cargo = bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
+        let cargo = if real.is_file() { real } else { cargo };
+        let mut sources = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            None,
+            fixture.temp.path().join("scratch"),
+        );
+        let online = |_: &str| -> Result<Vec<u8>> { bail!("no registry download in Git fixture") };
+        sources.download = Some(&online);
+        for (branch, encoded) in [
+            ("feature/foo", "feature%2Ffoo"),
+            ("feature&foo", "feature%26foo"),
+            ("feature#foo", "feature%23foo"),
+            ("feature+foo", "feature%2Bfoo"),
+            ("feature%foo", "feature%25foo"),
+        ] {
+            git_at(&fixture.repo, &["branch", branch])?;
+            let url = format!("{}/../remote", fixture.url);
+            let mut dependency = fixture.dependency(Some(("branch", branch)))?;
+            dependency.git = Some(url.clone());
+            fs::write(
+                app.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='audit-app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\naudit-dep={{git={url:?},branch={branch:?}}}\n"
+                ),
+            )?;
+            let lock_path = app.join("Cargo.lock");
+            if lock_path.exists() {
+                fs::remove_file(&lock_path)?;
+            }
+            let output = Command::new(&cargo)
+                .current_dir(app)
+                .env_clear()
+                .env("HOME", &home)
+                .env("CARGO_HOME", &home)
+                .env(
+                    "RUSTC",
+                    bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
+                )
+                .arg("generate-lockfile")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Cargo Git oracle: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lock = Lockfile::load(&lock_path)?;
+            let expected = lock
+                .packages
+                .iter()
+                .find(|p| p.name == "audit-dep")
+                .and_then(|p| p.source.as_deref())
+                .context("missing Cargo Git pin")?;
+            assert_eq!(
+                expected,
+                format!("git+{}?branch={encoded}#{}", fixture.url, fixture.second)
+            );
+            sources.replace_lock(Lockfile::default());
+            let actual = sources.git_source(&dependency)?;
+            assert_eq!(actual, expected);
+            let pin = PinnedSource::parse(expected)?;
+            assert_eq!(pin.repository.as_str(), fixture.url);
+            assert_eq!(pin.commit, fixture.second);
+            let checkout = sources.git_checkout(expected)?;
+            assert_eq!(git_at(&checkout, &["rev-parse", "HEAD"])?, fixture.second);
+            assert_eq!(
+                git_at(&checkout, &["config", "--get", "remote.origin.url"])?,
+                fixture.url
+            );
+            sources.replace_lock(lock);
+            assert_eq!(sources.git_source(&dependency)?, actual);
+            assert!(sources.matches_git_source(&dependency, Some(&actual))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pin_index_rejects_malformed_and_ambiguous_pins() -> Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        let mut sources = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            None,
+            fixture.temp.path().join("scratch"),
+        );
+        let dep = fixture.dependency(Some(("branch", "shared")))?;
+        let prefix = super::super::git_source_prefix(&dep)?;
+        let package = |name: &str, source: String| crate::LockedPackage {
+            name: name.into(),
+            version: semver::Version::new(1, 0, 0),
+            source: Some(source),
+            checksum: None,
+            dependencies: Vec::new(),
+        };
+        let first = format!("{prefix}#{}", fixture.first);
+        let second = format!("{prefix}#{}", fixture.second);
+        sources.replace_lock(Lockfile {
+            version: Some(4),
+            packages: vec![package("one", first.clone()), package("two", first.clone())],
+        });
+        assert_eq!(sources.git_source(&dep)?, first);
+        sources.replace_lock(Lockfile {
+            version: Some(4),
+            packages: vec![package("one", first.clone()), package("two", second)],
+        });
+        assert!(sources.git_source(&dep).is_err());
+        sources.replace_lock(Lockfile {
+            version: Some(4),
+            packages: vec![package("one", format!("{prefix}#wrong"))],
+        });
+        assert!(
+            sources
+                .git_source(&dep)
+                .err()
+                .context("invalid pin accepted")?
+                .is::<super::super::LockMismatch>()
+        );
+        sources.replace_lock(Lockfile {
+            version: Some(4),
+            packages: vec![package("one", first.clone())],
+        });
+        assert_eq!(sources.git_source(&dep)?, first);
+        for invalid in [
+            format!("git+{}?branch=one&tag=two#{}", fixture.url, fixture.first),
+            format!("git+{}?unknown=one#{}", fixture.url, fixture.first),
+            format!("git+{}?branch=#{}", fixture.url, fixture.first),
+            format!("git+{}", fixture.url),
+        ] {
+            assert!(PinnedSource::parse(&invalid).is_err(), "{invalid}");
         }
         Ok(())
     }
