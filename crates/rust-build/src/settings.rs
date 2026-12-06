@@ -1,4 +1,8 @@
-use crate::{Platform, workspace_io::Reader};
+use crate::{
+    Platform,
+    filenames::{FilenamePattern, PROBE_NAME, PROBE_TAG, validate_compiler_flags},
+    workspace_io::Reader,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -233,13 +237,13 @@ impl Toolchain {
     ///
     /// # Errors
     /// Unsupported crate types, target or failed compiler query.
-    pub fn filenames(
+    pub(crate) fn filenames(
         &self,
         crate_types: &[String],
         host: bool,
         test: bool,
         settings: &Settings,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<FilenamePattern>> {
         let mut command = Command::new(&self.rustc);
         command
             .env_clear()
@@ -248,11 +252,13 @@ impl Toolchain {
             .args([
                 "--print=file-names",
                 "--crate-name",
-                "sccache_probe",
+                PROBE_NAME,
                 "--crate-type",
             ])
             .arg(crate_types.join(","));
-        command.args(["-C", "extra-filename=-sccache_tag"]);
+        command
+            .arg("-C")
+            .arg(format!("extra-filename=-{PROBE_TAG}"));
         if test {
             command.arg("--test");
         }
@@ -260,7 +266,10 @@ impl Toolchain {
             command.arg("--target").arg(target);
         }
         command.arg("-").stdin(std::process::Stdio::null());
-        Ok(output(&mut command)?.lines().map(str::to_owned).collect())
+        output(&mut command)?
+            .lines()
+            .map(FilenamePattern::parse)
+            .collect()
     }
 }
 
@@ -296,6 +305,7 @@ fn resolve_platform(
     let mut selected = settings.extra_flags(triple, None, host, explicit_target, "rustflags")?;
     let mut seen = BTreeSet::new();
     loop {
+        validate_compiler_flags(&selected)?;
         ensure!(
             seen.insert(selected.clone()),
             "cyclic target cfg and rustflags for {triple}"

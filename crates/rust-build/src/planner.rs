@@ -4,7 +4,11 @@ use crate::{
     BuildDomain, DependencyKind, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput,
     Target, TargetKind, Workspace,
 };
-use crate::{BuildMode as Mode, PlanOptions, Settings, Toolchain, profile::ProfileResolver};
+use crate::{
+    BuildMode as Mode, PlanOptions, Settings, Toolchain,
+    filenames::{FilenamePattern, validate_compiler_flags, validate_target_name},
+    profile::ProfileResolver,
+};
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
     ArtifactPublication, BuildGraph, BuildPath, EnvironmentChange, PlanAction, PlanCommand,
@@ -147,6 +151,13 @@ struct Node {
 
 type SelectedTarget = (usize, usize, usize, bool);
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FilenameSignature {
+    host: bool,
+    harness: bool,
+    crate_types: Vec<String>,
+}
+
 pub struct Planner<'a> {
     graph: &'a Graph,
     workspace: &'a Workspace,
@@ -165,7 +176,7 @@ pub struct Planner<'a> {
     scripts: Vec<Option<usize>>,
     binaries: Vec<BTreeMap<String, usize>>,
     binary_publications: Vec<Vec<usize>>,
-    file_names: BTreeMap<(bool, bool, Vec<String>), Vec<String>>,
+    file_names: BTreeMap<FilenameSignature, Vec<FilenamePattern>>,
     clippy_inputs: BTreeMap<usize, PathBuf>,
 }
 
@@ -201,17 +212,6 @@ fn path(value: &Path) -> Result<BuildPath> {
 fn crate_name(name: &str) -> String {
     name.replace('-', "_")
 }
-fn published_filename(filename: &str, target: &Target, tag: &str) -> String {
-    let name = filename.replace(&format!("-{tag}"), "");
-    if matches!(target.kind, TargetKind::Binary | TargetKind::Example) {
-        let crate_name = crate_name(&target.name);
-        if let Some(suffix) = name.strip_prefix(&crate_name) {
-            return format!("{}{suffix}", target.name);
-        }
-    }
-    name
-}
-
 fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsString> {
     vec![
         "--crate-name".into(),
@@ -287,6 +287,9 @@ impl<'a> Planner<'a> {
         intermediate: PathBuf,
         final_root: PathBuf,
     ) -> Result<SelectedPlan<'a>> {
+        if options.mode == Mode::Clippy {
+            validate_compiler_flags(&options.trailing)?;
+        }
         let mut planner = Self {
             graph,
             workspace,
@@ -483,6 +486,25 @@ impl<'a> Planner<'a> {
         Ok(index)
     }
 
+    fn naming_signature(
+        &self,
+        unit: usize,
+        target: usize,
+        test: bool,
+        script: bool,
+    ) -> FilenameSignature {
+        let spec = self.target(unit, target);
+        FilenameSignature {
+            host: self.host(unit, script),
+            harness: test && spec.tests.harness,
+            crate_types: if test {
+                vec!["bin".to_owned()]
+            } else {
+                spec.crate_types.clone()
+            },
+        }
+    }
+
     fn compiler_outputs(&mut self, index: usize) -> Result<Vec<PathBuf>> {
         let Action::Compile {
             unit,
@@ -490,49 +512,39 @@ impl<'a> Planner<'a> {
             test,
             metadata,
             script,
-            tag,
+            ref tag,
             ..
-        } = &self.nodes[index].action
+        } = self.nodes[index].action
         else {
             bail!("not a compile action");
         };
-        let (unit, target, test, metadata, script) = (*unit, *target, *test, *metadata, *script);
-        let tag = tag.clone();
-        let target_spec = self.target(unit, target).clone();
-        let host = self.host(unit, script);
-        let name = crate_name(&target_spec.name);
-        let types = if test {
-            vec!["bin".to_owned()]
-        } else {
-            target_spec.crate_types.clone()
-        };
-        let output_dir = self.output_dir(host);
-        let outputs = if metadata {
-            vec![output_dir.join(format!("lib{name}-{tag}.rmeta"))]
-        } else {
-            let cache_key = (host, test && target_spec.tests.harness, types.clone());
-            if !self.file_names.contains_key(&cache_key) {
-                let names = self.toolchain.filenames(
-                    &types,
-                    host,
-                    test && target_spec.tests.harness,
+        let name = crate_name(&self.target(unit, target).name);
+        let signature = self.naming_signature(unit, target, test, script);
+        let directory = self.output_dir(signature.host);
+        if metadata {
+            return Ok(vec![directory.join(format!("lib{name}-{tag}.rmeta"))]);
+        }
+        let patterns = match self.file_names.entry(signature) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let signature = entry.key();
+                let patterns = self.toolchain.filenames(
+                    &signature.crate_types,
+                    signature.host,
+                    signature.harness,
                     self.settings,
                 )?;
-                self.file_names.insert(cache_key.clone(), names);
+                ensure!(
+                    !patterns.is_empty(),
+                    "compiler reported no output filenames"
+                );
+                entry.insert(patterns)
             }
-            self.file_names[&cache_key]
-                .iter()
-                .map(|filename| {
-                    output_dir.join(
-                        filename
-                            .replace("sccache_probe", &name)
-                            .replace("sccache_tag", &tag),
-                    )
-                })
-                .collect()
         };
-        ensure!(!outputs.is_empty(), "compiler reported no output filenames");
-        Ok(outputs)
+        Ok(patterns
+            .iter()
+            .map(|pattern| directory.join(pattern.render(&name, Some(tag))))
+            .collect())
     }
 
     fn allocate(&mut self) -> Result<()> {
@@ -765,17 +777,20 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn publication_destination(&self, compiler: usize, source: &Path) -> Result<PathBuf> {
+    fn publication_destination(&self, compiler: usize, ordinal: usize) -> Result<PathBuf> {
         let Action::Compile {
             unit,
             target,
             test,
+            script,
+            metadata,
             ref tag,
             ..
         } = self.nodes[compiler].action
         else {
             bail!("publication requires a compiler action");
         };
+        ensure!(!metadata, "metadata-only action cannot publish artifacts");
         let spec = self.target(unit, target);
         let directory = if test {
             self.final_root.join("tests")
@@ -784,15 +799,17 @@ impl<'a> Planner<'a> {
         } else {
             self.final_root.clone()
         };
-        let filename = source
-            .file_name()
-            .and_then(OsStr::to_str)
-            .context("non-UTF8 output name")?;
-        Ok(directory.join(if test {
-            filename.to_owned()
+        let pattern = self
+            .file_names
+            .get(&self.naming_signature(unit, target, test, script))
+            .and_then(|patterns| patterns.get(ordinal))
+            .context("missing compiler filename pattern")?;
+        let name = if !test && matches!(spec.kind, TargetKind::Binary | TargetKind::Example) {
+            spec.name.clone()
         } else {
-            published_filename(filename, spec, tag)
-        }))
+            crate_name(&spec.name)
+        };
+        Ok(directory.join(pattern.render(&name, test.then_some(tag.as_str()))))
     }
 
     fn binary_destination(&self, compiler: usize) -> Result<PathBuf> {
@@ -808,13 +825,7 @@ impl<'a> Planner<'a> {
         if metadata {
             return Ok(self.final_root.join(&self.target(unit, target).name));
         }
-        self.publication_destination(
-            compiler,
-            self.nodes[compiler]
-                .outputs
-                .first()
-                .context("missing binary output")?,
-        )
+        self.publication_destination(compiler, 0)
     }
 
     fn allocate_doctests(&mut self) -> Result<()> {
@@ -992,7 +1003,9 @@ impl<'a> Planner<'a> {
             if let Action::Compile { unit, target, .. } | Action::Rustdoc { unit, target, .. } =
                 node.action
             {
-                let source = &self.target(unit, target).source;
+                let target = self.target(unit, target);
+                validate_target_name(&target.name)?;
+                let source = &target.source;
                 ensure!(
                     source.is_file(),
                     "missing selected target source {}",
@@ -1009,10 +1022,8 @@ impl<'a> Planner<'a> {
         for index in readiness.reverse_topological().rev() {
             let outputs = match self.nodes[index].action {
                 Action::Compile { .. } => self.compiler_outputs(index)?,
-                Action::Publish { compiler } => self.nodes[compiler]
-                    .outputs
-                    .iter()
-                    .map(|source| self.publication_destination(compiler, source))
+                Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len())
+                    .map(|ordinal| self.publication_destination(compiler, ordinal))
                     .collect::<Result<_>>()?,
                 _ => continue,
             };
@@ -1933,7 +1944,7 @@ mod tests {
         fs::write(
             root.join("Cargo.toml"),
             r#"[package]
-name = "multi-output"
+name = "sccache-tag"
 version = "0.1.0"
 edition = "2024"
 [lib]
@@ -1991,6 +2002,22 @@ crate-type = ["rlib", "staticlib"]
             bail!("expected publication");
         };
         assert_eq!(artifacts.len(), 2);
+        for artifact in artifacts {
+            assert!(
+                artifact
+                    .source
+                    .as_bytes()
+                    .windows(b"sccache_tag-".len())
+                    .any(|name| name == b"sccache_tag-")
+            );
+            assert!(
+                artifact
+                    .destination
+                    .as_bytes()
+                    .windows(b"sccache_tag.".len())
+                    .any(|name| name == b"sccache_tag.")
+            );
+        }
         prepared.validate_action(&prepared.action)?;
         readiness.complete(publication)?;
         assert!(readiness.is_complete());
