@@ -590,9 +590,7 @@ pub trait Compilation: Send {
 
     /// Compiler-specific result identity policy for the native CAS.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy {
-        super::CompilerPackagingPolicy::Default
-    }
+    fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy;
 
     /// The native compiler produces an independent object at a fixed
     /// sandbox path; the caller's filename is only a delivery destination.

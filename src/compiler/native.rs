@@ -944,7 +944,7 @@ impl StdoutArtifact {
 /// different cache-key algorithm.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CompilerPackagingPolicy {
-    Default,
+    CFull,
     PreprocessedC,
     SourceC,
     Link,
@@ -983,25 +983,18 @@ fn prepare_toolchain(
     command: &mut CommandSpec,
     inputs: &TreeManifest,
 ) -> Result<PreparedTree> {
-    let scope = match (policy, opaque_compiler_extension(command, inputs)) {
-        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, false) => {
-            pkg::ToolchainScope::RustCompiler
-        }
-        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, true) => {
-            pkg::ToolchainScope::RustOpaque
-        }
-        (CompilerPackagingPolicy::PreprocessedC, false) | (CompilerPackagingPolicy::SourceC, _) => {
-            pkg::ToolchainScope::PreprocessedC
-        }
-        _ => pkg::ToolchainScope::Default,
-    };
+    let opaque = matches!(
+        policy,
+        CompilerPackagingPolicy::Rust
+            | CompilerPackagingPolicy::RustExact
+            | CompilerPackagingPolicy::PreprocessedC
+    ) && opaque_compiler_extension(command, inputs);
     let before = digests.catalog_hits();
     let start = Instant::now();
-    let package = packager.discover(scope)?;
-    ensure!(
-        scope != pkg::ToolchainScope::PreprocessedC || package.search.is_some(),
-        "C toolchain did not establish its execution environment"
-    );
+    let super::packaging::SelectedToolchain {
+        package,
+        preprocessed_c,
+    } = packager.discover(policy, opaque)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
             command.environment.insert(b"PATH".to_vec(), path);
@@ -1033,7 +1026,7 @@ fn prepare_toolchain(
             ]
             .contains(&name)
                 || super::c_driver_environment::darwin_variable(std::ffi::OsStr::from_bytes(name))
-                || (scope != pkg::ToolchainScope::PreprocessedC
+                || (!preprocessed_c
                     && [
                         b"SOURCE_DATE_EPOCH".as_slice(),
                         b"GCC_EXEC_PREFIX",

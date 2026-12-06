@@ -26,16 +26,6 @@ pub use self::toolchain_imp::ToolchainPackageBuilder;
 mod inputs;
 pub(crate) use inputs::{CompilerInputs, InputRole};
 
-/// The native planner selects the execution inventory after inspecting
-/// the actual input closure for code that can observe the entire installation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ToolchainScope {
-    Default,
-    RustCompiler,
-    RustOpaque,
-    PreprocessedC,
-}
-
 /// Native package and the execution search environment selected by its
 /// discovery. No caller path list is used as the compiler's runtime contract.
 #[cfg(target_os = "linux")]
