@@ -26,19 +26,18 @@ impl WorkspaceSnapshot {
             cwd.is_absolute(),
             "workspace discovery requires an absolute working directory"
         );
-        let manifest = match manifest {
-            Some(path) => cwd.join(path),
-            None => {
-                let mut selected = None;
-                for directory in cwd.ancestors() {
-                    let candidate = directory.join("Cargo.toml");
-                    if reader.is_file(&candidate)? {
-                        selected = Some(candidate);
-                        break;
-                    }
+        let manifest = if let Some(path) = manifest {
+            cwd.join(path)
+        } else {
+            let mut selected = None;
+            for directory in cwd.ancestors() {
+                let candidate = directory.join("Cargo.toml");
+                if reader.is_file(&candidate)? {
+                    selected = Some(candidate);
+                    break;
                 }
-                selected.context("no Rust manifest found")?
             }
+            selected.context("no Rust manifest found")?
         };
         let workspace = Workspace::discover_with(&mut reader, &manifest)?;
         let import = import_root.map(|path| cwd.join(path));

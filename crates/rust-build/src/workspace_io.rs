@@ -68,6 +68,7 @@ fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// The exact namespace and content queries used to construct a workspace.
+///
 /// Negative probes and glob results are retained so adding a manifest, config
 /// or inferred target cannot make a previously valid snapshot silently stale.
 #[derive(Debug, Default)]
@@ -150,8 +151,8 @@ impl WorkspaceInputs {
 /// Memoize exact reads within one workspace snapshot. This is intentionally
 /// not a process-global cache: a new snapshot starts from the filesystem.
 #[derive(Default)]
-pub(crate) struct Reader {
-    pub(crate) inputs: WorkspaceInputs,
+pub struct Reader {
+    pub inputs: WorkspaceInputs,
     documents: BTreeMap<PathBuf, Table>,
 }
 
