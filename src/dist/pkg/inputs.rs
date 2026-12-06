@@ -15,14 +15,14 @@ use crate::{
 
 /// Independent link consumption wins over any narrower frontend role.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InputRole {
+pub enum InputRole {
     CodegenOnly,
     RustMetadata,
     Shared,
 }
 
 impl InputRole {
-    fn merge(self, other: Self) -> Self {
+    const fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Shared, _) | (_, Self::Shared) => Self::Shared,
             (Self::RustMetadata, _) | (_, Self::RustMetadata) => Self::RustMetadata,

@@ -607,30 +607,7 @@ impl DriverPlan {
         let bfd = version.stdout.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version.stdout);
         let default_search = if bfd {
-            // GNU ld's default script reflects the selected emulation and
-            // sysroot; neither is necessarily the compiler's host default.
-            let mut command = Command::new(&linker);
-            command
-                .current_dir(&cwd)
-                .env_clear()
-                .envs(&environment)
-                .arg("--verbose");
-            let mut args = arguments.iter();
-            while let Some(arg) = args.next() {
-                if arg == "-m" || arg == "--sysroot" {
-                    let value = args
-                        .next()
-                        .context("missing linker emulation/sysroot operand")?;
-                    command
-                        .arg(arg)
-                        .arg(translate_argument(value, &|path| input.physical(path))?);
-                } else if arg.as_bytes().starts_with(b"--sysroot=") {
-                    command.arg(translate_argument(arg, &|path| input.physical(path))?);
-                }
-            }
-            let output = command.output()?;
-            ensure!(output.status.success(), "query GNU ld search directories");
-            closure::default_search_paths(&output.stdout)?
+            gnu_default_search_paths(&linker, &arguments, input, &cwd, &environment)?
         } else {
             // ELF lld uses the explicit search paths supplied by its driver.
             Vec::new()
@@ -664,6 +641,39 @@ impl DriverPlan {
             discovery,
         })
     }
+}
+
+fn gnu_default_search_paths(
+    linker: &Path,
+    arguments: &[OsString],
+    input: &LinkInputs,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<Vec<PathBuf>> {
+    // GNU ld's default script reflects the selected emulation and
+    // sysroot; neither is necessarily the compiler's host default.
+    let mut command = Command::new(linker);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .arg("--verbose");
+    let mut args = arguments.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-m" || arg == "--sysroot" {
+            let value = args
+                .next()
+                .context("missing linker emulation/sysroot operand")?;
+            command
+                .arg(arg)
+                .arg(translate_argument(value, &|path| input.physical(path))?);
+        } else if arg.as_bytes().starts_with(b"--sysroot=") {
+            command.arg(translate_argument(arg, &|path| input.physical(path))?);
+        }
+    }
+    let output = command.output()?;
+    ensure!(output.status.success(), "query GNU ld search directories");
+    closure::default_search_paths(&output.stdout)
 }
 
 #[cfg(test)]
