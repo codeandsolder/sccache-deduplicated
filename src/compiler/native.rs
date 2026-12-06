@@ -90,6 +90,10 @@ impl NativePreparation {
     pub(super) fn toolchain_digests(&self) -> Arc<SourceDigestCache> {
         self.client.toolchain_digests()
     }
+
+    fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+        self.client.prepare_mapping(mapping, &self.observed)
+    }
 }
 
 enum InputIdentity {
@@ -433,7 +437,7 @@ impl NativeCompilerClient {
     pub(super) fn prepare_mapping(
         &self,
         mapping: MappedTree,
-        observed: Option<&InvocationDigests>,
+        observed: &InvocationDigests,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
@@ -446,7 +450,7 @@ impl NativeCompilerClient {
                 references.borrow_mut().push(reference);
                 Ok(Some((reference.blob, provider)))
             },
-            observed,
+            Some(observed),
         )?;
         drop(capture);
         self.authorize_references(references.into_inner())?;
@@ -1284,12 +1288,12 @@ impl CompilerPlan {
         inputs: &link_inputs::LinkInputs,
         captures: Vec<link_capture::CapturedInvocation>,
         cache: &SourceDigestCache,
-        client: Option<&NativeCompilerClient>,
+        native: Option<&NativePreparation>,
     ) -> Result<()> {
         let mut required = BTreeSet::new();
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
-            let additional = inputs.prepare_captured(&invocation, &generated, cache, client)?;
+            let additional = inputs.prepare_captured(&invocation, &generated, cache, native)?;
             for tree in &additional {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
@@ -1424,14 +1428,12 @@ impl CompilerPlan {
         transformer: dist::PathTransformer,
         packagers: DistPackagers,
         identity: (ContentId, CompilerPackagingPolicy, &str),
-        preparation: (
-            &SourceDigestCache,
-            Option<(&NativeCompilerClient, &InvocationDigests)>,
-        ),
+        preparation: (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
         let (platform, result_policy, key) = identity;
-        let coordinates = capture_coordinates(native.map(|(client, _)| client), &transformer)?;
+        let coordinates =
+            capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
@@ -1468,8 +1470,8 @@ impl CompilerPlan {
             codegen_only,
             source_prefix_maps,
         } = inputs.native_mapping()?;
-        let inputs = if let Some((native, observed)) = native {
-            native.prepare_mapping(mapped, Some(observed))?
+        let inputs = if let Some(native) = native {
+            native.prepare_mapping(mapped)?
         } else {
             mapped.prepare()?
         };
@@ -1876,7 +1878,7 @@ fn prepare_dispatch(
 /// task. A failing discovery is explicit; there is no broad inventory or
 /// caller-side linking fallback.
 async fn prepare_link_action(
-    client: &Arc<NativeCompilerClient>,
+    native: &NativePreparation,
     plan: &mut CompilerPlan,
     inputs: Arc<link_inputs::LinkInputs>,
     mode: ActionMode,
@@ -1889,10 +1891,11 @@ async fn prepare_link_action(
         .prefix("sccache-link-capture-")
         .tempdir()?;
     let directory = scratch.path().to_owned();
-    let preparation_client = Arc::clone(client);
+    let client = &native.client;
+    let preparation = native.clone();
     let discovery = Arc::clone(&inputs);
     let mut base = plan.clone();
-    let preparation = client.acquire_preparation().await?;
+    let permit = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let prepared = pool
         .spawn_blocking(activity::inherit_blocking(move || {
@@ -1904,7 +1907,7 @@ async fn prepare_link_action(
                         &basename,
                         expected,
                         &directory,
-                        &preparation_client.toolchain_digests,
+                        &preparation.client.toolchain_digests,
                     )
                 })
                 .transpose()?;
@@ -1912,14 +1915,14 @@ async fn prepare_link_action(
                 base.complete_link_inputs(
                     &discovery,
                     Vec::new(),
-                    &preparation_client.toolchain_digests,
-                    Some(&preparation_client),
+                    &preparation.client.toolchain_digests,
+                    Some(&preparation),
                 )?;
             }
             Ok::<_, anyhow::Error>((base, capture))
         }))
         .await??;
-    drop(preparation);
+    drop(permit);
     let (base, capture) = prepared;
     *plan = base;
     let Some((capture, capture_plan)) = capture else {
@@ -1940,22 +1943,22 @@ async fn prepare_link_action(
     if !result.output.status.success() {
         return Ok(Some(result));
     }
-    let preparation_client = Arc::clone(client);
+    let preparation = native.clone();
     let mut completed = plan.clone();
-    let preparation = client.acquire_preparation().await?;
+    let permit = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     *plan = pool
         .spawn_blocking(activity::inherit_blocking(move || {
             completed.complete_link_inputs(
                 &inputs,
                 capture.read()?,
-                &preparation_client.toolchain_digests,
-                Some(&preparation_client),
+                &preparation.client.toolchain_digests,
+                Some(&preparation),
             )?;
             Ok::<_, anyhow::Error>(completed)
         }))
         .await??;
-    drop(preparation);
+    drop(permit);
     Ok(None)
 }
 
@@ -1974,7 +1977,7 @@ fn deliver_compiler_messages(
 }
 
 async fn execute_split_link(
-    client: &Arc<NativeCompilerClient>,
+    native: &NativePreparation,
     plan: CompilerPlan,
     link: NativeLink,
     mode: ActionMode,
@@ -1982,6 +1985,7 @@ async fn execute_split_link(
     reports: &mut Vec<crate::protocol::NativeCompileReport>,
 ) -> Result<NativeBuildResult> {
     use crate::protocol::{NativeCompileReport, NativeStage};
+    let client = &native.client;
     let stage_start = Instant::now();
     let lease = client.stage_lease(pool).await?;
     let mut codegen = plan.clone();
@@ -2013,7 +2017,7 @@ async fn execute_split_link(
             .await??;
         drop(preparation);
         let failure = prepare_link_action(
-            client,
+            native,
             &mut link_plan,
             Arc::clone(&link.inputs),
             mode,
@@ -2065,7 +2069,7 @@ pub(super) async fn compile(
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
-    let NativePreparation { client, observed } = invocation;
+    let client = &invocation.client;
     let start = Instant::now();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
@@ -2103,7 +2107,7 @@ pub(super) async fn compile(
         &client.aliases,
     )?;
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
-    let preparation_client = Arc::clone(&client);
+    let native = invocation.clone();
     let plan = pool
         .spawn_blocking(activity::inherit_blocking(move || {
             let mut plan = CompilerPlan::prepare(
@@ -2112,17 +2116,12 @@ pub(super) async fn compile(
                 (outputs, scratch_directories),
                 layout,
                 packagers,
-                (preparation_client.policy.platform, result_policy, &key),
-                (
-                    &preparation_client.toolchain_digests,
-                    Some((&preparation_client, &observed)),
-                ),
+                (native.client.policy.platform, result_policy, &key),
+                (&native.client.toolchain_digests, Some(&native)),
             )?;
             if let Some(stdin) = stdin {
                 plan.attach_stdin(&stdin)?;
             }
-            let (files, bytes) = observed.reuse();
-            debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;
@@ -2130,10 +2129,12 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
     let mut result = if let Some(link) = split {
-        execute_split_link(&client, plan, link, mode, pool, &mut reports).await?
+        execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, key) = client.execute(plan, mode, BTreeSet::new(), pool).await?;
+        let (result, key) = Arc::clone(client)
+            .execute(plan, mode, BTreeSet::new(), pool)
+            .await?;
         reports.push(NativeCompileReport {
             key,
             mode,
@@ -2148,6 +2149,8 @@ pub(super) async fn compile(
         });
         result
     };
+    let (files, bytes) = invocation.observed.reuse();
+    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
@@ -2187,6 +2190,56 @@ mod tests {
         Ok(config)
     }
 
+    fn test_preparation(config: &Config) -> Result<NativePreparation> {
+        Ok(NativePreparation::new(Arc::new(NativeCompilerClient::new(
+            config
+                .dist
+                .native
+                .clone()
+                .context("missing native fixture configuration")?,
+            config.dist.scheduler_url.clone(),
+            None,
+            config.dist.auth.clone(),
+            &[],
+            config.compiler_aliases.clone(),
+        ))))
+    }
+
+    #[test]
+    fn split_link_preparation_reuses_verified_input_observations() -> Result<()> {
+        use crate::build_runtime::{MappedMetadata, TreeMetadata};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("archive.rlib");
+        std::fs::write(&path, b"archive contents")?;
+        std::thread::sleep(Duration::from_secs(3));
+        let preparation = test_preparation(&config()?)?;
+        let map = || {
+            let metadata = TreeMetadata::COMPILER_DIRECTORY;
+            let mut mapping = MappedTree::new(metadata);
+            mapping.add_file(
+                TreePath::new(b"archive.rlib".to_vec())?,
+                path.clone(),
+                MappedMetadata::Normalize(metadata.modified),
+            )?;
+            Ok::<_, anyhow::Error>(mapping)
+        };
+        let codegen = preparation.prepare_mapping(map()?)?;
+        let link_preparation = preparation.clone();
+        let mapping = map()?;
+        let link = std::thread::spawn(move || link_preparation.prepare_mapping(mapping))
+            .join()
+            .map_err(|_| anyhow::anyhow!("link preparation thread failed"))??;
+        assert_eq!(codegen.id(), link.id());
+        assert_eq!(preparation.observed.reuse(), (1, 16));
+        let separate = NativePreparation::new(Arc::clone(&preparation.client));
+        assert_eq!(separate.prepare_mapping(map()?)?.id(), codegen.id());
+        assert_eq!(separate.observed.reuse(), (0, 0));
+        std::fs::write(&path, b"changed contents")?;
+        assert_ne!(preparation.prepare_mapping(map()?)?.id(), codegen.id());
+        assert_eq!(preparation.observed.reuse(), (1, 16));
+        Ok(())
+    }
+
     fn hash_test_invocation(
         rt: &tokio::runtime::Runtime,
         creator: &ProcessCommandCreator,
@@ -2211,29 +2264,16 @@ mod tests {
         else {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
-        let result = rt.block_on(
-            hasher.generate_hash_key(GenerateHashKeyContext {
-                native: Some(NativePreparation::new(Arc::new(NativeCompilerClient::new(
-                    config
-                        .dist
-                        .native
-                        .clone()
-                        .context("missing native fixture configuration")?,
-                    config.dist.scheduler_url.clone(),
-                    None,
-                    config.dist.auth.clone(),
-                    &[],
-                    config.compiler_aliases.clone(),
-                )))),
-                creator,
-                cwd: cwd.to_owned(),
-                env_vars: environment.to_vec(),
-                may_dist: true,
-                pool,
-                session,
-                cache_control: CacheControl::Default,
-            }),
-        )?;
+        let result = rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
+            native: Some(test_preparation(config)?),
+            creator,
+            cwd: cwd.to_owned(),
+            env_vars: environment.to_vec(),
+            may_dist: true,
+            pool,
+            session,
+            cache_control: CacheControl::Default,
+        }))?;
         assert_eq!(result.cache_control, CacheControl::Default);
         Ok(result)
     }
