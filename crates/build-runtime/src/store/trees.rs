@@ -656,6 +656,18 @@ pub struct TreeLease {
 }
 
 impl TreeLease {
+    // Transfer the exact indexed root's RAII pin without retaining its
+    // decoded manifest or content map. Composed leases are not eligible.
+    pub(super) fn into_indexed_pin(mut self) -> Result<TreePin> {
+        ensure!(
+            self.constituents.is_empty() && self.pins.len() == 1,
+            "expected one indexed tree pin"
+        );
+        let pin = self.pins.pop().context("missing indexed tree pin")?;
+        ensure!(pin.id == self.id, "indexed tree pin identity mismatch");
+        Ok(pin)
+    }
+
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
         Arc::ptr_eq(&self.inner, &store.inner)
     }
@@ -727,7 +739,7 @@ impl TreeLease {
     }
 }
 
-struct TreePin {
+pub struct TreePin {
     inner: Arc<Inner>,
     id: TreeId,
 }

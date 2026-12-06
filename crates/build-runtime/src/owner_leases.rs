@@ -9,25 +9,55 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, NativeStore, PackagePolicy, UploadReservation, VerifiedPackage,
+    ContentId, NativeStore, PackagePolicy, UploadReservation,
+    store::TreePin,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, OwnerObjectId, Ticket},
 };
 
-// Conservative metadata charges (not disk usage). Each group owns one
-// deduplicated pin set, one content map and a set of exact object IDs.
-const GROUP_BYTES: usize = 256;
-const OBJECT_BYTES: usize = 64;
-const BLOB_BYTES: usize = 128;
+// Conservative metadata charges, not exact allocator accounting. Charge
+// the group and tree/map nodes as well as each compact per-object pin and
+// each distinct content ID. No decoded package manifests are retained.
+const GROUP_BYTES: usize = 1024;
+const OBJECT_BYTES: usize = 256;
+const BLOB_BYTES: usize = 256;
 
-type ObjectPins = (Option<UploadReservation>, Option<VerifiedPackage>);
+enum ObjectPins {
+    Blobs(UploadReservation),
+    Package { _pin: TreePin },
+}
+
+impl ObjectPins {
+    fn compact(&mut self, covered: Option<&BTreeMap<ContentId, u64>>) -> Result<()> {
+        if let Self::Blobs(pins) = self {
+            if let Some(covered) = covered {
+                pins.discard_covered_pins(covered)?;
+            }
+            pins.compact_owner_pins()?;
+        }
+        Ok(())
+    }
+}
 
 struct Group {
     expires: Instant,
-    objects: BTreeSet<OwnerObjectId>,
+    objects: BTreeMap<OwnerObjectId, ObjectPins>,
     blobs: BTreeMap<ContentId, u64>,
-    pins: Vec<UploadReservation>,
-    packages: Vec<VerifiedPackage>,
     bytes: usize,
+}
+
+#[cfg(test)]
+impl Group {
+    fn blob_pin_capacity(&self) -> (usize, usize) {
+        self.objects
+            .values()
+            .filter_map(|pins| match pins {
+                ObjectPins::Blobs(pins) => Some(pins.owner_pin_capacity()),
+                ObjectPins::Package { .. } => None,
+            })
+            .fold((0, 0), |(len, capacity), (next_len, next_capacity)| {
+                (len + next_len, capacity + next_capacity)
+            })
+    }
 }
 
 #[derive(Default)]
@@ -188,7 +218,7 @@ impl OwnerLeases {
             if group.expires <= Instant::now() {
                 return Ok(false);
             }
-            if group.objects.contains(&id) {
+            if group.objects.contains_key(&id) {
                 ensure!(
                     blobs
                         .iter()
@@ -222,13 +252,15 @@ impl OwnerLeases {
             if package.receipt() != expected.receipt {
                 return Ok(None);
             }
-            Ok(Some((None, Some(package))))
+            Ok(Some(ObjectPins::Package {
+                _pin: package.into_owner_pin()?,
+            }))
         } else {
             let pins = self.store.reserve_blobs(blobs)?;
             if !pins.missing().is_empty() {
                 return Ok(None);
             }
-            Ok(Some((Some(pins), None)))
+            Ok(Some(ObjectPins::Blobs(pins)))
         }
     }
 
@@ -242,7 +274,7 @@ impl OwnerLeases {
         if !self.can_acquire(ticket, create, id, &blobs)? {
             return Ok(OwnerLeaseReply::Expired);
         }
-        let Some((mut pins, package)) = self.pin_object(object, &blobs)? else {
+        let Some(mut pins) = self.pin_object(object, &blobs)? else {
             return Ok(OwnerLeaseReply::Unavailable);
         };
         let mut state = self.lock()?;
@@ -264,12 +296,11 @@ impl OwnerLeases {
                 return Ok(OwnerLeaseReply::Capacity);
             }
             let expires = self.deadline()?;
+            pins.compact(None)?;
             slot.insert(Group {
                 expires,
-                objects: BTreeSet::from([id]),
+                objects: BTreeMap::from([(id, pins)]),
                 blobs,
-                pins: pins.into_iter().collect(),
-                packages: package.into_iter().collect(),
                 bytes: charge,
             });
             expirations.insert((expires, ticket));
@@ -283,11 +314,10 @@ impl OwnerLeases {
         else {
             return Ok(OwnerLeaseReply::Expired);
         };
-        if group.objects.contains(&id) {
+        if group.objects.contains_key(&id) {
             State::touch(expirations, ticket, group, self.deadline()?);
             drop(state);
             drop(pins);
-            drop(package);
             return Ok(OwnerLeaseReply::Acquired(self.renewal()));
         }
         ensure!(
@@ -308,17 +338,9 @@ impl OwnerLeases {
             return Ok(OwnerLeaseReply::Capacity);
         }
         let deadline = self.deadline()?;
-        if let Some(mut pins) = pins.take() {
-            pins.discard_covered_pins(&group.blobs)?;
-            if new_blobs != 0 {
-                group.pins.push(pins);
-            }
-        }
-        if let Some(package) = package {
-            group.packages.push(package);
-        }
+        pins.compact(Some(&group.blobs))?;
         group.blobs.extend(blobs);
-        group.objects.insert(id);
+        group.objects.insert(id, pins);
         group.bytes += charge;
         *bytes += charge;
         State::touch(expirations, ticket, group, deadline);
@@ -426,7 +448,7 @@ mod tests {
         let state = leases.lock()?;
         assert_eq!(state.bytes, limit);
         assert_eq!(state.expirations.len(), 1);
-        assert_eq!(state.groups[&group].pins.len(), 1);
+        assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
         assert_eq!(state.groups[&group].objects.len(), 2);
         Ok(())
     }
@@ -571,7 +593,7 @@ mod tests {
             let state = leases.lock()?;
             assert_eq!(state.bytes, limit);
             assert_eq!(state.groups[&group].objects.len(), 2);
-            assert_eq!(state.groups[&group].pins.len(), 1);
+            assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
         }
         store.evict(action.key()?)?;
         store.collect_garbage(32)?;
@@ -590,6 +612,183 @@ mod tests {
             })?,
             OwnerLeaseReply::Unavailable
         );
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_closures_retain_only_new_pin_capacity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let root = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let mut common = BTreeMap::new();
+        let mut staged = Vec::new();
+        for index in 0..64_u32 {
+            let blob = store.stage(&index.to_le_bytes()[..])?;
+            common.insert(
+                TreePath::new(format!("common-{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: root,
+                },
+            );
+            staged.push(blob);
+        }
+        let base = TreeManifest {
+            root,
+            entries: common.clone(),
+        };
+        let base_id = store.publish_tree(&base, staged)?;
+        let limit = GROUP_BYTES + 12 * OBJECT_BYTES + (64 + 12) * BLOB_BYTES;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
+        let group = Ticket(rand::random());
+        let mut tree_ids = Vec::new();
+        for index in 0..12_u32 {
+            let blob = store.stage(&[0xff, u8::try_from(index)?][..])?;
+            let mut entries = common.clone();
+            entries.insert(
+                TreePath::new(b"unique".to_vec())?,
+                TreeEntry::File {
+                    blob: blob.reference(),
+                    metadata: root,
+                },
+            );
+            let manifest = TreeManifest { root, entries };
+            let id = store.publish_tree(&manifest, vec![blob])?;
+            tree_ids.push(id);
+            assert!(matches!(
+                leases.handle(OwnerLeaseRequest::Acquire {
+                    group,
+                    create: index == 0,
+                    object: OwnerObject::Tree { id, manifest }
+                })?,
+                OwnerLeaseReply::Acquired(_)
+            ));
+            let state = leases.lock()?;
+            let expected = 65 + usize::try_from(index)?;
+            assert_eq!(
+                state.groups[&group].blob_pin_capacity(),
+                (expected, expected)
+            );
+        }
+        assert_eq!(leases.lock()?.bytes, limit);
+        assert!(matches!(
+            store.evict_tree(base_id)?,
+            Eviction::Removed { .. }
+        ));
+        for id in tree_ids {
+            assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        }
+        store.collect_garbage(256)?;
+        let blob = base
+            .entries
+            .values()
+            .find_map(|entry| match entry {
+                TreeEntry::File { blob, .. } => Some(*blob),
+                _ => None,
+            })
+            .context("missing fixture blob")?;
+        assert!(store.open_available_physical(blob)?.is_some());
+        leases.handle(OwnerLeaseRequest::Release { group })?;
+        store.collect_garbage(256)?;
+        assert!(store.open_available_physical(blob)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_only_package_retains_indexed_root_without_manifest() -> Result<()> {
+        use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackageIdentity};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let modified = TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        };
+        let policy = PackagePolicy {
+            retain_original: false,
+            directory: TreeMetadata {
+                mode: 0o755,
+                modified,
+            },
+            modified,
+            max_entries: 1024,
+            max_expanded_bytes: 1 << 20,
+            max_tar_bytes: 2 << 20,
+            max_metadata_bytes: 1 << 20,
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        for index in 0..128 {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_cksum();
+            builder.append_data(
+                &mut header,
+                format!("component/dir-{index:04}"),
+                std::io::empty(),
+            )?;
+        }
+        let archive = builder.into_inner()?;
+        let identity = PackageIdentity {
+            sha256: Sha256::digest(&archive).into(),
+            compression: PackageCompression::Tar,
+        };
+        let package = store.import_package(
+            identity,
+            ArchiveLength::Exact(u64::try_from(archive.len())?),
+            policy,
+            &archive[..],
+            PackageDecoder::InProcess,
+        )?;
+        let retained = package.retained_package();
+        let tree = retained.receipt.tree;
+        assert!(retained.manifest.entries.len() >= 128);
+        assert!(retained.manifest.blobs()?.is_empty());
+        drop(package);
+        let limit = GROUP_BYTES + OBJECT_BYTES;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?
+            .with_package_policy(Some(policy));
+        let group = Ticket(rand::random());
+        let object = OwnerObject::Package(retained);
+        assert!(matches!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: true,
+                object: object.clone()
+            })?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group: Ticket(rand::random()),
+                create: true,
+                object
+            })?,
+            OwnerLeaseReply::Capacity
+        );
+        {
+            let state = leases.lock()?;
+            assert_eq!(state.bytes, limit);
+            assert_eq!(state.groups[&group].blob_pin_capacity(), (0, 0));
+            assert!(matches!(
+                state.groups[&group].objects.values().next(),
+                Some(ObjectPins::Package { .. })
+            ));
+        }
+        assert_eq!(store.evict_tree(tree)?, Eviction::Pinned);
+        drop(
+            leases
+                .lock()?
+                .expire(Instant::now() + Duration::from_secs(61)),
+        );
+        assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
         Ok(())
     }
 }
