@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Independent transaction fixture: rejected bundles must not replace a companion.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+sysroot="$root/selected toolchain"
+bundle="$root/bundle"
+mkdir -p "$sysroot/bin" "$bundle"
+revision=$(cat "$here/upstream-revision")
+cat > "$sysroot/bin/rustc" <<EOF
+#!/usr/bin/env bash
+case \$1 in
+-vV) printf '%s\\n' 'rustc fixture' 'binary: rustc' 'commit-hash: $revision' 'host: x86_64-unknown-linux-gnu' 'LLVM version: fixture';;
+--print=sysroot) dirname -- "\$(dirname -- "\$0")";;
+*) exit 1;;
+esac
+EOF
+chmod +x "$sysroot/bin/rustc"
+cat > "$bundle/clippy-driver" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+--sccache-clippy-metadata-version) echo sccache-clippy-metadata-v1;;
+-vV) exec "$(dirname -- "$0")/rustc" -vV;;
+--print=sysroot) dirname -- "$(dirname -- "$0")";;
+*) exit 1;;
+esac
+EOF
+printf 'fixture\n' > "$bundle/elf.txt"
+{
+    printf 'rust_revision=%s\n' "$revision"
+    "$sysroot/bin/rustc" -vV
+    sha256sum "$here/Cargo.lock" "$here/driver.patch" "$repo/crates/rust-build/src/metadata/clippy_input.rs" | awk '{n=split($2,p,"/"); print $1 "  " p[n]}'
+} > "$bundle/build.txt"
+seal() { (cd "$bundle"; sha256sum clippy-driver elf.txt build.txt > SHA256SUMS); }
+seal
+printf 'stock\n' > "$sysroot/bin/clippy-driver"
+printf 'previous companion\n' > "$sysroot/bin/sccache-clippy-driver"
+reject() {
+    local before after
+    before=$(sha256sum "$sysroot/bin/sccache-clippy-driver")
+    if "$here/install" "$bundle" "$sysroot" > "$root/rejected.log" 2>&1; then
+        echo "invalid companion unexpectedly installed" >&2; exit 1
+    fi
+    after=$(sha256sum "$sysroot/bin/sccache-clippy-driver")
+    [[ $before == "$after" && $(cat "$sysroot/bin/clippy-driver") == stock ]]
+    [[ -z $(find "$sysroot/bin" -name '.sccache-clippy-driver.*' -print -quit) ]]
+}
+cp "$bundle/clippy-driver" "$root/original"
+printf 'corrupt\n' >> "$bundle/clippy-driver"
+reject
+cp "$root/original" "$bundle/clippy-driver"
+sed -i 's/sccache-clippy-metadata-v1/unknown-abi/' "$bundle/clippy-driver"
+seal
+reject
+cp "$root/original" "$bundle/clippy-driver"
+sed -i 's/^rust_revision=.*/rust_revision=wrong/' "$bundle/build.txt"
+seal
+reject
+sed -i "s/^rust_revision=.*/rust_revision=$revision/" "$bundle/build.txt"
+seal
+"$here/install" "$bundle" "$sysroot"
+cmp "$bundle/clippy-driver" "$sysroot/bin/sccache-clippy-driver"
+[[ -x $sysroot/bin/sccache-clippy-driver && $(cat "$sysroot/bin/clippy-driver") == stock ]]
+# A symlink destination may never redirect the transaction.
+rm "$sysroot/bin/sccache-clippy-driver"
+ln -s "$sysroot/bin/clippy-driver" "$sysroot/bin/sccache-clippy-driver"
+reject
+printf 'Native Clippy installation: checksums, ABI, revision, atomicity and stock isolation passed.\n'

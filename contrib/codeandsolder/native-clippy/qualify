@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Real managed compiler qualification of the native Clippy ABI.
-# Run with the candidate sccache binary, disposable patched sysroot, and a
+# Run with the candidate sccache binary, selected Rustup toolchain, and a
 # new evidence directory on a host configured for the managed build runtime.
 set -euo pipefail
-[[ $# == 3 ]] || { echo 'Usage: qualify SCCACHE_BINARY PATCHED_SYSROOT EVIDENCE_DIRECTORY' >&2; exit 64; }
+[[ $# == 3 ]] || { echo 'Usage: qualify SCCACHE_BINARY RUSTUP_TOOLCHAIN EVIDENCE_DIRECTORY' >&2; exit 64; }
 script_dir=$(dirname -- "$(realpath -e -- "$0")")
 binary=$(realpath -e -- "$1")
-sysroot=$(realpath -e -- "$2")
-[[ -x $binary && -x $sysroot/bin/clippy-driver ]]
-[[ $("$sysroot/bin/clippy-driver" --sccache-clippy-metadata-version) == sccache-clippy-metadata-v1 ]]
+toolchain=$2
+rustc=$(rustup which --toolchain "$toolchain" rustc)
+sysroot=$("$rustc" --print=sysroot)
+[[ -x $binary && -x $sysroot/bin/sccache-clippy-driver ]]
+[[ $("$binary" --version) == "$(sccache --version)" ]] || { echo "Candidate must be the installed managed release" >&2; exit 65; }
+[[ $("$sysroot/bin/sccache-clippy-driver" --sccache-clippy-metadata-version) == sccache-clippy-metadata-v1 ]]
 mkdir -- "$3"
 evidence=$(realpath -e -- "$3")
 workspace=$(mktemp -d "$evidence/workspace.XXXXXXXX")
@@ -36,13 +39,13 @@ printf '\n[features]\nno-qualification-feature = []\n' >> "$workspace/beta/Cargo
 # running the matching compiler implementation.
 run() {
     local log=$1; shift
-    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- "$@" --toolchain-root "$sysroot") > "$evidence/$log.log" 2>&1
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- native-rust "$@" --toolchain "$toolchain") > "$evidence/$log.log" 2>&1
 }
 run lock generate-lockfile --offline
-# --toolchain-root must precede the trailing Clippy options.
+# Use normal Rustup selection, not an explicit installation root.
 lint() {
     local log=$1; shift
-    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- clippy --locked --offline -p native-clippy-qualification-alpha --toolchain-root "$sysroot" -- "$@") > "$evidence/$log.log" 2>&1
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- native-rust clippy --locked --offline -p native-clippy-qualification-alpha --toolchain "$toolchain" -- "$@") > "$evidence/$log.log" 2>&1
 }
 lint cold -Wclippy::negative_feature_names
 rg -q 'no-qualification-feature' "$evidence/cold.log"

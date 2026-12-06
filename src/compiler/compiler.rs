@@ -29,7 +29,7 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
-use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot};
+use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot, is_clippy_driver};
 use crate::compiler::tasking_vx::TaskingVX;
 use crate::dist;
 #[cfg(test)]
@@ -750,13 +750,12 @@ pub async fn write_temp_file(
 /// Returns true if the given path looks like a program known to have
 /// a rustc compatible interface.
 fn is_rustc_like<P: AsRef<Path>>(p: P) -> bool {
-    matches!(
-        p.as_ref()
+    let path = p.as_ref();
+    is_clippy_driver(path)
+        || path
             .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .as_deref(),
-        Some("rustc" | "clippy-driver")
-    )
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("rustc"))
 }
 
 /// Returns true if the given path looks like cudafe++
@@ -1984,6 +1983,8 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
+        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
+        assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
     }

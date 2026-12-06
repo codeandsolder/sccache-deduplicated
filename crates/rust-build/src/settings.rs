@@ -12,7 +12,6 @@ use toml::{Table, Value};
 pub struct Toolchain {
     pub rustc: PathBuf,
     pub clippy: Option<PathBuf>,
-    native_clippy_metadata: bool,
     pub rustdoc: Option<PathBuf>,
     pub host: Platform,
     pub target: Platform,
@@ -84,6 +83,27 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
         "{name} escapes the selected installation"
     );
     Ok(path)
+}
+
+/// Native Clippy is a companion of the exact selected Rust installation.
+/// Never select the stock driver or another toolchain as a fallback.
+fn native_clippy(sysroot: &Path, cwd: &Path, version: &str) -> Result<PathBuf> {
+    let driver = installation_tool(sysroot, "sccache-clippy-driver")
+        .context("install the native Clippy companion for the selected Rust toolchain")?;
+    let probe = |argument: &str| output(Command::new(&driver).current_dir(cwd).arg(argument));
+    ensure!(
+        probe("--sccache-clippy-metadata-version")? == crate::CLIPPY_METADATA_CAPABILITY,
+        "unsupported native Clippy metadata contract"
+    );
+    ensure!(
+        probe("-vV")? == version,
+        "native Clippy compiler version mismatch"
+    );
+    ensure!(
+        PathBuf::from(probe("--print=sysroot")?).canonicalize()? == sysroot,
+        "native Clippy reported a different sysroot"
+    );
+    Ok(driver)
 }
 
 impl Toolchain {
@@ -174,35 +194,14 @@ impl Toolchain {
             (host.clone(), host_flags.clone())
         };
         let clippy = clippy
-            .then(|| installation_tool(&sysroot, "clippy-driver"))
+            .then(|| native_clippy(&sysroot, cwd, &version))
             .transpose()?;
-        // A selected custom driver declares its exact native metadata ABI.
-        // Stock installations continue to use their existing driver contract.
-        let native_clippy_metadata = if let Some(driver) = &clippy {
-            let response = Command::new(driver)
-                .current_dir(cwd)
-                .arg("--sccache-clippy-metadata-version")
-                .output()?;
-            if response.status.success() {
-                ensure!(
-                    std::str::from_utf8(&response.stdout)?.trim()
-                        == crate::CLIPPY_METADATA_CAPABILITY,
-                    "unsupported native Clippy metadata contract"
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
         let rustdoc = docs
             .then(|| installation_tool(&sysroot, "rustdoc"))
             .transpose()?;
         Ok(Self {
             rustc,
             clippy,
-            native_clippy_metadata,
             rustdoc,
             host,
             target: target_platform,
@@ -211,12 +210,6 @@ impl Toolchain {
             host_flags,
             target_flags,
         })
-    }
-
-    /// Whether this driver explicitly supports the native lint input ABI.
-    #[must_use = "use the selected driver's metadata capability"]
-    pub const fn native_clippy_metadata(&self) -> bool {
-        self.native_clippy_metadata
     }
 
     /// Compiler flags used to derive this exact platform configuration.
@@ -785,6 +778,40 @@ mod installation_tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn native_clippy_requires_the_selected_compiler_and_contract() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let driver = bin.join("sccache-clippy-driver");
+        let fixture = |capability: &str, version: &str, sysroot: &Path| -> Result<()> {
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n--sccache-clippy-metadata-version) printf '%s\\n' {capability:?};;\n-vV) printf '%s\\n' {version:?};;\n--print=sysroot) printf '%s\\n' {sysroot:?};;\n*) exit 1;;\nesac\n"
+            );
+            fs::write(&driver, script)?;
+            fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+        fs::write(bin.join("clippy-driver"), b"stock driver")?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture("unknown ABI", "selected version", &root)?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(
+            crate::CLIPPY_METADATA_CAPABILITY,
+            "different version",
+            &root,
+        )?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &bin)?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &root)?;
+        assert_eq!(native_clippy(&root, &root, "selected version")?, driver);
+        assert_eq!(fs::read(bin.join("clippy-driver"))?, b"stock driver");
+        Ok(())
+    }
 
     #[test]
     fn companion_must_belong_to_selected_installation() -> Result<()> {

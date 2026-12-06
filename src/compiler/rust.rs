@@ -1512,11 +1512,26 @@ fn hash_observable_source_records(
     }
 }
 
-fn is_clippy_driver(executable: &Path) -> bool {
+fn is_native_clippy_driver(executable: &Path) -> bool {
     executable
         .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("sccache-clippy-driver"))
+}
+
+pub(super) fn is_clippy_driver(executable: &Path) -> bool {
+    is_native_clippy_driver(executable)
+        || executable
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
+}
+
+fn clippy_metadata_contract(executable: &Path, arguments: &[Argument<ArgData>]) -> bool {
+    let supplied = arguments
+        .iter()
+        .any(|arg| matches!(arg.get_data(), Some(ClippyMetadata(_))));
+    is_native_clippy_driver(executable) == supplied
 }
 
 /// Match Clippy's wrapper protocol: its first operand is discarded when
@@ -2192,13 +2207,11 @@ where
             native_link_policy,
         ) {
             CompilerArguments::Ok(args)
-                if !is_clippy_driver(&self.executable)
-                    && args
-                        .arguments
-                        .iter()
-                        .any(|arg| matches!(arg.get_data(), Some(ClippyMetadata(_)))) =>
+                if !clippy_metadata_contract(&self.executable, &args.arguments) =>
             {
-                cannot_cache!("native Clippy metadata requires clippy-driver");
+                cannot_cache!(
+                    "native Clippy driver and metadata operand must be selected together"
+                );
             }
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
@@ -6572,9 +6585,9 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     }
     fs::write(lib.join("other_runtime"), b"needed")?;
     fs::copy("/bin/true", bin.join("rustc"))?;
-    fs::copy("/bin/true", bin.join("clippy-driver"))?;
+    fs::copy("/bin/true", bin.join("sccache-clippy-driver"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
-    let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("clippy-driver"))
+    let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("sccache-clippy-driver"))
         .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
@@ -6590,7 +6603,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
             .iter()
             .any(|path| path.to_string_lossy().ends_with(fragment))
     };
-    assert!(includes("rust/bin/clippy-driver"));
+    assert!(includes("rust/bin/sccache-clippy-driver"));
     assert!(!includes("rust/bin/unrelated-tool"));
     assert!(includes("rust/lib/other_runtime"));
     assert!(includes(&format!(
@@ -8288,7 +8301,12 @@ LLVM version: 15.0.2
                 "--crate-type=lib",
             ]
             .map(OsString::from);
-            for driver in ["clippy-driver", "clippy-driver.exe"] {
+            for driver in [
+                "clippy-driver",
+                "clippy-driver.exe",
+                "sccache-clippy-driver",
+                "sccache-clippy-driver.exe",
+            ] {
                 let normalized = clippy_compiler_arguments(Path::new(driver), &arguments);
                 assert_eq!(normalized, &arguments[1..]);
                 assert!(matches!(
@@ -9638,6 +9656,44 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
+    fn native_clippy_driver_requires_its_metadata_operand() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let arguments = [
+            "--emit=metadata",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type=lib",
+        ];
+        for supplied in [false, true] {
+            let mut args = arguments.map(OsString::from).to_vec();
+            if supplied {
+                args.extend(["--sccache-clippy-metadata".into(), "lint.json".into()]);
+            }
+            let CompilerArguments::Ok(parsed) =
+                parse_arguments(&args, root.path(), NativeLinkPolicy::Unsupported)
+            else {
+                bail!("fixture arguments rejected");
+            };
+            for executable in [
+                "rustc",
+                "clippy-driver",
+                "sccache-clippy-driver",
+                "SCCACHE-CLIPPY-DRIVER.EXE",
+            ] {
+                let expected = supplied == executable.to_ascii_lowercase().starts_with("sccache-");
+                assert_eq!(
+                    clippy_metadata_contract(Path::new(executable), &parsed.arguments),
+                    expected
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_clippy_metadata_is_an_explicit_cache_input() {
         let fixture = TestFixture::new();
         let args = [
@@ -9662,7 +9718,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     fs::write(root.join("lint.json"), contents)?;
                     Ok(())
                 },
-                "clippy-driver",
+                "sccache-clippy-driver",
             )
         };
         let original = key(b"first graph");
