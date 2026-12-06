@@ -199,8 +199,12 @@ select_tab Jobs
 await_js 'return document.querySelectorAll("#jobs tbody tr").length===2 && !document.querySelector("#jobs").innerText.includes("fixture-crate-0")'
 select_tab CAS
 await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
+js 'document.querySelector("#cas button").click(); return true' >/dev/null
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage")'
 select_tab Network
-await_js 'return document.querySelector("#network")?.innerText.includes("fixture-worker") && document.querySelector("#network").innerText.includes("50.0%")'
+await_js 'return document.querySelector("#network")?.innerText.includes("fixture-worker") && document.querySelector("#network").innerText.includes("50.0%") && document.querySelector("#measured-routes tbody tr")?.innerText.includes("Transferring")'
+control phase 5
+await_js 'return document.querySelector("#network")?.innerText.includes("No scheduler-local bulk transfers observed") && document.querySelector("#measured-routes tbody tr")?.innerText.includes("fixture-worker") && !document.querySelector("#network").innerText.includes("50.0%")'
 select_tab Topology
 await_js 'return document.querySelector("#topology")?.innerText.includes("3 identities") && document.querySelector("#topology tbody tr")?.innerText.includes("Transferring")'
 js 'window.routeRow=document.querySelector("#topology tbody tr"); window.routeCell=routeRow.cells[3]; window.routePath=document.querySelector("#topology svg path[marker-end]"); window.oldRoute=routeCell.innerText; return true' >/dev/null

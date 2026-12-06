@@ -58,11 +58,11 @@ pub(super) fn NativeStatus(data: DashboardSource, tab: RwSignal<Tab>) -> impl In
             Tab::Overview => view! {<Overview totals=totals history=history/>}.into_any(),
             Tab::Workers => view! {<WorkerTable workers=workers sampled_at=sampled_at/>}.into_any(),
             Tab::Jobs => view! {<JobTable jobs=jobs sampled_at=sampled_at controls=job_controls/>}.into_any(),
-            Tab::Cas => view! {<CasPanel telemetry=telemetry/>}.into_any(),
+            Tab::Cas => view! {<CasPanel telemetry=telemetry tab=tab/>}.into_any(),
             Tab::Topology => view! {<super::topology::Topology graph=topology selected=selected_host/>}.into_any(),
             Tab::CacheHits => view! {<AdmissionPanel telemetry=telemetry history=history/>}.into_any(),
             Tab::CacheAnalytics => view! {<super::analytics::CacheAnalytics workers=workers/>}.into_any(),
-            Tab::Network => view! {<NetworkPanel telemetry=telemetry/>}.into_any(),
+            Tab::Network => view! {<NetworkPanel telemetry=telemetry graph=topology/>}.into_any(),
             Tab::Traces => view! {<super::traces::TracePanel data=data/>}.into_any(),
             Tab::Fleet => ().into_any(),
         }}
@@ -344,7 +344,7 @@ mod admission_tests {
 }
 
 #[component]
-fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
+fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>, tab: RwSignal<Tab>) -> impl IntoView {
     let service = Memo::new(move |_| {
         telemetry.with(|value| {
             value
@@ -355,7 +355,12 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
     view! {
         <section id="cas"><h2>"Scheduler metadata (worker-owned CAS)"</h2>
             <p class=styles::muted>{move || telemetry.with(|value| value.as_ref().map_or_else(|| "No native telemetry yet".into(), |value| timestamp(Some(value.sampled_at))))}</p>
+            <p class=styles::muted>"The scheduler stores result receipts and manifests; the payload CAS lives on the workers."</p>
+            <button on:click=move |_| tab.set(Tab::CacheAnalytics)>"View worker CAS storage"</button>
             <h3>"Result metadata catalog"</h3>
+            <Show when=move || telemetry.with(|value| value.as_ref().is_none_or(|value| value.result_catalog.is_none()))>
+                <p class=styles::muted>"Result catalog observation unavailable."</p>
+            </Show>
             {move || telemetry.with(|value| value.as_ref().and_then(|value| value.result_catalog)).map(|catalog|view! {
                 <div class=styles::stats>
                     <Stat label="Result receipts" value=catalog.entries.to_string()/>
@@ -364,6 +369,9 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
                 </div>
             })}
             <h3>"Native service capacity"</h3>
+            <Show when=move || telemetry.with(|value| value.as_ref().is_none_or(|value| value.service.is_none() && value.service_error.is_none()))>
+                <p class=styles::muted>"Native service observation unavailable."</p>
+            </Show>
             {move || service.get().map(|(service,error)|view!{
                 {error.map(|error|view!{<p class=styles::warning>{error}</p>})}
                 {service.map(|service|view!{<ServiceStatus service=service/>})}
@@ -381,7 +389,10 @@ fn observed_rate(value: u64) -> String {
 }
 
 #[component]
-fn NetworkPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
+fn NetworkPanel(
+    telemetry: Memo<Option<NativeTelemetry>>,
+    graph: Memo<crate::NetworkGraph>,
+) -> impl IntoView {
     let network = Memo::new(move |_| {
         telemetry.with(|telemetry| {
             telemetry.as_ref().map(|telemetry| {
@@ -395,8 +406,13 @@ fn NetworkPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
     });
     view! {
         <section id="network"><h2>"Native transport"</h2>
+            <super::topology::MeasuredRoutes graph=graph/>
+            <h3>"Scheduler-local transport observations"</h3>
+            <Show when=move || network.with(|network| network.as_ref().is_none_or(|(peers, groups, independent)| peers.is_empty() && groups.is_empty() && independent.is_empty()))>
+                <p class=styles::muted>"No scheduler-local bulk transfers observed. Payload traffic normally travels directly between workers and clients."</p>
+            </Show>
             <p class=styles::muted>"Recent sustained HTTP-body peak and isolated service estimates, not instantaneous throughput or physical link rates. Wire/logical ratio is an estimate; 100% is the initial default."</p>
-            {move || network.get().map(|(peers,groups,independent)| view!{
+            {move || network.get().filter(|(peers, groups, independent)| !(peers.is_empty() && groups.is_empty() && independent.is_empty())).map(|(peers,groups,independent)| view!{
                 <div class=styles::tablewrap><table><thead><tr><th>"Peer"</th><th>"Direction"</th><th>"Observed peak"</th><th>"Isolated estimate"</th><th>"Wire / logical estimate"</th><th>"Remaining"</th><th>"Body bytes"</th></tr></thead><tbody>
                     {peers.into_iter().map(|peer| view!{
                         <tr><td>{peer.peer}</td><td>{peer.direction}</td><td>{observed_rate(peer.observed_bytes_per_second)}</td><td>{observed_rate(peer.isolated_bytes_per_second)}</td><td>{format!("{:.1}%", display_count(peer.wire_per_mille) / 10.0)}</td><td>{bytes(peer.remaining_bytes)}</td><td>{bytes(peer.body_bytes)}</td></tr>
