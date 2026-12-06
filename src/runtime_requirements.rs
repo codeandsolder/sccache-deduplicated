@@ -9,6 +9,9 @@ use std::{
     process::Command,
 };
 
+#[cfg(feature = "dist-client")]
+pub mod profile;
+
 pub const DECLARATION: &str = ".sccache-runtime-packages";
 
 fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
@@ -133,10 +136,11 @@ impl Requirements {
 }
 
 #[cfg(feature = "dist-client")]
-pub fn native_declarations(
+fn native_declarations(
     graph: &sccache_rust_build::Graph,
     units: impl IntoIterator<Item = usize>,
     environment: &BTreeMap<OsString, OsString>,
+    workspace_root: &Path,
 ) -> Result<BTreeSet<String>> {
     let active = active_packages(units.into_iter().map(|index| {
         let unit = &graph.units[index];
@@ -144,6 +148,7 @@ pub fn native_declarations(
     }));
     let force_dlopen = environment.contains_key(OsStr::new("RUST_FONTCONFIG_DLOPEN"));
     let mut requirements = Requirements::default();
+    requirements.add_paths(workspace_root, None);
     for (index, dlopen) in active {
         let manifest = &graph.packages[index];
         let source = graph.sources[index].as_deref();
@@ -177,6 +182,17 @@ pub fn native_declarations(
     requirements.finish()
 }
 
+#[cfg(feature = "dist-client")]
+pub fn native_request(
+    graph: &sccache_rust_build::Graph,
+    units: impl IntoIterator<Item = usize>,
+    environment: &BTreeMap<OsString, OsString>,
+    workspace_root: &Path,
+) -> Result<profile::ProfileRequest> {
+    let declarations = native_declarations(graph, units, environment, workspace_root)?;
+    profile::ProfileRequest::parse(declarations.iter().map(String::as_str))
+}
+
 #[cfg(all(test, feature = "dist-client"))]
 mod tests {
     use super::*;
@@ -195,6 +211,43 @@ mod tests {
             ),
         )?;
         sccache_rust_build::Manifest::load(root, None)
+    }
+
+    #[test]
+    fn native_execution_rejects_changed_workspace_profile_requirements() -> Result<()> {
+        use sccache_rust_build::{BuildDomain, Graph, Unit};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let manifest = native_manifest(&root.join("member"), "member", "")?;
+        let graph = Graph {
+            packages: vec![manifest],
+            sources: vec![None],
+            source_roots: vec![root.clone()],
+            units: vec![Unit {
+                package: 0,
+                domain: BuildDomain::Target,
+                features: BTreeSet::new(),
+                edges: vec![],
+                root: true,
+            }],
+            roots: vec![0],
+        };
+        let declaration = root.join(DECLARATION);
+        fs::write(&declaration, "pkg-config\n")?;
+        let environment = BTreeMap::new();
+        let provisioned = native_request(&graph, [0], &environment, &root)?;
+        assert_eq!(
+            provisioned.declarations().collect::<Vec<_>>(),
+            ["pkg-config"]
+        );
+        fs::write(&declaration, "pkg-config\nlibfontconfig-dev\n")?;
+        let actual = native_request(&graph, [0], &environment, &root)?;
+        let error = provisioned
+            .require(&actual)
+            .err()
+            .context("changed profile requirement accepted")?;
+        assert!(error.to_string().contains("libfontconfig-dev"));
+        Ok(())
     }
 
     #[test]
@@ -268,20 +321,20 @@ mod tests {
             .collect::<BTreeSet<_>>()
         };
         assert_eq!(
-            native_declarations(&graph, [0, 1, 2], &BTreeMap::new())?,
+            native_declarations(&graph, [0, 1, 2], &BTreeMap::new(), &root)?,
             expected("libfontconfig-dev")
         );
         assert_eq!(
-            native_declarations(&graph, [0, 1], &BTreeMap::new())?,
+            native_declarations(&graph, [0, 1], &BTreeMap::new(), &root)?,
             expected("libfontconfig1")
         );
         let env = BTreeMap::from([(OsString::from("RUST_FONTCONFIG_DLOPEN"), OsString::new())]);
         assert_eq!(
-            native_declarations(&graph, [2, 0, 1], &env)?,
+            native_declarations(&graph, [2, 0, 1], &env, &root)?,
             expected("libfontconfig1")
         );
-        assert!(native_declarations(&graph, [], &env)?.is_empty());
-        let error = native_declarations(&graph, [3], &env)
+        assert!(native_declarations(&graph, [], &env, &root)?.is_empty());
+        let error = native_declarations(&graph, [3], &env, &root)
             .err()
             .context("invalid active declaration accepted")?;
         assert!(

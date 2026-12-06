@@ -663,17 +663,27 @@ impl BuildRequest<'_> {
             intermediate.to_path_buf(),
             final_root,
         )?;
-        if purpose == Purpose::RuntimePackages {
-            let declarations = crate::runtime_requirements::native_declarations(
+        use crate::runtime_requirements::{
+            native_request,
+            profile::{ProfileRequest, SESSION},
+        };
+        let requested = || {
+            native_request(
                 &graph,
                 selected_plan.active_units(),
                 &settings.environment,
-            )?;
+                &workspace.root,
+            )
+        };
+        if purpose == Purpose::RuntimePackages {
             let mut output = io::stdout().lock();
-            for declaration in declarations {
+            for declaration in requested()?.declarations() {
                 writeln!(output, "{declaration}")?;
             }
             return Ok(0);
+        }
+        if let Some(provisioned) = ProfileRequest::load_session(Path::new(SESSION))? {
+            provisioned.require(&requested()?)?;
         }
         let (mut planner, readiness) = selected_plan.lower()?;
         if toolchain.native_clippy_metadata() {
