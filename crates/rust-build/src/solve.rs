@@ -20,7 +20,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 struct Candidate {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     lock: LockedPackage,
 }
 
@@ -108,7 +108,7 @@ impl IndexRecord {
             dependencies: Vec::new(),
         };
         Ok(Candidate {
-            manifest: Manifest {
+            manifest: Arc::new(Manifest {
                 root: PathBuf::new(),
                 package: Package {
                     name: self.name,
@@ -124,7 +124,7 @@ impl IndexRecord {
                 targets: Vec::new(),
                 lint_arguments: Vec::new(),
                 metadata: None,
-            },
+            }),
             lock,
         })
     }

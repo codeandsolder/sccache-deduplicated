@@ -510,6 +510,15 @@ mod tests {
         assert_eq!(sources.git_source(&dep)?, source);
         let checkout = sources.git_checkout(&source)?;
         assert_eq!(git_at(&checkout, &["rev-parse", "HEAD"])?, fixture.first);
+        let first = sources.git_manifests(&source, "audit-dep")?;
+        let second = sources.git_manifests(&source, "audit-dep")?;
+        assert_eq!(first.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first[0], &second[0]));
+        assert!(sources.git_manifests(&source, "absent")?.is_empty());
+        assert!(std::sync::Arc::ptr_eq(
+            &first[0],
+            &sources.immutable_manifest(&checkout)?
+        ));
         assert_eq!(
             fs::read_to_string(checkout.join("src/lib.rs"))?,
             "pub fn example() {}"

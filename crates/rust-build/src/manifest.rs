@@ -7,6 +7,7 @@ use semver::{Version, VersionReq};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use toml::{Table, Value};
 
@@ -87,7 +88,8 @@ pub struct Publication {
     pub registries: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Manifest {
     pub root: PathBuf,
     pub package: Package,
@@ -104,7 +106,7 @@ pub struct Workspace {
     pub members: Vec<PathBuf>,
     pub defaults: Vec<PathBuf>,
     pub document: Table,
-    packages: BTreeMap<PathBuf, Manifest>,
+    packages: BTreeMap<PathBuf, Arc<Manifest>>,
     excluded: BTreeSet<PathBuf>,
 }
 
@@ -174,7 +176,7 @@ impl Workspace {
             members: vec![root.clone()],
             defaults: vec![root.clone()],
             document,
-            packages: BTreeMap::from([(root, package)]),
+            packages: BTreeMap::from([(root, Arc::new(package))]),
             excluded: BTreeSet::new(),
         })
     }
@@ -284,7 +286,7 @@ impl Workspace {
                 children.push(path);
             }
             self.members.push(member.clone());
-            self.packages.insert(member, manifest);
+            self.packages.insert(member, Arc::new(manifest));
             pending.extend(children.into_iter().rev());
         }
         Ok(())
@@ -317,20 +319,23 @@ impl Workspace {
     /// Borrow an already-discovered member without cloning a manifest or
     /// consulting the filesystem again. Membership is owned by the snapshot.
     pub(crate) fn member_manifest(&self, root: &Path) -> Result<&Manifest> {
-        self.packages.get(root).context("workspace member missing")
+        self.packages
+            .get(root)
+            .map(Arc::as_ref)
+            .context("workspace member missing")
     }
 
     /// Load a workspace package with its inherited settings.
     ///
     /// # Errors
     /// Missing or invalid package manifest.
-    pub fn package(&self, root: &Path) -> Result<Manifest> {
+    pub fn package(&self, root: &Path) -> Result<Arc<Manifest>> {
         if let Some(package) = self.packages.get(root) {
-            return Ok(package.clone());
+            return Ok(Arc::clone(package));
         }
         let root = root.canonicalize()?;
         if let Some(package) = self.packages.get(&root) {
-            return Ok(package.clone());
+            return Ok(Arc::clone(package));
         }
         bail!(
             "{} is not a package in workspace {}",

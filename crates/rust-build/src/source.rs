@@ -149,7 +149,7 @@ struct CachedWorkspace {
 }
 
 struct LocatedManifest {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     workspace_root: PathBuf,
     inputs: WorkspaceInputs,
     shared: Option<Arc<CachedWorkspace>>,
@@ -163,7 +163,7 @@ impl LocatedManifest {
         shared: Option<Arc<CachedWorkspace>>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            manifest: workspace.member_manifest(root)?.clone(),
+            manifest: workspace.package(root)?,
             workspace_root: workspace.root.clone(),
             inputs,
             shared,
@@ -193,6 +193,8 @@ impl LocalObservations {
     }
 }
 
+type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
+
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
@@ -211,7 +213,7 @@ pub struct Sources<'a> {
     local_observations: Mutex<LocalObservations>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
-    git_packages: Memo<String, Vec<Manifest>>,
+    git_packages: Memo<String, Arc<GitManifestIndex>>,
 }
 
 pub fn identity(package: &LockedPackage) -> String {
@@ -386,10 +388,10 @@ impl<'a> Sources<'a> {
     /// content observations, including the original path alias.
     /// # Errors
     /// Invalid manifest, changing inputs or filesystem access failure.
-    pub fn manifest(&self, path: &Path) -> Result<Manifest> {
+    pub fn manifest(&self, path: &Path) -> Result<Arc<Manifest>> {
         let (location, alias) = self.locate(path)?;
         self.record_local(&location, &alias)?;
-        Ok(location.manifest.clone())
+        Ok(Arc::clone(&location.manifest))
     }
 
     pub(crate) fn observe_local_path(&self, path: &Path) -> Result<PathBuf> {
@@ -403,8 +405,8 @@ impl<'a> Sources<'a> {
         Ok(root)
     }
 
-    pub(crate) fn immutable_manifest(&self, root: &Path) -> Result<Manifest> {
-        Ok(self.locate(root)?.0.manifest.clone())
+    pub(crate) fn immutable_manifest(&self, root: &Path) -> Result<Arc<Manifest>> {
+        Ok(Arc::clone(&self.locate(root)?.0.manifest))
     }
 
     /// Borrow the combined local source observations after all resolution
@@ -475,7 +477,7 @@ impl<'a> Sources<'a> {
         parent: &Manifest,
         parent_source: Option<&str>,
         dep: &Dependency,
-    ) -> Result<(Manifest, Option<String>)> {
+    ) -> Result<(Arc<Manifest>, Option<String>)> {
         if let Some(path) = &dep.path {
             let (location, alias) = self
                 .locate(path)
@@ -506,7 +508,7 @@ impl<'a> Sources<'a> {
             if child_source.is_none() {
                 self.record_local(&location, &alias)?;
             }
-            return Ok((manifest.clone(), child_source));
+            return Ok((Arc::clone(manifest), child_source));
         }
         let parent_lock = self.locked_parent(parent, parent_source)?.ok_or_else(|| {
             LockMismatch(format!(
@@ -547,7 +549,7 @@ impl<'a> Sources<'a> {
         let manifest = if locked.source.is_none() {
             self.manifest(&root)?
         } else {
-            self.locate(&root)?.0.manifest.clone()
+            Arc::clone(&self.locate(&root)?.0.manifest)
         };
         validate_dependency(&manifest, dep)?;
         ensure!(
@@ -726,7 +728,7 @@ impl<'a> Sources<'a> {
                 found.len() == 1,
                 "cannot locate unique locked git package {key}"
             );
-            Ok(found.remove(0).root)
+            Ok(found.remove(0).root.clone())
         })
     }
 
@@ -900,13 +902,20 @@ impl<'a> Sources<'a> {
 
     /// # Errors
     /// Checkout, manifest discovery or filesystem failure.
-    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
+    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Arc<Manifest>>> {
         let all = self.git_packages.get(source.to_owned(), || {
-            fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
+            fn find(
+                sources: &Sources<'_>,
+                root: &Path,
+                found: &mut GitManifestIndex,
+            ) -> Result<()> {
                 if root.join("Cargo.toml").is_file()
                     && let Ok((location, _)) = sources.locate(root)
                 {
-                    found.push(location.manifest.clone());
+                    found
+                        .entry(location.manifest.package.name.clone())
+                        .or_default()
+                        .push(Arc::clone(&location.manifest));
                 }
                 for entry in fs::read_dir(root)? {
                     let entry = entry?;
@@ -919,14 +928,11 @@ impl<'a> Sources<'a> {
                 Ok(())
             }
             let root = self.git_checkout(source)?;
-            let mut found = Vec::new();
+            let mut found = BTreeMap::new();
             find(self, &root, &mut found)?;
-            Ok(found)
+            Ok(Arc::new(found))
         })?;
-        Ok(all
-            .into_iter()
-            .filter(|manifest| manifest.package.name == name)
-            .collect())
+        Ok(all.get(name).cloned().unwrap_or_default())
     }
 }
 
@@ -1020,6 +1026,12 @@ mod lockfile_tests {
         assert_eq!(first.manifest.package.version, Version::new(2, 0, 0));
         assert_eq!(second.manifest.package.edition, "2024");
         assert!(Arc::ptr_eq(&first, &sources.located_manifest(&a)?));
+        let cached = first
+            .shared
+            .as_ref()
+            .context("missing shared source workspace")?;
+        assert!(Arc::ptr_eq(&first.manifest, &cached.workspace.package(&a)?));
+        assert!(Arc::ptr_eq(&second.manifest, &sources.manifest(&b)?));
         assert_eq!(sources.source_root(&second.manifest, None)?, shared);
         let manifest = sources.manifest(&excluded)?;
         assert_eq!(sources.source_root(&manifest, None)?, excluded);

@@ -294,7 +294,7 @@ mod tests {
         };
         let graph = NativeGraph {
             source_roots: vec![pinned, font.root.clone(), inactive.root.clone()],
-            packages: vec![git, font, inactive],
+            packages: vec![git.into(), font.into(), inactive.into()],
             sources: vec![
                 Some("git+https://example.invalid/repository#0123456789012345678901234567890123456789".into()),
                 Some("registry+https://github.com/rust-lang/crates.io-index".into()),

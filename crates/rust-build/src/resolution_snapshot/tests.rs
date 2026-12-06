@@ -188,6 +188,14 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
         .context("valid snapshot invalidated")?;
     assert_eq!(graph.units, units);
     assert_eq!(graph.roots, roots);
+    for (index, manifest) in graph.packages.iter().enumerate() {
+        let loaded = if graph.sources[index].is_some() {
+            sources.immutable_manifest(&manifest.root)?
+        } else {
+            sources.manifest(&manifest.root)?
+        };
+        assert!(Arc::ptr_eq(manifest, &loaded));
+    }
     let by_name = graph
         .packages
         .iter()

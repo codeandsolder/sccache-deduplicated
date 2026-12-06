@@ -5,7 +5,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -40,7 +40,7 @@ pub struct Unit {
 
 #[derive(Debug)]
 pub struct Graph {
-    pub packages: Vec<Manifest>,
+    pub packages: Vec<Arc<Manifest>>,
     pub sources: Vec<Option<String>>,
     pub source_roots: Vec<PathBuf>,
     pub units: Vec<Unit>,
@@ -182,18 +182,18 @@ struct Resolver<'a, 'b> {
 }
 
 struct Acquisition {
-    parent: Manifest,
+    parent: Arc<Manifest>,
     source: Option<String>,
     key: (usize, usize),
 }
 
 struct Acquired {
     key: (usize, usize),
-    result: Result<(Manifest, Option<String>)>,
+    result: Result<(Arc<Manifest>, Option<String>)>,
 }
 
 impl Resolver<'_, '_> {
-    fn package(&mut self, manifest: Manifest, source: Option<String>) -> usize {
+    fn package(&mut self, manifest: Arc<Manifest>, source: Option<String>) -> usize {
         let key = (manifest.root.clone(), source.clone());
         if let Some(index) = self.packages.get(&key) {
             return *index;
@@ -250,7 +250,7 @@ impl Resolver<'_, '_> {
         if waiters.is_empty() {
             sender
                 .send(Acquisition {
-                    parent: self.graph.packages[package].clone(),
+                    parent: Arc::clone(&self.graph.packages[package]),
                     source: self.graph.sources[package].clone(),
                     key,
                 })
@@ -277,12 +277,11 @@ impl Resolver<'_, '_> {
         let package = unit.package;
         let domain = unit.domain;
         let root = unit.root;
-        let manifest = &self.graph.packages[package];
-        let features = feature_request(manifest, &self.requests[index])?;
-        let deps = manifest.dependencies.clone();
+        let manifest = Arc::clone(&self.graph.packages[package]);
+        let features = feature_request(&manifest, &self.requests[index])?;
         let mut edges = Vec::new();
         let mut aliases = BTreeMap::new();
-        for (dep_index, dep) in deps.iter().enumerate() {
+        for (dep_index, dep) in manifest.dependencies.iter().enumerate() {
             if dep.optional && !features.optional.contains(&dep.alias) {
                 continue;
             }
@@ -290,7 +289,7 @@ impl Resolver<'_, '_> {
                 continue;
             }
             if dep.kind == DependencyKind::Build
-                && !self.graph.packages[package]
+                && !manifest
                     .targets
                     .iter()
                     .any(|t| t.kind == TargetKind::BuildScript)
@@ -455,7 +454,7 @@ fn acquire_sources(
 
 /// A qualified workspace selector takes precedence over a dependency alias.
 fn selected_features(
-    selected: &[Manifest],
+    selected: &[Arc<Manifest>],
     requested: &BTreeSet<String>,
 ) -> Result<Vec<BTreeSet<String>>> {
     let mut result = vec![BTreeSet::new(); selected.len()];
@@ -746,7 +745,7 @@ mod tests {
                     "[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n[features]\n{features}\n"
                 ),
             )?;
-            manifests.push(Manifest::load(&path, None)?);
+            manifests.push(Arc::new(Manifest::load(&path, None)?));
         }
         let selected = selected_features(
             &manifests,
@@ -813,6 +812,10 @@ mod tests {
                 source_jobs: std::num::NonZeroUsize::MIN.saturating_add(3),
             },
         )?;
+        for manifest in &graph.packages {
+            assert!(Arc::ptr_eq(manifest, &ws.package(&manifest.root)?));
+            assert!(Arc::ptr_eq(manifest, &sources.manifest(&manifest.root)?));
+        }
         let unit = graph
             .units
             .iter()

@@ -13,7 +13,10 @@ use std::{
     io::{Read, Write},
     num::NonZeroUsize,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 const MAGIC: &[u8; 8] = b"SRPLAN01";
@@ -120,7 +123,7 @@ struct PackageLocator {
 }
 
 struct MaterializedPackage {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     source: Option<String>,
     root: PathBuf,
     unchanged: bool,
