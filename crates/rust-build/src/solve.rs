@@ -157,7 +157,6 @@ fn rust_version(value: &str) -> Option<Version> {
         .ok()
 }
 
-#[derive(Clone)]
 struct Chosen {
     candidate: Arc<Candidate>,
     requested: BTreeSet<String>,
@@ -198,10 +197,15 @@ fn compatibility_class(candidate: &Candidate) -> Option<CompatibilityClass> {
 }
 
 enum Undo {
-    RestoreChoice(String, Option<Chosen>),
+    RemoveChoice(String),
+    RestoreActivation {
+        id: String,
+        added: BTreeSet<String>,
+        was_root: bool,
+    },
     RemoveClass(CompatibilityClass),
     RemoveLinks(String),
-    RestoreEdge(String, usize, Option<String>),
+    RemoveEdge(String, usize),
     RestoreNeed(Need),
     RemoveNeeds(usize),
 }
@@ -233,11 +237,19 @@ impl State {
         );
         while self.undo.len() > checkpoint {
             match self.undo.pop().context("missing resolution undo entry")? {
-                Undo::RestoreChoice(id, Some(choice)) => {
-                    self.chosen.insert(id, choice);
-                }
-                Undo::RestoreChoice(id, None) => {
+                Undo::RemoveChoice(id) => {
                     self.chosen.remove(&id);
+                }
+                Undo::RestoreActivation {
+                    id,
+                    added,
+                    was_root,
+                } => {
+                    let choice = self.chosen.get_mut(&id).context("missing journal choice")?;
+                    for feature in added {
+                        choice.requested.remove(&feature);
+                    }
+                    choice.root = was_root;
                 }
                 Undo::RemoveClass(key) => {
                     self.classes.remove(&key);
@@ -245,17 +257,12 @@ impl State {
                 Undo::RemoveLinks(name) => {
                     self.links.remove(&name);
                 }
-                Undo::RestoreEdge(id, index, previous) => {
-                    let edges = &mut self
-                        .chosen
+                Undo::RemoveEdge(id, index) => {
+                    self.chosen
                         .get_mut(&id)
                         .context("missing journal parent choice")?
-                        .edges;
-                    if let Some(previous) = previous {
-                        edges.insert(index, previous);
-                    } else {
-                        edges.remove(&index);
-                    }
+                        .edges
+                        .remove(&index);
                 }
                 Undo::RestoreNeed(need) => self.needs.push_front(need),
                 Undo::RemoveNeeds(count) => {
@@ -278,18 +285,14 @@ impl State {
         root: bool,
     ) -> Result<String> {
         let id = identity(&candidate.lock);
-        let fresh = !self.chosen.contains_key(&id);
-        let mut chosen = self.chosen.get(&id).cloned().unwrap_or_else(|| Chosen {
-            candidate: Arc::clone(candidate),
-            requested: BTreeSet::new(),
-            root: false,
-            edges: BTreeMap::new(),
-        });
-        ensure!(
-            chosen.candidate.manifest.root == candidate.manifest.root
-                && chosen.candidate.lock.checksum == candidate.lock.checksum,
-            "different source contents share lock identity {id}"
-        );
+        let previous = self.chosen.get(&id);
+        if let Some(choice) = previous {
+            ensure!(
+                choice.candidate.manifest.root == candidate.manifest.root
+                    && choice.candidate.lock.checksum == candidate.lock.checksum,
+                "different source contents share lock identity {id}"
+            );
+        }
         let class = compatibility_class(candidate);
         if let Some(class) = &class
             && let Some(previous) = self.classes.get(class)
@@ -304,45 +307,47 @@ impl State {
         {
             ensure!(previous == &id, "native links conflict: {links}");
         }
-        let old_len = chosen.requested.len();
-        let was_root = chosen.root;
-        chosen.root |= root;
-        chosen.requested.extend(requested);
-        if fresh || old_len != chosen.requested.len() || was_root != chosen.root {
-            // Validate and prepare before mutating anything. A failed candidate
-            // is therefore cheap and cannot leave a partial activation behind.
-            let manifest = &chosen.candidate.manifest;
-            let features = feature_request(manifest, &chosen.requested)?;
-            let mut needs = Vec::new();
-            for (index, dep) in manifest.dependencies.iter().enumerate() {
-                if dep.kind == DependencyKind::Dev && !chosen.root {
-                    continue;
-                }
-                if dep.optional && !features.optional.contains(&dep.alias) {
-                    continue;
-                }
-                let mut requested = dep.features.clone();
-                if let Some(forwards) = features.forwards.get(&dep.alias) {
-                    requested.extend(forwards.iter().cloned());
-                }
-                needs.push(Need {
-                    parent: id.clone(),
-                    index,
-                    features: requested,
-                });
+        let mut added = requested;
+        let was_root = previous.is_some_and(|choice| choice.root);
+        let root = root || was_root;
+        if let Some(choice) = previous {
+            added.retain(|feature| !choice.requested.contains(feature));
+            if added.is_empty() && root == was_root {
+                return Ok(id);
             }
-            if fresh {
-                if let Some(class) = class {
-                    self.classes.insert(class.clone(), id.clone());
-                    self.undo.push(Undo::RemoveClass(class));
-                }
-                if let Some(links) = &candidate.manifest.package.links {
-                    self.links.insert(links.clone(), id.clone());
-                    self.undo.push(Undo::RemoveLinks(links.clone()));
-                }
+        }
+        // Prepare the semantic delta before mutating the chosen graph. Only
+        // newly enabled edges or changed forwarded features need processing.
+        let needs = activation_needs(&id, candidate, previous, &added, root)?;
+        if let Some(choice) = self.chosen.get_mut(&id) {
+            choice.requested.extend(added.iter().cloned());
+            choice.root = root;
+            self.undo.push(Undo::RestoreActivation {
+                id: id.clone(),
+                added,
+                was_root,
+            });
+        } else {
+            if let Some(class) = class {
+                self.classes.insert(class.clone(), id.clone());
+                self.undo.push(Undo::RemoveClass(class));
             }
-            let previous = self.chosen.insert(id.clone(), chosen);
-            self.undo.push(Undo::RestoreChoice(id.clone(), previous));
+            if let Some(links) = &candidate.manifest.package.links {
+                self.links.insert(links.clone(), id.clone());
+                self.undo.push(Undo::RemoveLinks(links.clone()));
+            }
+            self.chosen.insert(
+                id.clone(),
+                Chosen {
+                    candidate: Arc::clone(candidate),
+                    requested: added,
+                    root,
+                    edges: BTreeMap::new(),
+                },
+            );
+            self.undo.push(Undo::RemoveChoice(id.clone()));
+        }
+        if !needs.is_empty() {
             self.undo.push(Undo::RemoveNeeds(needs.len()));
             self.needs.extend(needs);
         }
@@ -359,15 +364,15 @@ impl State {
         let mut requested = need.features.clone();
         default_feature(&candidate.manifest, dep.default_features, &mut requested);
         let id = self.activate(candidate, requested, false)?;
-        let previous = self
+        let edges = &mut self
             .chosen
             .get_mut(&need.parent)
             .context("missing active parent")?
-            .edges
-            .insert(need.index, id.clone());
-        if previous.as_ref() != Some(&id) {
+            .edges;
+        if let std::collections::btree_map::Entry::Vacant(slot) = edges.entry(need.index) {
+            slot.insert(id);
             self.undo
-                .push(Undo::RestoreEdge(need.parent.clone(), need.index, previous));
+                .push(Undo::RemoveEdge(need.parent.clone(), need.index));
         }
         Ok(())
     }
@@ -400,6 +405,51 @@ impl State {
             packages,
         }
     }
+}
+
+/// Return only dependency activations whose semantic requests have changed.
+/// The previous state has already queued (or processed) every old request.
+fn activation_needs(
+    id: &str,
+    candidate: &Candidate,
+    previous: Option<&Chosen>,
+    added: &BTreeSet<String>,
+    root: bool,
+) -> Result<Vec<Need>> {
+    let manifest = previous.map_or(&candidate.manifest, |choice| &choice.candidate.manifest);
+    let old = previous
+        .map(|choice| feature_request(manifest, &choice.requested))
+        .transpose()?;
+    let combined = previous.map(|choice| choice.requested.union(added).cloned().collect());
+    let features = feature_request(manifest, combined.as_ref().unwrap_or(added))?;
+    let mut needs = Vec::new();
+    for (index, dep) in manifest.dependencies.iter().enumerate() {
+        if dep.kind == DependencyKind::Dev && !root {
+            continue;
+        }
+        if dep.optional && !features.optional.contains(&dep.alias) {
+            continue;
+        }
+        let forwards = features.forwards.get(&dep.alias);
+        if let Some(old) = &old {
+            let was_active = (dep.kind != DependencyKind::Dev
+                || previous.is_some_and(|choice| choice.root))
+                && (!dep.optional || old.optional.contains(&dep.alias));
+            if was_active && old.forwards.get(&dep.alias) == forwards {
+                continue;
+            }
+        }
+        let mut requested = dep.features.clone();
+        if let Some(forwards) = forwards {
+            requested.extend(forwards.iter().cloned());
+        }
+        needs.push(Need {
+            parent: id.to_owned(),
+            index,
+            features: requested,
+        });
+    }
+    Ok(needs)
 }
 
 type GitCandidateKey = (String, Option<(String, String)>, String);
@@ -640,12 +690,7 @@ impl Search<'_, '_> {
         // previous lockfile, then the newest eligible version.
         candidates.sort_by_cached_key(|c| {
             let reused = state.chosen.contains_key(&identity(&c.lock));
-            let locked = self
-                .sources
-                .lock()
-                .packages
-                .iter()
-                .any(|p| identity(p) == identity(&c.lock));
+            let locked = self.sources.contains_locked_identity(&c.lock);
             (
                 std::cmp::Reverse(reused),
                 std::cmp::Reverse(locked),
@@ -786,6 +831,94 @@ mod tests {
         record["deps"] = deps;
         record["features"] = features;
         record
+    }
+
+    fn fixture_candidate(
+        name: &str,
+        dependencies: serde_json::Value,
+        features: serde_json::Value,
+    ) -> Result<Arc<Candidate>> {
+        let record: IndexRecord =
+            serde_json::from_value(release(name, "1.0.0", dependencies, features))?;
+        Ok(Arc::new(record.candidate(crate::registry::CRATES_IO)?))
+    }
+
+    #[test]
+    fn activation_journal_records_only_changed_features_and_edges() -> Result<()> {
+        let parent = fixture_candidate(
+            "parent",
+            json!([
+                {"name":"base", "req":"1"},
+                {"name":"extra", "req":"1", "optional":true},
+                {"name":"dev", "req":"1", "kind":"dev"},
+                {"name":"unchanged", "req":"1"}
+            ]),
+            json!({"forward":["base/late"], "enable":["dep:extra"], "unrelated":[]}),
+        )?;
+        let base = fixture_candidate("base", json!([]), json!({"late":[]}))?;
+        let mut state = State::default();
+        let id = state.activate(&parent, BTreeSet::new(), false)?;
+        let need = state.pop_need().context("missing base need")?;
+        assert_eq!(need.index, 0);
+        state.choose(&need, &base)?;
+        assert_eq!(state.needs.len(), 1);
+        let before = state.checkpoint();
+        state.activate(&parent, BTreeSet::new(), false)?;
+        assert_eq!(state.checkpoint(), before);
+        assert!(
+            state
+                .activate(&parent, BTreeSet::from(["invalid".into()]), false)
+                .is_err()
+        );
+        assert_eq!(state.checkpoint(), before);
+        // Forward a new feature, enable an optional edge and promote to a
+        // root. The unrelated existing dependency is not queued again.
+        let added = BTreeSet::from(["forward".into(), "enable".into(), "unrelated".into()]);
+        state.activate(&parent, added.clone(), true)?;
+        assert_eq!(state.chosen[&id].requested, added);
+        assert!(state.chosen[&id].root);
+        assert_eq!(
+            state
+                .needs
+                .iter()
+                .map(|need| need.index)
+                .collect::<Vec<_>>(),
+            [3, 0, 1, 2]
+        );
+        assert_eq!(state.needs[1].features, BTreeSet::from(["late".into()]));
+        let base_id = identity(&base.lock);
+        assert_eq!(state.chosen[&id].edges.get(&0), Some(&base_id));
+        let _ = state.pop_need().context("missing unchanged need")?;
+        let forward = state.pop_need().context("missing forwarding need")?;
+        state.choose(&forward, &base)?;
+        assert_eq!(
+            state.chosen[&base_id].requested,
+            BTreeSet::from(["late".into()])
+        );
+        state.rollback(before)?;
+        assert!(state.chosen[&id].requested.is_empty());
+        assert!(!state.chosen[&id].root);
+        assert!(state.chosen[&base_id].requested.is_empty());
+        assert_eq!(state.chosen[&id].edges.get(&0), Some(&base_id));
+        assert_eq!(
+            state
+                .needs
+                .iter()
+                .map(|need| need.index)
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        // Retrying the same branch after rollback reconstructs the exact delta.
+        state.activate(&parent, added, true)?;
+        assert_eq!(
+            state
+                .needs
+                .iter()
+                .map(|need| need.index)
+                .collect::<Vec<_>>(),
+            [3, 0, 1, 2]
+        );
+        Ok(())
     }
 
     #[test]
