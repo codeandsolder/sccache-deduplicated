@@ -51,7 +51,7 @@ impl Directory {
         let metadata = directory.metadata()?;
         ensure!(
             metadata.is_dir()
-                && metadata.permissions().mode() & 0o077 == 0
+                && !Mode::from_bits_truncate(metadata.mode()).intersects(Mode::RWXG | Mode::RWXO)
                 && Inode::of(&metadata) == self.inode,
             "result staging directory was replaced or is not private"
         );
@@ -65,7 +65,8 @@ impl Directory {
             .tempdir_in(parent)?;
         let metadata = fs::symlink_metadata(temp.path())?;
         ensure!(
-            metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+            metadata.is_dir()
+                && !Mode::from_bits_truncate(metadata.mode()).intersects(Mode::RWXG | Mode::RWXO),
             "result staging directory is not private"
         );
         Ok(Self {

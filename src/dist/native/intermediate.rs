@@ -325,3 +325,126 @@ pub fn content(session: Ticket) -> Arc<Content> {
         packages: Mutex::default(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{
+        BlobRef, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
+        intermediate_fs::mount_intermediates,
+    };
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct RetainedContent {
+        reference: IntermediateReference,
+        fetches: AtomicUsize,
+    }
+
+    impl IntermediateContent for RetainedContent {
+        fn authorize(&self, reference: IntermediateReference) -> Result<()> {
+            ensure!(
+                reference.session == self.reference.session
+                    && reference.blob == self.reference.blob,
+                "unexpected retained reference"
+            );
+            Ok(())
+        }
+
+        fn fetch(
+            &self,
+            reference: IntermediateReference,
+            destination: &mut dyn Write,
+        ) -> Result<()> {
+            self.authorize(reference)?;
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            destination.write_all(b"leased output")?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real /dev/fuse mount and fusermount3"]
+    fn generated_result_staging_preserves_lazy_references_and_restrictive_modes() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let mount = scratch.path().join("mount");
+        let backing = scratch.path().join("backing");
+        let spool = scratch.path().join("spool");
+        for path in [&mount, &backing, &spool] {
+            fs::create_dir(path)?;
+        }
+        let session = Ticket([3; 32]);
+        let blob = BlobRef {
+            id: ContentId::of(b"leased output"),
+            size: 13,
+        };
+        let content = Arc::new(RetainedContent {
+            reference: IntermediateReference { session, blob },
+            fetches: AtomicUsize::new(0),
+        });
+        let _mount = mount_intermediates(
+            &mount,
+            &backing,
+            &spool,
+            session,
+            Arc::clone(&content) as Arc<dyn IntermediateContent>,
+        )?;
+        let metadata = TreeMetadata {
+            mode: 0o644,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let mut entries = BTreeMap::new();
+        for index in 0..64 {
+            let name = TreePath::new(format!("generated-{index}").into_bytes())?;
+            entries.insert(
+                name,
+                TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata {
+                        mode: if index == 0 { 0 } else { metadata.mode },
+                        ..metadata
+                    },
+                },
+            );
+        }
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "generated".into(),
+                Artifact::GeneratedFiles(TreeManifest {
+                    root: TreeMetadata {
+                        mode: 0o755,
+                        ..metadata
+                    },
+                    entries,
+                }),
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        let destinations = Destinations {
+            eager: BTreeMap::new(),
+            lazy: BTreeMap::from([("generated".into(), (mount.clone(), session))]),
+        };
+        let staged = destinations.stage(&manifest, None)?;
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 0);
+        staged.install()?;
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read_dir(&mount)?.count(), 64);
+        assert_eq!(
+            fs::metadata(mount.join("generated-0"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
+        assert_eq!(fs::read(mount.join("generated-1"))?, b"leased output");
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+}

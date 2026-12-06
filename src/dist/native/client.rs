@@ -23,7 +23,7 @@ use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
     ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
-    OutputKind, PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
+    OutputKind, PreparedTree, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
@@ -1415,6 +1415,7 @@ mod input_blob_tests {
 #[cfg(test)]
 mod result_tests {
     use super::*;
+    use crate::build_runtime::TreeEntry;
     use crate::build_runtime::{
         BuildPath, CommandSpec, ExecutionRoot, MappedTree, OutputKind, OutputSpec, TreeMetadata,
         TreePath, TreeRecipe, TreeTimestamp,
