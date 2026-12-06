@@ -222,16 +222,19 @@ fn get_signal(_status: ExitStatus) -> Option<i32> {
     None
 }
 
-pub struct DistClientContainer {
+/// Optional native execution capability, shared directly through the compiler
+/// client's Arc. Administrative and compiler-query services need no client.
+#[derive(Clone, Default)]
+pub struct NativeClient {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native: Option<Arc<crate::compiler::NativeCompilerClient>>,
 }
 
-impl DistClientContainer {
-    fn new(config: &Config, _: &tokio::runtime::Handle) -> Self {
+impl NativeClient {
+    fn from_config(config: &Config) -> Self {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(native) = &config.dist.native {
-            return Self::new_native(
+            return Self::from_native(
                 crate::compiler::NativeCompilerClient::new(
                     native.clone(),
                     config.dist.scheduler_url.clone(),
@@ -244,51 +247,28 @@ impl DistClientContainer {
             );
         }
         let _ = config;
-        Self::new_disabled()
+        Self::default()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    #[must_use = "the returned container owns native compiler state"]
-    pub fn new_native(client: crate::compiler::NativeCompilerClient) -> Self {
+    #[must_use = "the returned client owns native compiler state"]
+    pub(crate) fn from_native(client: crate::compiler::NativeCompilerClient) -> Self {
         Self {
             native: Some(Arc::new(client)),
         }
     }
 
-    #[must_use = "the returned client represents disabled distribution"]
-    pub const fn new_disabled() -> Self {
-        Self {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native: None,
-        }
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) const fn native(&self) -> Option<&Arc<crate::compiler::NativeCompilerClient>> {
+        self.native.as_ref()
     }
 
-    pub async fn get_status(&self) -> DistInfo {
+    async fn status(&self) -> DistInfo {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if let Some(native) = &self.native {
+        if let Some(native) = self.native() {
             return native.status().await;
         }
         DistInfo::Disabled("native scheduler not configured".to_string())
-    }
-
-    #[cfg(feature = "dist-client")]
-    pub(crate) fn enrollment_token(auth: &config::DistAuth) -> Result<String> {
-        match auth {
-            config::DistAuth::Token { token } => Ok(token.clone()),
-            config::DistAuth::Oauth2CodeGrantPKCE { auth_url, .. }
-            | config::DistAuth::Oauth2Implicit { auth_url, .. } => {
-                Self::get_cached_config_auth_token(auth_url)
-                    .context("could not load enrollment token, run |sccache --dist-auth|")
-            }
-        }
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn get_cached_config_auth_token(auth_url: &str) -> Result<String> {
-        let cached_config = config::CachedConfig::reload()?;
-        cached_config
-            .with(|c| c.dist.auth_tokens.get(auth_url).map(String::to_owned))?
-            .with_context(|| format!("token for url {auth_url} not present in cached config"))
     }
 }
 
@@ -335,7 +315,7 @@ fn bind_server(
     addr: &crate::net::SocketAddr,
     runtime: Runtime,
     client: &Client,
-    dist_client: DistClientContainer,
+    native_client: NativeClient,
     session: Arc<CompilationSession>,
     config: &Config,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
@@ -353,7 +333,7 @@ fn bind_server(
                 listener,
                 runtime,
                 client,
-                dist_client,
+                native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
@@ -385,7 +365,7 @@ fn bind_server(
                 listener,
                 runtime,
                 client,
-                dist_client,
+                native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
@@ -421,7 +401,7 @@ fn bind_server(
                 listener,
                 runtime,
                 client,
-                dist_client,
+                native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
@@ -479,12 +459,11 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         .enable_all()
         .worker_threads(std::cmp::max(20, 2 * util::num_cpus()))
         .build()?;
-    let pool = runtime.handle().clone();
-    let dist_client = DistClientContainer::new(config, &pool);
+    let native_client = NativeClient::from_config(config);
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
     let session = initialize_server_session(config, notify.as_ref())?;
 
-    match bind_server(addr, runtime, &client, dist_client, session, config) {
+    match bind_server(addr, runtime, &client, native_client, session, config) {
         Ok((bound_addr, run)) => {
             info!("server started, listening on {bound_addr}");
             notify_server_startup(
@@ -528,7 +507,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
         port: u16,
         runtime: Runtime,
         client: &Client,
-        dist_client: DistClientContainer,
+        native_client: NativeClient,
         session: Arc<CompilationSession>,
         compiler_aliases: CompilerAliases,
         compile_limits: CompileLimits,
@@ -543,7 +522,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
             listener,
             runtime,
             client,
-            dist_client,
+            native_client,
             session,
             compiler_aliases,
             compile_limits,
@@ -556,7 +535,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         listener: A,
         runtime: Runtime,
         client: &Client,
-        dist_client: DistClientContainer,
+        native_client: NativeClient,
         session: Arc<CompilationSession>,
         compiler_aliases: CompilerAliases,
         compile_limits: CompileLimits,
@@ -567,7 +546,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         let (wait, info) = WaitUntilZero::new();
         let pool = runtime.handle().clone();
         let mut service = SccacheService::new(
-            dist_client,
+            native_client,
             session,
             client,
             pool,
@@ -645,7 +624,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         } = self;
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         let _live_traces = crate::latency_trace::instance()
-            .zip(service.dist_client.native.as_ref())
+            .zip(service.native_client.native())
             .map(|(instance, client)| {
                 tokio_util::task::AbortOnDropHandle::new(runtime.spawn(
                     Arc::clone(&service.activities).report_live(Arc::clone(client), instance),
@@ -780,8 +759,8 @@ where
     /// Server statistics.
     stats: Arc<Mutex<ServerStats>>,
 
-    /// Distributed sccache client
-    dist_client: Arc<DistClientContainer>,
+    /// Native execution capability, absent for administrative-only services.
+    native_client: NativeClient,
 
     /// Cache policy of this invocation, inherited by decomposed subcommands.
     cache_control: CacheControl,
@@ -975,10 +954,9 @@ where
             }
             Request::DistStatus => {
                 debug!("handle_client: dist_status");
-                self.get_dist_status()
-                    .await
-                    .map(Response::DistStatus)
-                    .map(Message::WithoutBody)
+                Ok(Message::WithoutBody(Response::DistStatus(
+                    self.get_dist_status().await,
+                )))
             }
             Request::ZeroStats => {
                 debug!("handle_client: zero_stats");
@@ -1036,7 +1014,7 @@ where
 {
     #[must_use = "the constructed service owns the compilation session"]
     pub fn new(
-        dist_client: DistClientContainer,
+        native_client: NativeClient,
         session: Arc<CompilationSession>,
         client: &Client,
         rt: tokio::runtime::Handle,
@@ -1049,7 +1027,7 @@ where
             compile_limits: CompileLimits::default(),
             stats: Arc::default(),
             cache_control: CacheControl::Default,
-            dist_client: Arc::new(dist_client),
+            native_client,
             session,
             compiler_aliases: Arc::new(compiler_aliases),
             compilers: Arc::default(),
@@ -1066,13 +1044,13 @@ where
         let (tx, _) = mpsc::channel(1);
         let (_, info) = WaitUntilZero::new();
         let client = Client::new_num(1);
-        let dist_client = DistClientContainer::new_disabled();
+        let native_client = NativeClient::default();
         Self {
             activities: Arc::default(),
             compile_limits: CompileLimits::default(),
             stats: Arc::default(),
             cache_control: CacheControl::Default,
-            dist_client: Arc::new(dist_client),
+            native_client,
             session,
             compiler_aliases: Arc::default(),
             compilers: Arc::default(),
@@ -1124,7 +1102,7 @@ where
                 }
                 first => first,
             };
-            let mut transfers = TransferSession::new(chunk_bytes, &me.dist_client, &role);
+            let mut transfers = TransferSession::new(chunk_bytes, &me.native_client, &role);
             while let Some(mut req) = next {
                 let Message::WithoutBody(request) = &mut req else {
                     bail!("unexpected body in request");
@@ -1423,14 +1401,16 @@ where
     }
 
     /// Get dist status.
-    pub(crate) async fn get_dist_status(&self) -> Result<DistInfo> {
-        Ok(self.dist_client.get_status().await)
+    pub(crate) async fn get_dist_status(&self) -> DistInfo {
+        self.native_client.status().await
     }
 
-    /// Get info and stats about the cache.
+    /// Borrow the native compiler capability without cloning its ownership.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(crate) fn native_compiler(&self) -> Option<Arc<crate::compiler::NativeCompilerClient>> {
-        self.dist_client.native.clone()
+    pub(crate) const fn native_compiler(
+        &self,
+    ) -> Option<&Arc<crate::compiler::NativeCompilerClient>> {
+        self.native_client.native()
     }
 
     pub(crate) async fn get_info(&self) -> ServerInfo {
@@ -2783,7 +2763,7 @@ mod tests {
         );
         let mut transfers = TransferSession::new(
             crate::protocol::TRANSFER_CHUNK_BYTES,
-            &service.dist_client,
+            &service.native_client,
             &ConnectionRole::Ordinary,
         );
         let Message::WithoutBody(Response::NamespaceHandshake(handshake)) = service
@@ -3170,11 +3150,38 @@ mod tests {
 
     #[tokio::test]
     async fn missing_native_configuration_is_disabled() {
-        let container = DistClientContainer::new_disabled();
+        let client = NativeClient::from_config(&Config::default());
+        assert!(matches!(client.status().await, DistInfo::Disabled(_)));
         assert!(matches!(
-            container.get_status().await,
+            client.clone().status().await,
             DistInfo::Disabled(_)
         ));
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_client_clones_share_the_compiler_capability() -> Result<()> {
+        let endpoint = config::HTTPUrl::from_url(url::Url::parse("https://127.0.0.1:1")?);
+        let mut config = Config::default();
+        config.dist.native = Some(config::NativeClientConfig {
+            endpoint,
+            platform_contract: "ownership-test".into(),
+            request_timeout_secs: 1,
+            build_timeout_secs: 60,
+            renewal_interval_secs: 1,
+            max_metadata_bytes: 64 * 1024 * 1024,
+            max_result_bytes: 64 * 1024 * 1024,
+        });
+        let client = NativeClient::from_config(&config);
+        let native = client.native().context("missing native compiler")?;
+        assert_eq!(Arc::strong_count(native), 1);
+        let cloned = client.clone();
+        let other = cloned.native().context("missing cloned native compiler")?;
+        assert!(Arc::ptr_eq(native, other));
+        assert_eq!(Arc::strong_count(native), 2);
+        drop(cloned);
+        assert_eq!(Arc::strong_count(native), 1);
+        Ok(())
     }
 
     #[test]

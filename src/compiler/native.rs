@@ -35,7 +35,7 @@ use crate::{
     },
     protocol::{NativeNamespacePolicy, Request, Response},
     server::{
-        DistClientContainer, DistInfo,
+        DistInfo,
         activity::{self, IntervalKind, TraceInterval},
     },
 };
@@ -691,7 +691,7 @@ impl NativeCompilerClient {
             cluster,
             &scheduler.to_url(),
             sccache_cluster_identity::Role::Client,
-            move || DistClientContainer::enrollment_token(&auth),
+            move || auth.enrollment_token(),
         )?;
         let client = NativeCacheClient::new(
             &config.endpoint.to_url(),

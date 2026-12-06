@@ -5,7 +5,6 @@ use super::{
     frame, read_sync_frame, retry_interrupted,
 };
 use crate::client::{ServerConnection, connection_task};
-use crate::config::DistConfig;
 use crate::jobserver::Client;
 use crate::mock_command::ProcessCommandCreator;
 use crate::protocol::{CompileFinished, CompileIdentity, CompileResponse, Request};
@@ -205,13 +204,10 @@ async fn compile(
     compile.exe = aliases.resolve(compile.exe.into())?.into_os_string();
     let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
     let conn = session.conn();
-    let config = DistConfig {
-        native_installation_catalogs: catalogs,
-        ..DistConfig::default()
-    };
     #[cfg(feature = "dist-client")]
-    let dist_client = session.dist_client(
-        &config,
+    let native_client = session.native_client(
+        &catalogs,
+        None,
         aliases.clone(),
         Some(digest_provider),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
@@ -220,15 +216,15 @@ async fn compile(
         )),
     );
     #[cfg(not(feature = "dist-client"))]
-    let dist_client = {
-        drop(config);
-        crate::server::DistClientContainer::new_disabled()
+    let native_client = {
+        drop(catalogs);
+        crate::server::NativeClient::default()
     };
     let jobserver = Client::with_remote(permit)?;
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = WaitUntilZero::new();
     let service = SccacheService::<ProcessCommandCreator>::new(
-        dist_client,
+        native_client,
         session.into_session(),
         &jobserver,
         tokio::runtime::Handle::current(),

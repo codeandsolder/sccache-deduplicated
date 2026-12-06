@@ -16,7 +16,7 @@ use crate::client::connect_to_server;
 use crate::commands::{CompileInvocation, do_compile, request_shutdown, request_stats};
 use crate::jobserver::Client;
 use crate::mock_command::*;
-use crate::server::{DistClientContainer, SccacheServer, ServerMessage};
+use crate::server::{NativeClient, SccacheServer, ServerMessage};
 use crate::session::CompilationSession;
 use crate::test::utils::*;
 use futures::channel::oneshot::{self, Sender};
@@ -60,7 +60,7 @@ where
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let handle = thread::spawn(move || {
         let runtime = Runtime::new().unwrap();
-        let dist_client = DistClientContainer::new_disabled();
+        let native_client = NativeClient::default();
         let session = CompilationSession::for_test();
 
         let client = Client::new();
@@ -68,7 +68,7 @@ where
             0,
             runtime,
             &client,
-            dist_client,
+            native_client,
             session,
             crate::config::CompilerAliases::default(),
             crate::server::activity::CompileLimits::default(),

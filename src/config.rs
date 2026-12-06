@@ -152,8 +152,28 @@ redacted_auth_debug!(
     Oauth2Implicit { .. }
 );
 
-// Convert a type = "mozilla" immediately into an actual oauth configuration
-// https://github.com/serde-rs/serde/issues/595 could help if implemented
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DistAuth {
+    /// Resolve the current enrollment credential, including refreshed OAuth
+    /// credentials persisted by the explicit authentication command.
+    pub(crate) fn enrollment_token(&self) -> Result<String> {
+        match self {
+            Self::Token { token } => Ok(token.clone()),
+            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
+                CachedConfig::reload()
+                    .and_then(|cached| {
+                        cached
+                            .with(|config| config.dist.auth_tokens.get(auth_url).cloned())?
+                            .with_context(|| {
+                                format!("token for url {auth_url} not present in cached config")
+                            })
+                    })
+                    .context("could not load enrollment token, run |sccache --dist-auth|")
+            }
+        }
+    }
+}
+
 impl<'a> Deserialize<'a> for DistAuth {
     fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
     where

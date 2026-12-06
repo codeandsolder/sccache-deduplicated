@@ -840,22 +840,19 @@ where
             let conn_arc = session.conn();
             let (tx, _rx) = futures::channel::mpsc::channel(1);
             let (_, info) = server::WaitUntilZero::new();
-            #[cfg(feature = "dist-client")]
-            let dist_client = session.dist_client(
-                &config.dist,
-                #[cfg(target_os = "linux")]
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let native_client = session.native_client(
+                &config.dist.native_installation_catalogs,
+                config.dist.native_provenance_directory.clone(),
                 config.compiler_aliases.clone(),
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
             );
-            #[cfg(not(feature = "dist-client"))]
-            let dist_client = server::DistClientContainer::new_disabled();
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let native_client = server::NativeClient::default();
             let service = server::SccacheService::<C>::new(
-                dist_client,
+                native_client,
                 session.into_session(),
                 jobserver,
                 runtime.handle().clone(),
