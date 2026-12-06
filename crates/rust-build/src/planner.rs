@@ -1943,6 +1943,33 @@ default-run = "shared"
         Ok(())
     }
 
+    fn assert_thin_lto(planner: &Planner<'_>, ready: &BuildGraph) {
+        let policy = |package: &str, kind: TargetKind| {
+            ready.reverse_topological().find_map(|index| {
+                if let Action::Compile { unit, target, .. } = planner.nodes[index].action
+                    && planner.unit_manifest(unit).package.name == package
+                    && planner.target(unit, target).kind == kind
+                {
+                    Some(&planner.lto[index])
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(
+            policy("native-plan-fixture", TargetKind::Binary),
+            Some(&LtoPolicy::Run("thin".into()))
+        );
+        assert_eq!(
+            policy("native-lib", TargetKind::Library),
+            Some(&LtoPolicy::Bitcode)
+        );
+        assert_eq!(
+            policy("fixture-derive", TargetKind::Library),
+            Some(&LtoPolicy::Object)
+        );
+    }
+
     #[test]
     fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2003,30 +2030,7 @@ default-run = "shared"
             let active = ready.reverse_topological().collect::<BTreeSet<_>>();
             assert_eq!(active.len(), planner.len());
             if mode == Mode::Build {
-                let policy = |package: &str, kind: TargetKind| {
-                    ready.reverse_topological().find_map(|index| {
-                        if let Action::Compile { unit, target, .. } = planner.nodes[index].action
-                            && planner.unit_manifest(unit).package.name == package
-                            && planner.target(unit, target).kind == kind
-                        {
-                            Some(&planner.lto[index])
-                        } else {
-                            None
-                        }
-                    })
-                };
-                assert_eq!(
-                    policy("native-plan-fixture", TargetKind::Binary),
-                    Some(&LtoPolicy::Run("thin".into()))
-                );
-                assert_eq!(
-                    policy("native-lib", TargetKind::Library),
-                    Some(&LtoPolicy::Bitcode)
-                );
-                assert_eq!(
-                    policy("fixture-derive", TargetKind::Library),
-                    Some(&LtoPolicy::Object)
-                );
+                assert_thin_lto(&planner, &ready);
             }
             let mut seen = BTreeSet::new();
             while let Some(index) = ready.take_ready() {
