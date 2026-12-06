@@ -193,12 +193,12 @@ fn native_metadata_matches_pinned_workspace_oracle() -> Result<()> {
     fixture(&root)?;
     for cwd in [root.clone(), root.join("members/a"), root.join("members/z")] {
         let snapshot = WorkspaceSnapshot::discover(None, &cwd, Some(&home), BTreeMap::new())?;
-        let mut native = workspace_metadata(
+        let mut native = serde_json::to_value(workspace_metadata(
             &snapshot.workspace,
             &root.join("target"),
             &Registries::default(),
             None,
-        )?;
+        )?)?;
         let mut expected = oracle(&cwd, &home)?;
         normalize(&mut native)?;
         normalize(&mut expected)?;
@@ -209,5 +209,53 @@ fn native_metadata_matches_pinned_workspace_oracle() -> Result<()> {
                 || files.iter().any(|path| path.ends_with("README.txt"))
         );
     }
+    Ok(())
+}
+
+#[test]
+fn native_metadata_projects_typed_locations_without_rewriting_user_values() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("home");
+    fs::create_dir(&home)?;
+    fixture(&root)?;
+    let snapshot = WorkspaceSnapshot::discover(None, &root, Some(&home), BTreeMap::new())?;
+    let mut metadata = workspace_metadata(
+        &snapshot.workspace,
+        &root.join("target"),
+        &Registries::default(),
+        None,
+    )?;
+    metadata.metadata = serde_json::json!({"literal":root});
+    let destination = root.join("never-created-projection");
+    let relocated_source = destination.join("generated/source.rs");
+    let project = |path: &Path| -> Result<PathBuf> {
+        if path == root.join("members/z/src/lib.rs") {
+            return Ok(relocated_source.clone());
+        }
+        Ok(destination.join(path.strip_prefix(&root)?))
+    };
+    let projected = metadata.clone().project(project)?;
+    assert!(!destination.exists());
+    assert_eq!(projected.workspace_root, destination);
+    assert_eq!(projected.metadata, metadata.metadata);
+    let z = projected
+        .packages
+        .iter()
+        .find(|p| p.name == "z")
+        .context("missing package z")?;
+    assert_eq!(z.readme.as_deref(), Some(Path::new("../../README.txt")));
+    let library = z
+        .targets
+        .iter()
+        .find(|target| target.src_path.as_ref() == Some(&relocated_source))
+        .context("missing relocated target")?;
+    assert_eq!(library.source_path, relocated_source);
+    assert!(projected.workspace_members.contains(&z.id));
+    assert_ne!(projected.workspace_members, metadata.workspace_members);
+    let encoded = serde_json::to_vec(&projected)?;
+    let decoded: sccache_rust_build::WorkspaceMetadata = serde_json::from_slice(&encoded)?;
+    assert_eq!(projected, decoded);
+    assert!(metadata.project(|_| Ok(PathBuf::from("relative"))).is_err());
     Ok(())
 }

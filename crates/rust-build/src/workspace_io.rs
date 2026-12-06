@@ -244,3 +244,20 @@ impl Reader {
         Ok(entries.clone())
     }
 }
+
+/// Return a path relative to the package root when both paths have a common
+/// filesystem root. Inherited README/license paths are defined at the
+/// workspace root, not in each member.
+pub(super) fn relative_path(base: &Path, path: &Path) -> PathBuf {
+    for (parents, ancestor) in base.ancestors().enumerate() {
+        if let Ok(suffix) = path.strip_prefix(ancestor) {
+            let mut relative = PathBuf::new();
+            for _ in 0..parents {
+                relative.push("..");
+            }
+            relative.push(suffix);
+            return relative;
+        }
+    }
+    path.to_owned()
+}

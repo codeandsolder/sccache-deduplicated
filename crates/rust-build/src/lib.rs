@@ -27,7 +27,10 @@ pub use manifest::{
     Dependency, DependencyKind, Manifest, Package, Publication, Target, TargetKind, TargetTests,
     Workspace,
 };
-pub use metadata::workspace_metadata;
+pub use metadata::{
+    DependencyMetadata, EdgeMetadata, PackageMetadata, ResolvedMetadata, TargetMetadata,
+    UnitMetadata, WorkspaceMetadata, workspace_metadata,
+};
 pub use platform::{Platform, TargetSelector};
 pub use resolve::{BuildDomain, Edge, Graph, ResolveOptions, Unit};
 pub use source::{LockMismatch, LockedPackage, Lockfile, Sources};

@@ -1,6 +1,6 @@
 use crate::{
     TargetSelector,
-    workspace_io::{Reader, lexical_path},
+    workspace_io::{Reader, lexical_path, relative_path},
 };
 use anyhow::{Context, Result, bail, ensure};
 use semver::{Version, VersionReq};
@@ -10,7 +10,10 @@ use std::{
 };
 use toml::{Table, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum DependencyKind {
     Normal,
     Build,
@@ -769,23 +772,6 @@ fn discover_targets(
     targets.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     ensure!(!targets.is_empty(), "package {name} has no targets");
     Ok(targets)
-}
-
-/// Return a path relative to the package root when both paths have a common
-/// filesystem root. Inherited README/license paths are defined at the
-/// workspace root, not in each member.
-fn relative_path(base: &Path, path: &Path) -> PathBuf {
-    for (parents, ancestor) in base.ancestors().enumerate() {
-        if let Ok(suffix) = path.strip_prefix(ancestor) {
-            let mut relative = PathBuf::new();
-            for _ in 0..parents {
-                relative.push("..");
-            }
-            relative.push(suffix);
-            return relative;
-        }
-    }
-    path.to_owned()
 }
 
 fn inherited_package(
