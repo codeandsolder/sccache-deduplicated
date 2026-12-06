@@ -958,35 +958,41 @@ pub fn parse_arguments(
     })
 }
 
+// Canonicalization uses the standard library's checked Windows handle API;
+// only recognized absolute disk/UNC prefixes are converted to depfile syntax.
+#[cfg(any(windows, test))]
+fn normalize_windows_final_path(path: &str) -> Option<String> {
+    use typed_path::{Utf8WindowsComponent, Utf8WindowsPath, Utf8WindowsPrefix};
+
+    let typed = Utf8WindowsPath::new(path);
+    if path.contains('\0') || !typed.is_absolute() {
+        return None;
+    }
+    let Utf8WindowsComponent::Prefix(prefix) = typed.components().next()? else {
+        return None;
+    };
+    let suffix = path.strip_prefix(prefix.as_str())?.replace('\\', "/");
+    match prefix.kind() {
+        Utf8WindowsPrefix::Disk(drive) | Utf8WindowsPrefix::VerbatimDisk(drive)
+            if suffix.starts_with('/') =>
+        {
+            Some(format!("{drive}:{suffix}"))
+        }
+        Utf8WindowsPrefix::UNC(server, share) | Utf8WindowsPrefix::VerbatimUNC(server, share)
+            if !server.is_empty() && !share.is_empty() =>
+        {
+            Some(format!("//{server}/{share}{suffix}"))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 fn normpath(path: &str) -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    File::open(path)
-        .and_then(|f| {
-            let handle = f.as_raw_handle();
-            // SAFETY: `handle` belongs to the live `File`; a null output buffer with
-            // length zero is the documented size-query form and stores no pointer.
-            let size = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, 0) };
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut wchars = vec![0; size as usize];
-            // SAFETY: `wchars` is writable for exactly `size` UTF-16 code units,
-            // `handle` remains live for the call, and Windows does not retain either pointer.
-            if unsafe { GetFinalPathNameByHandleW(handle, wchars.as_mut_ptr(), size, 0) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // The return value of GetFinalPathNameByHandleW uses the
-            // '\\?\' prefix.
-            let o = OsString::from_wide(&wchars[4..wchars.len() - 1]);
-            o.into_string()
-                .map(|s| s.replace('\\', "/"))
-                .map_err(|_| io::Error::other("Error converting string"))
-        })
-        .unwrap_or_else(|_| path.replace('\\', "/"))
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| normalize_windows_final_path(resolved.to_str()?))
+        .unwrap_or_else(|| path.replace('\\', "/"))
 }
 
 #[cfg(not(windows))]
@@ -1496,6 +1502,55 @@ mod test {
 
     fn parse_arguments_clang(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
         super::parse_arguments(arguments, &std::env::current_dir().unwrap(), true)
+    }
+
+    #[test]
+    fn windows_final_path_normalizes_only_valid_disk_and_unc_roots() {
+        for (path, expected) in [
+            (r"\\?\C:\dir\café.h", "C:/dir/café.h"),
+            (r"C:\dir\café.h", "C:/dir/café.h"),
+            (
+                r"\\?\UNC\server\share\include\file.h",
+                "//server/share/include/file.h",
+            ),
+            (r"\\server\share\file.h", "//server/share/file.h"),
+        ] {
+            assert_eq!(
+                normalize_windows_final_path(path).as_deref(),
+                Some(expected),
+                "{path}"
+            );
+        }
+        for invalid in [
+            "",
+            "C:",
+            "C:relative",
+            r"\\?\",
+            r"\\?\C:",
+            r"\\?\UNC\server",
+            r"\\.\COM1",
+            r"\\?\Volume{guid}\file.h",
+            "C:\\bad\0path",
+        ] {
+            assert!(
+                normalize_windows_final_path(invalid).is_none(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_path_resolves_real_unicode_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("café.h");
+        File::create(&path)?;
+        let input = path.to_str().context("test path not UTF-8")?;
+        let normalized = normpath(input);
+        assert!(normalized.ends_with("/café.h"));
+        assert!(!normalized.starts_with("//?/"));
+        assert!(Path::new(&normalized).is_file());
+        Ok(())
     }
 
     #[test]
