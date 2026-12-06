@@ -657,10 +657,6 @@ impl QueryMonitor {
     }
 
     fn register(&self, pid: Pid) -> Result<()> {
-        let mut live = self
-            .live
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery monitor poisoned"))?;
         // SIGKILL is process-wide. The ptrace-stopped thread pins its
         // thread group while we open a process handle, even if its group
         // leader has already exited. No thread-pidfd ABI is required.
@@ -674,10 +670,15 @@ impl QueryMonitor {
             rustix::process::Pid::from_raw(tgid).context("invalid tracee thread group")?,
             PidfdFlags::empty(),
         )?;
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| anyhow::anyhow!("discovery monitor poisoned"))?;
         if self.stopped.load(Ordering::Acquire) {
             let _ = pidfd_send_signal(&fd, rustix::process::Signal::KILL);
         }
         live.insert(pid, fd);
+        drop(live);
         Ok(())
     }
 
@@ -725,7 +726,7 @@ struct Tracees<'a> {
 }
 
 impl<'a> Tracees<'a> {
-    fn new(monitor: &'a QueryMonitor) -> Self {
+    const fn new(monitor: &'a QueryMonitor) -> Self {
         Self {
             monitor,
             live: BTreeSet::new(),
@@ -871,7 +872,7 @@ impl Drop for Tracees<'_> {
             loop {
                 match next_wait() {
                     Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
-                        self.remove(pid)
+                        self.remove(pid);
                     }
                     Ok(status) => {
                         if let WaitStatus::PtraceEvent(
