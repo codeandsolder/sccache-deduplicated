@@ -151,34 +151,43 @@ fn test_rust_cargo_run_with_env_dep_parsing() -> Result<()> {
     test_rust_cargo_env_dep(SccacheTest::new(None)?)
 }
 
-#[cfg(feature = "unstable")]
-#[test]
-#[serial]
-fn test_rust_cargo_check_nightly() -> Result<()> {
-    use std::ffi::OsString;
-
-    test_rust_cargo_cmd(
-        "check",
-        &SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
+fn profile_fixture() -> Result<SccacheTest<'static>> {
+    let mut test = SccacheTest::new(None)?;
+    // Keep every generated profile inside the fixture, including profiles
+    // produced by compiler-side execution. The runtime below writes its own
+    // explicit destination rather than depending on the working directory.
+    let profile = test.tempdir.path().join("compiler-%p-%m.profraw");
+    test.env.extend([
+        ("RUSTFLAGS", "-Cprofile-generate=.".into()),
+        ("LLVM_PROFILE_FILE", profile.into_os_string()),
+    ]);
+    Ok(test)
 }
 
-#[cfg(feature = "unstable")]
 #[test]
 #[serial]
-fn test_rust_cargo_build_nightly() -> Result<()> {
-    use std::ffi::OsString;
+fn test_rust_cargo_check_profile_generate() -> Result<()> {
+    test_rust_cargo_cmd("check", &profile_fixture()?)
+}
 
-    test_rust_cargo_cmd(
-        "build",
-        &SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
+#[test]
+#[serial]
+fn test_rust_cargo_build_profile_generate() -> Result<()> {
+    let test = profile_fixture()?;
+    test_rust_cargo_cmd("build", &test)?;
+    // The second build is entirely cached. Verify that the replayed binary
+    // still contains working instrumentation, not merely the expected stage
+    // counts. A fresh explicit runtime path avoids mistaking compiler-side
+    // profiles for instrumentation in the delivered executable.
+    let raw = test.tempdir.path().join("runtime.profraw");
+    assert!(!raw.exists());
+    std::process::Command::new(test.tempdir.path().join("cargo/debug/mybin"))
+        .current_dir(test.tempdir.path())
+        .env("LLVM_PROFILE_FILE", &raw)
+        .assert()
+        .try_success()?;
+    assert!(raw.metadata()?.len() > 0);
+    Ok(())
 }
 
 /// Native statistics count execution stages, not rustc invocations. Check
