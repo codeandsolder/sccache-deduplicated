@@ -299,6 +299,32 @@ impl SharedExecutor {
         )
     }
 
+    #[cfg(feature = "dist-client")]
+    fn serve_memos(
+        &self,
+        peer: &Peer,
+        digest_broker: UnixStream,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let scope = digests::scope(peer)?;
+        let memo = Arc::clone(&self.digest_memo);
+        let probes = Arc::clone(&self.probe_store);
+        let attestations = Arc::clone(&self.attestations);
+        let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
+            scope,
+            peer.credentials.umask,
+        ))?);
+        Ok(tokio::task::spawn_blocking(move || {
+            digests::serve(
+                digest_broker,
+                scope,
+                &memo,
+                &attestations,
+                probe_scope,
+                &probes,
+            )
+        }))
+    }
+
     async fn execute<C>(
         &self,
         service: SccacheService<C>,
@@ -351,24 +377,7 @@ impl SharedExecutor {
         #[cfg(feature = "dist-client")]
         let digest_task = {
             drop(digest_helper);
-            let scope = digests::scope(&peer)?;
-            let memo = Arc::clone(&self.digest_memo);
-            let probes = Arc::clone(&self.probe_store);
-            let attestations = Arc::clone(&self.attestations);
-            let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
-                scope,
-                peer.credentials.umask,
-            ))?);
-            tokio::task::spawn_blocking(move || {
-                digests::serve(
-                    digest_broker,
-                    scope,
-                    &memo,
-                    &attestations,
-                    probe_scope,
-                    &probes,
-                )
-            })
+            self.serve_memos(&peer, digest_broker)?
         };
         #[cfg(feature = "dist-client")]
         let preparation_task = {

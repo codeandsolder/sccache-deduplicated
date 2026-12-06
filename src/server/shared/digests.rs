@@ -169,7 +169,7 @@ fn serve_descriptors(
     files: Vec<File>,
     stats: &mut DigestStats,
 ) -> Result<()> {
-    // Labels are raw Unix pathname stats.bytes, not UTF-8. Never open them
+    // Labels are raw Unix pathname bytes, not UTF-8. Never open them
     // in this namespace; only inspect the transferred descriptors.
     let paths: Vec<Vec<u8>> = read_sync_frame(stream)?;
     ensure!(paths.len() == files.len(), "descriptor path count mismatch");
