@@ -5,7 +5,7 @@ use crate::{
     Dependency, DependencyKind, IndexNotFound, LockedPackage, Lockfile, Manifest, Package,
     Registry, Sources,
     resolve::{all_features, default_feature, feature_request},
-    source::{identity, validate_dependency},
+    source::{dependency_reference, identity, validate_dependency},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration, Utc};
@@ -389,13 +389,7 @@ impl State {
                     .cloned()
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .map(|id| {
-                        let child = &self.chosen[&id].candidate.lock;
-                        child.source.as_ref().map_or_else(
-                            || format!("{} {}", child.name, child.version),
-                            |source| format!("{} {} ({source})", child.name, child.version),
-                        )
-                    })
+                    .map(|id| dependency_reference(&self.chosen[&id].candidate.lock))
                     .collect();
                 lock
             })
@@ -566,14 +560,11 @@ impl Search<'_, '_> {
                 if !record.name.eq_ignore_ascii_case(name) || record.v > 2 {
                     continue;
                 }
-                let pinned = self.sources.lock().packages.iter().find(|p| {
-                    (p.name.as_str(), &p.version, p.source.as_deref())
-                        == (
-                            record.name.as_str(),
-                            &record.vers,
-                            Some(registry.source.as_str()),
-                        )
-                });
+                let pinned = self.sources.locked_identity(
+                    &record.name,
+                    &record.vers,
+                    Some(registry.source.as_str()),
+                )?;
                 if let Some(pinned) = pinned {
                     ensure!(
                         pinned.checksum.as_deref() == Some(record.cksum.as_str()),
