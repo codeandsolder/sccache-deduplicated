@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Real managed compiler qualification of the native Clippy ABI.
+# Run with the candidate sccache binary, disposable patched sysroot, and a
+# new evidence directory on a host configured for the managed build runtime.
+set -euo pipefail
+[[ $# == 3 ]] || { echo 'Usage: qualify SCCACHE_BINARY PATCHED_SYSROOT EVIDENCE_DIRECTORY' >&2; exit 64; }
+script_dir=$(dirname -- "$(realpath -e -- "$0")")
+binary=$(realpath -e -- "$1")
+sysroot=$(realpath -e -- "$2")
+[[ -x $binary && -x $sysroot/bin/clippy-driver ]]
+[[ $("$sysroot/bin/clippy-driver" --sccache-clippy-metadata-version) == sccache-clippy-metadata-v1 ]]
+mkdir -- "$3"
+evidence=$(realpath -e -- "$3")
+workspace=$(mktemp -d "$evidence/workspace.XXXXXXXX")
+trap 'rm -rf -- "$workspace"' EXIT
+mkdir -p "$workspace/alpha/src" "$workspace/beta/src"
+cat > "$workspace/Cargo.toml" <<'TOML'
+[workspace]
+members = ["alpha", "beta"]
+resolver = "3"
+TOML
+for package in alpha beta; do
+    cat > "$workspace/$package/Cargo.toml" <<TOML
+[package]
+name = "native-clippy-qualification-$package"
+version = "1.0.0"
+edition = "2024"
+publish = false
+TOML
+    printf 'pub fn value() -> u32 { 42 }\n' > "$workspace/$package/src/lib.rs"
+done
+printf '\n[features]\nno-qualification-feature = []\n' >> "$workspace/beta/Cargo.toml"
+# This tiny fixture has no external registry dependencies. Generate its lock
+# through the candidate itself, then execute all compiler actions in the
+# managed runtime using the existing shared daemon. The daemon must be
+# running the matching compiler implementation.
+run() {
+    local log=$1; shift
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- "$@" --toolchain-root "$sysroot") > "$evidence/$log.log" 2>&1
+}
+run lock generate-lockfile --offline
+# --toolchain-root must precede the trailing Clippy options.
+lint() {
+    local log=$1; shift
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- clippy --locked --offline -p native-clippy-qualification-alpha --toolchain-root "$sysroot" -- "$@") > "$evidence/$log.log" 2>&1
+}
+lint cold -Wclippy::negative_feature_names
+rg -q 'no-qualification-feature' "$evidence/cold.log"
+lint warm -Wclippy::negative_feature_names
+rg -q 'no-qualification-feature' "$evidence/warm.log"
+action() {
+    awk -v mode=reuse -f "$script_dir/../native-action-report.awk" "$evidence/$1.log"
+}
+cold=$(action cold)
+warm=$(action warm)
+[[ $warm == "${cold%% *} hit" ]]
+if lint denied -Dclippy::negative_feature_names; then
+    echo 'negative feature lint unexpectedly succeeded under deny' >&2; exit 1
+fi
+rg -q 'no-qualification-feature' "$evidence/denied.log"
+# Only an unselected sibling manifest changes. The selected crate's source,
+# manifest, flags, and dependency graph are unchanged. The native lint view
+# must invalidate the previous cached diagnostics.
+sed -i 's/no-qualification-feature/qualification-feature/' "$workspace/beta/Cargo.toml"
+lint changed -Wclippy::negative_feature_names
+changed=$(action changed)
+[[ ${changed%% *} != "${cold%% *}" ]]
+lint changed-warm -Wclippy::negative_feature_names
+[[ $(action changed-warm) == "${changed%% *} hit" ]]
+lint changed-deny -Dclippy::negative_feature_names
+if rg -q 'no-qualification-feature|native Clippy requires resolved workspace metadata|could not read cargo metadata' "$evidence/changed.log" "$evidence/changed-warm.log" "$evidence/changed-deny.log"; then
+    echo 'stale or missing native metadata diagnostics' >&2; exit 1
+fi
+printf 'Native Clippy qualification passed; logs: %s\n' "$evidence"

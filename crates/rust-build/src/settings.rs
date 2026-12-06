@@ -12,6 +12,7 @@ use toml::{Table, Value};
 pub struct Toolchain {
     pub rustc: PathBuf,
     pub clippy: Option<PathBuf>,
+    native_clippy_metadata: bool,
     pub rustdoc: Option<PathBuf>,
     pub host: Platform,
     pub target: Platform,
@@ -175,12 +176,33 @@ impl Toolchain {
         let clippy = clippy
             .then(|| installation_tool(&sysroot, "clippy-driver"))
             .transpose()?;
+        // A selected custom driver declares its exact native metadata ABI.
+        // Stock installations continue to use their existing driver contract.
+        let native_clippy_metadata = if let Some(driver) = &clippy {
+            let response = Command::new(driver)
+                .current_dir(cwd)
+                .arg("--sccache-clippy-metadata-version")
+                .output()?;
+            if response.status.success() {
+                ensure!(
+                    std::str::from_utf8(&response.stdout)?.trim()
+                        == crate::CLIPPY_METADATA_CAPABILITY,
+                    "unsupported native Clippy metadata contract"
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let rustdoc = docs
             .then(|| installation_tool(&sysroot, "rustdoc"))
             .transpose()?;
         Ok(Self {
             rustc,
             clippy,
+            native_clippy_metadata,
             rustdoc,
             host,
             target: target_platform,
@@ -189,6 +211,12 @@ impl Toolchain {
             host_flags,
             target_flags,
         })
+    }
+
+    /// Whether this driver explicitly supports the native lint input ABI.
+    #[must_use = "use the selected driver's metadata capability"]
+    pub const fn native_clippy_metadata(&self) -> bool {
+        self.native_clippy_metadata
     }
 
     /// Compiler flags used to derive this exact platform configuration.

@@ -1,6 +1,12 @@
 //! Stable package and unit graph inspection. External sources are leased, so
 //! exported paths describe source-relative locations, never expired scratch.
+mod clippy;
+mod clippy_input;
 mod model;
+pub use clippy_input::{
+    CLIPPY_METADATA_ARGUMENT, CLIPPY_METADATA_CAPABILITY, CLIPPY_METADATA_VERSION, ClippyPackage,
+    NativeClippyInput,
+};
 pub use model::{
     DependencyMetadata, EdgeMetadata, PackageMetadata, ResolvedMetadata, TargetMetadata,
     UnitMetadata, WorkspaceMetadata,

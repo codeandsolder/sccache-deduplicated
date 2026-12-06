@@ -1,0 +1,507 @@
+diff --git a/src/tools/clippy/Cargo.toml b/src/tools/clippy/Cargo.toml
+index 87a801a..092aca4 100644
+--- a/src/tools/clippy/Cargo.toml
++++ b/src/tools/clippy/Cargo.toml
+@@ -27,13 +27,13 @@ rustc_tools_util = { path = "rustc_tools_util", version = "0.4.2" }
+ clippy_lints_internal = { path = "clippy_lints_internal", optional = true }
+ color-print = "0.3.4"
+ anstream = "0.6.18"
++serde_json = "1.0.122"
+
+ [dev-dependencies]
+ cargo_metadata = "0.23"
+ ui_test = "0.30.7"
+ regex = "1.5.5"
+ serde = { version = "1.0.145", features = ["derive"] }
+-serde_json = "1.0.122"
+ walkdir = "2.3"
+ itertools = "0.15"
+ pulldown-cmark = { version = "0.11", default-features = false, features = ["html"] }
+diff --git a/src/tools/clippy/clippy_lints/Cargo.toml b/src/tools/clippy/clippy_lints/Cargo.toml
+index ba5e977..73bb7ad 100644
+--- a/src/tools/clippy/clippy_lints/Cargo.toml
++++ b/src/tools/clippy/clippy_lints/Cargo.toml
+@@ -9,7 +9,6 @@ edition = "2024"
+
+ [dependencies]
+ arrayvec = { version = "0.7", default-features = false }
+-cargo_metadata = "0.23"
+ clippy_config = { path = "../clippy_config" }
+ clippy_utils = { path = "../clippy_utils" }
+ declare_clippy_lint = { path = "../declare_clippy_lint" }
+diff --git a/src/tools/clippy/clippy_lints/src/cargo/common_metadata.rs b/src/tools/clippy/clippy_lints/src/cargo/common_metadata.rs
+index c58e2ec..f5e5d3d 100644
+--- a/src/tools/clippy/clippy_lints/src/cargo/common_metadata.rs
++++ b/src/tools/clippy/clippy_lints/src/cargo/common_metadata.rs
+@@ -1,12 +1,12 @@
+-use cargo_metadata::Metadata;
++use super::native_metadata::{ClippyPackage, NativeClippyInput};
+ use clippy_utils::diagnostics::span_lint;
+ use rustc_lint::LateContext;
+ use rustc_span::DUMMY_SP;
+
+ use super::CARGO_COMMON_METADATA;
+
+-pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata, ignore_publish: bool) {
+-    for package in &metadata.packages {
++pub(super) fn check(cx: &LateContext<'_>, metadata: &NativeClippyInput, ignore_publish: bool) {
++    for package in &metadata.workspace_packages {
+         // only run the lint if publish is `None` (`publish = true` or skipped entirely)
+         // or if the vector isn't empty (`publish = ["something"]`)
+         if package.publish.as_ref().is_none_or(|publish| !publish.is_empty()) || ignore_publish {
+@@ -14,7 +14,7 @@ pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata, ignore_publish: b
+                 missing_warning(cx, package, "package.description");
+             }
+
+-            if is_empty_str(package.license.as_ref()) && is_empty_str(package.license_file.as_ref()) {
++            if is_empty_str(package.license.as_ref()) && !package.has_license_file {
+                 missing_warning(cx, package, "either package.license or package.license_file");
+             }
+
+@@ -33,7 +33,7 @@ pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata, ignore_publish: b
+     }
+ }
+
+-fn missing_warning(cx: &LateContext<'_>, package: &cargo_metadata::Package, field: &str) {
++fn missing_warning(cx: &LateContext<'_>, package: &ClippyPackage, field: &str) {
+     let message = format!("package `{}` is missing `{field}` metadata", package.name);
+     span_lint(cx, CARGO_COMMON_METADATA, DUMMY_SP, message);
+ }
+diff --git a/src/tools/clippy/clippy_lints/src/cargo/feature_name.rs b/src/tools/clippy/clippy_lints/src/cargo/feature_name.rs
+index 6982b96..e18ef15 100644
+--- a/src/tools/clippy/clippy_lints/src/cargo/feature_name.rs
++++ b/src/tools/clippy/clippy_lints/src/cargo/feature_name.rs
+@@ -1,4 +1,4 @@
+-use cargo_metadata::Metadata;
++use super::native_metadata::NativeClippyInput;
+ use clippy_utils::diagnostics::span_lint_and_help;
+ use rustc_lint::LateContext;
+ use rustc_span::DUMMY_SP;
+@@ -8,9 +8,9 @@
+ static PREFIXES: [&str; 8] = ["no-", "no_", "not-", "not_", "use-", "use_", "with-", "with_"];
+ static SUFFIXES: [&str; 2] = ["-support", "_support"];
+
+-pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata) {
+-    for package in &metadata.packages {
+-        let mut features: Vec<&String> = package.features.keys().collect();
++pub(super) fn check(cx: &LateContext<'_>, metadata: &NativeClippyInput) {
++    for package in &metadata.workspace_packages {
++        let mut features: Vec<&String> = package.features.iter().collect();
+         features.sort();
+         for feature in features {
+             let prefix_opt = {
+diff --git a/src/tools/clippy/clippy_lints/src/cargo/mod.rs b/src/tools/clippy/clippy_lints/src/cargo/mod.rs
+index 245d33e..f02abd2 100644
+--- a/src/tools/clippy/clippy_lints/src/cargo/mod.rs
++++ b/src/tools/clippy/clippy_lints/src/cargo/mod.rs
+@@ -2,16 +2,18 @@
+ mod feature_name;
+ mod lint_groups_priority;
+ mod multiple_crate_versions;
++pub mod native_metadata;
+ mod wildcard_dependencies;
+
+-use cargo_metadata::MetadataCommand;
+ use clippy_config::Conf;
+ use clippy_utils::diagnostics::span_lint;
+ use clippy_utils::is_lint_allowed;
++use native_metadata::NativeClippyInput;
+ use rustc_data_structures::fx::FxHashSet;
+ use rustc_hir::CRATE_HIR_ID;
+ use rustc_lint::{LateContext, LateLintPass, Lint, impl_lint_pass};
+ use rustc_span::DUMMY_SP;
++use std::sync::Arc;
+
+ declare_clippy_lint! {
+     /// ### What it does
+@@ -222,13 +224,15 @@
+ pub struct Cargo {
+     allowed_duplicate_crates: &'static FxHashSet<String>,
+     ignore_publish: bool,
++    metadata: Option<Arc<NativeClippyInput>>,
+ }
+
+ impl Cargo {
+-    pub fn new(conf: &'static Conf) -> Self {
++    pub fn new(conf: &'static Conf, metadata: Option<Arc<NativeClippyInput>>) -> Self {
+         Self {
+             allowed_duplicate_crates: &conf.allowed_duplicate_crates,
+             ignore_publish: conf.cargo_ignore_publish,
++            metadata,
+         }
+     }
+ }
+@@ -245,37 +249,26 @@ fn check_crate(&mut self, cx: &LateContext<'_>) {
+
+         lint_groups_priority::check(cx);
+
+-        if !NO_DEPS_LINTS
+-            .iter()
+-            .all(|&lint| is_lint_allowed(cx, lint, CRATE_HIR_ID))
+-        {
+-            match MetadataCommand::new().no_deps().exec() {
+-                Ok(metadata) => {
+-                    common_metadata::check(cx, &metadata, self.ignore_publish);
+-                    feature_name::check(cx, &metadata);
+-                    wildcard_dependencies::check(cx, &metadata);
+-                },
+-                Err(e) => {
+-                    for lint in NO_DEPS_LINTS {
+-                        span_lint(cx, lint, DUMMY_SP, format!("could not read cargo metadata: {e}"));
+-                    }
+-                },
++        let active = |lint: &'static Lint| !is_lint_allowed(cx, lint, CRATE_HIR_ID);
++        if let Some(metadata) = &self.metadata {
++            if NO_DEPS_LINTS.iter().any(|&lint| active(lint)) {
++                common_metadata::check(cx, metadata, self.ignore_publish);
++                feature_name::check(cx, metadata);
++                wildcard_dependencies::check(cx, metadata);
+             }
+-        }
+-
+-        if !WITH_DEPS_LINTS
+-            .iter()
+-            .all(|&lint| is_lint_allowed(cx, lint, CRATE_HIR_ID))
+-        {
+-            match MetadataCommand::new().exec() {
+-                Ok(metadata) => {
+-                    multiple_crate_versions::check(cx, &metadata, self.allowed_duplicate_crates);
+-                },
+-                Err(e) => {
+-                    for lint in WITH_DEPS_LINTS {
+-                        span_lint(cx, lint, DUMMY_SP, format!("could not read cargo metadata: {e}"));
+-                    }
+-                },
++            if active(MULTIPLE_CRATE_VERSIONS) {
++                multiple_crate_versions::check(cx, metadata, self.allowed_duplicate_crates);
++            }
++        } else {
++            for &lint in NO_DEPS_LINTS.iter().chain(WITH_DEPS_LINTS) {
++                if active(lint) {
++                    span_lint(
++                        cx,
++                        lint,
++                        DUMMY_SP,
++                        "native Clippy requires resolved workspace metadata from the build frontend",
++                    );
++                }
+             }
+         }
+     }
+diff --git a/src/tools/clippy/clippy_lints/src/cargo/multiple_crate_versions.rs b/src/tools/clippy/clippy_lints/src/cargo/multiple_crate_versions.rs
+index ee523fd..8f92b0a 100644
+--- a/src/tools/clippy/clippy_lints/src/cargo/multiple_crate_versions.rs
++++ b/src/tools/clippy/clippy_lints/src/cargo/multiple_crate_versions.rs
+@@ -1,75 +1,21 @@
+-use cargo_metadata::{DependencyKind, Metadata, Node, Package, PackageId};
++use super::native_metadata::NativeClippyInput;
+ use clippy_utils::diagnostics::span_lint;
+-use itertools::Itertools as _;
+ use rustc_data_structures::fx::FxHashSet;
+-use rustc_hir::def_id::LOCAL_CRATE;
+ use rustc_lint::LateContext;
+ use rustc_span::DUMMY_SP;
+
+ use super::MULTIPLE_CRATE_VERSIONS;
+
+-pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata, allowed_duplicate_crates: &FxHashSet<String>) {
+-    let local_name = cx.tcx.crate_name(LOCAL_CRATE);
+-    let mut packages = metadata.packages.clone();
+-    packages.sort_by(|a, b| a.name.cmp(&b.name));
+-
+-    if let Some(resolve) = &metadata.resolve
+-        && let Some(local_id) = packages.iter().find_map(|p| {
+-            // p.name contains the original crate names with dashes intact
+-            // local_name contains the crate name as a namespace, with the dashes converted to underscores
+-            // the code below temporarily rectifies this discrepancy
+-            if p.name
+-                .as_bytes()
+-                .iter()
+-                .map(|b| if b == &b'-' { &b'_' } else { b })
+-                .eq(local_name.as_str().as_bytes())
+-            {
+-                Some(&p.id)
+-            } else {
+-                None
+-            }
+-        })
+-    {
+-        for (name, group) in &packages
+-            .iter()
+-            .filter(|p| !allowed_duplicate_crates.contains(p.name.as_str()))
+-            .chunk_by(|p| &p.name)
+-        {
+-            let group: Vec<&Package> = group.collect();
+-
+-            if group.len() <= 1 {
+-                continue;
+-            }
+-
+-            if group.iter().all(|p| is_normal_dep(&resolve.nodes, local_id, &p.id)) {
+-                let mut versions: Vec<_> = group.into_iter().map(|p| &p.version).collect();
+-                versions.sort();
+-                let versions = versions.iter().join(", ");
+-
+-                span_lint(
+-                    cx,
+-                    MULTIPLE_CRATE_VERSIONS,
+-                    DUMMY_SP,
+-                    format!("multiple versions for dependency `{name}`: {versions}"),
+-                );
+-            }
++pub(super) fn check(cx: &LateContext<'_>, metadata: &NativeClippyInput, allowed_duplicate_crates: &FxHashSet<String>) {
++    for (name, versions) in &metadata.duplicate_versions {
++        if !allowed_duplicate_crates.contains(name) {
++            let versions = versions.join(", ");
++            span_lint(
++                cx,
++                MULTIPLE_CRATE_VERSIONS,
++                DUMMY_SP,
++                format!("multiple versions for dependency `{name}`: {versions}"),
++            );
+         }
+     }
+ }
+-
+-fn is_normal_dep(nodes: &[Node], local_id: &PackageId, dep_id: &PackageId) -> bool {
+-    fn depends_on(node: &Node, dep_id: &PackageId) -> bool {
+-        node.deps.iter().any(|dep| {
+-            dep.pkg == *dep_id
+-                && dep
+-                    .dep_kinds
+-                    .iter()
+-                    .any(|info| matches!(info.kind, DependencyKind::Normal))
+-        })
+-    }
+-
+-    nodes
+-        .iter()
+-        .filter(|node| depends_on(node, dep_id))
+-        .any(|node| node.id == *local_id || is_normal_dep(nodes, local_id, &node.id))
+-}
+diff --git a/src/tools/clippy/clippy_lints/src/cargo/wildcard_dependencies.rs b/src/tools/clippy/clippy_lints/src/cargo/wildcard_dependencies.rs
+index c09b02b..4651315 100644
+--- a/src/tools/clippy/clippy_lints/src/cargo/wildcard_dependencies.rs
++++ b/src/tools/clippy/clippy_lints/src/cargo/wildcard_dependencies.rs
+@@ -1,24 +1,17 @@
+-use cargo_metadata::Metadata;
++use super::native_metadata::NativeClippyInput;
+ use clippy_utils::diagnostics::span_lint;
+ use rustc_lint::LateContext;
+ use rustc_span::DUMMY_SP;
+
+ use super::WILDCARD_DEPENDENCIES;
+
+-pub(super) fn check(cx: &LateContext<'_>, metadata: &Metadata) {
+-    for dep in &metadata.packages[0].dependencies {
+-        // VersionReq::any() does not work
+-        if let Ok(wildcard_ver) = semver::VersionReq::parse("*")
+-            && let Some(ref source) = dep.source
+-            && !source.repr.starts_with("git")
+-            && dep.req == wildcard_ver
+-        {
+-            span_lint(
+-                cx,
+-                WILDCARD_DEPENDENCIES,
+-                DUMMY_SP,
+-                format!("wildcard dependency for `{}`", dep.name),
+-            );
+-        }
++pub(super) fn check(cx: &LateContext<'_>, metadata: &NativeClippyInput) {
++    for name in &metadata.wildcard_dependencies {
++        span_lint(
++            cx,
++            WILDCARD_DEPENDENCIES,
++            DUMMY_SP,
++            format!("wildcard dependency for `{name}`"),
++        );
+     }
+ }
+diff --git a/src/tools/clippy/clippy_lints/src/lib.rs b/src/tools/clippy/clippy_lints/src/lib.rs
+index 06dd524..a1a2d8e 100644
+--- a/src/tools/clippy/clippy_lints/src/lib.rs
++++ b/src/tools/clippy/clippy_lints/src/lib.rs
+@@ -86,6 +86,9 @@
+ mod bufreader_stdin;
+ mod byte_char_slices;
+ mod cargo;
++pub use cargo::native_metadata::{
++    CLIPPY_METADATA_ARGUMENT, CLIPPY_METADATA_CAPABILITY, CLIPPY_METADATA_VERSION, NativeClippyInput,
++};
+ mod casts;
+ mod cfg_not_test;
+ mod checked_conversions;
+@@ -451,7 +454,11 @@ pub fn explain(name: &str) -> ExitCode {
+ /// Register all lints and lint groups with the rustc lint store
+ ///
+ /// Used in `./src/driver.rs`.
+-pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Conf) {
++pub fn register_lint_passes(
++    store: &mut rustc_lint::LintStore,
++    conf: &'static Conf,
++    metadata: Option<std::sync::Arc<NativeClippyInput>>,
++) {
+     for (old_name, new_name) in deprecated_lints::RENAMED {
+         store.register_renamed(old_name, new_name);
+     }
+@@ -486,6 +493,7 @@ pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Co
+             conf,
+             format_args_storage.clone(),
+             attr_storage.clone(),
++            metadata.clone(),
+             &is_active,
+         ))
+     }));
+@@ -556,7 +564,7 @@ pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Co
+ #[rustfmt::skip]
+ rustc_lint::late_lint_methods!(
+     crate::combined_late_lint_pass,
+-    [CombinedLateLintPass, (tcx: TyCtxt<'tcx>, conf: &'static Conf, format_args: FormatArgsStorage, attrs: AttrStorage), [
++    [CombinedLateLintPass, (tcx: TyCtxt<'tcx>, conf: &'static Conf, format_args: FormatArgsStorage, attrs: AttrStorage, metadata: Option<std::sync::Arc<NativeClippyInput>>), [
+         ArithmeticSideEffects: operators::arithmetic_side_effects::ArithmeticSideEffects = operators::arithmetic_side_effects::ArithmeticSideEffects::new(conf),
+         DumpHir: utils::dump_hir::DumpHir = utils::dump_hir::DumpHir,
+         Author: utils::author::Author = utils::author::Author,
+@@ -744,7 +752,7 @@ pub fn register_lint_passes(store: &mut rustc_lint::LintStore, conf: &'static Co
+         OnlyUsedInRecursion: only_used_in_recursion::OnlyUsedInRecursion = <only_used_in_recursion::OnlyUsedInRecursion>::default(),
+         DbgMacro: dbg_macro::DbgMacro = dbg_macro::DbgMacro::new(conf),
+         Write: write::Write = write::Write::new(conf, format_args.clone()),
+-        Cargo: cargo::Cargo = cargo::Cargo::new(conf),
++        Cargo: cargo::Cargo = cargo::Cargo::new(conf, metadata.clone()),
+         EmptyWithBrackets: empty_with_brackets::EmptyWithBrackets = empty_with_brackets::EmptyWithBrackets::default(),
+         UnnecessaryOwnedEmptyStrings: unnecessary_owned_empty_strings::UnnecessaryOwnedEmptyStrings = unnecessary_owned_empty_strings::UnnecessaryOwnedEmptyStrings,
+         FormatPushString: format_push_string::FormatPushString = format_push_string::FormatPushString::new(format_args.clone()),
+diff --git a/src/tools/clippy/src/driver.rs b/src/tools/clippy/src/driver.rs
+index c179a9a..267588e 100644
+--- a/src/tools/clippy/src/driver.rs
++++ b/src/tools/clippy/src/driver.rs
+@@ -15,12 +15,14 @@
+ // Override the C allocator in the same way that the `rustc` binary would do.
+ rustc_driver::override_c_allocator_in_binary!();
+
++use clippy_lints::{CLIPPY_METADATA_ARGUMENT, CLIPPY_METADATA_CAPABILITY, CLIPPY_METADATA_VERSION, NativeClippyInput};
+ use clippy_utils::sym;
+ use declare_clippy_lint::LintListBuilder;
+ use rustc_interface::interface;
+ use rustc_session::output::ErrorOutputType;
+ use rustc_session::{EarlyDiagCtxt, Session};
+ use rustc_span::symbol::Symbol;
++use std::sync::Arc;
+
+ use std::env;
+ use std::fs::read_to_string;
+@@ -133,6 +135,8 @@ fn config(&mut self, config: &mut interface::Config) {
+
+ struct ClippyCallbacks {
+     clippy_args_var: Option<String>,
++    metadata: Option<Arc<NativeClippyInput>>,
++    metadata_path: Option<String>,
+ }
+
+ impl rustc_driver::Callbacks for ClippyCallbacks {
+@@ -140,9 +144,14 @@ impl rustc_driver::Callbacks for ClippyCallbacks {
+     fn config(&mut self, config: &mut interface::Config) {
+         let previous = config.register_lints.take();
+         let clippy_args_var = self.clippy_args_var.take();
++        let metadata = self.metadata.take();
++        let metadata_path = self.metadata_path.take();
+         config.track_state = Some(Box::new(move |sess| {
+             track_clippy_args(sess, clippy_args_var.as_deref());
+             track_files(sess);
++            if let Some(path) = &metadata_path {
++                sess.file_depinfo.borrow_mut().insert(Symbol::intern(path));
++            }
+
+             // Trigger a rebuild if CLIPPY_CONF_DIR changes. The value must be a valid string so
+             // changes between dirs that are invalid UTF-8 will not trigger rebuilds
+@@ -163,7 +172,7 @@ fn config(&mut self, config: &mut interface::Config) {
+             list_builder.register(lint_store);
+
+             let conf = clippy_config::Conf::load(sess);
+-            clippy_lints::register_lint_passes(lint_store, conf);
++            clippy_lints::register_lint_passes(lint_store, conf, metadata.clone());
+
+             #[cfg(feature = "internal")]
+             clippy_lints_internal::register_lints(lint_store);
+@@ -183,6 +192,41 @@ fn config(&mut self, config: &mut interface::Config) {
+     }
+ }
+
++/// Remove the explicitly reserved driver operand before passing argv to
++/// rustc, including in --rustc passthrough/dep-info mode.
++fn take_native_metadata_argument(args: &mut Vec<String>) -> Result<Option<String>, String> {
++    let mut path = None;
++    let mut index = 1;
++    while index < args.len() && args[index] != "--" {
++        if is_arg(&args[index], CLIPPY_METADATA_ARGUMENT) {
++            let argument = args.remove(index);
++            let value = if let Some((_, value)) = argument.split_once('=') {
++                value.to_owned()
++            } else if index < args.len() && !args[index].starts_with('-') {
++                args.remove(index)
++            } else {
++                return Err("missing native Clippy metadata path".into());
++            };
++            if value.is_empty() || path.replace(value).is_some() {
++                return Err("invalid or duplicate native Clippy metadata path".into());
++            }
++        } else {
++            index += 1;
++        }
++    }
++    Ok(path)
++}
++
++fn load_native_metadata(path: &str) -> Result<NativeClippyInput, String> {
++    let file = std::fs::File::open(path).map_err(|error| format!("open native Clippy input {path}: {error}"))?;
++    let metadata: NativeClippyInput = serde_json::from_reader(std::io::BufReader::new(file))
++        .map_err(|error| format!("decode native Clippy input {path}: {error}"))?;
++    if metadata.version != CLIPPY_METADATA_VERSION {
++        return Err(format!("unsupported native Clippy input version {}", metadata.version));
++    }
++    Ok(metadata)
++}
++
+ fn display_help() -> ExitCode {
+     if writeln!(&mut anstream::stdout().lock(), "{}", help_message()).is_err() {
+         ExitCode::FAILURE
+@@ -223,6 +267,17 @@ fn has_sysroot_arg(args: &[String]) -> bool {
+         }
+
+         let mut orig_args = rustc_driver::args::raw_args(&early_dcx);
++        if orig_args.len() == 2 && orig_args[1] == "--sccache-clippy-metadata-version" {
++            println!("{CLIPPY_METADATA_CAPABILITY}");
++            return ExitCode::SUCCESS;
++        }
++        let metadata_path = match take_native_metadata_argument(&mut orig_args) {
++            Ok(path) => path,
++            Err(error) => {
++                eprintln!("clippy-driver: {error}");
++                return ExitCode::FAILURE;
++            },
++        };
+
+         let sys_root_env = std::env::var("SYSROOT").ok();
+         let pass_sysroot_env_if_given = |args: &mut Vec<String>, sys_root_env| {
+@@ -304,7 +359,21 @@ fn has_sysroot_arg(args: &[String]) -> bool {
+         let clippy_enabled = !cap_lints_allow && relevant_package && !info_query;
+         if clippy_enabled {
+             args.extend(clippy_args);
+-            rustc_driver::compiler_entrypoint(&args, &mut ClippyCallbacks { clippy_args_var });
++            let metadata = match metadata_path.as_deref().map(load_native_metadata).transpose() {
++                Ok(metadata) => metadata.map(Arc::new),
++                Err(error) => {
++                    eprintln!("clippy-driver: {error}");
++                    return ExitCode::FAILURE;
++                },
++            };
++            rustc_driver::compiler_entrypoint(
++                &args,
++                &mut ClippyCallbacks {
++                    clippy_args_var,
++                    metadata,
++                    metadata_path,
++                },
++            );
+         } else {
+             rustc_driver::compiler_entrypoint(&args, &mut RustcCallbacks { clippy_args_var });
+         }
