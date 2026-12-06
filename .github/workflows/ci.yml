@@ -59,7 +59,7 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@26e5a50cc6f6858e81509c9612fff214c979f8f3 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main
     with:
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
@@ -86,11 +86,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@26e5a50cc6f6858e81509c9612fff214c979f8f3 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@26e5a50cc6f6858e81509c9612fff214c979f8f3 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main
