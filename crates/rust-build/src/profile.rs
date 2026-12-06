@@ -55,26 +55,74 @@ fn profile_table(document: &Table) -> Result<BTreeMap<String, TomlProfile>> {
     profiles
         .iter()
         .map(|(name, value)| {
-            validate_definition(value.as_table().context("invalid profile table")?)?;
+            ProfileScope::Root.options(value.as_table().context("invalid profile table")?)?;
             let profile: TomlProfile = value.clone().try_into()?;
             Ok((name.clone(), profile))
         })
         .collect()
 }
 
-// The native planner does not yet implement all unstable profile options.
-// Do not silently drop one when deserializing Cargo's permissive schema.
-fn validate_definition(definition: &Table) -> Result<()> {
-    apply(&mut BTreeMap::new(), definition)?;
-    if let Some(packages) = table(definition.get("package"), "package overrides")? {
-        for value in packages.values() {
-            validate_definition(value.as_table().context("invalid package override")?)?;
+// Cargo's schema describes the serialized shape, not the semantic scope of
+// an override. Check the same contract for manifest, config and environment.
+#[derive(Clone, Copy)]
+enum ProfileScope {
+    Root,
+    Package,
+    BuildOverride,
+}
+
+impl ProfileScope {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Package => "package",
+            Self::BuildOverride => "build-override",
         }
     }
-    if let Some(build) = table(definition.get("build-override"), "build override")? {
-        validate_definition(build)?;
+
+    fn options(self, definition: &Table) -> Result<Options> {
+        let mut options = Options::new();
+        for (key, value) in definition {
+            match key.as_str() {
+                // Incremental compilation is replaced by the native cache.
+                "inherits" | "incremental" => {}
+                "package" | "build-override" => {
+                    ensure!(
+                        matches!(self, Self::Root),
+                        "nested {key} in {} profile",
+                        self.name()
+                    );
+                    if key == "package" {
+                        for value in value
+                            .as_table()
+                            .context("invalid package overrides")?
+                            .values()
+                        {
+                            Self::Package
+                                .options(value.as_table().context("invalid package override")?)?;
+                        }
+                    } else {
+                        Self::BuildOverride
+                            .options(value.as_table().context("invalid build override")?)?;
+                    }
+                }
+                "panic" | "lto" | "rpath" => {
+                    ensure!(
+                        matches!(self, Self::Root),
+                        "{key} may not be specified in a {} profile",
+                        self.name()
+                    );
+                    options.insert(key.clone(), scalar(value)?);
+                }
+                "opt-level" | "debug" | "debug-assertions" | "overflow-checks"
+                | "codegen-units" | "strip" | "split-debuginfo" => {
+                    options.insert(key.clone(), scalar(value)?);
+                }
+                _ => bail!("unsupported profile setting {key}"),
+            }
+        }
+        Ok(options)
     }
-    Ok(())
 }
 
 fn matches_package(
@@ -95,19 +143,18 @@ fn matches_package(
         && spec.kind().is_none_or(|k| k == source.kind())
 }
 
-fn profile_options(definition: &TomlProfile) -> Result<Options> {
+fn profile_options(definition: &TomlProfile, scope: ProfileScope) -> Result<Options> {
     let value = Value::try_from(definition)?;
-    let mut options = Options::new();
-    apply(
-        &mut options,
-        value.as_table().context("invalid resolved profile")?,
-    )?;
-    Ok(options)
+    scope.options(value.as_table().context("invalid resolved profile")?)
 }
 
 // Cargo accepts named profile and build-override environment settings.
 // These are configuration inputs, not the [env] table for child processes.
-fn environment_definition(settings: &Settings, prefix: &str) -> Result<TomlProfile> {
+fn environment_definition(
+    settings: &Settings,
+    prefix: &str,
+    scope: ProfileScope,
+) -> Result<TomlProfile> {
     let mut definition = Table::new();
     for key in [
         "opt-level",
@@ -154,6 +201,7 @@ fn environment_definition(settings: &Settings, prefix: &str) -> Result<TomlProfi
             definition.insert(key.into(), value);
         }
     }
+    scope.options(&definition)?;
     Ok(Value::Table(definition).try_into()?)
 }
 
@@ -162,8 +210,16 @@ fn merge_environment(profile: &mut TomlProfile, settings: &Settings, name: &str)
         "CARGO_PROFILE_{}",
         name.replace('-', "_").to_ascii_uppercase()
     );
-    profile.merge(&environment_definition(settings, &prefix)?);
-    let build = environment_definition(settings, &format!("{prefix}_BUILD_OVERRIDE"))?;
+    profile.merge(&environment_definition(
+        settings,
+        &prefix,
+        ProfileScope::Root,
+    )?);
+    let build = environment_definition(
+        settings,
+        &format!("{prefix}_BUILD_OVERRIDE"),
+        ProfileScope::BuildOverride,
+    )?;
     if build != TomlProfile::default() {
         profile
             .build_override
@@ -215,17 +271,17 @@ impl ProfileResolver {
                 if release { "16" } else { "256" }.into(),
             ),
         ]);
-        base.extend(profile_options(&definition)?);
+        base.extend(profile_options(&definition, ProfileScope::Root)?);
         let build_override = definition
             .build_override
             .as_deref()
-            .map(profile_options)
+            .map(|profile| profile_options(profile, ProfileScope::BuildOverride))
             .transpose()?
             .unwrap_or_default();
         let mut wildcard = Options::new();
         let mut packages = BTreeMap::new();
         for (spec, profile) in definition.package.unwrap_or_default() {
-            let options = profile_options(&profile)?;
+            let options = profile_options(&profile, ProfileScope::Package)?;
             match spec {
                 ProfilePackageSpec::All => wildcard = options,
                 ProfilePackageSpec::Spec(spec) => {
@@ -341,20 +397,6 @@ impl Profile {
         }
         args
     }
-}
-
-fn apply(options: &mut BTreeMap<String, String>, table: &Table) -> Result<()> {
-    for (key, value) in table {
-        match key.as_str() {
-            "inherits" | "package" | "build-override" | "incremental" => {}
-            "opt-level" | "debug" | "debug-assertions" | "overflow-checks" | "lto"
-            | "codegen-units" | "panic" | "strip" | "rpath" | "split-debuginfo" => {
-                options.insert(key.clone(), scalar(value)?);
-            }
-            _ => bail!("unsupported profile setting {key}"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -508,6 +550,103 @@ opt-level = 2
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    #[test]
+    fn override_scopes_match_pinned_cargo_validation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let app = temp.path().canonicalize()?;
+        let home = app.join("cargo-home");
+        fs::create_dir(app.join("src"))?;
+        fs::create_dir(&home)?;
+        fs::create_dir(app.join(".cargo"))?;
+        fs::write(app.join("src/lib.rs"), "")?;
+        let base = r#"
+[package]
+name = "scope-oracle"
+version = "1.0.0"
+edition = "2024"
+[profile.custom]
+inherits = "dev"
+"#;
+        let manifest_path = app.join("Cargo.toml");
+        let config_path = app.join(".cargo/config.toml");
+        for (key, value, env_value) in [
+            ("panic", "\"abort\"", "abort"),
+            ("lto", "\"thin\"", "thin"),
+            ("rpath", "true", "true"),
+        ] {
+            let root = format!("{base}\n{key} = {value}\n");
+            fs::write(&manifest_path, &root)?;
+            cargo_profile_unit_graph(&app, &home, BTreeMap::new())?;
+            let document = toml::from_str(&root)?;
+            ProfileResolver::new(&document, &Settings::default(), "custom")?;
+            for (scope, suffix) in [
+                ("package", ".package.\"*\""),
+                ("build-override", ".build-override"),
+            ] {
+                let expected = format!("{key} may not be specified in a {scope} profile");
+                let invalid = format!("[profile.custom{suffix}]\n{key} = {value}\n");
+                let text = format!("{base}\n{invalid}");
+                fs::write(&manifest_path, &text)?;
+                let document = toml::from_str(&text)?;
+                let native = ProfileResolver::new(&document, &Settings::default(), "custom")
+                    .err()
+                    .context("native accepted invalid manifest")?;
+                let cargo = cargo_profile_unit_graph(&app, &home, BTreeMap::new())
+                    .err()
+                    .context("Cargo accepted invalid manifest")?;
+                assert!(native.to_string().contains(&expected), "{native:#}");
+                assert!(
+                    cargo.to_string().replace('`', "").contains(&expected),
+                    "{cargo:#}"
+                );
+                fs::write(&manifest_path, base)?;
+                fs::write(&config_path, &invalid)?;
+                let snapshot =
+                    crate::WorkspaceSnapshot::discover(None, &app, Some(&home), BTreeMap::new())?;
+                let native = ProfileResolver::new(
+                    &snapshot.workspace.document,
+                    &snapshot.settings,
+                    "custom",
+                )
+                .err()
+                .context("native accepted invalid configuration")?;
+                let cargo = cargo_profile_unit_graph(&app, &home, BTreeMap::new())
+                    .err()
+                    .context("Cargo accepted invalid configuration")?;
+                assert!(native.to_string().contains(&expected), "{native:#}");
+                assert!(
+                    cargo.to_string().replace('`', "").contains(&expected),
+                    "{cargo:#}"
+                );
+                fs::remove_file(&config_path)?;
+            }
+            let env = BTreeMap::from([(
+                format!(
+                    "CARGO_PROFILE_CUSTOM_BUILD_OVERRIDE_{}",
+                    key.to_ascii_uppercase()
+                )
+                .into(),
+                env_value.into(),
+            )]);
+            let snapshot =
+                crate::WorkspaceSnapshot::discover(None, &app, Some(&home), env.clone())?;
+            let expected = format!("{key} may not be specified in a build-override profile");
+            let native =
+                ProfileResolver::new(&snapshot.workspace.document, &snapshot.settings, "custom")
+                    .err()
+                    .context("native accepted invalid environment override")?;
+            let cargo = cargo_profile_unit_graph(&app, &home, env)
+                .err()
+                .context("Cargo accepted invalid environment override")?;
+            assert!(native.to_string().contains(&expected), "{native:#}");
+            assert!(
+                cargo.to_string().replace('`', "").contains(&expected),
+                "{cargo:#}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
