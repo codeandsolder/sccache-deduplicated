@@ -316,7 +316,9 @@ mod tests {
 
     #[test]
     fn loader_selection_retains_aliases_and_raw_path_bytes() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        // The raw-byte filename is intentional. A UTF-8-only ZFS dataset
+        // (including the managed host's /tmp) cannot represent this fixture.
+        let temp = tempfile::tempdir_in("/dev/shm")?;
         let cwd = temp.path();
         let name = OsStr::from_bytes(b"lib\xff with space.so");
         let file = cwd.join(name);
