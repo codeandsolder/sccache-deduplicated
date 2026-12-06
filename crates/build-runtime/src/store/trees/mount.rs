@@ -32,7 +32,7 @@ use crate::{MaterializationStats, MaterializedTree};
 const TTL: Duration = Duration::from_secs(3600);
 
 enum Kind {
-    Directory(BTreeMap<OsString, INodeNo>),
+    Directory(Vec<(OsString, INodeNo)>),
     File(BlobRef),
     Symlink(Vec<u8>),
 }
@@ -75,7 +75,7 @@ impl VirtualFs {
     fn new(lease: Arc<TreeLease>) -> Result<Self> {
         let root = lease.manifest().root;
         let mut nodes = vec![Node {
-            kind: Kind::Directory(BTreeMap::new()),
+            kind: Kind::Directory(Vec::new()),
             metadata: root,
             parent: INodeNo::ROOT,
             nlink: 2,
@@ -93,7 +93,7 @@ impl VirtualFs {
                 .get(parent_path)
                 .context("missing FUSE parent directory")?;
             let (kind, metadata) = match entry {
-                TreeEntry::Directory(meta) => (Kind::Directory(BTreeMap::new()), *meta),
+                TreeEntry::Directory(meta) => (Kind::Directory(Vec::new()), *meta),
                 TreeEntry::File { blob, metadata } => (Kind::File(*blob), *metadata),
                 TreeEntry::Symlink { target, modified } => (
                     Kind::Symlink(target.clone()),
@@ -116,12 +116,7 @@ impl VirtualFs {
             let Kind::Directory(children) = &mut parent_node.kind else {
                 anyhow::bail!("FUSE parent is not a directory");
             };
-            ensure!(
-                children
-                    .insert(OsStr::from_bytes(name).to_owned(), ino)
-                    .is_none(),
-                "duplicate FUSE child"
-            );
+            children.push((OsStr::from_bytes(name).to_owned(), ino));
             if is_dir {
                 parent_node.nlink = parent_node
                     .nlink
@@ -155,12 +150,19 @@ impl VirtualFs {
             let Kind::Directory(children) = &mut nodes[usize::try_from(parent.0 - 1)?].kind else {
                 anyhow::bail!("FUSE hardlink parent is not a directory");
             };
-            ensure!(
-                children
-                    .insert(OsStr::from_bytes(name).to_owned(), ino)
-                    .is_none(),
-                "duplicate FUSE hardlink"
-            );
+            children.push((OsStr::from_bytes(name).to_owned(), ino));
+        }
+        // The namespace is immutable after construction. A sorted array
+        // preserves byte-name order for lookup and makes continuation cookies
+        // direct indices instead of walking the preceding tree entries.
+        for node in &mut nodes {
+            if let Kind::Directory(children) = &mut node.kind {
+                children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                ensure!(
+                    children.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                    "duplicate FUSE child"
+                );
+            }
         }
         Ok(Self {
             lease,
@@ -224,7 +226,10 @@ fn timestamp(ts: TreeTimestamp) -> Result<SystemTime> {
 impl Filesystem for VirtualFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let found = self.node(parent).and_then(|node| match &node.kind {
-            Kind::Directory(children) => children.get(name).copied(),
+            Kind::Directory(children) => children
+                .binary_search_by(|(child, _)| child.as_os_str().cmp(name))
+                .ok()
+                .map(|index| children[index].1),
             _ => None,
         });
         match found.and_then(|ino| self.attr(ino).ok()) {
@@ -292,7 +297,8 @@ impl Filesystem for VirtualFs {
             reply.ok();
             return;
         }
-        for (idx, (name, &child)) in children.iter().enumerate().skip(offset.saturating_sub(2)) {
+        for (idx, (name, child)) in children.iter().enumerate().skip(offset.saturating_sub(2)) {
+            let child = *child;
             let kind = match self.node(child).map(|node| &node.kind) {
                 Some(Kind::Directory(_)) => FileType::Directory,
                 Some(Kind::File(_)) => FileType::RegularFile,
@@ -728,6 +734,104 @@ mod tests {
     use super::super::overlay::compatible_regular_file_overlays;
     use super::*;
     use crate::{Eviction, NativeStore};
+
+    #[test]
+    fn large_directory_pages_preserve_sorted_byte_names_and_hardlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let staged = store.stage(&b"content"[..])?;
+        let metadata = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let original = TreePath::new(b"original".to_vec())?;
+        let mut entries = BTreeMap::from([(
+            original.clone(),
+            TreeEntry::File {
+                blob: staged.reference(),
+                metadata,
+            },
+        )]);
+        let mut names = vec![OsString::from("original")];
+        for index in (0..2048).rev() {
+            let name = format!("entry-{index:04}-long-filename-for-pagination");
+            entries.insert(
+                TreePath::new(name.as_bytes().to_vec())?,
+                TreeEntry::Hardlink(original.clone()),
+            );
+            names.push(name.into());
+        }
+        // Construct this directly: a CAS backing filesystem may enforce UTF-8
+        // filenames even though the virtual namespace accepts arbitrary bytes.
+        entries.insert(
+            TreePath::new(b"entry-\xff".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"original".to_vec(),
+                modified: metadata.modified,
+            },
+        );
+        names.push(OsStr::from_bytes(b"entry-\xff").to_owned());
+        names.sort_unstable();
+        let lease = store.publish_tree_pinned(
+            &TreeManifest {
+                root: metadata,
+                entries,
+            },
+            vec![staged],
+        )?;
+        let mounted = lease.mount_readonly(temp.path())?;
+        let actual = fs::read_dir(mounted.root())?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, names);
+        assert_eq!(
+            fs::metadata(mounted.root().join("original"))?.ino(),
+            fs::metadata(
+                mounted
+                    .root()
+                    .join("entry-2047-long-filename-for-pagination")
+            )?
+            .ino()
+        );
+        assert_eq!(
+            fs::read(mounted.root().join(OsStr::from_bytes(b"entry-\xff")))?,
+            b"content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual comparison of continuation-page traversal costs"]
+    fn benchmark_directory_page_traversal() {
+        use std::{hint::black_box, time::Instant};
+        let ordered = (0..65_536u64)
+            .map(|index| (format!("entry-{index:05}"), INodeNo(index + 2)))
+            .collect::<BTreeMap<_, _>>();
+        let indexed = ordered.iter().collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut old_count = 0;
+        for offset in (0..ordered.len()).step_by(64) {
+            for entry in ordered.iter().skip(black_box(offset)).take(64) {
+                black_box(entry);
+                old_count += 1;
+            }
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        let mut new_count = 0;
+        for offset in (0..indexed.len()).step_by(64) {
+            for entry in indexed.iter().skip(black_box(offset)).take(64) {
+                black_box(entry);
+                new_count += 1;
+            }
+        }
+        let new = start.elapsed();
+        assert_eq!(old_count, new_count);
+        println!("65,536 entries, 64/page: tree {old:?}, indexed {new:?}");
+    }
 
     #[test]
     fn virtual_read_range_rejects_late_frame_failure_and_clamps_only_at_eof() -> Result<()> {

@@ -478,45 +478,39 @@ impl Filesystem for IntermediateFs {
     }
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let result = (|| {
-            let node = self.node(ino)?;
-            let parent: File = rfs::openat(
-                &node.fd,
-                "..",
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?
-            .into();
-            let mut ns = lock(&self.namespace)?;
+            let (node, root_inode) = {
+                let ns = lock(&self.namespace)?;
+                let node = Arc::clone(&ns.nodes.get(&ino).ok_or_else(missing)?.node);
+                (node, ns.root_inode)
+            };
             let parent = if ino == INodeNo::ROOT {
                 ino
             } else {
-                ns.inode(&parent.metadata()?)?
+                let parent: File = rfs::openat(
+                    &node.fd,
+                    "..",
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?
+                .into();
+                super::Namespace::inode_number(root_inode, parent.metadata()?.ino())?
             };
             let mut entries = vec![
                 (ino, FileType::Directory, ".".into()),
                 (parent, FileType::Directory, "..".into()),
             ];
+            // Directory I/O can be slow, and is independent of the namespace
+            // table. The pinned descriptor remains alive throughout the snapshot.
             for entry in fs::read_dir(node.path())? {
                 let entry = entry?;
-                let child = if entry.ino() == ns.root_inode {
-                    INodeNo::ROOT
-                } else {
-                    INodeNo(entry.ino().checked_add(2).context("inode overflow")?)
-                };
                 entries.push((
-                    child,
+                    super::Namespace::inode_number(root_inode, entry.ino())?,
                     FileType::from_std(entry.file_type()?)
                         .context("unknown directory entry type")?,
                     entry.file_name(),
                 ));
             }
-            ns.handle(
-                ino,
-                Handle::Directory {
-                    ino,
-                    entries: Arc::new(entries),
-                },
-            )
+            lock(&self.namespace)?.directory_handle(ino, node, entries)
         })();
         match result {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
