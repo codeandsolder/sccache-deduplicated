@@ -3516,7 +3516,6 @@ where
             cwd,
             env_vars,
             pool,
-            cache_control,
             ..
         } = context;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5373,7 +5372,6 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link,
             }),
-            cache_control,
         })
     }
 
@@ -9355,7 +9353,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     pool: &pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()?;
             let outputs = result.compilation.outputs().collect::<Vec<_>>();
@@ -9425,7 +9422,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: vec![],
                 pool: &pool,
                 session: CompilationSession::for_test(),
-                cache_control: CacheControl::Default,
             })
             .wait()
             .unwrap();
@@ -9499,7 +9495,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 .to_vec(),
                 pool: &pool,
                 session: CompilationSession::for_test(),
-                cache_control: CacheControl::Default,
             })
             .wait()
             .unwrap();
@@ -9736,7 +9731,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     pool: &pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()
                 .unwrap();
@@ -9829,7 +9823,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: env_vars.to_owned(),
                 pool: &pool,
                 session: CompilationSession::for_test(),
-                cache_control: CacheControl::Default,
             })
             .wait()
             .unwrap();
@@ -10461,7 +10454,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     pool: &pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()
         };
@@ -10469,11 +10461,9 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let local_znver2 = run(Some("znver2|+avx2"), false)?;
         let local_znver5 = run(Some("znver5|+avx512f"), false)?;
         assert_ne!(local_znver2.key, local_znver5.key);
-        assert_eq!(local_znver2.cache_control, CacheControl::Default);
-        assert_eq!(local_znver5.cache_control, CacheControl::Default);
 
         let dist_znver2 = run(Some("znver2|+avx2"), true)?;
-        assert_eq!(dist_znver2.cache_control, CacheControl::Default);
+
         let dist_other_host = run(Some("znver5|+avx512f"), true)?;
         assert_eq!(
             dist_znver2.key, dist_other_host.key,
@@ -10481,7 +10471,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         );
 
         let unresolved_native = run(None, false)?;
-        assert_eq!(unresolved_native.cache_control, CacheControl::Default);
+
         let rejection = unresolved_native
             .compilation
             .generate_native_command(&mut dist::PathTransformer::new())
@@ -10755,7 +10745,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: env,
                     pool: &pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()
                 .unwrap();
@@ -10904,7 +10893,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: env,
                 pool: &pool,
                 session: CompilationSession::for_test(),
-                cache_control: CacheControl::Default,
             })
             .wait()?;
 

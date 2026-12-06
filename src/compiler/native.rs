@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-use super::{CacheControl, Compilation, CompileResult, NativePackaging};
+use super::{Compilation, CompileResult, NativePackaging};
 
 mod provenance_capture;
 
@@ -2073,7 +2073,7 @@ pub(super) async fn compile(
     preparation: super::preparation::Admission,
     cwd: PathBuf,
     compilation: Box<dyn Compilation>,
-    identity: (CacheControl, &str),
+    identity: (ActionMode, &str),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
@@ -2083,20 +2083,15 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
-    let (control, key) = identity;
+    let (requested_mode, key) = identity;
     let key = key.to_owned();
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
-    ensure!(
-        control != CacheControl::RejectUncached,
-        "native compile requires a cacheable identity; uncached execution is prohibited"
-    );
-
-    let mode = if control == CacheControl::ForceRecache {
+    let mode = if compilation.native_requires_refresh() {
         ActionMode::Refresh
     } else {
-        ActionMode::Reuse
+        requested_mode
     };
     let mut split = None;
     let (mut outputs, layout, packagers) = prepare_dispatch(
@@ -2264,17 +2259,14 @@ mod tests {
         else {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
-        let result = rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
+        rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
             intent: super::super::DiscoveryIntent::Native(test_preparation(config)?),
             creator,
             cwd: cwd.to_owned(),
             env_vars: environment.to_vec(),
             pool,
             session,
-            cache_control: CacheControl::Default,
-        }))?;
-        assert_eq!(result.cache_control, CacheControl::Default);
-        Ok(result)
+        }))
     }
 
     fn execute_fixture_plan(

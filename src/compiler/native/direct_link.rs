@@ -11,8 +11,8 @@ use crate::{
     build_runtime::MappedTree,
     compiler::FileObjectSource,
     compiler::{
-        CCompilerKind, CacheControl, ColorMode, Compilation, CompilerHasher,
-        GenerateHashKeyContext, HashResult, Language, NativePackaging,
+        CCompilerKind, ColorMode, Compilation, CompilerHasher, GenerateHashKeyContext, HashResult,
+        Language, NativePackaging,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -212,18 +212,11 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
                 )
             })
             .await??;
-        let cache_control =
-            if compilation.fresh && context.cache_control != CacheControl::RejectUncached {
-                CacheControl::ForceRecache
-            } else {
-                context.cache_control
-            };
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
             key: String::new(),
             compilation: Box::new(compilation),
-            cache_control,
         })
     }
 
@@ -259,6 +252,10 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl Compilation for LinkCompilation {
+    fn native_requires_refresh(&self) -> bool {
+        self.fresh
+    }
+
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
         self.append_files.clone()
     }
