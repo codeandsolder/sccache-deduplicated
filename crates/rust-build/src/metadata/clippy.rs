@@ -5,7 +5,7 @@ use super::clippy_input::{CLIPPY_METADATA_VERSION, ClippyPackage, NativeClippyIn
 use crate::{DependencyKind, Graph, Manifest, Workspace};
 use anyhow::{Context, Result};
 use semver::VersionReq;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 impl From<&Manifest> for ClippyPackage {
     fn from(manifest: &Manifest) -> Self {
@@ -27,12 +27,111 @@ impl From<&Manifest> for ClippyPackage {
     }
 }
 
+/// Index only duplicate package names, sorting and formatting versions once.
+struct DuplicateVersions<'a> {
+    members: Vec<(&'a str, String)>,
+    membership: Vec<Option<usize>>,
+    visited: Vec<bool>,
+    reachable: Vec<bool>,
+    pending: Vec<usize>,
+    selected: Vec<usize>,
+}
+
+impl<'a> DuplicateVersions<'a> {
+    fn new(graph: &'a Graph) -> Self {
+        let mut packages = (0..graph.packages.len()).collect::<Vec<_>>();
+        packages.sort_unstable_by(|&a, &b| {
+            let a = &graph.packages[a].package;
+            let b = &graph.packages[b].package;
+            a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version))
+        });
+        let mut members = Vec::new();
+        let mut membership = vec![None; packages.len()];
+        for group in packages
+            .chunk_by(|&a, &b| graph.packages[a].package.name == graph.packages[b].package.name)
+        {
+            if group.len() < 2 {
+                continue;
+            }
+            for &index in group {
+                let package = &graph.packages[index].package;
+                membership[index] = Some(members.len());
+                members.push((package.name.as_str(), package.version.to_string()));
+            }
+        }
+        Self {
+            members,
+            membership,
+            visited: vec![false; graph.units.len()],
+            reachable: vec![false; graph.packages.len()],
+            pending: Vec::new(),
+            selected: Vec::new(),
+        }
+    }
+
+    fn project(&mut self, graph: &Graph, root: usize) -> Result<BTreeMap<String, Vec<String>>> {
+        // A globally unique package name cannot contribute to this lint.
+        if self.members.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.visited.fill(false);
+        self.reachable.fill(false);
+        self.pending.clear();
+        self.selected.clear();
+        *self.visited.get_mut(root).context("invalid Clippy unit")? = true;
+        self.pending.push(root);
+        while let Some(index) = self.pending.pop() {
+            let unit = graph.units.get(index).context("invalid Clippy unit")?;
+            for edge in &unit.edges {
+                if edge.kind != DependencyKind::Normal {
+                    continue;
+                }
+                let seen = self
+                    .visited
+                    .get_mut(edge.unit)
+                    .context("invalid Clippy dependency unit")?;
+                if std::mem::replace(seen, true) {
+                    continue;
+                }
+                let package = graph.units[edge.unit].package;
+                if let Some(ordinal) = *self
+                    .membership
+                    .get(package)
+                    .context("unknown Clippy package identity")?
+                    && !std::mem::replace(&mut self.reachable[package], true)
+                {
+                    self.selected.push(ordinal);
+                }
+                self.pending.push(edge.unit);
+            }
+        }
+        // The global ordinal preserves package-name and semantic-version order.
+        // Only reached duplicate candidates need to be sorted or grouped.
+        self.selected.sort_unstable();
+        Ok(self
+            .selected
+            .chunk_by(|&a, &b| self.members[a].0 == self.members[b].0)
+            .filter(|group| group.len() > 1)
+            .map(|group| {
+                (
+                    self.members[group[0]].0.to_owned(),
+                    group
+                        .iter()
+                        .map(|&index| self.members[index].1.clone())
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+}
+
 /// Shared workspace lint facts are built once. Each selected unit contributes
 /// its own declarations and normal dependency closure using graph-owned IDs.
 /// No path resolution, lockfile lookup, or full metadata inventory is needed.
 pub struct ClippyProjection<'a> {
     graph: &'a Graph,
     input: NativeClippyInput,
+    versions: DuplicateVersions<'a>,
 }
 
 impl<'a> ClippyProjection<'a> {
@@ -44,6 +143,7 @@ impl<'a> ClippyProjection<'a> {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             graph,
+            versions: DuplicateVersions::new(graph),
             input: NativeClippyInput {
                 version: CLIPPY_METADATA_VERSION,
                 workspace_packages,
@@ -65,44 +165,10 @@ impl<'a> ClippyProjection<'a> {
             .context("unknown Clippy package identity")
     }
 
-    fn normal_dependency_packages(&self, root: usize) -> Result<BTreeSet<usize>> {
-        let mut pending = vec![root];
-        let mut visited = BTreeSet::from([root]);
-        let mut packages = BTreeSet::new();
-        while let Some(index) = pending.pop() {
-            let unit = self.graph.units.get(index).context("invalid Clippy unit")?;
-            for edge in &unit.edges {
-                if edge.kind == DependencyKind::Normal && visited.insert(edge.unit) {
-                    let dependency = self
-                        .graph
-                        .units
-                        .get(edge.unit)
-                        .context("invalid Clippy dependency unit")?;
-                    packages.insert(dependency.package);
-                    pending.push(edge.unit);
-                }
-            }
-        }
-        Ok(packages)
-    }
-
     /// The returned view borrows the shared facts rather than cloning them
     /// per root. Serialize before projecting another unit.
     pub(crate) fn input(&mut self, unit: usize) -> Result<&NativeClippyInput> {
         let selected = self.package(unit)?;
-        let mut versions = BTreeMap::<&str, Vec<&semver::Version>>::new();
-        for id in self.normal_dependency_packages(unit)? {
-            let package = &self
-                .graph
-                .packages
-                .get(id)
-                .context("unknown Clippy package identity")?
-                .package;
-            versions
-                .entry(&package.name)
-                .or_default()
-                .push(&package.version);
-        }
         self.input.wildcard_dependencies.clear();
         self.input.wildcard_dependencies.extend(
             selected
@@ -115,17 +181,7 @@ impl<'a> ClippyProjection<'a> {
                 })
                 .map(|dependency| dependency.name.clone()),
         );
-        self.input.duplicate_versions = versions
-            .into_iter()
-            .filter(|(_, versions)| versions.len() > 1)
-            .map(|(name, mut versions)| {
-                versions.sort_unstable();
-                (
-                    name.to_owned(),
-                    versions.into_iter().map(ToString::to_string).collect(),
-                )
-            })
-            .collect();
+        self.input.duplicate_versions = self.versions.project(self.graph, unit)?;
         Ok(&self.input)
     }
 }
@@ -134,7 +190,7 @@ impl<'a> ClippyProjection<'a> {
 mod tests {
     use super::*;
     use crate::{BuildDomain, Edge, Unit};
-    use std::{fs, path::Path};
+    use std::{collections::BTreeSet, fs, path::Path};
 
     fn package(root: &Path, name: &str, body: &str) -> Result<()> {
         fs::create_dir_all(root.join("src"))?;
@@ -161,6 +217,56 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn duplicate_index_preserves_identity_and_semantic_version_order() -> Result<()> {
+        use BuildDomain::{Host, Target};
+        use DependencyKind::Normal;
+        let root = tempfile::tempdir()?;
+        package(root.path(), "root", "")?;
+        let workspace = Workspace::discover(&root.path().join("Cargo.toml"))?;
+        let root_package = workspace.package(root.path())?;
+        let dependency = |version: &str| -> Result<Manifest> {
+            let mut manifest = root_package.clone();
+            manifest.package.name = "dep".into();
+            manifest.package.version = version.parse()?;
+            Ok(manifest)
+        };
+        let mut graph = Graph {
+            packages: vec![
+                root_package.clone(),
+                dependency("10.0.0")?,
+                dependency("2.0.0")?,
+                dependency("2.0.0")?,
+            ],
+            sources: vec![None; 4],
+            source_roots: vec![root.path().to_owned(); 4],
+            roots: vec![0],
+            units: vec![
+                unit(0, Target, &[(1, Normal), (2, Normal), (4, Normal)]),
+                unit(1, Target, &[(3, Normal)]),
+                unit(2, Target, &[]),
+                unit(3, Target, &[]),
+                unit(2, Host, &[]),
+            ],
+        };
+        let mut projection = ClippyProjection::new(&workspace, &graph)?;
+        assert_eq!(
+            projection.input(0)?.duplicate_versions,
+            BTreeMap::from([(
+                "dep".into(),
+                vec!["2.0.0".into(), "2.0.0".into(), "10.0.0".into()]
+            )])
+        );
+        assert!(projection.input(2)?.duplicate_versions.is_empty());
+        drop(projection);
+        for (index, package) in graph.packages.iter_mut().enumerate() {
+            package.package.name = format!("unique-{index}");
+        }
+        let mut projection = ClippyProjection::new(&workspace, &graph)?;
+        assert!(projection.input(0)?.duplicate_versions.is_empty());
+        Ok(())
     }
 
     #[test]
