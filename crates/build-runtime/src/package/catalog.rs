@@ -335,7 +335,7 @@ impl PackageCatalog {
     }
 
     #[must_use = "empty catalogs require only raw transfer prediction"]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
 

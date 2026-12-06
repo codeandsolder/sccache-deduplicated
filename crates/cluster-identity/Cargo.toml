@@ -1,10 +1,12 @@
 [package]
 name = "sccache-cluster-identity"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Persistent machine identities and cluster certificate issuance for sccache"
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 sccache-peer-identity = { path = "../peer-identity" }

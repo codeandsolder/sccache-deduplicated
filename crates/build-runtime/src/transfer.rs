@@ -59,7 +59,7 @@ impl Transfer {
         Ok(())
     }
 
-    pub(crate) fn complete(&self) -> bool {
+    pub(crate) const fn complete(&self) -> bool {
         self.active.is_empty() && self.staged.len() == self.missing.len()
     }
 
