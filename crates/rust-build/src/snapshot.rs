@@ -1,0 +1,185 @@
+//! One native workspace and configuration snapshot shared by build planning
+//! and metadata queries. Invocation values are explicit, not daemon globals.
+use crate::{Settings, Workspace, WorkspaceInputs, workspace_io::Reader};
+use anyhow::{Context, Result, ensure};
+use std::{collections::BTreeMap, ffi::OsString, path::Path};
+
+#[derive(Debug)]
+pub struct WorkspaceSnapshot {
+    pub workspace: Workspace,
+    pub settings: Settings,
+    pub inputs: WorkspaceInputs,
+}
+
+impl WorkspaceSnapshot {
+    /// Discover a workspace and its configuration using one memoized reader.
+    /// # Errors
+    /// Invalid manifests, configuration or filesystem queries.
+    pub fn discover(
+        manifest: Option<&Path>,
+        cwd: &Path,
+        import_root: Option<&Path>,
+        environment: BTreeMap<OsString, OsString>,
+    ) -> Result<Self> {
+        let mut reader = Reader::default();
+        ensure!(
+            cwd.is_absolute(),
+            "workspace discovery requires an absolute working directory"
+        );
+        let manifest = match manifest {
+            Some(path) => cwd.join(path),
+            None => {
+                let mut selected = None;
+                for directory in cwd.ancestors() {
+                    let candidate = directory.join("Cargo.toml");
+                    if reader.is_file(&candidate)? {
+                        selected = Some(candidate);
+                        break;
+                    }
+                }
+                selected.context("no Rust manifest found")?
+            }
+        };
+        let workspace = Workspace::discover_with(&mut reader, &manifest)?;
+        let import = import_root.map(|path| cwd.join(path));
+        let settings = Settings::load_with(&mut reader, cwd, import.as_deref(), environment)?;
+        ensure!(
+            reader.inputs.validate()?,
+            "workspace inputs changed during discovery"
+        );
+        Ok(Self {
+            workspace,
+            settings,
+            inputs: reader.inputs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            fs::create_dir_all(root.join("members/one/src/bin"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers=['members/*']\nresolver='3'\n[workspace.package]\nversion='1.0.0'\nedition='2024'\n",
+            )?;
+            fs::write(
+                root.join("members/one/Cargo.toml"),
+                "[package]\nname='one'\nversion.workspace=true\nedition.workspace=true\n",
+            )?;
+            fs::write(root.join("members/one/src/lib.rs"), "pub fn old() {}")?;
+            Ok(Self { _temp: temp, root })
+        }
+
+        fn snapshot(&self) -> Result<WorkspaceSnapshot> {
+            WorkspaceSnapshot::discover(None, &self.root, None, BTreeMap::new())
+        }
+    }
+
+    #[test]
+    fn content_and_presence_inputs_have_distinct_invalidation() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.snapshot()?;
+        let root = fixture.root.join("members/one");
+        let source = root.join("src/lib.rs");
+        assert!(
+            snapshot
+                .inputs
+                .files()
+                .any(|path| path == root.join("Cargo.toml"))
+        );
+        assert!(snapshot.inputs.presence_files().any(|path| path == source));
+        fs::write(&source, "pub fn changed() {}")?;
+        assert!(snapshot.inputs.validate()?);
+        let manifest = root.join("Cargo.toml");
+        let original = fs::read_to_string(&manifest)?;
+        let modified = fs::metadata(&manifest)?.modified()?;
+        fs::write(&manifest, original.replace("name='one'", "name='two'"))?;
+        fs::File::open(&manifest)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+        assert!(!snapshot.inputs.validate()?);
+        assert_eq!(snapshot.workspace.package(&root)?.package.name, "one");
+        assert_eq!(
+            fixture.snapshot()?.workspace.package(&root)?.package.name,
+            "two"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inferred_target_and_workspace_glob_changes_are_detected() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.snapshot()?;
+        let bin = fixture.root.join("members/one/src/bin/extra.rs");
+        fs::write(&bin, "fn main() {}")?;
+        assert!(!snapshot.inputs.validate()?);
+        let snapshot = fixture.snapshot()?;
+        let member = fixture.root.join("members/two");
+        fs::create_dir_all(member.join("src"))?;
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname='two'\nversion='1.0.0'\n",
+        )?;
+        fs::write(member.join("src/lib.rs"), "")?;
+        assert!(!snapshot.inputs.validate()?);
+        let snapshot = fixture.snapshot()?;
+        assert_eq!(snapshot.workspace.members.len(), 2);
+        fs::remove_file(bin)?;
+        assert!(!snapshot.inputs.validate()?);
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_priority_and_invocation_environment_are_explicit() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let config = fixture.root.join(".cargo");
+        fs::create_dir(&config)?;
+        fs::write(
+            config.join("config.toml"),
+            "[build]\ntarget-dir='configured'\n",
+        )?;
+        let env = BTreeMap::from([("CARGO_TARGET_DIR".into(), "invocation-target".into())]);
+        let snapshot = WorkspaceSnapshot::discover(None, &fixture.root, None, env)?;
+        assert_eq!(
+            snapshot.settings.target_dir(),
+            Some(Path::new("invocation-target"))
+        );
+        assert!(snapshot.inputs.validate()?);
+        fs::write(config.join("config"), "[build]\ntarget-dir='preferred'\n")?;
+        assert!(!snapshot.inputs.validate()?);
+        assert_eq!(
+            fixture.snapshot()?.settings.target_dir(),
+            Some(fixture.root.join("preferred").as_path())
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_retargeting_invalidates_metadata_only_inputs() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new()?;
+        let source = fixture.root.join("members/one/src/lib.rs");
+        let first = fixture.root.join("first.rs");
+        let second = fixture.root.join("second.rs");
+        fs::write(&first, "")?;
+        fs::write(&second, "")?;
+        fs::remove_file(&source)?;
+        symlink(&first, &source)?;
+        let snapshot = fixture.snapshot()?;
+        fs::remove_file(&source)?;
+        symlink(&second, &source)?;
+        assert!(!snapshot.inputs.validate()?);
+        Ok(())
+    }
+}

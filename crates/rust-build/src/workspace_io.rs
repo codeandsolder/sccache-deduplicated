@@ -1,0 +1,228 @@
+//! Filesystem observations made by the native workspace reader. A snapshot
+//! validates content and namespace queries, never inode timestamps.
+use anyhow::{Context, Result};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
+use toml::Table;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathKind {
+    File,
+    Directory,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathState {
+    kind: PathKind,
+    resolved: PathBuf,
+}
+
+fn path_state(path: &Path) -> Result<Option<PathState>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    };
+    let kind = if metadata.is_file() {
+        PathKind::File
+    } else if metadata.is_dir() {
+        PathKind::Directory
+    } else {
+        PathKind::Other
+    };
+    Ok(Some(PathState {
+        kind,
+        resolved: path.canonicalize()?,
+    }))
+}
+
+fn directory_entries(path: &Path) -> Result<Vec<OsString>> {
+    let mut entries = fs::read_dir(path)?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let root = root.to_str().context("workspace root is not UTF-8")?;
+    let pattern = format!("{}/{pattern}", glob::Pattern::escape(root));
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    Ok(glob::glob_with(&pattern, options)?.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// The exact namespace and content queries used to construct a workspace.
+/// Negative probes and glob results are retained so adding a manifest, config
+/// or inferred target cannot make a previously valid snapshot silently stale.
+#[derive(Debug, Default)]
+pub struct WorkspaceInputs {
+    files: BTreeMap<PathBuf, blake3::Hash>,
+    paths: BTreeMap<PathBuf, Option<PathState>>,
+    directories: BTreeMap<PathBuf, Vec<OsString>>,
+    globs: BTreeMap<(PathBuf, String), Vec<PathBuf>>,
+}
+
+impl WorkspaceInputs {
+    /// Content-bearing manifest and configuration inputs.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+
+    /// Existing file names observed without reading their content. Actual
+    /// compiler input content is independently discovered and hashed.
+    pub fn presence_files(&self) -> impl Iterator<Item = &Path> {
+        self.paths.iter().filter_map(|(path, state)| {
+            (state
+                .as_ref()
+                .is_some_and(|state| state.kind == PathKind::File)
+                && !self.files.contains_key(path))
+            .then_some(path.as_path())
+        })
+    }
+
+    /// Existing directories observed by the reader.
+    pub fn directories(&self) -> impl Iterator<Item = &Path> {
+        self.paths.iter().filter_map(|(path, state)| {
+            state
+                .as_ref()
+                .is_some_and(|state| state.kind == PathKind::Directory)
+                .then_some(path.as_path())
+        })
+    }
+
+    /// Verify the complete observation set against the current filesystem.
+    /// A positive result permits reuse only with the same invocation inputs.
+    /// # Errors
+    /// Filesystem or glob traversal errors (not ordinary missing inputs).
+    pub fn validate(&self) -> Result<bool> {
+        for (path, expected) in &self.paths {
+            if path_state(path)? != *expected {
+                return Ok(false);
+            }
+        }
+        for (path, expected) in &self.files {
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if blake3::hash(&bytes) != *expected {
+                return Ok(false);
+            }
+        }
+        for (path, expected) in &self.directories {
+            if directory_entries(path)? != *expected {
+                return Ok(false);
+            }
+        }
+        for ((root, pattern), expected) in &self.globs {
+            if glob_entries(root, pattern)? != *expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Memoize exact reads within one workspace snapshot. This is intentionally
+/// not a process-global cache: a new snapshot starts from the filesystem.
+#[derive(Default)]
+pub(crate) struct Reader {
+    pub(crate) inputs: WorkspaceInputs,
+    documents: BTreeMap<PathBuf, Table>,
+}
+
+impl Reader {
+    fn state(&mut self, path: &Path) -> Result<Option<&PathState>> {
+        use std::collections::btree_map::Entry;
+        let state = match self.inputs.paths.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(path_state(path)?),
+        };
+        Ok(state.as_ref())
+    }
+
+    pub(crate) fn exists(&mut self, path: &Path) -> Result<bool> {
+        Ok(self.state(path)?.is_some())
+    }
+
+    pub(crate) fn is_file(&mut self, path: &Path) -> Result<bool> {
+        Ok(self
+            .state(path)?
+            .is_some_and(|state| state.kind == PathKind::File))
+    }
+
+    pub(crate) fn is_dir(&mut self, path: &Path) -> Result<bool> {
+        Ok(self
+            .state(path)?
+            .is_some_and(|state| state.kind == PathKind::Directory))
+    }
+
+    pub(crate) fn canonicalize(&mut self, path: &Path) -> Result<PathBuf> {
+        Ok(self
+            .state(path)?
+            .with_context(|| format!("missing workspace input {}", path.display()))?
+            .resolved
+            .clone())
+    }
+
+    pub(crate) fn document(&mut self, path: &Path) -> Result<Table> {
+        if let Some(document) = self.documents.get(path) {
+            return Ok(document.clone());
+        }
+        self.canonicalize(path)?;
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let document: Table = toml::from_str(std::str::from_utf8(&bytes)?)
+            .with_context(|| format!("parse {}", path.display()))?;
+        self.inputs
+            .files
+            .insert(path.to_owned(), blake3::hash(&bytes));
+        self.documents.insert(path.to_owned(), document.clone());
+        Ok(document)
+    }
+
+    pub(crate) fn entries(&mut self, path: &Path) -> Result<Vec<PathBuf>> {
+        self.canonicalize(path)?;
+        let entries = match self.inputs.directories.entry(path.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(directory_entries(path)?)
+            }
+        };
+        Ok(entries.iter().map(|name| path.join(name)).collect())
+    }
+
+    pub(crate) fn glob(&mut self, root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+        let key = (root.to_owned(), pattern.to_owned());
+        let entries = match self.inputs.globs.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(glob_entries(root, pattern)?)
+            }
+        };
+        Ok(entries.clone())
+    }
+}
