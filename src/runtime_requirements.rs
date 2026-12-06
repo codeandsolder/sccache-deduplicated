@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 
-pub(crate) const DECLARATION: &str = ".sccache-runtime-packages";
+pub const DECLARATION: &str = ".sccache-runtime-packages";
 
 fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
     match fs::read_to_string(path) {
@@ -24,7 +24,7 @@ fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<
     }
 }
 
-pub(crate) fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
+pub fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(directory)
@@ -38,9 +38,7 @@ pub(crate) fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
 
 // Every active compilation domain must support dlopen before the lighter
 // runtime library can replace the development package.
-pub(crate) fn active_packages<K: Ord>(
-    units: impl IntoIterator<Item = (K, bool)>,
-) -> BTreeMap<K, bool> {
+pub fn active_packages<K: Ord>(units: impl IntoIterator<Item = (K, bool)>) -> BTreeMap<K, bool> {
     let mut active = BTreeMap::<K, bool>::new();
     for (id, dlopen) in units {
         active
@@ -52,13 +50,13 @@ pub(crate) fn active_packages<K: Ord>(
 }
 
 #[derive(Default)]
-pub(crate) struct Requirements {
+pub struct Requirements {
     paths: BTreeSet<PathBuf>,
     packages: BTreeSet<String>,
 }
 
 impl Requirements {
-    pub(crate) fn add_paths(&mut self, directory: &Path, repository: Option<&Path>) {
+    pub fn add_paths(&mut self, directory: &Path, repository: Option<&Path>) {
         self.paths.insert(directory.join(DECLARATION));
         if let Some(root) = repository {
             self.paths.insert(root.join(DECLARATION));
@@ -93,7 +91,7 @@ impl Requirements {
         Ok(())
     }
 
-    pub(crate) fn add_metadata<'a>(
+    pub fn add_metadata<'a>(
         &mut self,
         entries: impl IntoIterator<Item = Option<&'a str>>,
     ) -> Result<()> {
@@ -108,13 +106,7 @@ impl Requirements {
         Ok(())
     }
 
-    pub(crate) fn add_fontconfig(
-        &mut self,
-        name: &str,
-        source: Option<&str>,
-        major: u64,
-        dlopen: bool,
-    ) {
+    pub fn add_fontconfig(&mut self, name: &str, source: Option<&str>, major: u64, dlopen: bool) {
         // Reviewed mapping for the published fontconfig sys crate. Its
         // Linux build script queries pkg-config rather than vendoring it.
         if name == "yeslogic-fontconfig-sys"
@@ -132,7 +124,7 @@ impl Requirements {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Result<BTreeSet<String>> {
+    pub fn finish(mut self) -> Result<BTreeSet<String>> {
         for path in self.paths {
             read_declaration(&path, &mut self.packages)?;
         }
@@ -141,7 +133,7 @@ impl Requirements {
 }
 
 #[cfg(feature = "dist-client")]
-pub(crate) fn native_declarations(
+pub fn native_declarations(
     graph: &sccache_rust_build::Graph,
     units: impl IntoIterator<Item = usize>,
     environment: &BTreeMap<OsString, OsString>,
@@ -157,10 +149,10 @@ pub(crate) fn native_declarations(
         let source = graph.sources[index].as_deref();
         match source {
             None => {
-                requirements.add_paths(&manifest.root, repository_root(&manifest.root)?.as_deref())
+                requirements.add_paths(&manifest.root, repository_root(&manifest.root)?.as_deref());
             }
             Some(source) if source.starts_with("git+") => {
-                requirements.add_pinned_paths(&manifest.root, &graph.source_roots[index])?
+                requirements.add_pinned_paths(&manifest.root, &graph.source_roots[index])?;
             }
             Some(_) => requirements.add_paths(&manifest.root, None),
         }
