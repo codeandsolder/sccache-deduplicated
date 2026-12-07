@@ -241,6 +241,7 @@ impl Destinations {
         spec: &ExecutionSpec,
         destinations: BTreeMap<String, PathBuf>,
         relocate_split_dwarf: bool,
+        relocate_gcov: bool,
     ) -> Result<Self> {
         let mut result = Self {
             eager: BTreeMap::new(),
@@ -249,6 +250,7 @@ impl Destinations {
         for (name, path) in destinations {
             if spec.outputs[&name].kind == OutputKind::AppendFile
                 || (relocate_split_dwarf && matches!(name.as_str(), "obj" | "dwo"))
+                || (relocate_gcov && matches!(name.as_str(), "obj" | "gcno"))
             {
                 result.eager.insert(name, path);
                 continue;

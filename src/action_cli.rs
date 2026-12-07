@@ -248,6 +248,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
             retained: BTreeSet::new(),
             native_descriptors: None,
             relocate_split_dwarf: false,
+            gcov_delivery: None,
         },
         receipt,
     ))

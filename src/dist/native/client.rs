@@ -31,6 +31,7 @@ use crate::build_runtime::{
 };
 
 /// Explicit client admission and delivery bounds.
+#[derive(Clone)]
 pub struct NativeBuildPolicy {
     pub mode: ActionMode,
     pub timeout: Duration,
@@ -40,6 +41,8 @@ pub struct NativeBuildPolicy {
     pub delivery_umask: Option<u32>,
     /// Relocate verified split DWARF companion names before publication.
     pub relocate_split_dwarf: bool,
+    pub(crate) gcov_delivery:
+        Option<std::sync::Arc<crate::compiler::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
 // Exact test reuse is deliberately separate from ordinary compiler cache
@@ -77,7 +80,7 @@ impl<'a> ActionSelection<'a> {
         Ok(NativeBuildPolicy {
             mode: ActionMode::Refresh,
             timeout: remaining,
-            ..*self.build
+            ..self.build.clone()
         })
     }
 }
@@ -730,6 +733,7 @@ impl NativeCacheClient {
             spec,
             destinations,
             policy.relocate_split_dwarf,
+            policy.gcov_delivery.is_some(),
         )?;
         retained.extend(destinations.sessions());
         let groups = retained
@@ -759,6 +763,7 @@ impl NativeCacheClient {
                         policy.max_result_bytes,
                         policy.delivery_umask,
                         policy.relocate_split_dwarf,
+                        policy.gcov_delivery.as_deref(),
                     )?;
                     if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
@@ -941,7 +946,10 @@ impl NativeCacheClient {
                         reservation = super::admission::Reservation::open(self, self.timeout)?;
                         continue;
                     }
-                    let effective = NativeBuildPolicy { mode, ..*policy };
+                    let effective = NativeBuildPolicy {
+                        mode,
+                        ..policy.clone()
+                    };
                     return self.run_admitted(pin, spec, inputs, &effective, start);
                 }
             }
@@ -2190,6 +2198,7 @@ mod result_tests {
                 4096,
                 None,
                 false,
+                None,
             )?;
             let expected = payloads
                 .iter()

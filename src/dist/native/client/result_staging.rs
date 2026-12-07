@@ -109,6 +109,14 @@ struct ResultPlan<'a> {
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
     split_dwarf: Option<(PathBuf, PathBuf)>,
+    gcov: Option<GcovStaging>,
+}
+
+struct GcovStaging {
+    delivery: crate::compiler::artifact_relocation::gcov::CoverageDelivery,
+    object: PathBuf,
+    notes: Option<PathBuf>,
+    runtime: Vec<u8>,
 }
 
 impl<'a> ResultPlan<'a> {
@@ -123,6 +131,7 @@ impl<'a> ResultPlan<'a> {
             outputs: Vec::new(),
             pending: Vec::new(),
             split_dwarf: None,
+            gcov: None,
         };
         for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
             if let Some(blob) = blob {
@@ -223,7 +232,57 @@ impl<'a> ResultPlan<'a> {
         Ok(())
     }
 
+    fn gcov_file(&self, path: &Path) -> Result<(fs::File, Vec<u8>)> {
+        let (output, _) = self
+            .outputs
+            .iter()
+            .find(|(_, destination)| destination == path)
+            .context("missing gcov output")?;
+        let mut file = output.file()?;
+        let mut bytes = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
+        Ok((file, bytes))
+    }
+
+    fn relocate_gcov(&self, stage: &GcovStaging) -> Result<()> {
+        use crate::compiler::artifact_relocation::gcov;
+        let (mut object, bytes) = self.gcov_file(&stage.object)?;
+        let notes = stage
+            .notes
+            .as_ref()
+            .map(|path| self.gcov_file(path))
+            .transpose()?;
+        let relocated = gcov::object(
+            &bytes,
+            notes.as_ref().map(|(_, bytes)| bytes.as_slice()),
+            &stage.delivery,
+            &stage.runtime,
+            stage
+                .object
+                .with_extension("gcda")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )?;
+        let replace = |file: &mut fs::File, bytes: &[u8]| -> Result<()> {
+            file.rewind()?;
+            file.write_all(bytes)?;
+            file.set_len(u64::try_from(bytes.len())?)?;
+            Ok(())
+        };
+        replace(&mut object, &relocated)?;
+        if let Some((mut file, bytes)) = notes {
+            let relocated = gcov::notes(&bytes, &stage.delivery)?;
+            replace(&mut file, &relocated)?;
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<StagedResult> {
+        if let Some(stage) = &self.gcov {
+            self.relocate_gcov(stage)
+                .context(crate::compiler::artifact_relocation::RelocationFailure)?;
+        }
         if let Some((object, companion)) = &self.split_dwarf {
             self.relocate_split_dwarf(object, companion)
                 .context(crate::compiler::artifact_relocation::RelocationFailure)?;
@@ -434,6 +493,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
     relocate_split_dwarf: bool,
+    gcov_delivery: Option<&crate::compiler::artifact_relocation::gcov::CoverageDelivery>,
 ) -> Result<(PreparedResult<'a>, BTreeMap<ContentId, u64>)> {
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
     let selected = destinations.keys().cloned().collect();
@@ -445,6 +505,25 @@ pub(in crate::dist::native) fn prepare_result<'a>(
             .context("missing object destination")?;
         let companion = destinations.get("dwo").context("missing DWO destination")?;
         plan.split_dwarf = Some((object.clone(), companion.clone()));
+    }
+    if let Some(delivery) = gcov_delivery {
+        use std::os::unix::ffi::OsStrExt;
+        let object = destinations
+            .get("obj")
+            .context("missing gcov object destination")?;
+        let runtime = Path::new(std::ffi::OsStr::from_bytes(
+            spec.outputs["obj"].path.as_bytes(),
+        ))
+        .with_extension("gcda")
+        .as_os_str()
+        .as_encoded_bytes()
+        .to_vec();
+        plan.gcov = Some(GcovStaging {
+            delivery: delivery.clone(),
+            object: object.clone(),
+            notes: destinations.get("gcno").cloned(),
+            runtime,
+        });
     }
     let mut missing = Vec::new();
     for group in group_content(std::mem::take(&mut plan.pending)) {
@@ -473,6 +552,7 @@ pub(in crate::dist::native) fn fetch_result(
         max_result_bytes,
         delivery_umask,
         false,
+        None,
     )?;
     prepared.download(download)
 }
@@ -530,6 +610,8 @@ mod tests {
             directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
+            split_dwarf: None,
+            gcov: None,
         };
         copy_aliases(&mut file, &[FileTarget::New(alias.clone())], &plan)?;
         assert_eq!(fs::read(&alias)?, b"verified output");

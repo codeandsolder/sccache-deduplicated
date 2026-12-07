@@ -601,6 +601,13 @@ pub trait Compilation: Send {
         false
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_gcov_delivery(
+        &self,
+    ) -> Option<std::sync::Arc<super::artifact_relocation::gcov::CoverageDelivery>> {
+        None
+    }
+
     /// Per-request delivery diagnostics. These are never stored in the shared
     /// result. The first buffer follows successful discovery; the second is
     /// emitted only once the requested artifacts have been delivered.

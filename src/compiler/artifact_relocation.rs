@@ -1,13 +1,14 @@
 //! Caller-side relocation of typed companion references in verified artifacts.
 
 mod elf;
+pub(crate) mod gcov;
 
 #[derive(Debug)]
 pub(crate) struct RelocationFailure;
 
 impl std::fmt::Display for RelocationFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("split DWARF delivery relocation failed")
+        formatter.write_str("compiler companion delivery relocation failed")
     }
 }
 
