@@ -29,6 +29,10 @@ mod batch;
     all(target_os = "linux", feature = "native-store")
 ))]
 pub(in crate::dist) mod ingress;
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+mod local_content;
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+pub use local_content::LocalContent;
 mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -212,6 +216,8 @@ pub struct NativeCacheClient {
     metadata_limit: u64,
     timeout: Duration,
     action: Option<action::ActionControl>,
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    local_content: Option<LocalContent>,
 }
 
 impl NativeCacheClient {
@@ -241,7 +247,15 @@ impl NativeCacheClient {
             metadata_limit,
             timeout,
             action: None,
+            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+            local_content: None,
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    pub(crate) fn with_local_content(mut self, content: Option<LocalContent>) -> Self {
+        self.local_content = content;
+        self
     }
 
     #[must_use = "the returned client owns this action lifetime"]
@@ -634,7 +648,7 @@ impl NativeCacheClient {
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
-            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
+            let tree = store.publish_tree_pinned_async(std::sync::Arc::unwrap_or_clone(manifest), Vec::new(), (acquired, packages, updated)).await?;
             renewals.finish_async().await?;
             Ok(tree)
         }.await;

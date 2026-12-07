@@ -282,21 +282,32 @@ mod tests {
         let observed = BTreeMap::from([(shared, 4096), (new, 4096)]);
         assert_eq!(state.admission_total(&observed, 8192)?, Some(8192));
         assert_eq!(state.bytes, 4096);
-        assert_eq!(state.refs[&shared], (4096, 2));
+        assert_eq!(
+            state.admission_total(&BTreeMap::from([(new, 4097)]), 8192)?,
+            None
+        );
         // A later upward settlement may put existing leases above budget.
         // Decline the extension, but keep both outstanding references.
         let grown = BTreeMap::from([(shared, 12288)]);
         assert_eq!(state.admission_total(&grown, 8192)?, None);
         assert_eq!(state.bytes, 12288);
-        assert_eq!(state.refs[&shared], (12288, 2));
+        assert_eq!(
+            state.admission_total(&BTreeMap::from([(new, 1)]), 8192)?,
+            None
+        );
         // Old result snapshots retain their earlier charge, but releasing
         // them must subtract the current charge exactly once.
         let original = BTreeMap::from([(shared, 8192)]);
         state.release(&original);
-        assert_eq!(state.bytes, 12288);
+        assert_eq!(
+            state.admission_total(&BTreeMap::from([(new, 1)]), 8192)?,
+            None
+        );
         state.release(&original);
-        assert_eq!(state.bytes, 0);
-        assert!(state.refs.is_empty());
+        assert_eq!(
+            state.admission_total(&BTreeMap::from([(new, 8192)]), 8192)?,
+            Some(8192)
+        );
         Ok(())
     }
 
@@ -320,9 +331,10 @@ mod tests {
         // A duplicate consumes zero additional bytes even when full.
         let (duplicate, lease) = result(&store, b"12345678", b"c")?;
         assert!(pool.try_commit(Arc::new(lease))?.is_some());
+        assert_eq!(store.evict(first.key()?)?, Eviction::Pinned);
+        assert_eq!(store.evict(duplicate.key()?)?, Eviction::Pinned);
         let mut state = pool.state.lock().unwrap();
         assert_eq!(state.bytes, allocation);
-        assert_eq!(state.results.len(), 2);
         let expired = state.reap(Instant::now() + Duration::from_secs(301));
         assert_eq!(state.bytes, 0);
         drop(state);
@@ -335,6 +347,9 @@ mod tests {
             store.evict(duplicate.key()?)?,
             Eviction::Removed { .. }
         ));
+        let (replacement, lease) = result(&store, b"abcdefgh", b"replacement")?;
+        assert!(pool.try_commit(Arc::new(lease))?.is_some());
+        assert_eq!(store.evict(replacement.key()?)?, Eviction::Pinned);
         Ok(())
     }
 }

@@ -9571,9 +9571,56 @@ fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBu
     Ok((source, input, include))
 }
 
+// These actions have independent execution identities and destinations, and
+// do not require a separate installation or receipt catalog for each case.
 #[test]
-#[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
-fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
+#[ignore = "requires Linux Bubblewrap, GNU assembler, shell, coreutils and ldd"]
+fn native_action_result_contracts() -> Result<()> {
+    type Stage = (
+        &'static str,
+        fn(&Path, &Fleet, &NativeCacheClient) -> Result<()>,
+    );
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let start = Instant::now();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    eprintln!("native action fleet setup: {:.2?}", start.elapsed());
+    let stages: [Stage; 3] = [
+        (
+            "test baseline and scope",
+            native_test_execution_refreshes_and_reuses_verified_results,
+        ),
+        (
+            "exact script tree",
+            native_exact_script_replays_verified_tree_and_diagnostics,
+        ),
+        (
+            "replaced append result",
+            native_test_reuse_rejects_replaced_result_before_append_delivery,
+        ),
+    ];
+    for (name, stage) in stages {
+        let stage_root = tempfile::tempdir_in(root)?;
+        let start = Instant::now();
+        stage(stage_root.path(), &fleet, &client).context(name)?;
+        eprintln!("native action {name}: {:.2?}", start.elapsed());
+    }
+    drop(client);
+    fleet.finish()?;
+    Ok(())
+}
+
+fn native_test_execution_refreshes_and_reuses_verified_results(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
     use sccache::{
         build_runtime::{
             ActionFingerprint,
@@ -9585,15 +9632,6 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         dist::native::NativeTestAction,
     };
 
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
-    let client = NativeCacheClient::new(
-        &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
-        Duration::from_secs(10),
-        1024 * 1024,
-    )?;
     let (source, input, include) = native_test_assembler_inputs(root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
@@ -9601,13 +9639,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     let source = source_tree.id();
     let inputs = [root_tree, source_tree];
     let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
-    let policy = NativeBuildPolicy {
-        mode: ActionMode::Reuse,
-        timeout: Duration::from_secs(30),
-        renewal_interval: Duration::from_secs(1),
-        max_result_bytes: 16 * 1024 * 1024,
-        delivery_umask: None,
-    };
+    let policy = exact_reuse_fixture_policy();
     let id = TestId {
         binary: "fixture".into(),
         name: "assembly".into(),
@@ -9641,17 +9673,19 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         result.decision,
         TestDecision::Run(TestRunReason::MissingBaseline)
     );
-    assert!(matches!(
+    assert_eq!(
         result.execution.source,
-        NativeBuildSource::Worker(_)
-    ));
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
     let second = TestInventory::new(&scope, attempt(b"second"), [case.clone()])?;
+    fs::remove_file(&destinations["object"])?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
     let mut changed_scope = scope;
     changed_scope
@@ -9663,10 +9697,10 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         result.decision,
         TestDecision::Run(TestRunReason::ScopeChanged)
     );
-    assert!(matches!(
+    assert_eq!(
         result.execution.source,
-        NativeBuildSource::Worker(_)
-    ));
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
     assert!(result.receipt.is_some());
     Ok(())
 }
@@ -9757,18 +9791,11 @@ fn exact_script_oracle(
     Ok((capture_exact_directory(&root.join("out"))?, output))
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
-fn native_exact_script_replays_verified_tree_and_diagnostics() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
-    let client = NativeCacheClient::new(
-        &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
-        Duration::from_secs(10),
-        1024 * 1024,
-    )?;
+fn native_exact_script_replays_verified_tree_and_diagnostics(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
     let mut discovery = ToolchainPackageBuilder::new();
     for executable in ["/usr/bin/sh", "/usr/bin/ln", "/usr/bin/touch"] {
         discovery.add_executable_and_deps(executable.into(), &[], Path::new("/"))?;
@@ -9865,9 +9892,11 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
     }
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
-fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<()> {
+fn native_test_reuse_rejects_replaced_result_before_append_delivery(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
     use sccache::{
         build_runtime::{
             ActionFingerprint,
@@ -9879,15 +9908,6 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<
         dist::native::NativeTestAction,
     };
 
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
-    let client = NativeCacheClient::new(
-        &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
-        Duration::from_secs(10),
-        1024 * 1024,
-    )?;
     let (spec, [root_tree, source_tree]) = nonhermetic_append_fixture()?;
     let id = TestId {
         binary: "fixture".into(),
@@ -9929,6 +9949,10 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<
     };
     let first = inventory(b"first")?;
     let initial = execute(&first, None, false)?;
+    assert_eq!(
+        initial.execution.source,
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
     let receipt = initial.receipt.context("missing initial receipt")?;
     let expected = receipt.manifest().id()?;
     let original = fs::read(&destination)?;

@@ -196,6 +196,9 @@ exclusive action permit authorizes remote compilation. During refresh, readers
 may acquire the previous complete result until the new receipt commits.
 Input and package payloads also remain on peers. The scheduler retains
 only bounded manifests, references, receipts, and lease state.
+Verified tree metadata and its exact content closure are shared across local
+owner probes, ingress offers, input admission, placement and delivery. A
+receiving worker verifies the decoded manifest independently.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.

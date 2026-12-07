@@ -286,30 +286,58 @@ fn route_specific_windows_and_checkpoint_keep_old_cohorts_separate() -> anyhow::
         }
         drop(state);
     }
-    let snapshot = meter.snapshot();
-    assert_eq!(snapshot.send.shared.len(), 1);
+    let demands = |peers: [Peer; 2]| {
+        peers
+            .into_iter()
+            .map(|peer| {
+                (
+                    peer,
+                    TransferDemand {
+                        bytes: 100_000_000,
+                        bytes_per_second: if peer == b_lan {
+                            500_000_000
+                        } else {
+                            100_000_000
+                        },
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    // Learned overlay contention must affect actual transfer predictions,
+    // while a LAN route to the same worker must remain independent.
+    let verify = |snapshot: &NetworkSnapshot| {
+        let overlay = snapshot.send.finish_times(&demands([a_overlay, b_overlay]));
+        assert!((overlay[&a_overlay] - 2.0).abs() < 0.1);
+        assert!((overlay[&b_overlay] - 2.0).abs() < 0.1);
+        let mixed = snapshot.send.finish_times(&demands([a_overlay, b_lan]));
+        assert!((mixed[&a_overlay] - 1.0).abs() < 0.1);
+        assert!((mixed[&b_lan] - 0.2).abs() < 0.02);
+        assert!(
+            snapshot
+                .send
+                .overlap_known(&BTreeSet::from([a_overlay, b_lan]))
+        );
+        assert_eq!(
+            snapshot.send.peers[&b_lan].observed_bytes_per_second,
+            500_000_000
+        );
+    };
+    verify(&meter.snapshot());
+    // A real in-flight transfer is not durable evidence or outstanding work
+    // to be replayed after a daemon restart.
+    let stream = meter.meter(Direction::Send, b_lan, &b"abc"[..], 100, None);
     assert_eq!(
-        snapshot.send.shared[0].members,
-        BTreeSet::from([a_overlay, b_overlay])
-    );
-    assert!(
-        snapshot
-            .send
-            .overlap_known(&BTreeSet::from([a_overlay, b_lan]))
-    );
-    assert_eq!(
-        snapshot.send.peers[&b_lan].observed_bytes_per_second,
-        500_000_000
+        meter.snapshot().send.peers[&b_lan].active_remaining_bytes,
+        100
     );
     let saved = serde_json::to_vec(&meter.checkpoint().unwrap())?;
     let restored = NetworkMeter::default();
     restored.restore(serde_json::from_slice(&saved)?);
     let snapshot = restored.snapshot();
-    assert_eq!(
-        snapshot.send.shared[0].members,
-        BTreeSet::from([a_overlay, b_overlay])
-    );
+    verify(&snapshot);
     assert_eq!(snapshot.send.peers[&b_lan].active_remaining_bytes, 0);
+    drop(stream);
     Ok(())
 }
 

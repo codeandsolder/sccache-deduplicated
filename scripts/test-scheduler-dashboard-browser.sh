@@ -76,7 +76,7 @@ if [[ -n "$binary" ]]; then
 fi
 chrome="$(command -v chromium || command -v google-chrome || command -v google-chrome-stable)"
 caps="$(jq -n --arg chrome "$chrome" --arg profile "$root/chrome" '{
-    capabilities: {alwaysMatch: {browserName: "chrome", pageLoadStrategy: "eager", timeouts: {pageLoad: 20000, script: 20000}, "goog:chromeOptions": {
+    capabilities: {alwaysMatch: {browserName: "chrome", pageLoadStrategy: "eager", timeouts: {pageLoad: 20000, script: 45000}, "goog:chromeOptions": {
         binary: $chrome, args: ["--headless=new", "--disable-dev-shm-usage", "--no-sandbox", "--no-proxy-server", "--remote-debugging-pipe", "--no-first-run", ("--user-data-dir=" + $profile)]
     }}}
 }')"
@@ -90,20 +90,51 @@ fi
 session="$(jq -er '.value.sessionId' "$root/session.json")"
 echo "Chrome session established; loading $dashboard"
 webdriver() {
-    curl --noproxy '*' -fsS --max-time 30 -H 'Content-Type: application/json' -d "$2" "$driver/session/$session/$1"
+    curl --noproxy '*' -fsS --max-time 50 -H 'Content-Type: application/json' -d "$2" "$driver/session/$session/$1"
 }
 js() {
     webdriver execute/sync "$(jq -n --arg script "$1" '{script: $script, args: []}')"
 }
 await_js() {
-    for ((i=0;i<200;i++)); do
-        if js "$1" | jq -e '.value == true' >/dev/null; then return 0; fi
-        sleep .2
-    done
-    echo "browser assertion timed out: $1" >&2
+    # Wait inside the real browser event loop. This allows SSE, hydration and
+    # rendering to progress normally without round-tripping a WebDriver
+    # request (and spawning curl/jq) for each poll. Preserve the 40s deadline.
+    local script result timing
+    script="$(cat <<JS
+const done = arguments[arguments.length - 1];
+const predicate = () => { $1 };
+const start = performance.now();
+let lastError = null;
+function poll() {
+    try {
+        if (predicate() === true) {
+            done({passed: true, elapsedMs: performance.now() - start});
+            return;
+        }
+        lastError = null;
+    } catch (error) {
+        lastError = String(error);
+    }
+    if (performance.now() - start >= 40000) {
+        done({passed: false, lastError});
+        return;
+    }
+    setTimeout(poll, 50);
+}
+poll();
+JS
+)"
+    if result="$(webdriver execute/async "$(jq -n --arg script "$script" '{script: $script, args: []}')")" &&
+        timing="$(jq -er '.value | select(.passed == true) | if .elapsedMs >= 1000 then ((.elapsedMs | round | tostring) + " ms") else "" end' <<< "$result")"; then
+        if [[ -n "$timing" ]]; then printf 'Browser wait %s: %.100s\n' "$timing" "$1"; fi
+        return 0
+    fi
+    echo "browser assertion timed out or failed: $1" >&2
+    printf '%s\n' "$result" >&2
     js 'return document.body.innerText' >&2
     return 1
 }
+
 select_tab() {
     js "const tab=[...document.querySelectorAll('nav button')].find(x=>x.textContent.trim()==='$1'); tab.click(); return true" >/dev/null
 }

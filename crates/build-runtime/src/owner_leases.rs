@@ -387,7 +387,7 @@ mod tests {
         ActionFingerprint, Eviction, ResultManifest, TreeEntry, TreeId, TreeManifest, TreeMetadata,
         TreePath, TreeTimestamp,
     };
-    use std::sync::Arc;
+    use std::{io::Read, sync::Arc};
 
     fn acquire(
         leases: &OwnerLeases,
@@ -455,16 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn distinct_manifests_share_one_pin_and_renewal_entry() -> Result<()> {
+    fn distinct_manifests_share_a_content_budget_and_survive_renewal() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = NativeStore::open(dir.path())?;
-        let (_, original) = publish(&store, "one", b"first")?;
+        let (action, original) = publish(&store, "one", b"first")?;
+        let (_, distinct) = publish(&store, "two", b"second")?;
         let mut alias = original.clone();
-        let blob = alias.outputs.remove("obj").context("missing output")?;
-        alias.outputs.insert("another".into(), blob);
+        let artifact = alias.outputs.remove("obj").context("missing output")?;
+        let blob = artifact.test_file_blob();
+        alias.outputs.insert("another".into(), artifact);
         assert_ne!(original.id()?, alias.id()?);
         let limit = GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES;
-        let leases = OwnerLeases::new(store, Duration::from_secs(60), limit)?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
         for (index, manifest) in [&original, &alias, &original].into_iter().enumerate() {
             assert!(matches!(
@@ -472,15 +474,49 @@ mod tests {
                 OwnerLeaseReply::Acquired(_)
             ));
         }
+        assert_eq!(
+            acquire(&leases, group, false, &distinct)?,
+            OwnerLeaseReply::Capacity
+        );
+        for _ in 0..128 {
+            assert!(matches!(
+                leases.handle(OwnerLeaseRequest::Renew { group })?,
+                OwnerLeaseReply::Renewed(_)
+            ));
+        }
+        {
+            let state = leases.lock()?;
+            assert!(state.bytes <= limit);
+            // Renewal history must not grow with request count.
+            assert_eq!(state.expirations.len(), 1);
+            assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
+        }
+        store.evict(action.key()?)?;
+        store.collect_garbage(32)?;
+        let mut bytes = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("renewed shared content was collected")?
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first");
         assert!(matches!(
-            leases.handle(OwnerLeaseRequest::Renew { group })?,
-            OwnerLeaseReply::Renewed(_)
+            acquire(&leases, group, false, &alias)?,
+            OwnerLeaseReply::Acquired(_)
         ));
-        let state = leases.lock()?;
-        assert_eq!(state.bytes, limit);
-        assert_eq!(state.expirations.len(), 1);
-        assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
-        assert_eq!(state.groups[&group].objects.len(), 2);
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Release { group })?,
+            OwnerLeaseReply::Released
+        );
+        store.collect_garbage(32)?;
+        assert!(store.open_available_blob(blob)?.is_none());
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Renew { group })?,
+            OwnerLeaseReply::Expired
+        );
+        assert!(matches!(
+            acquire(&leases, Ticket(rand::random()), true, &distinct)?,
+            OwnerLeaseReply::Acquired(_)
+        ));
         Ok(())
     }
 
@@ -622,13 +658,17 @@ mod tests {
         ));
         {
             let state = leases.lock()?;
-            assert_eq!(state.bytes, limit);
-            assert_eq!(state.groups[&group].objects.len(), 2);
+            assert!(state.bytes <= limit);
             assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
         }
         store.evict(action.key()?)?;
         store.collect_garbage(32)?;
-        assert!(store.open_available_physical(blob)?.is_some());
+        let mut bytes = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("tree/result shared content missing")?
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first");
         leases.handle(OwnerLeaseRequest::Release { group })?;
         store.collect_garbage(32)?;
         assert!(store.open_available_physical(blob)?.is_none());
@@ -679,8 +719,15 @@ mod tests {
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
         let mut tree_ids = Vec::new();
+        let mut expected_blobs = BTreeMap::new();
+        for index in 0..64_u32 {
+            let data = index.to_le_bytes();
+            expected_blobs.insert(ContentId::of(&data), data.to_vec());
+        }
         for index in 0..12_u32 {
-            let blob = store.stage(&[0xff, u8::try_from(index)?][..])?;
+            let data = [0xff, u8::try_from(index)?];
+            let blob = store.stage(&data[..])?;
+            expected_blobs.insert(blob.reference().id, data.to_vec());
             let mut entries = common.clone();
             entries.insert(
                 TreePath::new(b"unique".to_vec())?,
@@ -719,18 +766,27 @@ mod tests {
             assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         }
         store.collect_garbage(256)?;
-        let blob = base
-            .entries
-            .values()
-            .find_map(|entry| match entry {
-                TreeEntry::File { blob, .. } => Some(*blob),
-                _ => None,
-            })
-            .context("missing fixture blob")?;
-        assert!(store.open_available_physical(blob)?.is_some());
+        for (&id, expected) in &expected_blobs {
+            let blob = crate::BlobRef {
+                id,
+                size: u64::try_from(expected.len())?,
+            };
+            let mut bytes = Vec::new();
+            store
+                .open_available_blob(blob)?
+                .context("leased closure lost content")?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(&bytes, expected);
+        }
         leases.handle(OwnerLeaseRequest::Release { group })?;
         store.collect_garbage(256)?;
-        assert!(store.open_available_physical(blob)?.is_none());
+        for (id, expected) in expected_blobs {
+            let blob = crate::BlobRef {
+                id,
+                size: u64::try_from(expected.len())?,
+            };
+            assert!(store.open_available_blob(blob)?.is_none());
+        }
         Ok(())
     }
 

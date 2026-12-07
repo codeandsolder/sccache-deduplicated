@@ -20,7 +20,7 @@ max-threads = 4
 
 # Keep measured acceptance evidence in the successful CI log as well as failures.
 [[profile.ci-isolated.overrides]]
-filter = 'test(=test_sccache_command) | test(=test_system_native_output_contracts) | test(=native_compiler_cli_direct_and_networkless_namespace) | test(=cargo_leased_intermediates_support_parallel_mixed_graphs) | test(=native_assembler_dependency_contracts) | test(=native_driver_wrapper_contracts) | test(=test_dist_rust_warm_frontends) | test(=test_dist_rust_warm_artifacts) | test(=test_dist_c_warm_output_contracts) | test(/native_staged_/) | test(/test_rust_cargo_staged_/) | test(=compiler::native::tests::native_rust_compiler_plans)'
+filter = 'test(=test_sccache_command) | test(=test_system_native_output_contracts) | test(=native_compiler_cli_direct_and_networkless_namespace) | test(=cargo_leased_intermediates_support_parallel_mixed_graphs) | test(=native_assembler_dependency_contracts) | test(=native_driver_wrapper_contracts) | test(=test_dist_rust_warm_frontends) | test(=test_dist_rust_warm_artifacts) | test(=test_dist_c_warm_output_contracts) | test(/native_staged_/) | test(/test_rust_cargo_staged_/) | test(=compiler::native::tests::native_rust_compiler_plans) | test(=dashboard_package_and_browser) | test(=native_action_result_contracts) | test(=test_dist_c_driver_contracts)'
 success-output = "immediate"
 
 # Start the long, indivisible contracts first, leaving shorter tests to fill

@@ -719,7 +719,7 @@ impl Revocations {
         }
     }
 
-    fn permits(&self, peer: PeerId) -> bool {
+    pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
             current.as_ref().is_some_and(|(updated, revoked)| {
                 updated.elapsed() < super::HEARTBEAT_TIMEOUT && !revoked.contains(&peer)
@@ -861,35 +861,30 @@ impl Listener {
     pub(super) fn run_until(self, stop: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(
-                AdmissionPools::total_capacity(self.threads)
-                    .saturating_mul(2)
-                    .max(8),
-            )
+            .max_blocking_threads(self.blocking_threads())
             .enable_all()
             .build()?;
-        runtime.block_on(async {
-            tokio::select! {
-                result = self.run_async() => result,
-                _ = stop => Ok(()),
-            }
-        })
+        runtime.block_on(self.run_async(async {
+            let _ = stop.await;
+        }))
     }
 
     pub(super) fn run(self) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(crate::util::num_cpus())
-            .max_blocking_threads(
-                AdmissionPools::total_capacity(self.threads)
-                    .saturating_mul(2)
-                    .max(8),
-            )
+            .max_blocking_threads(self.blocking_threads())
             .enable_all()
             .build()?;
-        runtime.block_on(self.run_async())
+        runtime.block_on(self.run_async(std::future::pending()))
     }
 
-    async fn run_async(self) -> Result<()> {
+    pub(super) fn blocking_threads(&self) -> usize {
+        AdmissionPools::total_capacity(self.threads)
+            .saturating_mul(2)
+            .max(8)
+    }
+
+    pub(super) async fn run_async(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         crate::build_runtime::initialize_async_disk()?;
         let Self {
             socket,
@@ -915,12 +910,31 @@ impl Listener {
                 router,
             )?,
         };
-        loop {
+        let mut tasks = tokio::task::JoinSet::new();
+        tokio::pin!(shutdown);
+        let result = loop {
             // Backpressure accept rather than accepting and immediately resetting
             // an otherwise valid connection. The process-wide budget spans all listeners.
-            let connection = Arc::clone(&connections).acquire_owned().await?;
-            let process_connection = Arc::clone(&process_connections).acquire_owned().await?;
-            let socket = match socket.accept().await {
+            let accept = async {
+                let connection = Arc::clone(&connections).acquire_owned().await?;
+                let process_connection = Arc::clone(&process_connections).acquire_owned().await?;
+                Ok::<_, anyhow::Error>((connection, process_connection, socket.accept().await))
+            };
+            let (connection, process_connection, accepted) = tokio::select! {
+                biased;
+                () = &mut shutdown => break Ok(()),
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        warn!("distributed connection task terminated: {error}");
+                    }
+                    continue;
+                }
+                result = accept => match result {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error),
+                },
+            };
+            let socket = match accepted {
                 Ok((socket, _)) => socket,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
                     warn!("distributed listener descriptor exhaustion: {error}");
@@ -935,18 +949,20 @@ impl Listener {
                 {
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => break Err(error.into()),
             };
             let tls = Arc::clone(&tls);
             let router = router.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _connection = (connection, process_connection);
                 let result = tls.serve(socket, router).await;
                 if let Err(error) = result {
                     debug!("distributed HTTPS connection ended: {error:#}");
                 }
             });
-        }
+        };
+        tasks.shutdown().await;
+        result
     }
 }
 
