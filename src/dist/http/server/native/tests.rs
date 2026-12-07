@@ -1278,11 +1278,58 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
             .download_retained(group, projected)?
             .read_to_end(&mut received)?;
         assert_eq!(received, expected);
+        verify_projected_worker_input(endpoint, &client, projected, &expected, group)?;
         endpoint.assert_metadata_only()?;
-        client.close_retention(group)?;
+
         assert!(client.download_retained(group, projected).is_err());
         Ok(())
     })
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_projected_worker_input(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    projected: BlobRef,
+    expected: &[u8],
+    group: crate::build_runtime::wire::Ticket,
+) -> Result<()> {
+    let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+    let unused = BlobRef {
+        id: ContentId::of(b"not on any worker"),
+        size: 17,
+    };
+    let (ticket, id, spec) = admit_lazy_input_fixture(client, projected, unused)?;
+    assert!(matches!(
+        client.schedule(ticket, spec)?,
+        ScheduleReply::Assigned(_)
+    ));
+    let read = worker.open_tree(ticket, id)?;
+    let plans = worker.source_plans(read.ticket, &[unused, projected]);
+    assert_eq!(plans[&unused.id].sources.len(), 0);
+    assert_eq!(
+        plans[&projected.id].sources[0].peer,
+        endpoint.worker.current()?.id()?
+    );
+    verify_compressed_download(&worker, read.ticket, projected, expected)?;
+    // The logical source is not a physical CAS resident, and the worker
+    // fetched the exact bytes without a client-origin upload.
+    assert!(
+        endpoint
+            .worker_store
+            .open_available_physical(projected)?
+            .is_none()
+    );
+    client.close_retention(group)?;
+    assert_eq!(
+        worker.source_plans(read.ticket, &[projected])[&projected.id]
+            .sources
+            .len(),
+        0
+    );
+    worker.close(read.ticket)?;
+    client.close(ticket)?;
+    Ok(())
 }
 
 #[cfg(feature = "dist-client")]
@@ -1906,7 +1953,7 @@ impl DirectUploadFixture<'_> {
         );
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            Some(url.worker.current()?.id()?)
+            vec![Some(url.worker.current()?.id()?)]
         );
         assert!(
             sessions
@@ -1984,7 +2031,7 @@ impl DirectUploadFixture<'_> {
         assert_eq!(&worker_client.commit(ticket, retention, None)?, output);
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            Some(owner)
+            vec![Some(owner)]
         );
         assert!(
             sessions

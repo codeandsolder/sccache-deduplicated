@@ -190,6 +190,7 @@ impl NativeSessions {
         let (mut batch, gate) = {
             let mut groups = self.retained.lock()?;
             let group = groups
+                .groups
                 .get_mut(&ticket)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
@@ -206,6 +207,7 @@ impl NativeSessions {
         let _add = gate.lock().await;
         let mut groups = self.retained.lock()?;
         let group = groups
+            .groups
             .get_mut(&ticket)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
