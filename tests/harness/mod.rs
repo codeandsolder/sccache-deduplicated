@@ -805,6 +805,7 @@ fn wait_for<F: Fn() -> Result<(), String>>(f: F, interval: Duration, max_wait: D
 }
 
 /// One worker per compatible group, with a fresh client daemon per case.
+///
 /// Keeping the worker alive also retains verified extracted toolchains.
 /// Tests that require a cold result index or installation use their own fleet.
 #[cfg(all(unix, feature = "dist-server"))]
@@ -819,7 +820,7 @@ pub struct WarmDistCase<'a> {
     pub root: tempfile::TempDir,
     pub config: PathBuf,
     pub cached_config: PathBuf,
-    _fleet: std::marker::PhantomData<&'a mut WarmDistFixture>,
+    _fleet: &'a mut WarmDistFixture,
 }
 
 #[cfg(all(unix, feature = "dist-server"))]
@@ -859,7 +860,7 @@ impl WarmDistFixture {
             root,
             config,
             cached_config,
-            _fleet: std::marker::PhantomData,
+            _fleet: self,
         })
     }
 }
