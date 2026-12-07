@@ -4303,6 +4303,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             "linker plugin transitive runtime closure",
             native_linker_plugin_transitive_runtime_closure,
         ),
+        (
+            "GCC LTO subprocess closure",
+            native_gcc_lto_subprocess_closure,
+        ),
     ])
 }
 
@@ -4712,6 +4716,128 @@ fn native_linker_plugin_transitive_runtime_closure(
     let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
     assert_ne!(key, changed);
     assert_eq!(origin, "worker");
+    Ok(())
+}
+
+/// GCC's linker plugin must discover its late compiler subprocesses even
+/// when only the archive contents (not the link flags) request LTO.
+fn gcc_lto_link_and_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    executable: &str,
+) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let path = cwd.join(executable);
+    let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
+    assert_eq!(origin, "worker");
+    assert!(Command::new(&path).status()?.success());
+    let bytes = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(fs::read(&path)?, bytes);
+    assert!(Command::new(&path).status()?.success());
+    Ok(())
+}
+
+fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("main.c"),
+        b"extern int answer(void); int main(void) { return answer() == 42 ? 0 : 1; }\n",
+    )?;
+    fs::write(cwd.join("value.c"), b"int answer(void) { return 42; }\n")?;
+    for (source, object) in [("main.c", "main.o"), ("value.c", "value.o")] {
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                source,
+                "-o",
+                object,
+            ],
+            None,
+        )?;
+    }
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-flto=auto",
+            "main.o",
+            "value.o",
+            "-o",
+            "object-link",
+        ],
+        "object-link",
+    )?;
+    // Only the archive member contains IR; the main object must not mask
+    // missing archive-member discovery.
+    fixture.run(gcc, &["-O2", "-c", "main.c", "-o", "native-main.o"], None)?;
+    for (mode, archive, executable) in [
+        ("rcs", "libvalue.a", "archive-link"),
+        ("rcsT", "libthin.a", "thin-link"),
+    ] {
+        ensure!(
+            Command::new("gcc-ar")
+                .args([mode, archive, "value.o"])
+                .current_dir(cwd)
+                .status()?
+                .success(),
+            "create GCC LTO archive"
+        );
+        gcc_lto_link_and_replay(
+            fixture,
+            &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
+            executable,
+        )?;
+    }
+    // A selected assembler is an execution dependency even though it
+    // appears only after the linker begins LTRANS, not in the link dry run.
+    fs::create_dir(cwd.join("helpers"))?;
+    std::os::unix::fs::symlink("/usr/bin/as", cwd.join("helpers/as"))?;
+    let args = [
+        "-Bhelpers/",
+        "-fuse-ld=bfd",
+        "-flto=2",
+        "-flto-partition=1to1",
+        "main.o",
+        "value.o",
+        "-o",
+        "selected-assembler",
+    ];
+    gcc_lto_link_and_replay(fixture, &args, "selected-assembler")?;
+    fs::remove_file(cwd.join("selected-assembler"))?;
+    fs::remove_file(cwd.join("helpers/as"))?;
+    std::os::unix::fs::symlink("/usr/bin/false", cwd.join("helpers/as"))?;
+    let rejected = fixture.run_raw(gcc, &args, None, |_| {})?;
+    assert!(
+        !rejected.status.success(),
+        "replaced LTRANS assembler was ignored"
+    );
+    assert!(!cwd.join("selected-assembler").exists());
+
+    // Source-to-executable jobs generate the IR inside the action.
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-O2",
+            "-flto",
+            "main.c",
+            "value.c",
+            "-o",
+            "compound",
+        ],
+        "compound",
+    )?;
     Ok(())
 }
 
