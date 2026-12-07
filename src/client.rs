@@ -17,9 +17,9 @@ use crate::net::Connection;
 use crate::protocol::{CompileOutput, Request, Response, TransferReply, TransferRequest};
 use crate::util;
 use anyhow::ensure;
-use backon::BlockingRetryable;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -276,32 +276,46 @@ impl CompileObserver {
     }
 }
 
-/// Establish a TCP connection to an sccache server listening on `addr`.
+// Keep the previous five-second retry budget, now including connection time.
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Establish a bounded connection to an sccache server.
+/// # Errors
+/// The server could not be contacted or the connection could not be initialized.
 pub fn connect_to_server(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
     trace!("connect_to_server({addr})");
-    let conn = crate::net::connect(addr)?;
-    ServerConnection::new(conn)
+    connect_with_timeout(addr, IPC_CONNECT_TIMEOUT)
 }
 
-/// Attempt to establish a TCP connection to an sccache server listening on `addr`.
-///
-/// If the connection fails, retry a few times.
+fn connect_with_timeout(
+    addr: &crate::net::SocketAddr,
+    timeout: Duration,
+) -> io::Result<ServerConnection> {
+    ServerConnection::new(crate::net::connect(addr, timeout)?)
+}
+
+/// Retry a startup race without resetting the connection budget.
+/// # Errors
+/// The server was not ready before the deadline, or a terminal error occurred.
 pub fn connect_with_retry(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
     trace!("connect_with_retry({addr})");
-    // TODOs:
-    // * Pass the server Child in here, so we can stop retrying
-    //   if the process exited.
-    // * Send a pipe handle to the server process so it can notify
-    //   us once it starts the server instead of us polling.
-    let backoff = backon::ConstantBuilder::default()
-        .with_delay(std::time::Duration::from_millis(500))
-        .with_max_times(10);
-    match (|| connect_to_server(addr)).retry(backoff).call() {
-        Ok(conn) => Ok(conn),
-        Err(e) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("Connection to server timed out: {e:?}"),
-        )),
+    let deadline = Instant::now() + IPC_CONNECT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match connect_with_timeout(addr, remaining) {
+            Ok(connection) => return Ok(connection),
+            Err(error)
+                if error.kind() == io::ErrorKind::ConnectionRefused
+                    || (error.kind() == io::ErrorKind::NotFound && addr.is_unix_path()) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(500)));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

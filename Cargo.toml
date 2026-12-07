@@ -37,9 +37,6 @@ lto = "off"
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
-backon = { version = "1", default-features = false, features = [
-  "std-blocking-sleep",
-] }
 base64 = "0.23"
 bincode = "1"
 blake3 = "1"
@@ -106,8 +103,7 @@ walkdir = "2"
 which = { version = "8", default-features = false, features = ["real-sys"] }
 zlib-rs-fast = { package = "zlib-rs", version = "=0.6.8", optional = true, default-features = false, features = ["std"] }
 
-# dist-server only
-socket2 = { version = "0.6", optional = true }
+socket2 = "0.6"
 
 [build-dependencies]
 sha2 = "0.11"
@@ -188,7 +184,6 @@ dist-client = [
 # Enables peer service and administration commands in sccache
 dist-server = [
   "dep:rustix",
-  "dep:socket2",
   "dep:sccache-cluster-identity",
   "native-store",
   "url/serde",

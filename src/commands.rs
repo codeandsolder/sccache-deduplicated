@@ -237,7 +237,6 @@ fn redirect_error_log(f: File) -> Result<()> {
 /// Re-execute the current executable as a background server.
 #[cfg(windows)]
 fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup> {
-    use futures::StreamExt;
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -254,6 +253,17 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
     // Create a mini event loop and register our named pipe server
     let runtime = new_client_runtime()?;
     let pipe_name = &format!(r"\\.\pipe\{}", Uuid::new_v4().as_simple());
+    let pipe = {
+        let _guard = runtime.enter();
+        named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .access_inbound(true)
+            .access_outbound(true)
+            .in_buffer_size(65536)
+            .out_buffer_size(65536)
+            .create(pipe_name)?
+    };
 
     // Spawn a server which should come back and connect to us
     let exe_path = env::current_exe()?;
@@ -336,36 +346,9 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         return Err(io::Error::last_os_error().into());
     }
 
-    fn create_named_pipe(
-        pipe_name: &str,
-        is_first: bool,
-    ) -> io::Result<named_pipe::NamedPipeServer> {
-        named_pipe::ServerOptions::new()
-            .first_pipe_instance(is_first)
-            .reject_remote_clients(true)
-            .access_inbound(true)
-            .access_outbound(true)
-            .in_buffer_size(65536)
-            .out_buffer_size(65536)
-            .create(pipe_name)
-    }
-
     let startup = async move {
-        let pipe = create_named_pipe(pipe_name, true)?;
-
-        let incoming = futures::stream::try_unfold(pipe, |listener| async move {
-            listener.connect().await?;
-            let new_listener = create_named_pipe(pipe_name, false)?;
-            Ok::<_, io::Error>(Some((listener, new_listener)))
-        });
-
-        futures::pin_mut!(incoming);
-        let socket = incoming
-            .next()
-            .await
-            .context("named-pipe startup stream ended before accepting a connection")??;
-
-        read_server_startup_status(socket).await
+        pipe.connect().await?;
+        read_server_startup_status(pipe).await
     };
 
     let timeout = startup_timeout.unwrap_or(SERVER_STARTUP_TIMEOUT);
@@ -391,8 +374,7 @@ fn connect_or_start_server(
     match connect_to_server(addr) {
         Ok(server) => Ok(server),
         Err(ref e)
-            if (e.kind() == io::ErrorKind::ConnectionRefused
-                || e.kind() == io::ErrorKind::TimedOut)
+            if e.kind() == io::ErrorKind::ConnectionRefused
                 || (e.kind() == io::ErrorKind::NotFound && addr.is_unix_path()) =>
         {
             if !auto_start {

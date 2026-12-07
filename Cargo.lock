@@ -259,15 +259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
-dependencies = [
- "fastrand",
-]
-
-[[package]]
 name = "base16"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3239,7 +3230,6 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "axum",
- "backon",
  "base64 0.23.1",
  "bincode",
  "blake3",

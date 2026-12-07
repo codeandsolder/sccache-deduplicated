@@ -79,6 +79,12 @@ admitted. Size an explicit override to leave room for compile observation,
 control and transfer connections as well as compilers. Both settings must be
 positive when specified.
 
+Initial daemon TCP and Unix-domain connection attempts and post-start
+reconnection each have a five-second total budget, including retry waits.
+This is separate from the server startup notification timeout and the
+connected IPC inactivity timeout. A connection timeout does not trigger
+an automatic daemon startup: an existing listener may be saturated.
+
 The idle request deadline applies while waiting for a complete next request
 frame, including the first frame. Partial data does not renew the deadline.
 Active compile and control operations use their existing phase deadlines;
