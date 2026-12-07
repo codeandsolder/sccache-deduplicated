@@ -6,6 +6,12 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/{etc/sccache,etc/sccache-dist,etc/systemd/system,usr-local/libexec/sccache-bin,var-lib/sccache-autoupdate,var-tmp,run/lock,shm,bin}
+# Stage reviewed input files inside the private mount, so namespace root
+# never needs to traverse the host checkout's potentially private ancestors.
+fixture="$tmp/var-lib/fixture/contrib/codeandsolder"
+mkdir -p "$fixture/fleet"
+cp "$repo/contrib/codeandsolder/fleet/activate-node" "$fixture/fleet/"
+cp "$repo/contrib/codeandsolder/"{sccache-release-update,native-action-report.awk} "$fixture/"
 cp /etc/{passwd,group,nsswitch.conf} "$tmp/etc/"
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$tmp/etc/"; fi
 sha=1111111111111111111111111111111111111111
@@ -134,7 +140,7 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-pare
     --bind "$tmp/usr-local" /usr/local --bind "$tmp/etc" /etc \
     --bind "$tmp/var-lib" /var/lib --bind "$tmp/var-tmp" /var/tmp \
     --ro-bind "$tmp/bin" /run/test-bin --setenv PATH /run/test-bin:/usr/bin:/bin \
-    /bin/bash -s -- "$repo" "$sha" <<'INNER'
+    /bin/bash -s -- /var/lib/fixture "$sha" <<'INNER'
 set -euo pipefail
 trap 'echo "node activation assertion failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 repo=$1 sha=$2
