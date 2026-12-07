@@ -4032,7 +4032,7 @@ mod reachable_stage_tests {
         let tree = builder
             .into_native_toolchain()?
             .mapping
-            .prepare_with_cache(cache)?;
+            .prepare_with_cache(cache, None)?;
         Ok((tree, additional))
     }
 
