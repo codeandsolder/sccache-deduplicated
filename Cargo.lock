@@ -2325,13 +2325,13 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=6943e7b1e4ce3714750d7f1e389c3af2106fce55#6943e7b1e4ce3714750d7f1e389c3af2106fce55"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=1df6f039a2eb962a9e315c7640fde307e2802d68#1df6f039a2eb962a9e315c7640fde307e2802d68"
 dependencies = [
  "bytes",
  "flate2",
  "tokio",
  "tracing",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=041b02ba8134c4ef0d9b453e880025374703e465)",
 ]
 
 [[package]]
@@ -3308,7 +3308,7 @@ dependencies = [
  "walkdir",
  "which",
  "windows-sys 0.101.0",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=253bc74c96d8820149d5de1ec529962c1192c83c)",
  "zlib-rs",
  "zstd",
 ]
@@ -3366,7 +3366,7 @@ dependencies = [
  "tokio-btls",
  "tower",
  "url",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=253bc74c96d8820149d5de1ec529962c1192c83c)",
 ]
 
 [[package]]
@@ -3396,7 +3396,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "web-sys",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=253bc74c96d8820149d5de1ec529962c1192c83c)",
 ]
 
 [[package]]
@@ -4898,6 +4898,37 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wreq"
+version = "0.16.1"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=041b02ba8134c4ef0d9b453e880025374703e465#041b02ba8134c4ef0d9b453e880025374703e465"
+dependencies = [
+ "base64 0.23.1",
+ "btls",
+ "btls-sys",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "ipnet",
+ "libc",
+ "lru",
+ "netty",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls-native-certs",
+ "socket2",
+ "system-configuration",
+ "tokio",
+ "tokio-btls",
+ "tower",
+ "url",
+ "webpki-root-certs",
+ "windows-registry",
+]
 
 [[package]]
 name = "wreq"
