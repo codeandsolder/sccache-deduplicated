@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{NativeDispatcher, worker_server};
 
+mod notify;
+
 type Worker = WorkerService<NativeDispatcher>;
 
 pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
@@ -129,6 +131,18 @@ async fn supervise(
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let registration = worker.as_ref().map(|worker| worker.registration());
+    let readiness = async {
+        if let Some(mut registration) = registration {
+            registration
+                .wait_for(|registered| *registered)
+                .await
+                .context("worker stopped before registration")?;
+        }
+        notify::ready()?;
+        stop.cancelled().await;
+        Ok::<(), anyhow::Error>(())
+    };
     let submission = async {
         if let Some(submission) = submission {
             submission.run(stop.clone()).await
@@ -145,8 +159,13 @@ async fn supervise(
             Ok(())
         }
     };
-    tokio::pin!(submission, worker);
+    tokio::pin!(submission, worker, readiness);
     tokio::select! {
+        result = &mut readiness => {
+            stop.cancel();
+            let (submission, worker) = tokio::join!(submission, worker);
+            result.and(submission).and(worker)
+        }
         result = &mut submission => {
             stop.cancel();
             result.and(worker.await)

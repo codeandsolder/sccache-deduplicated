@@ -1958,6 +1958,7 @@ mod server {
         _handler: Arc<S>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
         blocking_threads: usize,
+        registration: tokio::sync::watch::Receiver<bool>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         local_content: crate::dist::native::LocalContent,
     }
@@ -1968,6 +1969,12 @@ mod server {
         #[must_use = "the returned capability authorizes local content delivery"]
         pub fn local_content(&self) -> crate::dist::native::LocalContent {
             self.local_content.clone()
+        }
+
+        /// Observe the first accepted heartbeat of this worker generation.
+        #[must_use = "readiness requires an accepted worker heartbeat"]
+        pub fn registration(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.registration.clone()
         }
 
         /// Blocking capacity required by the worker admission lanes.
@@ -2118,6 +2125,7 @@ mod server {
                     },
                 )
             };
+            let (registered, registration) = tokio::sync::watch::channel(false);
             let heartbeat = async move {
                 let mut last_renewal = Instant::now();
                 let mut active = credentials;
@@ -2195,6 +2203,14 @@ mod server {
                             revoked,
                         }) => {
                             heartbeat_revocations.update(revoked);
+                            registered.send_if_modified(|ready| {
+                                if *ready {
+                                    false
+                                } else {
+                                    *ready = true;
+                                    true
+                                }
+                            });
                             trace!(target: "sccache_heartbeat", "Heartbeat success is_new={is_new}");
                             match heartbeat_handler.handle_reconcile_assignments(
                                 &assigned_job_ids,
@@ -2251,6 +2267,7 @@ mod server {
                 _handler: handler,
                 runner: Some(runner),
                 blocking_threads,
+                registration,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
                 local_content,
             })
