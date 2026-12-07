@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Shared host validation policy. Run from the source checkout, which may
-# differ from the policy checkout during exact-source release qualification.
+# Shared host validation commands. Run from the exact source checkout.
 set -euo pipefail
 
 case "${1:?expected dependencies, prepare, managed or runtime}" in

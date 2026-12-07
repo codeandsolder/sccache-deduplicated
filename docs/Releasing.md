@@ -22,7 +22,8 @@ gh workflow run publish-ci-client.yml \
 The workflow verifies the required routine push gates for the selected
 immutable main revision, then runs the full host and Windows validation
 against that exact source SHA without path filtering. Publication requires
-those jobs to pass, including when reusing release build artifacts.
+those jobs to pass, including when reusing release build artifacts. The
+selected source must contain the release validation scripts.
 Three independent Ubuntu 24.04 jobs compile the optimized test archive,
 link the native executable with final-target fat LTO, and compile the browser
 WASM, JS and CSS. All compiler jobs use mandatory managed sccache. The package
