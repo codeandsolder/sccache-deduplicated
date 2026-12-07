@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     process::{ExitStatus, Output},
     sync::{Arc, Mutex},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -367,6 +366,7 @@ impl<'a> Delivery<'a> {
         }
         let client = self.pin.client;
         let start = Instant::now();
+        client.check_action()?;
         let Some((retrieval, rtt)) = self.retrieval_comparison(&missing, policy.timeout)? else {
             return Ok(None);
         };
@@ -398,7 +398,7 @@ impl<'a> Delivery<'a> {
             max_cost,
             trace: self.pin.trace,
         };
-        let reply: Result<RecomputeReserveReply> = client.control_with_timeout(
+        let reply: Result<RecomputeReserveReply> = client.control_receipt(
             "reserve_recompute",
             &reservation,
             max_cost.saturating_sub(quote.cost),
@@ -419,6 +419,7 @@ impl<'a> Delivery<'a> {
             selected: self.pin.selected.clone(),
             delivery: None,
         };
+        client.check_action()?;
         let Some(timeout) = comparison_budget(budget, start.elapsed(), quote.cost, 1) else {
             return Ok(None);
         };
@@ -501,6 +502,7 @@ impl<'a> Delivery<'a> {
             &blobs,
             Some(deadline),
         ));
+        client.check_action()?;
         let cost = client.measured_result_cost(missing, &plans);
         self.plans = Some((obtained, plans));
         Ok(cost.map(|cost| (cost, rtt)))
@@ -520,7 +522,7 @@ impl<'a> Delivery<'a> {
             if let Some(pending) = publication.take() {
                 pending.confirm(pin)?;
             }
-            session.retain(pin.ticket, manifest)
+            session.retain(pin.client, pin.ticket, manifest)
         })
     }
 
@@ -697,8 +699,27 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
+        retained: BTreeSet<Ticket>,
+    ) -> Result<NativeBuildResult> {
+        let client = if self.action.is_some() {
+            self.clone()
+        } else {
+            self.clone()
+                .for_action(super::action::ActionControl::new(selection.build.timeout)?)
+        };
+        client.run_action_scoped(spec, inputs, destinations, selection, retention, retained)
+    }
+
+    fn run_action_scoped(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &[PreparedTree],
+        destinations: &BTreeMap<String, PathBuf>,
+        selection: ActionSelection<'_>,
+        retention: Option<(&super::result_session::Registry, u32)>,
         mut retained: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
+        self.check_action()?;
         let policy = selection.build;
         let started = Instant::now();
         let mut inputs = LocalInputs::new(spec, inputs)?;
@@ -715,6 +736,7 @@ impl NativeCacheClient {
         let selected = destinations.eager.keys().cloned().collect();
         let mut outcome = self.acquire_action_checked(spec, &mut inputs, selection, &selected)?;
         loop {
+            self.check_action()?;
             match outcome {
                 Outcome::Ready {
                     mut delivery,
@@ -772,9 +794,14 @@ impl NativeCacheClient {
                         }
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
-                    let references = destinations.stage(&manifest, policy.delivery_umask)?;
-                    let output = staged.install()?;
-                    references.install()?;
+                    let output = staged.install_action(
+                        self.action
+                            .as_ref()
+                            .context("missing native action lifetime")?,
+                        &destinations,
+                        &manifest,
+                        policy.delivery_umask,
+                    )?;
                     return Ok(NativeBuildResult {
                         source,
                         output,
@@ -821,24 +848,17 @@ impl NativeCacheClient {
         let mut waiting = None;
 
         loop {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native admission timed out"
             );
             let admission = self.admit(trace, spec, mode, &declared)?;
-            if !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some() {
-                inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
-            }
+            let resumed =
+                !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    let pin = Pin {
-                        client: self,
-                        ticket,
-                        trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
+                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
                     ensure!(
                         mode == ActionMode::Reuse,
                         "forced execution returned a cache hit"
@@ -860,6 +880,7 @@ impl NativeCacheClient {
                     });
                 }
                 NativeAdmission::InFlight { producer } => {
+                    self.check_action()?;
                     let producer = producer.filter(|producer| {
                         trace.is_none_or(|own| own.trace_id != producer.trace_id)
                     });
@@ -868,14 +889,19 @@ impl NativeCacheClient {
                         waiting = Some(producer);
                     }
                     // No speculative duplicate compilation.
-                    thread::sleep(
+                    self.action_sleep(
                         Duration::from_millis(50)
                             .min(policy.timeout.saturating_sub(start.elapsed())),
-                    );
+                    )?;
                 }
                 NativeAdmission::MissingInputs { trees } => {
+                    self.check_action()?;
+                    if resumed {
+                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+                    }
                     ensure!(!trees.is_empty(), "empty native missing-input response");
                     for id in trees {
+                        self.check_action()?;
                         ensure!(
                             start.elapsed() < policy.timeout,
                             "native input preparation timed out"
@@ -893,14 +919,7 @@ impl NativeCacheClient {
                     }
                 }
                 NativeAdmission::Compile { ticket } => {
-                    let pin = Pin {
-                        client: self,
-                        ticket,
-                        trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
+                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
                     if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
@@ -915,6 +934,29 @@ impl NativeCacheClient {
         }
     }
 
+    fn admission_pin(
+        &self,
+        ticket: Ticket,
+        trace: Option<TraceContext>,
+        selected: &BTreeSet<String>,
+        resumed: bool,
+        inputs: &mut impl InputProvider,
+    ) -> Result<Pin<'_>> {
+        let pin = Pin {
+            client: self,
+            ticket,
+            trace,
+            assigned: false,
+            selected: selected.clone(),
+            delivery: None,
+        };
+        self.check_action()?;
+        if resumed {
+            inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+        }
+        Ok(pin)
+    }
+
     fn schedule_with_retry(
         &self,
         pin: &Pin<'_>,
@@ -924,6 +966,7 @@ impl NativeCacheClient {
     ) -> Result<ScheduleReply> {
         let mut delay = Duration::from_millis(10);
         loop {
+            self.check_action()?;
             let remaining = timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native allocation deadline exceeded");
             match self.schedule_selected(
@@ -936,7 +979,7 @@ impl NativeCacheClient {
                 Ok(reply) => return Ok(reply),
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native allocation: {error:#}");
-                    thread::sleep(delay.min(remaining));
+                    self.action_sleep(delay.min(remaining))?;
                     delay = (delay * 2).min(Duration::from_millis(200));
                 }
                 Err(error) => return Err(error),
@@ -973,6 +1016,7 @@ impl NativeCacheClient {
         start: Instant,
     ) -> Result<Outcome<'a>> {
         pin.assigned = true;
+        self.check_action()?;
         inputs.progress(NativeProgress::Assigned {
             job: allocation.job,
             worker: allocation.peer,
@@ -1040,24 +1084,25 @@ impl NativeCacheClient {
         let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, || {
             worker.is_finished()
         });
+        // A cancelled caller must not resume observation or wait for a
+        // worker result. Dropping the observer aborts its asynchronous task;
+        // the owning Pin releases the ticket exactly once.
+        self.check_action()?;
         // An origin request may race a terminal result from another provider.
-        // Preserve that result rather than cancelling the completed action.
         let terminal = supply.is_err()
             && (worker.is_finished()
                 || matches!(
                     self.preview_status(ticket),
                     Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
                 ));
-        if supply.is_err() && !terminal {
-            let _ = self.close(ticket);
-        }
-        let result = runtime
-            .block_on(worker)
-            .context("native worker observation task failed")?;
         if !terminal {
             supply?;
         }
-        result
+        runtime.block_on(self.action_wait(async {
+            worker
+                .await
+                .context("native worker observation task failed")?
+        }))
     }
 
     fn finish_remote<'a>(
@@ -1066,6 +1111,7 @@ impl NativeCacheClient {
         source: NativeBuildSource,
         result: Result<NativeRunResult>,
     ) -> Result<Outcome<'a>> {
+        self.check_action()?;
         let error = match result {
             Ok(NativeRunResult::Stored) => None,
             Ok(failure @ NativeRunResult::Failed { .. }) => {
@@ -1109,6 +1155,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let mut idle = Duration::from_millis(10);
         while !worker_finished() {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native worker deadline exceeded"
@@ -1117,7 +1164,7 @@ impl NativeCacheClient {
                 Ok(poll) => poll,
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native input demand poll: {error:#}");
-                    thread::sleep(idle);
+                    self.action_sleep(idle)?;
                     idle = (idle * 2).min(Duration::from_millis(200));
                     continue;
                 }
@@ -1129,7 +1176,7 @@ impl NativeCacheClient {
                     break;
                 }
                 InputPoll::Waiting => {
-                    thread::sleep(idle);
+                    self.action_sleep(idle)?;
                     idle = (idle * 2).min(Duration::from_millis(200));
                 }
                 InputPoll::Demand {
@@ -1157,6 +1204,7 @@ impl NativeCacheClient {
         start: Instant,
         policy: &NativeBuildPolicy,
     ) -> Result<()> {
+        self.check_action()?;
         let expected =
             crate::build_runtime::NativeStore::blob_retention_manifest(demand.blob)?.id()?;
         ensure!(
@@ -1192,7 +1240,7 @@ impl NativeCacheClient {
                         )
                     {
                         debug!("retrying direct native input upload after polling: {error:#}");
-                        thread::sleep(Duration::from_millis(50));
+                        self.action_sleep(Duration::from_millis(50))?;
                         return Ok(());
                     }
                     if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY) {
@@ -1203,6 +1251,7 @@ impl NativeCacheClient {
             }
         }
         loop {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native source decline deadline exceeded"
@@ -1210,7 +1259,7 @@ impl NativeCacheClient {
             match self.input_unavailable(ticket, demand) {
                 Ok(()) => return Ok(()),
                 Err(error) if retryable_transport_error(&error) => {
-                    thread::sleep(Duration::from_millis(50));
+                    self.action_sleep(Duration::from_millis(50))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1232,7 +1281,7 @@ impl NativeCacheClient {
                 // A repeated poll returns the actual missing stages, so a
                 // lost commit acknowledgement never reopens a staged source.
                 debug!("retrying native worker input commit: {error:#}");
-                thread::sleep(Duration::from_millis(50));
+                self.action_sleep(Duration::from_millis(50))?;
                 Ok(())
             }
             Err(error) => Err(error),
@@ -1386,6 +1435,21 @@ pub(super) struct StagedResult {
 }
 
 impl StagedResult {
+    pub(super) fn install_action(
+        self,
+        action: &super::action::ActionControl,
+        destinations: &super::intermediate::Destinations,
+        manifest: &ResultManifest,
+        umask: Option<u32>,
+    ) -> Result<Output> {
+        let references = destinations.stage(manifest, umask)?;
+        action.install(|| {
+            let output = self.install()?;
+            references.install()?;
+            Ok(output)
+        })
+    }
+
     pub(super) fn install(self) -> Result<Output> {
         // File-wise atomic publication, not an atomic multi-file rename.
         for (temp, path) in self.files {

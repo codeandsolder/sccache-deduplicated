@@ -205,12 +205,18 @@ fn send(
     length: BodyLength,
     limit: u64,
     mut source: impl Read,
+    action: Option<super::action::ActionControl>,
 ) -> Result<Attempt> {
     let runtime = crate::http_client::io_runtime()?;
     let (events, receive) = mpsc::channel();
     let demand = events.clone();
-    runtime.spawn(async move {
-        let result = reply(request, length, limit, demand).await;
+    let _task = crate::util::spawn_on(runtime.handle(), async move {
+        let work = reply(request, length, limit, demand);
+        let result = if let Some(action) = action {
+            action.run(work).await
+        } else {
+            work.await
+        };
         let _ = events.send(Event::Complete(result));
     });
     let mut consumed = 0_u64;
@@ -507,7 +513,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let target = UploadTarget::tree(offer);
         let (peer, role) = target.principal();
-        let deadline = RequestDeadline::new(self.timeout)?;
+        let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
         let framed = encoding == BlobEncoding::Raw;
         let wire = if framed {
             BlobEncoding::ZstdChunks
@@ -556,7 +562,13 @@ impl NativeCacheClient {
             };
             let tracked = activity(Cursor::new(&header).chain(source));
             let evidence = tracked.evidence();
-            let attempt = send(request, length, self.metadata_limit, tracked)?;
+            let attempt = send(
+                request,
+                length,
+                self.metadata_limit,
+                tracked,
+                self.action.clone(),
+            )?;
             match self.record_upload_attempt(
                 UploadObservation {
                     peer,
@@ -759,7 +771,7 @@ impl NativeCacheClient {
             .checked_add(headers.stored.len() as u64)
             .context("native upload length overflow")?;
         let (peer, role) = target.principal();
-        let deadline = RequestDeadline::new(self.timeout)?;
+        let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
         let mut last_error = None;
         let transfer = if headers.framed.is_some() {
             Transfer::UploadCas(size)
@@ -1315,6 +1327,7 @@ mod tests {
             BodyLength::new(bytes.len() as u64, false),
             1024,
             &mut bytes,
+            None,
         )?;
         assert!(attempt.result.is_err());
         assert_eq!(attempt.consumed, 0);
