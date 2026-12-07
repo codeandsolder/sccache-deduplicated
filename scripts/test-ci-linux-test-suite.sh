@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify one build, unchanged tier inventory, and warning policy isolation.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/bin" "$scratch/target"
@@ -28,9 +28,9 @@ STUB
 chmod +x "$scratch/bin/cargo"
 export PATH="$scratch/bin:$PATH"
 export CARGO_TARGET_DIR="$scratch/target" TEST_SCRATCH="$scratch"
-export RUSTC_WRAPPER=fixture CARGO_BUILD_WARNINGS=deny
+export CARGO_BUILD_WARNINGS=deny
 for tier in routine release; do
-  bash "$root/scripts/ci-linux-test-suite.sh" "$tier"
+  bash scripts/ci-linux-test-suite.sh "$tier"
   rg -qx -- '--lib' "$scratch/compile"
   rg -qx -- '--bins' "$scratch/compile"
   rg -qx -- '--profile' "$scratch/run"

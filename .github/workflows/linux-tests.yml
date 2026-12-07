@@ -87,6 +87,9 @@ jobs:
               ;;
             *) exit 2 ;;
           esac
+      - name: Verify test runner environment isolation
+        if: inputs.tier == 'routine'
+        run: scripts/test-ci-linux-test-suite.sh
       - name: Run selected test tier without coverage collection
         shell: bash
         env:
