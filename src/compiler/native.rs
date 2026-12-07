@@ -985,7 +985,6 @@ fn prepare_toolchain(
 ) -> Result<(PreparedTree, Option<ContentId>)> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
-    let before = digests.catalog_hits();
     let start = Instant::now();
     let super::packaging::SelectedToolchain {
         package,
@@ -1045,14 +1044,9 @@ fn prepare_toolchain(
             package.mapping.prepare_with_cache(digests, None)?
         }
     };
-    let after = digests.catalog_hits();
     debug!(
-        "native toolchain preparation took {:.3}s; verified installation memo: {} files, {} bytes (process totals: {} files, {} bytes)",
-        start.elapsed().as_secs_f64(),
-        after.0.saturating_sub(before.0),
-        after.1.saturating_sub(before.1),
-        after.0,
-        after.1
+        "native toolchain preparation took {:.3}s",
+        start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
     Ok((prepared, additional_identity))
@@ -2158,6 +2152,8 @@ pub(super) async fn compile(
         }));
         result
     };
+    let (files, bytes) = invocation.observed.catalog_reuse();
+    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
     let (files, bytes) = invocation.observed.reuse();
     debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
     if let Some(artifact) = stdout_artifact {

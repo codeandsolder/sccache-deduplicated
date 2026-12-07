@@ -223,7 +223,7 @@ impl SourceDigestCache {
         invocation: Option<&InvocationDigests>,
     ) -> Result<Vec<BlobRef>> {
         let Some(invocation) = invocation else {
-            return self.digest_many(inputs);
+            return self.digest_many(inputs, None);
         };
         // Reuse observations from identity discovery when preparing the
         // actual installed tree. Each descriptor must still match its
@@ -246,7 +246,7 @@ impl SourceDigestCache {
                 probes.push((index, probe));
             }
         }
-        let digests = self.digest_many(&pending)?;
+        let digests = self.digest_many(&pending, Some(invocation))?;
         for ((index, probe), blob) in probes.into_iter().zip(digests) {
             invocation.memo.remember(&probe, inputs[index].file, blob)?;
             output[index] = Some(blob);
@@ -258,16 +258,23 @@ impl SourceDigestCache {
     }
 
     pub(super) fn digest(&self, path: &Path, file: &File, version: &Stat) -> Result<BlobRef> {
-        self.digest_many(&[DigestInput {
-            path,
-            file,
-            version,
-        }])?
+        self.digest_many(
+            &[DigestInput {
+                path,
+                file,
+                version,
+            }],
+            None,
+        )?
         .pop()
         .context("missing descriptor digest")
     }
 
-    pub(super) fn digest_many(&self, inputs: &[DigestInput<'_>]) -> Result<Vec<BlobRef>> {
+    fn digest_many(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
         // Split repeated paths rather than recursively locking the same slot.
         // Every descriptor (including a duplicate) retains its own version
         // check, and immature duplicates are hashed independently.
@@ -276,13 +283,13 @@ impl SourceDigestCache {
         let mut paths = BTreeSet::new();
         for (index, input) in inputs.iter().enumerate() {
             if index - start == MAX_DESCRIPTOR_DIGEST_BATCH || !paths.insert(input.path) {
-                result.extend(self.digest_unique(&inputs[start..index])?);
+                result.extend(self.digest_unique(&inputs[start..index], invocation)?);
                 paths.clear();
                 paths.insert(input.path);
                 start = index;
             }
         }
-        result.extend(self.digest_unique(&inputs[start..])?);
+        result.extend(self.digest_unique(&inputs[start..], invocation)?);
         Ok(result)
     }
 
@@ -312,7 +319,11 @@ impl SourceDigestCache {
             .collect()
     }
 
-    fn digest_unique(&self, inputs: &[DigestInput<'_>]) -> Result<Vec<BlobRef>> {
+    fn digest_unique(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
         let mut output = vec![None; inputs.len()];
         let mut indices = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -321,6 +332,9 @@ impl SourceDigestCache {
                 && self.descriptor_provider.is_none()
                 && let Some(blob) = self.catalog_digest(input)?
             {
+                if let Some(invocation) = invocation {
+                    invocation.record_catalog_reuse(blob);
+                }
                 output[index] = Some(blob);
             } else {
                 indices.push((index, mature));
@@ -653,6 +667,8 @@ pub struct InvocationDigests {
     memo: DescriptorMemo,
     hits: AtomicU64,
     reused_bytes: AtomicU64,
+    catalog_hits: AtomicU64,
+    catalog_bytes: AtomicU64,
 }
 
 impl InvocationDigests {
@@ -687,6 +703,21 @@ impl InvocationDigests {
             self.hits.load(Ordering::Relaxed),
             self.reused_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// Installation attestations actually consulted during this invocation.
+    /// A subsequent descriptor-memo hit is counted separately by reuse().
+    #[must_use = "reports invocation-local reuse of verified installation metadata"]
+    pub fn catalog_reuse(&self) -> (u64, u64) {
+        (
+            self.catalog_hits.load(Ordering::Relaxed),
+            self.catalog_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_catalog_reuse(&self, blob: BlobRef) {
+        self.catalog_hits.fetch_add(1, Ordering::Relaxed);
+        self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
     }
 
     fn record_reuse(&self, blob: BlobRef) {
