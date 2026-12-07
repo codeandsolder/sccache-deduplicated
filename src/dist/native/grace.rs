@@ -166,7 +166,7 @@ impl ArtifactGrace {
             check()?;
             let admission_store = store.clone();
             let (pins, staged_group, admitted) = tokio::task::spawn_blocking(move || {
-                let admitted = admission_store.admit_captured_group(&mut existing, &staged);
+                let admitted = admission_store.admit_captured_group(&mut existing, &mut staged);
                 (existing, staged, admitted)
             })
             .await?;
@@ -174,7 +174,10 @@ impl ArtifactGrace {
             staged = staged_group;
             match admitted {
                 Ok(()) => break,
-                Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
+                Err(error)
+                    if error.is::<crate::build_runtime::StageSpaceExhausted>()
+                        || error.is::<crate::build_runtime::NativeServiceBusy>() =>
+                {
                     let remaining = timeout.saturating_sub(start.elapsed());
                     ensure!(
                         !remaining.is_zero(),

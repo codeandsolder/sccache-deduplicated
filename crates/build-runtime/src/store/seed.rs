@@ -42,6 +42,9 @@ impl NativeStore {
         let blobs = seed.blobs();
         let same_filesystem =
             fs::metadata(self.root())?.dev() == fs::metadata(&seed.inner.root)?.dev();
+        if same_filesystem && seed.inner.has_unsettled(blobs.keys().copied())? {
+            self.inner.allocation_policy.wait_for_completion()?;
+        }
         let mut linked = BTreeMap::new();
         let mut staged = Vec::new();
         for (&id, &size) in blobs {
@@ -72,7 +75,7 @@ impl NativeStore {
         // must account for its own resident content and enforce its budget.
         let reservation = self.reserve_transfer(0)?;
         reservation.reconcile(self, 0, linked_allocated)?;
-        reservation.admit(self, 0)?;
+        reservation.admit(self, 0, true)?;
         let _mutation = self.inner.lock_mutations()?;
         self.ensure_empty_seed_destination()?;
         let id = seed.manifest().id()?;
@@ -98,7 +101,7 @@ impl NativeStore {
                     blob,
                     None,
                     Some(allocation::Class::Live),
-                    Some(measured),
+                    Some(*allocated),
                 )?;
             }
             write
@@ -148,6 +151,7 @@ fn link_verified_blob(
     fs::rename(link, &destination)?;
     publication.directories.insert(directory.to_owned());
     publication.changed.push(id);
+    publication.allocations.push((id, None));
     // Also persist the newly created shard's name at the parent.
     store
         .inner

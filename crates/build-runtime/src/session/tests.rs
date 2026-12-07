@@ -538,7 +538,7 @@ fn footprint(directory: &std::path::Path, parts: &[&[u8]]) -> Result<u64> {
     let probe_dir = tempfile::tempdir_in(directory)?;
     let probe = NativeStore::open(probe_dir.path())?;
     let bytes = parts.iter().try_fold(0_u64, |sum, &part| {
-        Ok::<_, anyhow::Error>(sum + probe.stage(part)?.allocated_bytes()?)
+        Ok::<_, anyhow::Error>(sum + probe.stage(part)?.allocated_bytes())
     })?;
     drop(probe);
     probe_dir.close()?;

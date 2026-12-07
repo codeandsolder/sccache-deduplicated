@@ -281,7 +281,7 @@ impl NativeStore {
         })
     }
 
-    fn resident_bytes(&self) -> Result<u64> {
+    pub(super) fn resident_bytes(&self) -> Result<u64> {
         let read = self.inner.db.begin_read()?;
         super::allocation::totals(&read)?.resident()
     }
@@ -372,15 +372,16 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for filesystem, index or synchronization failure.
     pub fn maintain_space(&self) -> Result<Option<SpaceReport>> {
-        let Some(policy) = self.inner.space_policy else {
-            return Ok(None);
-        };
         let _maintenance = match self.inner.space_maintenance.try_lock() {
             Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Poisoned(_)) => {
                 return Err(anyhow!("native maintenance lock poisoned"));
             }
+        };
+        self.reconcile_allocations(4096)?;
+        let Some(policy) = self.inner.space_policy else {
+            return Ok(None);
         };
         self.checkpoint_usage_if_due()?;
         let incoming = {
@@ -433,15 +434,24 @@ impl NativeStore {
             let charges = reservations()?;
             Ok((available()?, self.resident_bytes()?, charges))
         };
-        let needs_reclaim = |free: u64, resident: u64, charges: SpaceCharges| {
-            (charges.forecast <= staging_limit.saturating_sub(incoming.forecast)
-                && free.saturating_sub(charges.forecast) < available_target)
-                || (charges.admitted <= policy.resident_limit().saturating_sub(incoming.resident)
-                    && resident.saturating_add(charges.admitted) > resident_target)
+        let needs_reclaim = |free: u64, resident: u64, charges: SpaceCharges| -> Result<bool> {
+            Ok(
+                (charges.forecast <= staging_limit.saturating_sub(incoming.forecast)
+                    && free.saturating_sub(charges.forecast) < available_target)
+                    || (charges.admitted
+                        <= policy.resident_limit().saturating_sub(incoming.resident)
+                        && self.confirmed_resident(resident)?.saturating_add(
+                            if self.inner.allocation_policy.deferred() {
+                                0
+                            } else {
+                                charges.admitted
+                            },
+                        ) > resident_target),
+            )
         };
         let (mut free, mut resident, mut charges) = observe()?;
         let mut evicted_roots = 0;
-        if needs_reclaim(free, resident, charges) {
+        if needs_reclaim(free, resident, charges)? {
             #[cfg(target_os = "linux")]
             self.drop_idle_views(None)?;
             let candidates = self.eviction_candidates(policy.max_evictions_per_pass)?;
@@ -449,7 +459,7 @@ impl NativeStore {
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
             for candidate in candidates {
-                if !needs_reclaim(free, resident, charges) {
+                if !needs_reclaim(free, resident, charges)? {
                     break;
                 }
                 if matches!(candidate.evict(self)?, Eviction::Removed { .. }) {
@@ -857,9 +867,11 @@ impl StageBudget {
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o400))?;
         let metadata = file.as_file().metadata()?;
+        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
         let stage = super::StagedBlob {
             path: file.into_temp_path(),
             metadata,
+            allocation,
             reference,
             encoding,
             owner: Arc::clone(&self.store.inner),
@@ -947,13 +959,12 @@ impl StageBudget {
         }
     }
 
-    /// A standalone blob is a complete publication reservation.
-    pub(super) fn finish(self, actual_bytes: u64) -> Result<StagingReservation> {
+    /// Convert a standalone forecast to a sealed member, before resident admission.
+    pub(super) fn finish_verified(self, actual_bytes: u64) -> Result<StagingReservation> {
         let store = self.store.clone();
         let forecast = self.reserved;
         let reservation = self.finish_forecast();
         reservation.reconcile(&store, forecast, actual_bytes)?;
-        reservation.admit(&store, 0)?;
         Ok(reservation)
     }
 }
@@ -970,6 +981,27 @@ impl StagingReservation {
         &self,
         store: &NativeStore,
         forecast: u64,
+        allocated: u64,
+    ) -> Result<()> {
+        self.adjust_staged(store, forecast, 0, allocated)
+    }
+
+    pub(super) fn replace_staged(
+        &self,
+        store: &NativeStore,
+        previous: u64,
+        actual: u64,
+    ) -> Result<()> {
+        self.adjust_staged(store, 0, previous, actual)
+    }
+
+    // One atomic update for both the per-reservation and aggregate counters.
+    // Validate every delta before changing either ledger.
+    fn adjust_staged(
+        &self,
+        store: &NativeStore,
+        forecast: u64,
+        previous: u64,
         allocated: u64,
     ) -> Result<()> {
         if store.inner.space_policy.is_none() {
@@ -995,22 +1027,19 @@ impl StagingReservation {
             .load(Ordering::Relaxed)
             .checked_sub(forecast)
             .context("staging forecast underflow")?;
-        let staged = self
-            .charge
-            .staged
-            .load(Ordering::Relaxed)
-            .checked_add(allocated)
-            .context("staging allocation overflow")?;
         let total_forecast = state
             .charges
             .forecast
             .checked_sub(forecast)
             .context("native write forecast underflow")?;
-        let total_staged = state
-            .charges
-            .staged
-            .checked_add(allocated)
-            .context("native staged allocation overflow")?;
+        let replace = |bytes: u64| {
+            bytes
+                .checked_sub(previous)
+                .and_then(|bytes| bytes.checked_add(allocated))
+                .context("staged allocation adjustment overflow")
+        };
+        let staged = replace(self.charge.staged.load(Ordering::Relaxed))?;
+        let total_staged = replace(state.charges.staged)?;
         self.charge.forecast.store(remaining, Ordering::Relaxed);
         self.charge.staged.store(staged, Ordering::Relaxed);
         state.charges.forecast = total_forecast;
@@ -1022,11 +1051,17 @@ impl StagingReservation {
     /// Reserve the whole verified group's physical allocation atomically.
     /// No incomplete transfer can hold a resident reservation while waiting
     /// for the remainder of its own closure.
-    pub(super) fn admit(&self, store: &NativeStore, already_present: u64) -> Result<()> {
+    pub(super) fn admit(
+        &self,
+        store: &NativeStore,
+        already_present: u64,
+        record_pressure: bool,
+    ) -> Result<()> {
         self.admit_delta(
             store,
             already_present,
             self.charge.staged.load(Ordering::Relaxed),
+            record_pressure,
         )
     }
 
@@ -1037,8 +1072,14 @@ impl StagingReservation {
         store: &NativeStore,
         already_present: u64,
         additional: u64,
+        record_pressure: bool,
     ) -> Result<()> {
-        Self::admit_group(store, already_present, &[(self, additional)])
+        Self::admit_group(
+            store,
+            already_present,
+            &[(self, additional)],
+            record_pressure,
+        )
     }
 
     pub(super) fn is_admitted(&self) -> bool {
@@ -1052,6 +1093,7 @@ impl StagingReservation {
         store: &NativeStore,
         already_present: u64,
         members: &[(&Self, u64)],
+        record_pressure: bool,
     ) -> Result<()> {
         let Some(policy) = store.inner.space_policy else {
             return Ok(());
@@ -1110,7 +1152,9 @@ impl StagingReservation {
             .context("resident reservation overflow")?;
         let resident = store.resident_bytes()?.saturating_add(need);
         if additional != 0 && resident > limit {
-            state.waiting.resident = state.waiting.resident.max(additional);
+            if record_pressure {
+                state.waiting.resident = state.waiting.resident.max(additional);
+            }
             let error = StageSpaceExhausted {
                 requested: additional,
                 reserved: state.charges.admitted,
@@ -1120,7 +1164,9 @@ impl StagingReservation {
                 evicted: 0,
             };
             drop(state);
-            store.inner.space_wakeup.notify_one();
+            if record_pressure {
+                store.inner.space_wakeup.notify_one();
+            }
             return Err(error.into());
         }
         state.charges.admitted = need;
@@ -1132,9 +1178,10 @@ impl StagingReservation {
                 .map_err(|_| anyhow!("resident admission already recorded"))?;
         }
         drop(state);
-        if policy
-            .target_resident_bytes
-            .is_some_and(|target| resident > target)
+        if record_pressure
+            && policy
+                .target_resident_bytes
+                .is_some_and(|target| resident > target)
         {
             store.inner.space_wakeup.notify_one();
         }

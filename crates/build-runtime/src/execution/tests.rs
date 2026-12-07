@@ -877,9 +877,9 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     let before = result.open_file(blob.id)?.metadata()?;
     let mut existing = store.reserve_upload(&result.manifest)?;
     assert_eq!(existing.missing(), &[blob]);
-    let staged = result.seal_staged(existing.missing()).await?;
+    let mut staged = result.seal_staged(existing.missing()).await?;
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
-    store.admit_captured_group(&mut existing, &staged)?;
+    store.admit_captured_group(&mut existing, &mut staged)?;
     let lease = store
         .publish_pinned_async(
             ActionFingerprint {
@@ -1015,7 +1015,7 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     let staged = staged.seal().await?;
     let mut existing = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
     assert!(
-        matches!(store.admit_captured_group(&mut existing, &[staged]), Err(error) if error.is::<crate::StageSpaceTooLarge>())
+        matches!(store.admit_captured_group(&mut existing, &mut [staged]), Err(error) if error.is::<crate::StageSpaceTooLarge>())
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
@@ -1062,8 +1062,8 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
     let dir = tempfile::tempdir()?;
     let probe_dir = tempfile::tempdir_in(dir.path())?;
     let probe = NativeStore::open(probe_dir.path())?;
-    let footprint = probe.stage(&b"first"[..])?.allocated_bytes()?
-        + probe.stage(&b"second"[..])?.allocated_bytes()?;
+    let footprint = probe.stage(&b"first"[..])?.allocated_bytes()
+        + probe.stage(&b"second"[..])?.allocated_bytes();
     drop(probe);
     probe_dir.close()?;
     let root = dir.path().join("store");
@@ -1118,14 +1118,16 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         encoding: BlobEncoding::ZstdChunks,
     };
     drop(capture.budget);
-    let staged = result.seal_staged(existing.missing()).await?;
+    let mut staged = result.seal_staged(existing.missing()).await?;
     assert_eq!(store.space_status()?.staged_bytes, Some(footprint));
-    assert!(matches!(store.admit_captured_group(&mut existing, &staged),
-        Err(error) if error.is::<crate::StageSpaceExhausted>()));
+    assert!(
+        matches!(store.admit_captured_group(&mut existing, &mut staged),
+        Err(error) if error.is::<crate::StageSpaceExhausted>())
+    );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     drop(blocker_lease);
     store.maintain_space()?;
-    store.admit_captured_group(&mut existing, &staged)?;
+    store.admit_captured_group(&mut existing, &mut staged)?;
     assert_eq!(store.space_status()?.reserved_bytes, Some(footprint));
     let lease = store
         .publish_pinned_async(

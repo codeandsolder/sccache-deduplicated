@@ -228,6 +228,7 @@ impl std::error::Error for BlobIntegrityError {}
 pub struct StagedBlob {
     path: TempPath,
     metadata: fs::Metadata,
+    allocation: allocation::StageAllocation,
     reference: BlobRef,
     encoding: BlobEncoding,
     owner: Arc<Inner>,
@@ -264,6 +265,7 @@ impl CapturedStage {
             crate::disk::run(move || async move {
                 crate::disk::sync_all(Arc::clone(&file)).await?;
                 stage.metadata = file.metadata()?;
+                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
                 stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
@@ -274,6 +276,7 @@ impl CapturedStage {
             tokio::task::spawn_blocking(move || {
                 file.sync_all()?;
                 stage.metadata = file.metadata()?;
+                stage.allocation = store.inner.allocation_policy.stage(&stage.metadata)?;
                 stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
@@ -490,40 +493,78 @@ impl PhysicalStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
-        if !self.shared_reservation {
-            self.reservation.reconcile(
-                &self.store,
-                self.store
-                    .staging_forecast(self.expected.size, NativeStore::physical_encoding())?,
-                allocation::bytes(&metadata)?,
-            )?;
-            self.reservation.admit(&self.store, 0)?;
-        }
-        Ok(StagedBlob {
+        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
+        let mut stage = StagedBlob {
             path: self.path,
             metadata,
+            allocation,
             reference: self.expected,
             encoding: NativeStore::physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
-        })
+        };
+        if !self.shared_reservation {
+            stage.reconcile_shared_reservation(&self.store)?;
+            stage.admit_standalone(&self.store)?;
+        }
+        Ok(stage)
     }
 }
 
 impl StagedBlob {
-    /// Actual allocated bytes of this verified staging inode.
-    /// # Errors
-    /// Returns an error if filesystem accounting overflows.
-    pub fn allocated_bytes(&self) -> Result<u64> {
-        allocation::bytes(&self.metadata)
+    /// Resident allocation charge for this verified staging inode.
+    /// A filesystem with deferred accounting uses a provisional extent estimate.
+    #[must_use = "resident admission and publication use this allocation charge"]
+    pub const fn allocated_bytes(&self) -> u64 {
+        self.allocation.bytes()
+    }
+
+    pub(crate) const fn provisional_allocation(&self) -> bool {
+        self.allocation.provisional()
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
         self.reservation.reconcile(
             store,
             store.staging_forecast(self.reference.size, self.encoding)?,
-            allocation::bytes(&self.metadata)?,
+            self.allocated_bytes(),
         )
+    }
+
+    fn settle_allocation(
+        &mut self,
+        store: &NativeStore,
+        snapshot: allocation::TxgSnapshot,
+    ) -> Result<bool> {
+        if !self.allocation.ready(snapshot)? {
+            return Ok(!self.allocation.provisional());
+        }
+        let metadata = fs::symlink_metadata(&self.path)?;
+        self.validate_metadata(&metadata)?;
+        let actual = allocation::bytes(&metadata)?;
+        self.reservation
+            .replace_staged(store, self.allocation.bytes(), actual)?;
+        self.metadata = metadata;
+        self.allocation = allocation::StageAllocation::settled(actual);
+        Ok(true)
+    }
+
+    fn admit_standalone(&mut self, store: &NativeStore) -> Result<()> {
+        let result = self
+            .reservation
+            .admit(store, 0, !self.allocation.provisional());
+        if !self.allocation.provisional() || !allocation::is_pressure(&result) {
+            return result;
+        }
+        // Standalone callers cannot retain a failed stage for retry. Wait
+        // once, only on pressure, for the sealed inode's exact allocation.
+        let snapshot = store.inner.allocation_policy.wait_for_completion()?;
+        self.allocation.set_barrier(snapshot.committed);
+        ensure!(
+            self.settle_allocation(store, snapshot)?,
+            "unsettled standalone allocation"
+        );
+        self.reservation.admit(store, 0, true)
     }
 
     #[must_use = "the reference identifies the staged content"]
@@ -736,7 +777,8 @@ struct Inner {
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
-    allocation_forecast: allocation::Forecast,
+    allocation_policy: allocation::AllocationPolicy,
+    deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     space_wakeup: tokio::sync::Notify,
@@ -830,12 +872,14 @@ struct Publication {
     directories: BTreeSet<PathBuf>,
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
+    allocations: Vec<(ContentId, Option<u64>)>,
 }
 
 impl Publication {
     fn commit(self, inner: &Inner, write: WriteTransaction) -> Result<()> {
         inner.sync_publication_directories(&self.directories)?;
         write.commit()?;
+        inner.mark_allocations(&self.allocations);
         inner.publications.notify(&self.changed);
         // Only release staging reservations after the live accounting commit.
         drop(self);
@@ -1052,6 +1096,9 @@ impl Inner {
         let read = self.db.begin_read()?;
         let blobs = read.open_table(BLOBS)?;
         let layouts = read.open_table(BLOB_LAYOUTS)?;
+        if !blobs.is_empty()? {
+            self.allocation_policy.settle_recovery()?;
+        }
         let mut stale_layouts = Vec::new();
         for entry in layouts.iter()? {
             let (id, _) = entry?;
@@ -1450,7 +1497,7 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
-        let allocation_forecast = allocation::Forecast::new(&root.join("staging"))?;
+        let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1464,7 +1511,8 @@ impl NativeStore {
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,
-            allocation_forecast,
+            allocation_policy,
+            deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
@@ -1550,15 +1598,19 @@ impl NativeStore {
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         staged.as_file().sync_all()?;
         let metadata = staged.as_file().metadata()?;
-        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
-        Ok(StagedBlob {
+        let allocation = self.inner.allocation_policy.stage(&metadata)?;
+        let reservation = budget.finish_verified(allocation.bytes())?;
+        let mut stage = StagedBlob {
             path: staged.into_temp_path(),
             metadata,
+            allocation,
             reference,
             encoding: BlobEncoding::ZstdChunks,
             owner: Arc::clone(&self.inner),
             reservation,
-        })
+        };
+        stage.admit_standalone(self)?;
+        Ok(stage)
     }
 
     /// Verify incoming physical content and retain indexed compressed frames.
@@ -1595,7 +1647,7 @@ impl NativeStore {
     }
 
     pub(crate) fn staging_forecast(&self, size: u64, encoding: BlobEncoding) -> Result<u64> {
-        self.inner.allocation_forecast.file(size, encoding)
+        self.inner.allocation_policy.forecast(size, encoding)
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
@@ -1883,6 +1935,33 @@ impl NativeStore {
         Ok(true)
     }
 
+    pub(crate) fn deferred_allocation(&self) -> bool {
+        self.inner.allocation_policy.deferred()
+    }
+
+    pub(crate) fn settle_staging_pressure<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a mut StagedBlob>,
+    ) -> Result<bool> {
+        let mut members = members
+            .into_iter()
+            .filter(|blob| blob.allocation.provisional())
+            .peekable();
+        if members.peek().is_none() {
+            return Ok(true);
+        }
+        let snapshot = self
+            .inner
+            .allocation_policy
+            .snapshot()?
+            .context("missing allocation clock")?;
+        let mut complete = true;
+        for blob in members {
+            complete &= blob.settle_allocation(self, snapshot)?;
+        }
+        Ok(complete)
+    }
+
     /// Atomically admit a complete group of sealed compiler captures. Pin
     /// independently published duplicates before measuring the resident
     /// delta. A failed admission leaves both captures and original pins
@@ -1894,7 +1973,7 @@ impl NativeStore {
     pub fn admit_captured_group(
         &self,
         existing: &mut UploadReservation,
-        staged: &[StagedBlob],
+        staged: &mut [StagedBlob],
     ) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&existing.inner, &self.inner),
@@ -1910,7 +1989,7 @@ impl NativeStore {
             "incomplete captured group"
         );
         let mut seen = BTreeSet::new();
-        for blob in staged {
+        for blob in &*staged {
             ensure!(
                 Arc::ptr_eq(&blob.owner, &self.inner)
                     && candidates.get(&blob.reference.id) == Some(&blob.reference.size)
@@ -1918,8 +1997,32 @@ impl NativeStore {
                 "invalid captured group"
             );
         }
-        let duplicates = self.reserve_blobs(&candidates)?;
+        let result = self.admit_capture_members(
+            existing,
+            staged,
+            &candidates,
+            !staged.iter().any(|blob| blob.allocation.provisional()),
+        );
+        if !allocation::is_pressure(&result) || !self.inner.allocation_policy.deferred() {
+            return result;
+        }
+        if !self.settle_staging_pressure(staged.iter_mut())? {
+            return Err(crate::NativeServiceBusy.into());
+        }
+        self.admit_capture_members(existing, staged, &candidates, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn admit_capture_members(
+        &self,
+        existing: &mut UploadReservation,
+        staged: &[StagedBlob],
+        candidates: &BTreeMap<ContentId, u64>,
+        record_pressure: bool,
+    ) -> Result<()> {
+        let duplicates = self.reserve_blobs(candidates)?;
         let missing: BTreeSet<_> = duplicates.missing().iter().map(|blob| blob.id).collect();
+        let unsettled = existing.unsettled_allocations()? || duplicates.unsettled_allocations()?;
         let already_present = existing
             .allocated_bytes()?
             .checked_add(duplicates.allocated_bytes()?)
@@ -1928,14 +2031,28 @@ impl NativeStore {
             .iter()
             .map(|blob| {
                 let additional = if missing.contains(&blob.reference.id) {
-                    blob.allocated_bytes()?
+                    blob.allocated_bytes()
                 } else {
                     0
                 };
-                Ok((&blob.reservation, additional))
+                (&blob.reservation, additional)
             })
-            .collect::<Result<Vec<_>>>()?;
-        space::StagingReservation::admit_group(self, already_present, &charges)?;
+            .collect::<Vec<_>>();
+        let admission = space::StagingReservation::admit_group(
+            self,
+            already_present,
+            &charges,
+            record_pressure,
+        );
+        if record_pressure
+            && unsettled
+            && admission
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
+        {
+            return Err(crate::NativeServiceBusy.into());
+        }
+        admission?;
         existing.merge_pins(duplicates)
     }
 
@@ -2009,6 +2126,10 @@ impl NativeStore {
                 Attachment::Live => {}
                 Attachment::Repair => {
                     let blob = staged.remove(&id).context("validated repair disappeared")?;
+                    let charge = blob.allocated_bytes();
+                    publication
+                        .allocations
+                        .push((id, blob.allocation.provisional().then_some(charge)));
                     layouts.insert(&id.0, blob.encoding as u8)?;
                     publication.reservations.push(
                         self.inner
@@ -2018,15 +2139,19 @@ impl NativeStore {
                         id,
                         Some(allocation::Class::Live),
                         Some(allocation::Class::Live),
-                        Some(allocation::measure(&self.inner.blob_path(id))?),
+                        Some(charge),
                     )?;
                 }
                 Attachment::Resurrect | Attachment::Insert => {
-                    if disposition == Attachment::Insert {
+                    let measured = if disposition == Attachment::Insert {
                         let blob = staged
                             .remove(&id)
                             .context("validated staged content disappeared")?;
                         let encoding = blob.encoding;
+                        let charge = blob.allocated_bytes();
+                        publication
+                            .allocations
+                            .push((id, blob.allocation.provisional().then_some(charge)));
                         publication.reservations.push(
                             self.inner
                                 .install_blob(blob, &mut publication.directories)?,
@@ -2036,14 +2161,14 @@ impl NativeStore {
                             previous_layout.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
-                    }
+                        Some(charge)
+                    } else {
+                        None
+                    };
                     let from = pending
                         .get(&id.0)?
                         .is_some()
                         .then_some(allocation::Class::Pending);
-                    let measured = (disposition == Attachment::Insert)
-                        .then(|| allocation::measure(&self.inner.blob_path(id)))
-                        .transpose()?;
                     allocations.transition(id, from, Some(allocation::Class::Live), measured)?;
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
@@ -2467,6 +2592,7 @@ impl NativeStore {
                 )?;
             }
             write.commit()?;
+            self.inner.remove_allocations(&completed);
         }
         Ok(GarbageCollected {
             blobs: u64::try_from(completed.len())?,
@@ -2573,6 +2699,10 @@ impl UploadReservation {
     #[cfg(test)]
     pub(crate) const fn owner_pin_capacity(&self) -> (usize, usize) {
         (self.reserved.len(), self.reserved.capacity())
+    }
+
+    pub(crate) fn unsettled_allocations(&self) -> Result<bool> {
+        self.inner.has_unsettled(self.reserved.iter().copied())
     }
 
     pub(crate) fn allocated_bytes(&self) -> Result<u64> {
