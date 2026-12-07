@@ -56,6 +56,8 @@ pub struct NativeInputPlan {
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
+    /// The compiler qualified exactly this source tree in its projected namespace.
+    pub verified_tree: Option<crate::build_runtime::TreeId>,
 }
 
 #[cfg(all(

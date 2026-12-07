@@ -14,6 +14,10 @@ use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod execution;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use execution::{ExecutionProjection, expected_preprocessing};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrefixMap {
@@ -27,6 +31,9 @@ pub(super) struct NativeSourcePaths {
     // prefix when the longer maps are supplied last.
     maps: Vec<PrefixMap>,
     debug_only: bool,
+    /// Explicit debug/file prefix maps belong to the caller. For serialized
+    /// IR, discover execution roots without injecting a competing debug map.
+    explicit_prefix_maps: bool,
 }
 
 impl NativeSourcePaths {
@@ -73,6 +80,7 @@ impl NativeSourcePaths {
         let mut paths = Self {
             maps: Vec::new(),
             debug_only: false,
+            explicit_prefix_maps: false,
         };
         // Per-package OUT_DIR is the most specific stable identity, including
         // generated sources copied there by a build script. It deliberately
@@ -137,13 +145,32 @@ impl NativeSourcePaths {
         let mut paths = Self {
             maps: Vec::new(),
             debug_only: true,
+            explicit_prefix_maps: false,
         };
         let mut roots = Vec::new();
         for arg in args.common_args.iter().chain(&args.preprocessor_args) {
             let Some(text) = arg.to_str() else {
                 continue;
             };
-            if let Some(mapping) = text.strip_prefix("-fmacro-prefix-map=") {
+            let mapping = if let Some(mapping) = text.strip_prefix("-fmacro-prefix-map=") {
+                Some(mapping)
+            } else if let Some(mapping) = text
+                .strip_prefix("-ffile-prefix-map=")
+                .or_else(|| text.strip_prefix("-fdebug-prefix-map="))
+            {
+                if serialized_state(args) != SerializedState::Ir {
+                    return None;
+                }
+                paths.explicit_prefix_maps = true;
+                Some(mapping)
+            } else if explicit_debug_coordinates(text) {
+                // Coverage and explicit compilation directories retain their
+                // separate runtime/debug coordinate contracts.
+                return None;
+            } else {
+                None
+            };
+            if let Some(mapping) = mapping {
                 let (from, _) = mapping.split_once('=')?;
                 let root = Path::new(from);
                 if !project_coordinate(root) || !root.is_dir() {
@@ -153,10 +180,6 @@ impl NativeSourcePaths {
                 if !roots.contains(&root) {
                     roots.push(root);
                 }
-            } else if explicit_debug_coordinates(text) {
-                // User debug/file/profile mappings define the output contract.
-                // Do not change their precedence or source spelling.
-                return None;
             }
         }
         for (index, root) in roots.into_iter().enumerate() {
@@ -201,20 +224,27 @@ impl NativeSourcePaths {
         let Some(text) = argument.to_str() else {
             return argument.to_owned();
         };
+        let option = if text.starts_with("-fmacro-prefix-map=") {
+            "-fmacro-prefix-map="
+        } else if self.explicit_prefix_maps && text.starts_with("-ffile-prefix-map=") {
+            "-ffile-prefix-map="
+        } else if self.explicit_prefix_maps && text.starts_with("-fdebug-prefix-map=") {
+            "-fdebug-prefix-map="
+        } else {
+            return argument.to_owned();
+        };
         let Some((from, to)) = text
-            .strip_prefix("-fmacro-prefix-map=")
-            .and_then(|mapping| mapping.split_once('='))
+            .strip_prefix(option)
+            .and_then(|map| map.split_once('='))
         else {
             return argument.to_owned();
         };
         let mapped = self.map_bytes(from.as_bytes());
         match mapped {
             Cow::Borrowed(_) => argument.to_owned(),
-            Cow::Owned(mapped) => format!(
-                "-fmacro-prefix-map={}={to}",
-                String::from_utf8_lossy(&mapped)
-            )
-            .into(),
+            Cow::Owned(mapped) => {
+                format!("{option}{}={to}", String::from_utf8_lossy(&mapped)).into()
+            }
         }
     }
 
@@ -307,14 +337,17 @@ impl NativeSourcePaths {
     }
 
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
-        self.maps.iter().map(|map| {
-            let option = if self.debug_only {
-                "-fdebug-prefix-map"
-            } else {
-                "-ffile-prefix-map"
-            };
-            format!("{option}={}={}", map.physical, map.canonical).into()
-        })
+        self.maps
+            .iter()
+            .filter(|_| !self.explicit_prefix_maps)
+            .map(|map| {
+                let option = if self.debug_only {
+                    "-fdebug-prefix-map"
+                } else {
+                    "-ffile-prefix-map"
+                };
+                format!("{option}={}={}", map.physical, map.canonical).into()
+            })
     }
 
     /// Filename builtins are evaluated by the front end, after ordinary
@@ -345,9 +378,10 @@ impl NativeSourcePaths {
             .chain(&args.common_args)
             .chain(&args.arch_args)
             .filter_map(|arg| {
-                let mapping = arg
-                    .as_encoded_bytes()
-                    .strip_prefix(b"-fmacro-prefix-map=")?;
+                let bytes = arg.as_encoded_bytes();
+                let mapping = bytes
+                    .strip_prefix(b"-fmacro-prefix-map=")
+                    .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))?;
                 let separator = memchr::memchr(b'=', mapping)?;
                 Some((&mapping[..separator], &mapping[separator + 1..]))
             })
@@ -601,12 +635,29 @@ fn explicit_debug_coordinates(argument: &str) -> bool {
 /// stream; LLVM IR retains its original source filename. PCH and module
 /// artifacts similarly carry source-manager state. Until their execution
 /// namespace is lowered, the physical coordinates remain real inputs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SerializedState {
+    None,
+    Ir,
+    Ast,
+}
+
 pub(super) fn serialized_compiler_paths(args: &ParsedArguments) -> bool {
+    serialized_state(args) != SerializedState::None
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn serialized_ir(args: &ParsedArguments) -> bool {
+    serialized_state(args) == SerializedState::Ir
+}
+
+fn serialized_state(args: &ParsedArguments) -> SerializedState {
     if args.language.is_c_like_header() || args.language == Language::CxxModule {
-        return true;
+        return SerializedState::Ast;
     }
     let mut lto = false;
     let mut bitcode = false;
+    let mut llvm = false;
     for arg in args
         .preprocessor_args
         .iter()
@@ -619,23 +670,26 @@ pub(super) fn serialized_compiler_paths(args: &ParsedArguments) -> bool {
             b"-flto" => lto = true,
             b"-fembed-bitcode=off" => bitcode = false,
             b"-fembed-bitcode" | b"-fembed-bitcode-marker" => bitcode = true,
-            b"-emit-llvm"
-            | b"-emit-pch"
-            | b"-emit-module"
-            | b"-emit-module-interface"
-            | b"-emit-header-unit" => return true,
+            b"-emit-llvm" => llvm = true,
+            b"-emit-pch" | b"-emit-module" | b"-emit-module-interface" | b"-emit-header-unit" => {
+                return SerializedState::Ast;
+            }
             _ if bytes.starts_with(b"-flto=") => lto = true,
             _ if bytes.starts_with(b"-fembed-bitcode=") => bitcode = true,
             _ if bytes.starts_with(b"-fmodule-output")
                 || bytes.starts_with(b"-fmodule-file")
                 || bytes == b"-include-pch" =>
             {
-                return true;
+                return SerializedState::Ast;
             }
             _ => {}
         }
     }
-    lto || bitcode
+    if lto || bitcode || llvm {
+        SerializedState::Ir
+    } else {
+        SerializedState::None
+    }
 }
 
 /// Explicit assembler file directives can observe remaps independently of
@@ -1030,6 +1084,7 @@ mod tests {
     fn markers_are_not_source_literals_or_comments() {
         let paths = NativeSourcePaths {
             debug_only: false,
+            explicit_prefix_maps: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/physical".into(),
                 canonical: "/stable".into(),
@@ -1106,6 +1161,7 @@ char ch = 'a';
     fn combined_source_analysis_preserves_original_marker_coordinates() {
         let paths = NativeSourcePaths {
             debug_only: false,
+            explicit_prefix_maps: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1153,6 +1209,7 @@ const char *raw = u8R"raw(
 
         let paths = NativeSourcePaths {
             debug_only: false,
+            explicit_prefix_maps: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1297,6 +1354,7 @@ const char *raw = u8R"raw(
     fn single_object_delivery_path_does_not_partition_result() {
         let paths = NativeSourcePaths {
             debug_only: false,
+            explicit_prefix_maps: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/lease".into(),
                 canonical: "/stable".into(),
