@@ -19,12 +19,19 @@ fn oversized_manifest_is_shared_while_live_without_idle_cache_ownership() -> Res
     });
     let mut catalog = ManifestCatalog::default();
     catalog.remember(id, Arc::clone(&input), 2, 1);
-    assert!(catalog.entries.is_empty());
-    assert!(Arc::ptr_eq(
-        &catalog.get(id).context("live manifest not shared")?,
-        &input,
-    ));
+    let held = catalog.get(id).context("live manifest not shared")?;
+    assert_eq!(held.manifest, input.manifest);
+    assert_eq!(held.blobs, input.blobs);
     drop(input);
+    assert_eq!(
+        catalog
+            .get(id)
+            .context("second live owner lost")?
+            .manifest
+            .id()?,
+        id
+    );
+    drop(held);
     assert!(catalog.get(id).is_none());
     Ok(())
 }

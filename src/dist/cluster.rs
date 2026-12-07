@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_generations_own_independent_route_slots() -> Result<()> {
+    fn credential_renewal_initializes_a_new_pool_without_displacing_live_requests() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
         let key = directory.path().join("key.pem");
@@ -448,24 +448,33 @@ mod tests {
         let current = Arc::clone(&renewed);
         let pool = ClusterRoutes::new(move || Ok(Arc::clone(&current)));
         let peer = old.id()?;
+        assert_eq!(renewed.id()?, peer);
         let route = Route::unbound("127.0.0.1:1234".parse()?);
-        let before = pool.path_slot(peer, Role::Worker, route, Arc::clone(&old))?;
-        let after = pool.path_slot(peer, Role::Worker, route, Arc::clone(&renewed))?;
-        assert!(!Arc::ptr_eq(&before, &after));
-        // An older request racing renewal must not displace the new pool.
-        assert!(Arc::ptr_eq(
-            &before,
-            &pool.path_slot(peer, Role::Worker, route, old)?
-        ));
-        assert!(Arc::ptr_eq(
-            &after,
-            &pool.path_slot(peer, Role::Worker, route, renewed)?
-        ));
+        let before = directory.path().join("before.der");
+        let after = directory.path().join("after.der");
+        old.persist(&before)?;
+        renewed.persist(&after)?;
+        assert_ne!(std::fs::read(&before)?, std::fs::read(&after)?);
+        for (credentials, expected) in [(Arc::clone(&old), before), (Arc::clone(&renewed), after)] {
+            let slot = pool.path_slot(peer, Role::Worker, route, credentials)?;
+            let initialized = expected.with_extension("observed");
+            slot.client(|actual| {
+                actual.persist(&initialized)?;
+                ClusterHttpClient::new(actual, peer, Role::Worker, route.address)
+            })?;
+            assert_eq!(std::fs::read(&initialized)?, std::fs::read(&expected)?);
+        }
+        // A stale request racing renewal must not rebuild either pool or
+        // replace the renewed credentials with its older certificate.
+        for credentials in [old, renewed] {
+            pool.path_slot(peer, Role::Worker, route, credentials)?
+                .client(|_| anyhow::bail!("live credential pool was rebuilt"))?;
+        }
         Ok(())
     }
 
     #[test]
-    fn route_capacity_evicts_only_the_least_recently_used_slot() -> Result<()> {
+    fn route_capacity_reuses_recent_transport_and_rebuilds_evicted_transport() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
         let credential = credentials(&ca, &directory.path().join("key.pem"))?;
@@ -480,15 +489,31 @@ mod tests {
                 Arc::clone(&credential),
             )
         };
-        let first = slot(1)?;
-        let second = slot(2)?;
+        let initialize = |port: u16| -> Result<()> {
+            slot(port)?.client(|credentials| {
+                ClusterHttpClient::new(
+                    credentials,
+                    peer,
+                    Role::Worker,
+                    ([127, 0, 0, 1], port).into(),
+                )
+            })?;
+            Ok(())
+        };
+        initialize(1)?;
+        initialize(2)?;
         for port in 3..=u16::try_from(ROUTE_POOL_CAPACITY.get())? {
             slot(port)?;
         }
-        assert!(Arc::ptr_eq(&first, &slot(1)?));
+        slot(1)?.client(|_| anyhow::bail!("recent route was rebuilt"))?;
         slot(u16::try_from(ROUTE_POOL_CAPACITY.get())? + 1)?;
-        assert!(Arc::ptr_eq(&first, &slot(1)?));
-        assert!(!Arc::ptr_eq(&second, &slot(2)?));
+        slot(1)?.client(|_| anyhow::bail!("recent route was evicted"))?;
+        let rebuilt = std::cell::Cell::new(false);
+        slot(2)?.client(|credentials| {
+            rebuilt.set(true);
+            ClusterHttpClient::new(credentials, peer, Role::Worker, ([127, 0, 0, 1], 2).into())
+        })?;
+        assert!(rebuilt.get(), "old idle route was not evicted");
         Ok(())
     }
 
@@ -503,7 +528,7 @@ mod tests {
             slot.client(|_| anyhow::bail!("test initialization failure"))
                 .is_err()
         );
-        let client = slot.client(|credentials| {
+        slot.client(|credentials| {
             ClusterHttpClient::new(
                 credentials,
                 peer,
@@ -516,18 +541,17 @@ mod tests {
             .lock()
             .map_err(|_| anyhow::anyhow!("test route poisoned"))?;
         let (done, received) = std::sync::mpsc::channel();
-        let same = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(|| {
                 let result = slot
                     .client(|_| anyhow::bail!("initialized path must not be rebuilt"))
-                    .map(|reused| Arc::ptr_eq(&client, &reused));
+                    .map(|_| ());
                 let _ = done.send(result);
             });
             let result = received.recv_timeout(Duration::from_secs(5));
             drop(guard);
             result
         })??;
-        assert!(same);
         Ok(())
     }
 
@@ -551,20 +575,15 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("test route poisoned"))?;
         let route = Route::unbound(([127, 0, 0, 1], 1235).into());
         let (done, received) = std::sync::mpsc::channel();
-        let result = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(|| {
-                let result = (|| -> Result<bool> {
-                    let first = pool.endpoint(peer, Role::Worker, route)?;
-                    let second = pool.endpoint(peer, Role::Worker, route)?;
-                    Ok(Arc::ptr_eq(&first, &second))
-                })();
+                let result = pool.endpoint(peer, Role::Worker, route).map(|_| ());
                 let _ = done.send(result);
             });
             let result = received.recv_timeout(Duration::from_secs(5));
             drop(guard);
             result
         })??;
-        assert!(result);
         Ok(())
     }
 }

@@ -799,12 +799,6 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
     )?;
     fs::remove_file(store.inner.blob_path(object.id))?;
     assert!(store.lookup(published.action)?.is_none());
-    {
-        let pins = store.inner.lock_pins()?;
-        assert!(!pins.actions.contains_key(&published.action));
-        assert!(!pins.blobs.contains_key(&object.id));
-        drop(pins);
-    }
     assert_eq!(
         store.result_receipt(published.action)?,
         Some(result(object))
@@ -818,6 +812,13 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
     )?;
     assert_eq!(repaired.manifest(), &result(object));
     assert_eq!(store.stats()?.logical_bytes, 6);
+    drop(repaired);
+    assert!(matches!(
+        store.evict(published.action)?,
+        Eviction::Removed { .. }
+    ));
+    store.collect_garbage(8)?;
+    assert!(store.open_available_blob(object)?.is_none());
     Ok(())
 }
 
@@ -1489,21 +1490,25 @@ fn last_result_snapshot_drop_cannot_remove_replacement_pin() -> Result<()> {
         acquired
     })?
     .context("replacement pin missing")?;
-    {
-        let pins = store.inner.lock_pins()?;
-        assert_eq!(pins.blobs.get(&blob.id), Some(&1));
-        assert!(
-            pins.results
-                .get(&published.result)
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&replacement.content)))
-        );
-        drop(pins);
-    }
+    // A replacement snapshot must remain reusable without decoding its
+    // manifest again, even after the previous destructor completes.
+    let reused = store
+        .inner
+        .lock_pins()?
+        .pin_result(&store.inner, published.action, published.result, &mut None)?
+        .context("replacement snapshot was discarded")?;
     drop(replacement);
-    let pins = store.inner.lock_pins()?;
-    assert!(!pins.results.contains_key(&published.result));
-    assert!(!pins.blobs.contains_key(&blob.id));
-    drop(pins);
+    assert_eq!(store.evict(published.action)?, Eviction::Pinned);
+    let mut bytes = Vec::new();
+    reused.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"content");
+    drop(reused);
+    assert!(matches!(
+        store.evict(published.action)?,
+        Eviction::Removed { .. }
+    ));
+    store.collect_garbage(8)?;
+    assert!(store.open_available_blob(blob)?.is_none());
     Ok(())
 }
 

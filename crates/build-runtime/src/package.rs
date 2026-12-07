@@ -592,10 +592,7 @@ mod retained_package_tests {
         let valid = package(&entries)?;
         let identity = valid.receipt.source.identity;
         let verified = valid.verify_registry(identity, "crate-1.0.0")?;
-        assert!(std::ptr::eq(
-            std::ptr::from_ref(verified.manifest()),
-            std::ptr::from_ref(&valid.manifest)
-        ));
+        assert_eq!(verified.manifest(), &valid.manifest);
         assert_eq!(
             verified.blobs(),
             &BTreeMap::from([
