@@ -222,13 +222,28 @@ See [native compilation architecture](Architecture.md) and
 ## Incremental sessions
 
 An exact action lookup always precedes execution. On an exact miss the worker
-derives a separate incremental family identity from the compiler toolchain,
-platform, realized command environment and stable arguments. Changed source
-and extern contents remain in the exact result identity. Extern paths are
-excluded from the advisory family identity, but binding names and modifiers
-are retained. A worker keeps one active session per family. Concurrent
-builds have private workspaces; a late completion cannot replace a head
-published by a more recently started build on that worker.
+derives two advisory identities:
+
+- The retention family describes the logical crate, target, phase, effective
+  compiler options, canonical source coordinate and stable environment.
+  Versioned dependency and generated-output paths, crate versions, compiler
+  revisions and rustc metadata disambiguators do not themselves create
+  additional retained families.
+- The compatibility identity includes the toolchain tree and rustc metadata
+  disambiguators. An incompatible predecessor is not restored, but is retired
+  when a successful successor is published.
+
+All actual compiler inputs remain in the exact result identity. Native
+planning uses version-independent disambiguators for local workspace
+packages, including equivalent worktrees, and retains distinct identities
+for external package versions that can coexist in a dependency graph.
+Stock Cargo may change its disambiguator on a version change; this still
+supersedes the old advisory head without assuming warm reuse. Extern binding
+names and modifiers remain significant. A worker keeps one active session
+per family. Concurrent builds have private workspaces; a late completion
+cannot replace a head published by a more recently started build on that
+worker. Publication generation, not semantic version order or Git ancestry,
+determines supersession.
 
 A selected CAS tree is leased, materialized as a private writable directory,
 and bound to the reserved incremental path in the sandbox. The compiler
@@ -246,7 +261,15 @@ input trees under cache pressure. Retention and seed restoration failures do
 not replace exact results.
 There is no shared mutable compiler session or separate payload cache.
 
-Qualification must establish real rustc/Clippy behavior including warm and
-cold output equivalence, changed externs, split linking and workload speedup.
+For recognized GNU Rust archives, the incremental output contract normalizes
+the random invocation suffix in Rust object member names and their structured
+rmeta-link references together, preserving member lengths, object contents
+and symbol offsets. Unrecognized layouts and explicit split-debuginfo or
+save-temps modes retain their original bytes.
+
+Real sandbox tests verify cross-version query-graph loading, byte-identical
+warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
+Split-linked generated artifacts, Clippy, dependency-change workloads and
+workload speedup require further qualification.
 The initial index is worker-local; scheduler affinity and cross-worker
-session acquisition remain separate work.
+session acquisition and supersession remain separate work.
