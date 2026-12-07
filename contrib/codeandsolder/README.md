@@ -118,7 +118,7 @@ hosts. See [combined node activation](../../docs/Releasing.md#combined-node-acti
 
 On the designated controller only, install a root-owned inventory
 `/etc/sccache/fleet-update.conf` with exactly one scheduler and every build
-origin, one `scheduler HOST` or `origin HOST` per line. Use `local` for
+origin, one `scheduler HOST` or `origin HOST` per line. For NAT-isolated origins, see the [restricted outbound SSH transport](fleet-transport/README.md). Use `local` for
 the controller itself, or root SSH aliases with noninteractive
 authentication. The existing update service then invokes the coordinator;
 do not enable independent release timers on the remaining nodes. Review

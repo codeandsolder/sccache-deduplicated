@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Forced command for a dedicated fleet-origin SSH key. This endpoint
+# grants only the updater participant protocol, never a root shell.
+set -euo pipefail
+uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+prefix='/usr/local/libexec/sccache-release-update'
+command=${SSH_ORIGINAL_COMMAND:-}
+# Shell metacharacters, additional arguments, whitespace and alternate
+# executables are all rejected. Never evaluate remote shell source.
+if [[ "$command" =~ ^$prefix\ --fleet-participant\ origin\ $uuid(\ sccache-ci-[0-9a-f]{40})?$ ||
+      "$command" =~ ^$prefix\ --fleet-(recover|open)\ $uuid\ (commit|abort)$ ]]; then
+    read -r -a args <<< "$command"
+    exec "${args[@]}"
+fi
+echo 'fleet-origin: only the fleet participant protocol is authorized' >&2
+exit 64

@@ -3,21 +3,23 @@
 # must contain every managed build origin and exactly one scheduler.
 set -Eeuo pipefail
 umask 077
-usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY]" >&2; exit 64; }
+usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY] [--ssh-config FILE]" >&2; exit 64; }
 (( $# >= 1 )) || usage
 inventory=$1; shift
 state_dir=/var/lib/sccache-autoupdate/fleet
 tag=
+ssh_config=
 while (( $# )); do
     (( $# >= 2 )) || usage
     case "$1" in
         --tag) tag=$2 ;;
         --state-dir) state_dir=$2 ;;
+        --ssh-config) ssh_config=$2 ;;
         *) usage ;;
     esac
     shift 2
 done
-[[ "$state_dir" == /* && ( -z "$tag" || "$tag" =~ ^[a-zA-Z0-9._-]+$ ) ]] || usage
+[[ "$state_dir" == /* && ( -z "$tag" || "$tag" =~ ^[a-zA-Z0-9._-]+$ ) && ( -z "$ssh_config" || "$ssh_config" == /* ) ]] || usage
 updater=/usr/local/libexec/sccache-release-update
 install -d -m 0700 "$state_dir"
 exec 8>"$state_dir/lock"
@@ -31,11 +33,31 @@ if [[ -f "$journal" ]]; then
     inventory_text=$(jq -er '.inventory[] | [.role,.host] | join(" ")' "$journal")
     decision=$(jq -er .decision "$journal")
     [[ "$decision" =~ ^(pending|commit|abort)$ ]] || exit 78
+    # Resolve using the same controller configuration as the original run.
+    # An operator may update that file to restore a failed route, but not
+    # silently select a different config when recovering a decision.
+    recorded_config=$(jq -er '.ssh_config // ""' "$journal")
+    [[ -z "$ssh_config" || "$ssh_config" == "$recorded_config" ]] || usage
+    ssh_config=$recorded_config
+
 else
     [[ -r "$inventory" ]] || usage
     inventory_text=$(cat "$inventory")
     transaction=$(cat /proc/sys/kernel/random/uuid)
     decision=pending
+    if [[ -z "$ssh_config" && -e /etc/sccache/fleet-ssh.conf ]]; then
+        ssh_config=/etc/sccache/fleet-ssh.conf
+    fi
+fi
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -T)
+if [[ -n "$ssh_config" ]]; then
+    [[ "$ssh_config" == /* && -f "$ssh_config" && ! -L "$ssh_config" &&
+       $(stat -c '%u:%a' "$ssh_config") =~ ^[0-9]+:(600|644)$ ]] || {
+        echo 'fleet-update: invalid SSH configuration' >&2
+        exit 78
+    }
+    [[ $(stat -c %u "$ssh_config") == "$EUID" ]] || exit 78
+    ssh_options+=(-F "$ssh_config")
 fi
 declare -a hosts=() roles=() inputs=() outputs=() children=() locked=()
 scheduler=-1
@@ -113,7 +135,7 @@ invoke() {
         "$updater" "$@"
     else
         # The command and its arguments are restricted literal tokens.
-        ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- "${hosts[i]}" "$updater $*"
+        ssh "${ssh_options[@]}" -- "${hosts[i]}" "$updater $*"
     fi
 }
 recover_all() {
@@ -141,8 +163,8 @@ fi
 # Persist the ordered participant set and requested release before launching
 # SSH. The resolved immutable source SHA is recorded before CLOSE.
 for i in "${!hosts[@]}"; do printf '%s\t%s\n' "${roles[i]}" "${hosts[i]}"; done |
-    jq -Rn --arg transaction "$transaction" --arg tag "$tag" \
-    '{transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
+    jq -Rn --arg transaction "$transaction" --arg tag "$tag" --arg ssh_config "$ssh_config" \
+    '{transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",ssh_config:$ssh_config,inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
 for i in "${!hosts[@]}"; do
     mkfifo "$scratch/$i.in" "$scratch/$i.out"
     # Start readers/writers concurrently. Do not retain earlier participants'
