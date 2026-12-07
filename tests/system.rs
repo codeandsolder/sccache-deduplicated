@@ -496,7 +496,7 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     let reference = ["test1.o", "test1.dwo"].map(|name| {
         let path = tempdir.join(name);
         let bytes = fs::read(&path).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0);
         fs::remove_file(path).unwrap();
         bytes
     });
@@ -535,7 +535,7 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
         assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
         assert_eq!(&2, info.stats.cache_misses.get("C/C++").unwrap());
     });
-    assert!(!fs::read(tempdir.join("test2.dwo")).unwrap().is_empty());
+    assert_ne!(fs::metadata(tempdir.join("test2.dwo")).unwrap().len(), 0);
     let relocated = fs::read(tempdir.join("test2.o")).unwrap();
     assert!(
         relocated
@@ -623,7 +623,7 @@ fn test_gcc_clang_defines_diagnostics_and_depfiles(compiler: &Compiler, tempdir:
             .assert()
             .success()
             .stderr(predicates::str::contains("warning:").from_utf8().not());
-        assert!(!fs::read(destination).unwrap().is_empty());
+        assert_ne!(fs::metadata(destination).unwrap().len(), 0);
         let dependencies = fs::read_to_string(tempdir.join(depfile)).unwrap();
         let (target, prerequisites) = dependencies.split_once(':').unwrap();
         assert_eq!(target.trim(), object);
