@@ -54,42 +54,20 @@ impl RootMapping {
     }
 }
 
-/// Keep the declared root precedence and the textual rewrite precedence in
-/// one immutable plan. Root edits rebuild only the derived index, not a copy
-/// of the path strings. Equal-length aliases retain declaration order.
+/// Longest-prefix relocation with explicit literal input placements.
+/// Declaration order breaks ties between relocated aliases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootMappings {
     declared: Vec<RootMapping>,
-    text_order: Vec<(usize, usize)>,
     literal_roots: Vec<PathBuf>,
 }
 
 impl RootMappings {
-    fn new(declared: Vec<RootMapping>) -> Self {
-        let mut result = Self {
+    const fn new(declared: Vec<RootMapping>) -> Self {
+        Self {
             declared,
-            text_order: Vec::new(),
             literal_roots: Vec::new(),
-        };
-        result.reindex();
-        result
-    }
-
-    fn reindex(&mut self) {
-        self.text_order.clear();
-        for (root, mapping) in self.declared.iter().enumerate() {
-            self.text_order.extend(
-                mapping
-                    .aliases
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, alias)| alias.to_str().is_some())
-                    .map(|(alias, _)| (root, alias)),
-            );
         }
-        self.text_order.sort_by_key(|&(root, alias)| {
-            std::cmp::Reverse(self.declared[root].aliases[alias].as_os_str().len())
-        });
     }
 
     fn iter(&self) -> impl Iterator<Item = &RootMapping> {
@@ -105,18 +83,15 @@ impl RootMappings {
             && !root.aliases.contains(&alias)
         {
             root.aliases.push(alias);
-            self.reindex();
         }
     }
 
     fn retain(&mut self, predicate: impl FnMut(&RootMapping) -> bool) {
         self.declared.retain(predicate);
-        self.reindex();
     }
 
     fn prepend(&mut self, root: RootMapping) {
         self.declared.insert(0, root);
-        self.reindex();
     }
 
     fn normalize(&self, value: &OsStr) -> OsString {
@@ -132,27 +107,17 @@ impl RootMappings {
         // another physical input, and literal placements must shadow their
         // relocated ancestors without rewriting embedded path prefixes.
         let mut matches = std::collections::BTreeMap::new();
-        for literal in &self.literal_roots {
-            if let Some(physical) = literal.to_str() {
-                for (start, _) in text.match_indices(physical) {
-                    let end = start + physical.len();
-                    if embedded_path_match_is_token(text, start, end) {
-                        matches
-                            .entry(start)
-                            .and_modify(|entry: &mut (usize, &str)| {
-                                if end > entry.0 {
-                                    *entry = (end, physical);
-                                }
-                            })
-                            .or_insert((end, physical));
-                    }
-                }
-            }
-        }
-        for &(root, alias) in &self.text_order {
-            let mapping = &self.declared[root];
-            let (Some(physical), Some(canonical)) =
-                (mapping.aliases[alias].to_str(), mapping.canonical.to_str())
+        let placements = self
+            .literal_roots
+            .iter()
+            .map(|path| (path.as_path(), path.as_path()))
+            .chain(self.declared.iter().flat_map(|root| {
+                root.aliases
+                    .iter()
+                    .map(|alias| (alias.as_path(), root.canonical.as_path()))
+            }));
+        for (physical, destination) in placements {
+            let (Some(physical), Some(destination)) = (physical.to_str(), destination.to_str())
             else {
                 continue;
             };
@@ -161,12 +126,12 @@ impl RootMappings {
                 if embedded_path_match_is_token(text, start, end) {
                     matches
                         .entry(start)
-                        .and_modify(|entry| {
+                        .and_modify(|entry: &mut (usize, &str)| {
                             if end > entry.0 {
-                                *entry = (end, canonical);
+                                *entry = (end, destination);
                             }
                         })
-                        .or_insert((end, canonical));
+                        .or_insert((end, destination));
                 }
             }
         }
@@ -683,6 +648,44 @@ impl CanonicalRustPaths {
         paths.is_empty() || self.preserve_observed_namespace(&paths)
     }
 
+    /// Keep the resolved targets of actual reads through a literal subtree
+    /// at their physical coordinates. In particular a generated file may be
+    /// a symlink into an otherwise independently relocated input root.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_literal_input_paths<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        if self.roots.literal_roots.is_empty() {
+            return true;
+        }
+        for path in inputs {
+            if !self
+                .roots
+                .literal_roots
+                .iter()
+                .any(|root| path.starts_with(root))
+            {
+                continue;
+            }
+            let Ok(resolved) = path.canonicalize() else {
+                return false;
+            };
+            for coordinate in [path, resolved.as_path()] {
+                if let Some((_, root, _)) = self.roots.mapped_root(coordinate) {
+                    if root.canonical == Path::new("/rust") {
+                        return false;
+                    }
+                    self.roots.preserve_literal(coordinate);
+                }
+            }
+            if !self.physical_workspace_paths_visible(path, &resolved) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The actual native command preserves source-observed values. A policy
     /// path containing a symlink or lexical parent traversal can differ from
     /// its ordinary canonical spelling without needing an exact output lease.
@@ -799,8 +802,11 @@ impl CanonicalRustPaths {
     /// suffixes in every independent root (including physical aliases).
     pub(super) fn remap_prefix_is_relocatable(&self, prefix: &Path) -> bool {
         let logical = self.to_canonical(prefix);
-        self.roots.iter().all(|root| {
-            root.aliases.iter().all(|alias| {
+        self.roots
+            .iter()
+            .flat_map(|root| &root.aliases)
+            .chain(&self.roots.literal_roots)
+            .all(|alias| {
                 let destination = self.to_canonical(alias);
                 if let Ok(suffix) = alias.strip_prefix(prefix) {
                     destination == logical.join(suffix)
@@ -810,7 +816,6 @@ impl CanonicalRustPaths {
                     !destination.starts_with(&logical) && !logical.starts_with(destination)
                 }
             })
-        })
     }
 
     pub(crate) fn canonical_cwd(&self, cwd: &Path) -> PathBuf {
@@ -1677,7 +1682,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn indexed_rewrite_preserves_nonunicode_paths() {
+    fn root_rewrite_preserves_nonunicode_paths() {
         use std::os::unix::ffi::OsStrExt as _;
         let roots = RootMappings::new(vec![RootMapping {
             aliases: vec![
@@ -1921,6 +1926,109 @@ mod tests {
             assert_eq!(paths.to_canonical(&rust), Path::new("/rust"));
             assert!(paths.native_input_is_visible(&raw_policy.join("clippy.toml")));
         }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
+    #[test]
+    fn literal_generated_tree_preserves_symlinks_and_independent_outputs() -> anyhow::Result<()> {
+        use crate::build_runtime::NativeStore;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let target = workspace.join("target");
+        let lease = root.join("lease");
+        let output = lease.join("debug/deps");
+        let actual = target.join("debug/build/owner/real");
+        let generated = actual.with_file_name("out");
+        let rust = root.join("toolchain");
+        for directory in [&workspace, &actual, &output, &rust] {
+            std::fs::create_dir_all(directory)?;
+        }
+        std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
+        std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        std::fs::write(workspace.join("lib.rs"), b"source")?;
+        std::fs::write(target.join("generated-value"), b"generated")?;
+        symlink("real", &generated)?;
+        symlink(target.join("generated-value"), actual.join("value"))?;
+        let name = OsString::from("OUT_DIR");
+        let env = [
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                workspace.clone().into_os_string(),
+            ),
+            ("CARGO_TARGET_DIR".into(), target.clone().into_os_string()),
+            (name.clone(), generated.clone().into_os_string()),
+        ];
+        let mut paths = CanonicalRustPaths::from_env_with_output_dir(
+            &env,
+            &workspace,
+            &rust,
+            Some(&output),
+            None,
+        )
+        .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        paths.normalize_generated_root(&env);
+        let observed = HashSet::from([name.clone()]);
+        assert!(paths.preserve_observed_environment_roots(&env, &observed));
+        let input = generated.join("value");
+        assert!(paths.preserve_literal_input_paths([input.as_path()]));
+        assert!(paths.native_input_is_visible(&input));
+        assert_eq!(
+            paths.to_canonical(&workspace.join("lib.rs")),
+            Path::new("/build/lib.rs")
+        );
+        assert_eq!(
+            paths.to_canonical(&output),
+            Path::new("/intermediate/debug/deps")
+        );
+        assert_eq!(
+            paths.to_canonical(&target.join("other")),
+            Path::new("/target/other")
+        );
+        assert_eq!(
+            paths.env_value_to_canonical(&name, generated.as_os_str()),
+            generated.as_os_str()
+        );
+        let embedded = format!(
+            "x={}/value;y={}/other",
+            generated.display(),
+            target.display()
+        );
+        assert_eq!(
+            paths.normalize_os_value(OsStr::new(&embedded)),
+            format!("x={}/value;y=/target/other", generated.display())
+        );
+        let mut transformer = dist::PathTransformer::new();
+        paths.add_to_transformer(&mut transformer);
+        assert_eq!(transformer.as_dist_abs(&input).as_deref(), input.to_str());
+        let mut inputs = crate::dist::pkg::CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("lib.rs"), None)?;
+        inputs.file(&input, None)?;
+        inputs.directory(&generated)?;
+        let store = NativeStore::open(&root.join("cas"))?;
+        let tree = inputs.into_native_mapping()?.prepare()?.import(&store)?;
+        let view = tree.materialize(&root, &mut || Ok(()))?;
+        let physical = |path: &Path| -> anyhow::Result<PathBuf> {
+            Ok(view.root().join(path.strip_prefix("/")?))
+        };
+        // Absolute symlink targets are worker-root relative, so inspect their
+        // original spelling and the materialized destination independently.
+        assert_eq!(
+            std::fs::read_link(physical(&generated)?)?,
+            Path::new("real")
+        );
+        assert_eq!(
+            std::fs::read_link(physical(&actual.join("value"))?)?,
+            target.join("generated-value")
+        );
+        assert_eq!(
+            std::fs::read(physical(&target.join("generated-value"))?)?,
+            b"generated"
+        );
+        assert_eq!(std::fs::read(view.root().join("build/lib.rs"))?, b"source");
         Ok(())
     }
 

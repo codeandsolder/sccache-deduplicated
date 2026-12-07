@@ -247,9 +247,13 @@ mod path_transform {
                 .iter()
                 .filter_map(|(local, dist)| {
                     let root = Path::new(dist);
-                    path.strip_prefix(root)
-                        .ok()
-                        .map(|suffix| (local, suffix, root.components().count()))
+                    let suffix = path.strip_prefix(root).ok()?;
+                    let physical = local.join(suffix);
+                    (self.layout.logical_path(&physical).as_deref() == Some(p)).then_some((
+                        local,
+                        suffix,
+                        root.components().count(),
+                    ))
                 })
                 .min_by_key(|(_, _, depth)| std::cmp::Reverse(*depth))
             {
