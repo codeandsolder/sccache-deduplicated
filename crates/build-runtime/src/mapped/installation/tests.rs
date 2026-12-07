@@ -95,91 +95,98 @@ fn prepare_verified_installation(parent: &Path) -> Result<impl FnOnce() -> Resul
     Ok(move || {
         let (still_fresh, _) = InstallationCatalog::from_prepared(&fresh_prepared)?;
         assert!(still_fresh.files.is_empty());
-        let (catalog, report) =
-            InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
-        assert_eq!(report.verified_files, 1);
-        assert_eq!(report.verified_bytes, 8);
-        assert_eq!(report.differing_files, 1);
-        assert_eq!(report.missing_files, 1);
-        let catalog_path = directory.join("catalog");
-        catalog.write(File::create(&catalog_path)?)?;
-        let (_, warm) = InstallationCatalog::attest(
-            &root,
-            std::slice::from_ref(&decoded),
-            Some(&catalog_path),
-        )?;
-        assert_eq!(warm.verified_files, 1);
-        assert_eq!(warm.reused_files, 1);
-        assert_eq!(warm.reused_bytes, 8);
-        let cache = SourceDigestCache::default().with_catalogs(vec![catalog_path.clone()]);
-        let capture = |cache: Option<&SourceDigestCache>| -> Result<TreeId> {
-            let mut mapping = MappedTree::new(metadata);
-            mapping.add_file(
-                TreePath::new(b"tool".to_vec())?,
-                tool.clone(),
-                MappedMetadata::Normalize(metadata.modified),
-            )?;
-            Ok(match cache {
-                Some(cache) => mapping.prepare_with_cache(cache, None)?,
-                None => mapping.prepare()?,
-            }
-            .id())
-        };
-        let original = capture(None)?;
+        verify_mature_installation(&directory, decoded, metadata)
+    })
+}
+
+fn verify_mature_installation(
+    directory: &Path,
+    decoded: InstallationManifest,
+    metadata: TreeMetadata,
+) -> Result<()> {
+    let root = directory.join("install");
+    let tool = root.join("tool");
+    let (catalog, report) =
+        InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
+    assert_eq!(report.verified_files, 1);
+    assert_eq!(report.verified_bytes, 8);
+    assert_eq!(report.differing_files, 1);
+    assert_eq!(report.missing_files, 1);
+    let catalog_path = directory.join("catalog");
+    catalog.write(File::create(&catalog_path)?)?;
+    let (_, warm) =
+        InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), Some(&catalog_path))?;
+    assert_eq!(warm.verified_files, 1);
+    assert_eq!(warm.reused_files, 1);
+    assert_eq!(warm.reused_bytes, 8);
+    let cache = SourceDigestCache::default().with_catalogs(vec![catalog_path.clone()]);
+    let capture = |cache: Option<&SourceDigestCache>| -> Result<TreeId> {
         let mut mapping = MappedTree::new(metadata);
         mapping.add_file(
             TreePath::new(b"tool".to_vec())?,
             tool.clone(),
             MappedMetadata::Normalize(metadata.modified),
         )?;
-        let prepared = mapping.prepare()?;
-        let (local, local_report) = InstallationCatalog::from_prepared(&prepared)?;
-        assert_eq!(local_report.verified_files, 1);
-        assert_eq!(local_report.verified_bytes, 8);
-        assert!(local.packages.is_empty());
-        let local_path = directory.join("local-catalog");
-        local.write(File::create(&local_path)?)?;
-        let local_cache = SourceDigestCache::default().with_catalogs(vec![local_path]);
-        assert_eq!(capture(Some(&local_cache))?, original);
-        assert_eq!(local_cache.catalog_hits(), (1, 8));
-        assert_eq!(capture(Some(&cache))?, original);
-        assert_eq!(cache.catalog_hits(), (1, 8));
-        let invocation = crate::InvocationDigests::default();
-        let independent = crate::InvocationDigests::default();
-        assert_eq!(
-            local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
-            vec![blob],
-        );
-        assert_eq!(invocation.catalog_reuse(), (1, 8));
-        assert_eq!(
-            local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
-            vec![blob],
-        );
-        assert_eq!(invocation.catalog_reuse(), (1, 8));
-        assert_eq!(invocation.reuse(), (1, 8));
-        assert_eq!(independent.catalog_reuse(), (0, 0));
-        let (mut file, stat) = open_source(&tool)?;
-        assert_eq!(cache.digest(&tool, &file, &stat)?, blob);
-        assert_eq!(file.stream_position()?, 0);
-        file.seek(SeekFrom::Start(0))?;
-        fs::write(&tool, b"changed!")?;
-        assert!(InstallationCatalog::from_prepared(&prepared).is_err());
-        assert_ne!(capture(Some(&local_cache))?, original);
-        assert_eq!(local_cache.catalog_hits(), (2, 16));
-        assert_ne!(capture(Some(&cache))?, original);
-        let (_, changed) = InstallationCatalog::attest(&root, &[decoded], Some(&catalog_path))?;
-        assert_eq!(changed.reused_files, 0);
-        assert_eq!(changed.differing_files, 2);
-        assert_eq!(cache.catalog_hits(), (2, 16));
-        let mut stale = catalog;
-        stale.boot = b"other boot".to_vec();
-        stale.write(File::create(&catalog_path)?)?;
-        assert!(InstallationCatalog::load(&catalog_path).is_err());
-        let stale_cache = SourceDigestCache::default().with_catalogs(vec![catalog_path]);
-        assert_eq!(capture(Some(&stale_cache))?, capture(None)?);
-        assert_eq!(stale_cache.catalog_hits(), (0, 0));
-        Ok(())
-    })
+        Ok(match cache {
+            Some(cache) => mapping.prepare_with_cache(cache, None)?,
+            None => mapping.prepare()?,
+        }
+        .id())
+    };
+    let original = capture(None)?;
+    let mut mapping = MappedTree::new(metadata);
+    mapping.add_file(
+        TreePath::new(b"tool".to_vec())?,
+        tool.clone(),
+        MappedMetadata::Normalize(metadata.modified),
+    )?;
+    let prepared = mapping.prepare()?;
+    let (local, local_report) = InstallationCatalog::from_prepared(&prepared)?;
+    assert_eq!(local_report.verified_files, 1);
+    assert_eq!(local_report.verified_bytes, 8);
+    assert!(local.packages.is_empty());
+    let local_path = directory.join("local-catalog");
+    local.write(File::create(&local_path)?)?;
+    let local_cache = SourceDigestCache::default().with_catalogs(vec![local_path]);
+    assert_eq!(capture(Some(&local_cache))?, original);
+    assert_eq!(local_cache.catalog_hits(), (1, 8));
+    assert_eq!(capture(Some(&cache))?, original);
+    assert_eq!(cache.catalog_hits(), (1, 8));
+    let invocation = crate::InvocationDigests::default();
+    let independent = crate::InvocationDigests::default();
+    assert_eq!(
+        local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
+        vec![blob],
+    );
+    assert_eq!(invocation.catalog_reuse(), (1, 8));
+    assert_eq!(
+        local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
+        vec![blob],
+    );
+    assert_eq!(invocation.catalog_reuse(), (1, 8));
+    assert_eq!(invocation.reuse(), (1, 8));
+    assert_eq!(independent.catalog_reuse(), (0, 0));
+    let (mut file, stat) = open_source(&tool)?;
+    assert_eq!(cache.digest(&tool, &file, &stat)?, blob);
+    assert_eq!(file.stream_position()?, 0);
+    file.seek(SeekFrom::Start(0))?;
+    fs::write(&tool, b"changed!")?;
+    assert!(InstallationCatalog::from_prepared(&prepared).is_err());
+    assert_ne!(capture(Some(&local_cache))?, original);
+    assert_eq!(local_cache.catalog_hits(), (2, 16));
+    assert_ne!(capture(Some(&cache))?, original);
+    let (_, changed) = InstallationCatalog::attest(&root, &[decoded], Some(&catalog_path))?;
+    assert_eq!(changed.reused_files, 0);
+    assert_eq!(changed.differing_files, 2);
+    assert_eq!(cache.catalog_hits(), (2, 16));
+    let mut stale = catalog;
+    stale.boot = b"other boot".to_vec();
+    stale.write(File::create(&catalog_path)?)?;
+    assert!(InstallationCatalog::load(&catalog_path).is_err());
+    let stale_cache = SourceDigestCache::default().with_catalogs(vec![catalog_path]);
+    assert_eq!(capture(Some(&stale_cache))?, capture(None)?);
+    assert_eq!(stale_cache.catalog_hits(), (0, 0));
+    Ok(())
 }
 
 #[test]
