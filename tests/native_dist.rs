@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use sccache::server::ConnectionLimits;
 use sccache::{
     build_runtime::{
         ActionMode, Artifact, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
@@ -1691,7 +1692,7 @@ impl LocalService {
             None,
             CompilerAliases::default(),
             None,
-            sccache::server::ConnectionLimits::default(),
+            ConnectionLimits::default(),
         )
     }
 
@@ -1701,7 +1702,7 @@ impl LocalService {
         traces: Option<sccache::latency_trace::TraceConfig>,
         compiler_aliases: CompilerAliases,
         provenance: Option<PathBuf>,
-        connection_limits: sccache::server::ConnectionLimits,
+        connection_limits: ConnectionLimits,
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -1909,7 +1910,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         Some(trace_config(root, &collector.endpoint, "client")),
         CompilerAliases::default(),
         None,
-        sccache::server::ConnectionLimits::default(),
+        ConnectionLimits::default(),
     )?;
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
@@ -2912,7 +2913,7 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         None,
         CompilerAliases::default(),
         Some(provenance.clone()),
-        sccache::server::ConnectionLimits::default(),
+        ConnectionLimits::default(),
     )?;
     let direct = root.join("direct.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
@@ -3087,7 +3088,7 @@ fn cargo_fixture_service(
     root: &Path,
     fleet: &Fleet,
     provenance: Option<PathBuf>,
-    connection_limits: sccache::server::ConnectionLimits,
+    connection_limits: ConnectionLimits,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
@@ -3206,7 +3207,7 @@ fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()>
         &root,
         &fleet,
         None,
-        sccache::server::ConnectionLimits {
+        ConnectionLimits {
             idle_request_timeout_secs: idle,
             ..Default::default()
         },
@@ -3644,12 +3645,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(
-        &root,
-        &fleet,
-        None,
-        sccache::server::ConnectionLimits::default(),
-    )?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -3806,12 +3802,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(
-        &root,
-        &fleet,
-        None,
-        sccache::server::ConnectionLimits::default(),
-    )?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -4085,7 +4076,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &root,
         &fleet,
         Some(provenance.clone()),
-        sccache::server::ConnectionLimits::default(),
+        ConnectionLimits::default(),
     )?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -4277,12 +4268,7 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(
-        &root,
-        &fleet,
-        None,
-        sccache::server::ConnectionLimits::default(),
-    )?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
