@@ -59,6 +59,7 @@ struct CommandInputs {
     output: LinkOutput,
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
+    report_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
     information_exit: bool,
@@ -247,11 +248,79 @@ pub(super) fn expand_response(
     Ok(())
 }
 
+/// Keep the original argument positions while parsing the linker grammar.
+/// The same parser that selects files identifies which tokens may be lowered;
+/// option operands such as SONAME, runpath and symbol names remain literal.
+struct LinkWords<'a> {
+    pending: VecDeque<OsString>,
+    next: usize,
+    rewrite: Option<(&'a Path, Vec<OsString>)>,
+}
+
+impl LinkWords<'_> {
+    fn pop_front(&mut self) -> Option<OsString> {
+        let word = self.pending.pop_front()?;
+        self.next += 1;
+        Some(word)
+    }
+
+    fn rewrite_path(&mut self, index: usize, prefix: usize, path: &OsStr, list: bool) {
+        let Some((cwd, words)) = &mut self.rewrite else {
+            return;
+        };
+        let lowered = if list {
+            let mut bytes = Vec::new();
+            for (index, part) in path.as_bytes().split(|byte| *byte == b':').enumerate() {
+                if index != 0 {
+                    bytes.push(b':');
+                }
+                bytes.extend(
+                    super::relocation::relative_operand(cwd, OsStr::from_bytes(part)).as_bytes(),
+                );
+            }
+            OsString::from_vec(bytes)
+        } else {
+            super::relocation::relative_operand(cwd, path)
+        };
+        if lowered != path {
+            let mut bytes = words[index].as_bytes()[..prefix].to_vec();
+            bytes.extend(lowered.as_bytes());
+            words[index] = OsString::from_vec(bytes);
+        }
+    }
+}
+
+fn path_value(
+    arg: &[u8],
+    long: &[u8],
+    short: Option<&[u8]>,
+    pending: &mut LinkWords<'_>,
+    list: bool,
+) -> Result<Option<OsString>> {
+    let next = pending.next;
+    let result = value(arg, long, short, pending)?;
+    if let Some(path) = &result {
+        let (index, prefix) = if pending.next == next {
+            (next - 1, arg.len() - path.as_bytes().len())
+        } else {
+            (next, 0)
+        };
+        pending.rewrite_path(index, prefix, path, list);
+    }
+    Ok(result)
+}
+
+/// Lower only operands that the linker parser identified as filesystem paths.
+pub(super) fn relative_arguments(words: Vec<OsString>, cwd: &Path) -> Result<Vec<OsString>> {
+    let (_, words) = CommandInputs::parse_words(words, InformationOptions::Unknown, Some(cwd))?;
+    words.context("missing rewritten linker arguments")
+}
+
 fn value(
     arg: &[u8],
     long: &[u8],
     short: Option<&[u8]>,
-    pending: &mut VecDeque<OsString>,
+    pending: &mut LinkWords<'_>,
 ) -> Result<Option<OsString>> {
     if arg == long || short == Some(arg) {
         return pending
@@ -291,6 +360,7 @@ impl CommandInputs {
                 .unwrap_or_else(|| Path::new("a.out")),
         )
         .chain(self.side_outputs.iter().map(PathBuf::as_path))
+        .chain(self.report_outputs.iter().map(PathBuf::as_path))
         .chain(self.rpath.iter().map(PathBuf::as_path))
         .chain(self.rpath_link.iter().map(PathBuf::as_path))
         .chain(self.sysroot.as_deref())
@@ -303,11 +373,7 @@ impl CommandInputs {
         paths
     }
 
-    fn parse_remaining_option(
-        &mut self,
-        arg: &[u8],
-        pending: &mut VecDeque<OsString>,
-    ) -> Result<()> {
+    fn parse_remaining_option(&mut self, arg: &[u8], pending: &mut LinkWords<'_>) -> Result<()> {
         if let Some(plugin) =
             value(arg, b"--plugin", None, pending)?.or(value(arg, b"-plugin", None, pending)?)
         {
@@ -329,7 +395,7 @@ impl CommandInputs {
             b"--export-dynamic-symbol-list",
             b"--allow-undefined-file",
         ] {
-            if let Some(path) = value(arg, option, None, pending)? {
+            if let Some(path) = path_value(arg, option, None, pending, false)? {
                 self.operands.push(Operand::OpaqueFile(PathBuf::from(path)));
                 consumed = true;
                 break;
@@ -338,15 +404,20 @@ impl CommandInputs {
         if consumed {
             return Ok(());
         }
-        if let Some(path) = value(arg, b"--output", Some(b"-o"), pending)? {
+        if let Some(path) = path_value(arg, b"--output", Some(b"-o"), pending, false)? {
             self.primary_output = Some(path.into());
             return Ok(());
         }
+        // Reports describe the actual normalized link. They are delivered
+        // separately, but need not pin physical paths or unprojected archives.
+        for option in [b"--Map".as_slice(), b"-Map", b"--why-extract"] {
+            if let Some(path) = path_value(arg, option, None, pending, false)? {
+                self.report_outputs.insert(path.into());
+                return Ok(());
+            }
+        }
         for option in [
-            b"--Map".as_slice(),
-            b"-Map",
-            b"--dependency-file",
-            b"--why-extract",
+            b"--dependency-file".as_slice(),
             b"--reproduce",
             b"--lto-obj-path",
         ] {
@@ -411,43 +482,16 @@ impl CommandInputs {
         Ok(())
     }
 
-    fn observe_archive_layout(
-        &mut self,
-        arg: &[u8],
-        pending: &mut VecDeque<OsString>,
-    ) -> Result<bool> {
+    fn observe_archive_layout(&mut self, arg: &[u8], pending: &mut LinkWords<'_>) -> Result<bool> {
         let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
-        // Reports and explicit output formats may expose original archive
-        // offsets, sizes, headers or excluded sections. Preserve exact bytes.
-        if matches!(
-            flag,
-            b"-M"
-                | b"--print-map"
-                | b"-t"
-                | b"--trace"
-                | b"--stats"
-                | b"--verbose"
-                | b"--print-memory-usage"
-                | b"--print-gc-sections"
-                | b"--cref"
-                | b"--oformat"
-                | b"--trace-symbol"
-                | b"-y"
-                | b"--print-archive-stats"
-                | b"--print-symbol-order"
-                | b"--print-map-discarded"
-                | b"--print-map-locals"
-                | b"-tt"
-        ) {
+        // A non-ELF output format can make bytes not normally consumed by
+        // a native final link observable. Diagnostic reports instead describe
+        // the canonical input archive and do not disable its projection.
+        if flag == b"--oformat" {
             self.observes_archive_layout = true;
         }
-        if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
-            self.observes_archive_layout = true;
-            if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok((flag == b"--trace-symbol" || flag.starts_with(b"-y"))
+            && value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some())
     }
 
     /// Handle mode and output policy independently of file operands.
@@ -476,13 +520,27 @@ impl CommandInputs {
     }
 
     fn parse(words: Vec<OsString>, information: InformationOptions) -> Result<Self> {
-        let mut pending = VecDeque::from(words);
+        Ok(Self::parse_words(words, information, None)?.0)
+    }
+
+    fn parse_words(
+        words: Vec<OsString>,
+        information: InformationOptions,
+        cwd: Option<&Path>,
+    ) -> Result<(Self, Option<Vec<OsString>>)> {
+        let rewrite = cwd.map(|cwd| (cwd, words.clone()));
+        let mut pending = LinkWords {
+            pending: VecDeque::from(words),
+            next: 0,
+            rewrite,
+        };
         let mut result = Self::default();
         let mut states = Vec::new();
         let mut end_options = false;
         while let Some(word) = pending.pop_front() {
             let arg = word.as_bytes();
             if end_options || !arg.starts_with(b"-") || arg == b"-" {
+                pending.rewrite_path(pending.next - 1, 0, &word, false);
                 result.operands.push(Operand::File(PathBuf::from(word)));
             } else if arg == b"--" {
                 end_options = true;
@@ -493,12 +551,9 @@ impl CommandInputs {
                 result.information_exit = true;
             } else if result.apply_state_option(arg, &mut states)? {
                 // State-only option; no file operand.
-            } else if let Some(path) = value(arg, b"--rpath-link", None, &mut pending)?.or(value(
-                arg,
-                b"-rpath-link",
-                None,
-                &mut pending,
-            )?) {
+            } else if let Some(path) = path_value(arg, b"--rpath-link", None, &mut pending, true)?
+                .or(path_value(arg, b"-rpath-link", None, &mut pending, true)?)
+            {
                 result.rpath_link.extend(split_paths(&path));
             } else if let Some(path) = value(arg, b"--rpath", None, &mut pending)?.or(value(
                 arg,
@@ -513,7 +568,9 @@ impl CommandInputs {
                 result.explicit_input_format = true;
             } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), &mut pending)? {
                 result.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
-            } else if let Some(path) = value(arg, b"--library-path", Some(b"-L"), &mut pending)? {
+            } else if let Some(path) =
+                path_value(arg, b"--library-path", Some(b"-L"), &mut pending, false)?
+            {
                 result.search.push(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
                 result.sysroot = Some(PathBuf::from(path));
@@ -541,9 +598,13 @@ impl CommandInputs {
                         .pop_front()
                         .context("missing linker segment address")?;
                 }
-            } else if let Some(path) = value(arg, b"--script", Some(b"-T"), &mut pending)? {
+            } else if let Some(path) =
+                path_value(arg, b"--script", Some(b"-T"), &mut pending, false)?
+            {
                 result.operands.push(Operand::Script(PathBuf::from(path)));
-            } else if let Some(path) = value(arg, b"--default-script", None, &mut pending)? {
+            } else if let Some(path) =
+                path_value(arg, b"--default-script", None, &mut pending, false)?
+            {
                 result.operands.push(Operand::Script(PathBuf::from(path)));
             } else if let Some(path) = value(arg, b"--just-symbols", Some(b"-R"), &mut pending)? {
                 // GNU -R accepts either a file (symbols) or a directory (rpath).
@@ -569,7 +630,7 @@ impl CommandInputs {
             }
         }
         ensure!(states.is_empty(), "unbalanced linker state stack");
-        Ok(result)
+        Ok((result, pending.rewrite.map(|(_, words)| words)))
     }
 }
 
@@ -904,6 +965,7 @@ impl LinkClosure {
             output,
             primary_output,
             side_outputs,
+            report_outputs,
             allow_shlib_undefined,
             explicit_input_format,
             information_exit,
@@ -932,6 +994,7 @@ impl LinkClosure {
                 needed: Vec::new(),
                 outputs: std::iter::once(primary_output)
                     .chain(side_outputs)
+                    .chain(report_outputs)
                     .map(|path| cwd.join(path))
                     .collect(),
                 information_exit,
@@ -1695,6 +1758,11 @@ mod tests {
             &["-o", "program", "lib.rlib"][..],
             &["-m", "elf_x86_64", "-o", "program", "lib.rlib"],
             &["-shared", "-o", "lib.so", "lib.rlib"],
+            &["-Map", "report", "lib.rlib"],
+            &["--print-map", "lib.rlib"],
+            &["-tt", "lib.rlib"],
+            &["--trace-symbol", "sym", "lib.rlib"],
+            &["--why-extract=report", "lib.rlib"],
         ] {
             assert!(
                 CommandInputs::parse(words(args), InformationOptions::Bfd)?
@@ -1704,10 +1772,6 @@ mod tests {
         }
         for args in [
             &["-r", "lib.rlib"][..],
-            &["-Map", "report", "lib.rlib"],
-            &["--print-map", "lib.rlib"],
-            &["-tt", "lib.rlib"],
-            &["--trace-symbol", "sym", "lib.rlib"],
             &["--oformat", "binary", "lib.rlib"],
             &["-b", "binary", "lib.rlib"],
             &["-m", "i386pe", "lib.rlib"],

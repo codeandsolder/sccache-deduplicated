@@ -4392,10 +4392,8 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let workspace_presence: &[PathBuf] = &[];
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty()
-            && let Some(paths) = canonical_paths.as_mut()
-        {
-            paths.allow_workspace_projection();
+        if native_discovery && let Some(paths) = canonical_paths.as_mut() {
+            paths.allow_literal_inputs();
         }
 
         let archive_requests = self.parsed_args.archive_requests(libraries);

@@ -129,6 +129,7 @@ pub(super) struct LinkCapture {
     expected: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct CapturedInvocation {
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,

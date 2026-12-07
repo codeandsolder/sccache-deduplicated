@@ -141,6 +141,28 @@ impl ElfLoader {
     }
 }
 
+/// `--list` runs the ELF interpreter, not the application. Retain the
+/// loader's inputs, rather than a build system's environment. Audit and
+/// preload modules can execute arbitrary code, so retain their environment.
+pub(super) fn loader_probe_environment(
+    environment: &BTreeMap<OsString, OsString>,
+) -> BTreeMap<OsString, OsString> {
+    if environment.iter().any(|(name, value)| {
+        matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
+    }) {
+        return environment.clone();
+    }
+    let mut reduced = environment
+        .iter()
+        .filter(|(name, _)| {
+            name.as_encoded_bytes().starts_with(b"LD_") || *name == "GLIBC_TUNABLES"
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    reduced.insert("LC_ALL".into(), "C".into());
+    reduced
+}
+
 /// Execute the actual interpreter with its exact effective search inputs.
 /// Verified lookup witnesses cover both selected files and unsuccessful
 /// candidates; a changed library search path is never a cached selection.
@@ -150,6 +172,7 @@ fn resolve_loader(
     environment: &BTreeMap<OsString, OsString>,
     cwd: &Path,
 ) -> Result<Output> {
+    let environment = loader_probe_environment(environment);
     #[cfg(all(
         feature = "dist-client",
         target_env = "gnu",
@@ -160,10 +183,10 @@ fn resolve_loader(
             matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
         })
     {
-        return memo.run_sync(super::probe_memo::Invocation::from_environment(
+        return memo.run_sync(&super::probe_memo::Invocation::from_environment(
             interpreter,
             cwd,
-            environment.clone(),
+            environment,
             arguments,
             None,
         ));
