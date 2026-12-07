@@ -4,8 +4,8 @@
 use super::absolute_env_path;
 use super::{
     ArgData, ArgDisposition, Argument, BINS_DIR, NATIVE_REMAPPED_CWD, RustCompilation,
-    compiler_execution_environment, is_clippy_driver, native_coverage_enabled,
-    native_normalizes_cwd, rust_dist_cargo_executable,
+    compiler_link_environment, is_clippy_driver, native_coverage_enabled, native_normalizes_cwd,
+    rust_dist_cargo_executable,
 };
 use crate::{
     dist::PathTransformer,
@@ -75,11 +75,19 @@ impl RustCompilation {
         &self,
         transformer: &mut PathTransformer,
     ) -> Result<Vec<(String, String)>> {
-        let local = compiler_execution_environment(
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let whole_link = self
+            .native_link
+            .as_ref()
+            .is_some_and(|layout| !layout.split_codegen);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let whole_link = false;
+        let local = compiler_link_environment(
             &self.env_vars,
             &self.env_dep_names,
             &self.crate_name,
             is_clippy_driver(&self.executable),
+            whole_link,
         );
         let canonical = self.canonical_paths.as_ref();
         let local = if let Some(paths) = canonical {
@@ -102,7 +110,7 @@ impl RustCompilation {
         if canonical.is_none() {
             self.map_physical_environment(transformer, &mut environment)?;
         }
-        if !self.env_dep_names.contains(OsStr::new("PATH")) {
+        if !whole_link && !self.env_dep_names.contains(OsStr::new("PATH")) {
             self.select_worker_search_path(transformer, &mut environment)?;
         }
         Ok(environment)

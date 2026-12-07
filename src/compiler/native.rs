@@ -1932,6 +1932,34 @@ struct NativeLink {
     _scratch: tempfile::TempDir,
 }
 
+enum RustLinkExecution {
+    Split(Box<NativeLink>),
+    Whole(Arc<link_inputs::LinkInputs>),
+}
+
+fn rust_link_inputs(
+    layout: &super::rust_link::NativeLinkLayout,
+    remote: &crate::compiler::NativeCommand,
+    transformer: &dist::PathTransformer,
+    cwd: &Path,
+    aliases: &crate::config::CompilerAliases,
+) -> Result<Arc<link_inputs::LinkInputs>> {
+    let mut inputs = link_inputs::LinkInputs::new(
+        transformer.to_local(&remote.executable)?,
+        cwd.to_owned(),
+        layout.environment.clone(),
+        transformer,
+        remote
+            .arguments
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        layout.external_linkers,
+    );
+    inputs.resolve_aliases(aliases)?;
+    Ok(Arc::new(inputs))
+}
+
 impl NativeLink {
     fn prepare(
         layout: super::rust_link::NativeLinkLayout,
@@ -1949,16 +1977,7 @@ impl NativeLink {
             .map(std::ffi::OsString::from)
             .collect();
         let logical_cwd = PathBuf::from(&remote.cwd);
-        let mut inputs = link_inputs::LinkInputs::new(
-            transformer.to_local(&remote.executable)?,
-            physical_cwd.clone(),
-            layout.environment.clone(),
-            transformer,
-            args.clone(),
-            layout.external_linkers,
-        );
-        inputs.resolve_aliases(aliases)?;
-        let inputs = Arc::new(inputs);
+        let inputs = rust_link_inputs(&layout, remote, transformer, &physical_cwd, aliases)?;
         let stages = RustLinkStages::from_expanded(args, &logical_cwd, |cwd, path| {
             let logical = cwd.join(path);
             let physical = transformer
@@ -2067,7 +2086,8 @@ impl NativeLink {
             .into_iter()
             .map(|arg| arg.as_os_str().as_bytes().to_vec())
             .collect();
-        self.inputs.configure_link_search(&mut plan.spec.command)?;
+        self.inputs
+            .configure_link_search(&mut plan.spec.command, true)?;
         plan.spec.validate()?;
         Ok((plan, artifact))
     }
@@ -2087,7 +2107,7 @@ fn prepare_dispatch(
     remote: &mut crate::compiler::NativeCommand,
     transformer: dist::PathTransformer,
     cwd: &Path,
-    split: &mut Option<NativeLink>,
+    split: &mut Option<RustLinkExecution>,
     aliases: &crate::config::CompilerAliases,
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, NativePackaging)> {
     remote.validate_observed_environment(&compilation.dist_environment_dependencies())?;
@@ -2097,7 +2117,17 @@ fn prepare_dispatch(
         .collect::<Vec<_>>();
     let generated_directories = compilation.native_generated_file_directories();
     let append_files = compilation.native_append_files();
-    let mut outputs = if let Some(layout) = compilation.native_link_layout() {
+    let rust_link = compilation.native_link_layout();
+    if let Some(layout) = rust_link.filter(|layout| !layout.split_codegen) {
+        *split = Some(RustLinkExecution::Whole(rust_link_inputs(
+            layout,
+            remote,
+            &transformer,
+            cwd,
+            aliases,
+        )?));
+    }
+    let mut outputs = if let Some(layout) = rust_link.filter(|layout| layout.split_codegen) {
         let link = NativeLink::prepare(
             layout.clone(),
             remote,
@@ -2107,7 +2137,7 @@ fn prepare_dispatch(
             aliases,
         )?;
         let outputs = link.outputs();
-        *split = Some(link);
+        *split = Some(RustLinkExecution::Split(Box::new(link)));
         outputs
     } else if compilation.native_relocatable_output() {
         let [output] = <[_; 1]>::try_from(expected)
@@ -2404,7 +2434,7 @@ pub(super) async fn compile(
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let directory = cwd.clone();
-    let (plan, split, stdout_artifact) = preparation
+    let (mut plan, split, stdout_artifact) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
@@ -2424,8 +2454,22 @@ pub(super) async fn compile(
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
-    let mut result = if let Some(link) = split {
-        execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
+    let (split, whole) = match split {
+        Some(RustLinkExecution::Split(link)) => (Some(link), None),
+        Some(RustLinkExecution::Whole(inputs)) => (None, Some(inputs)),
+        None => (None, None),
+    };
+    let whole_link = whole.is_some();
+    let failure = if let Some(inputs) = whole {
+        inputs.configure_link_search(&mut plan.spec.command, false)?;
+        prepare_link_action(&invocation, &mut plan, inputs, mode, pool, &mut reports).await?
+    } else {
+        None
+    };
+    let mut result = if let Some(failure) = failure {
+        failure
+    } else if let Some(link) = split {
+        execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
         let (result, executed_key) = Arc::clone(client)
@@ -2449,7 +2493,7 @@ pub(super) async fn compile(
             key: executed_key,
             mode,
             source: result.source,
-            stage: if direct_link {
+            stage: if direct_link || whole_link {
                 NativeStage::Link
             } else {
                 NativeStage::Compile

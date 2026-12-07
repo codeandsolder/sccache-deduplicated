@@ -5053,6 +5053,80 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_rust_kbuild_host_link_contract() -> Result<()> {
+    direct_compiler_fixture(
+        Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
+        |fixture| {
+            let cwd = fixture.cwd;
+            fs::create_dir(cwd.join("scripts"))?;
+            fs::write(
+                cwd.join("scripts/generate_rust_target.rs"),
+                r#"fn main() { println!("bootstrap={:?}", option_env!("RUSTC_BOOTSTRAP")); }"#,
+            )?;
+            let clang = which::which("clang")?;
+            let linker = format!("-Clinker={}", clang.display());
+            let arguments = [
+                "--crate-name",
+                "generate_rust_target",
+                "--edition=2021",
+                "-O",
+                &linker,
+                "--out-dir",
+                "scripts/",
+                "--emit=dep-info=scripts/.generate_rust_target.d",
+                "--emit=link=scripts/generate_rust_target",
+                "scripts/generate_rust_target.rs",
+            ];
+            for bootstrap in [None, Some("generate_rust_target")] {
+                let run = || {
+                    fixture.run_configured(&fixture.rustc, &arguments, None, |command| {
+                        command.env_remove("RUSTC_BOOTSTRAP");
+                        if let Some(value) = bootstrap {
+                            command.env("RUSTC_BOOTSTRAP", value);
+                        }
+                    })
+                };
+                let binary = cwd.join("scripts/generate_rust_target");
+                let dep = cwd.join("scripts/.generate_rust_target.d");
+                let before = fixture.service.stats()?;
+                run()?;
+                let cold = fixture.service.stats()?;
+                assert!(
+                    cold.dist_compiles.values().sum::<usize>()
+                        > before.dist_compiles.values().sum::<usize>()
+                );
+                let first = fs::read(&binary)?;
+                let first_dep = fs::read(&dep)?;
+                assert!(
+                    String::from_utf8_lossy(&first_dep).contains("scripts/generate_rust_target.rs")
+                );
+                for _ in 0..2 {
+                    let output = Command::new(&binary).output()?;
+                    assert!(output.status.success());
+                    assert_eq!(
+                        String::from_utf8(output.stdout)?.trim(),
+                        format!("bootstrap={bootstrap:?}")
+                    );
+                    fs::remove_file(&binary)?;
+                    fs::remove_file(&dep)?;
+                    run()?;
+                    assert_eq!(fs::read(&binary)?, first);
+                    assert_eq!(fs::read(&dep)?, first_dep);
+                    let warm = fixture.service.stats()?;
+                    assert!(warm.cache_hits.all() > cold.cache_hits.all());
+                    assert_eq!(warm.dist_compiles, cold.dist_compiles);
+                    assert_eq!(warm.dist_errors, 0);
+                }
+                fs::remove_file(binary)?;
+                fs::remove_file(dep)?;
+            }
+            Ok(())
+        },
+    )
+}
+
 fn verify_kbuild_output_replay(
     fixture: &DirectCompilerFixture<'_>,
     arguments: &[&str],

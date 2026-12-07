@@ -344,6 +344,7 @@ impl LinkInputs {
     pub(super) fn configure_link_search(
         &self,
         command: &mut crate::build_runtime::CommandSpec,
+        split_codegen: bool,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         for name in [
@@ -353,7 +354,10 @@ impl LinkInputs {
             "LD_LIBRARY_PATH",
             "LD_RUN_PATH",
             "GCC_EXEC_PREFIX",
-        ] {
+        ]
+        .into_iter()
+        .filter(|_| split_codegen)
+        {
             let Some((_, value)) = self.environment.iter().rev().find(|(key, _)| key == name)
             else {
                 if name == "PATH" {
@@ -401,6 +405,8 @@ impl LinkInputs {
             .current_dir(&self.cwd)
             .env_clear()
             .envs(self.environment.iter().cloned())
+            // Target specification introspection only; no source is compiled.
+            .env("RUSTC_BOOTSTRAP", "1")
             .output()
             .with_context(|| format!("query linker toolchain {}", executable.display()))?;
         ensure!(
@@ -521,7 +527,7 @@ impl LinkInputs {
         native: Option<&super::NativePreparation>,
         projection: ProjectionRequest,
     ) -> Result<CapturedInputs> {
-        let driver = driver::DriverPlan::discover(self, capture)?;
+        let driver = driver::DriverPlan::discover(self, capture, generated_paths)?;
         let DirectDriverPlan {
             tools,
             inputs,

@@ -206,11 +206,20 @@ When no crate type is passed, rustc's root parser supplies the effective
 crate attributes (including injected attributes), and its target query
 filters unsupported crate types. The linker invocation count is carried
 with the compilation plan rather than reconstructed from argv.
-Rustc codegen produces a leased generated tree. A scheduler-owned planning
-action captures rustc's linker invocation and precisely selected file
-operands, including driver-wrapped options. Rustc's private generated files
-are recreated during the final link action; the caller does not search for
-them. COFF targets such as UEFI use the selected linker's case-insensitive
+With caller-authorized unstable options, rustc codegen produces a leased
+generated tree. Stable rustc instead retains the complete source action:
+capture and final execution both use the original compiler permission,
+without injecting unstable flags or bootstrap into the source compilation.
+Internal compiler introspection may use unstable print-only options to
+discover crate types, target properties and output names. Source dependency
+discovery retains the caller's compiler permission.
+A scheduler-owned planning action captures rustc's linker invocation and
+precisely selected file operands, including driver-wrapped options. Rustc's
+private generated files are recreated during final execution; the caller
+does not search for them. The driver's print-only planning query represents
+verified worker-generated operands with private, existence-only placeholders;
+a query that reads their contents is rejected, and the reported operands
+are mapped back into the worker namespace before closure discovery. COFF targets such as UEFI use the selected linker's case-insensitive
 slash/dash option grammar and response-file quoting, not GNU ld path
 heuristics. Explicit search paths, input files, and output operands are
 classified separately; original linker arguments are retained.
