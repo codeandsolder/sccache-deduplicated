@@ -201,6 +201,21 @@ fi
 if TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_TREE_FAILURE=yes contrib/codeandsolder/release-promotion gates; then
     echo 'Failed workflow-tree query accepted' >&2; exit 1
 fi
+# Qualification still checks the exact main ancestry and all three CI gates,
+# but does not depend on tag creation privileges or current workflow layout.
+: > "$GITHUB_OUTPUT"
+: > "$TEST_GATE_LOG"
+TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_TREE_FAILURE=yes contrib/codeandsolder/release-promotion gates --qualification-only
+rg -Fxq "sha=$new_sha" "$GITHUB_OUTPUT"
+rg -Fxq 'ready=true' "$GITHUB_OUTPUT"
+diff -u <(printf '%s\n' ci.yml clone-regression.yml rust-skills2-strict.yml) <(sort -u "$TEST_GATE_LOG")
+[[ ! -e "$TEST_RELEASE_ARGS" ]]
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release-promotion gates --qualification-only; then
+    echo 'Divergent qualification source accepted' >&2; exit 1
+fi
+if TEST_BAD_GATE=ci.yml TEST_GATE_RESULT=failure contrib/codeandsolder/release-promotion gates --qualification-only; then
+    echo 'Failed main gate accepted for qualification' >&2; exit 1
+fi
 TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion gates
 TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--verify-tag' "$TEST_RELEASE_ARGS"

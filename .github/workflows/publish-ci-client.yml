@@ -8,6 +8,11 @@ on:
         required: true
         default: main
         type: string
+      qualification_only:
+        description: Build and execute the exact release tests without publishing or promoting the bundle
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -32,7 +37,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REF: ${{ inputs.ref }}
         run: |
-          contrib/codeandsolder/release-promotion gates
+          contrib/codeandsolder/release-promotion gates ${{ inputs.qualification_only && '--qualification-only' || '' }}
 
   release-tests:
     name: Full release integration tests
@@ -220,7 +225,7 @@ jobs:
 
   publish:
     needs: [required-gates, release-tests, build]
-    if: needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.build.result == 'success'
+    if: ${{ !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.build.result == 'success' }}
     # Share the previous workflow-wide lock during migration. Only publication
     # is serialized; completed candidates retain their place in the queue.
     concurrency:

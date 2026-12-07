@@ -30,6 +30,22 @@ only immutable publication is queued. A verified build bundle is retained for
 two days so publication can be retried without rebuilding. The workspace is
 not published to crates.io.
 
+For a fresh full-suite timing or integration qualification without publishing
+any GitHub Release or triggering automatic fleet promotion, use the same
+build and execution jobs with publication disabled:
+
+```sh
+gh workflow run publish-ci-client.yml \
+  --repo codeandsolder/sccache-deduplicated \
+  --ref main -f ref=<verified-main-sha> -F qualification_only=true
+```
+
+This mode still requires every routine push gate and main ancestry check for
+the exact source SHA. It retains the optimized test archive and verified
+build bundle as short-lived workflow artifacts, but skips release tag checks
+and the publication job. The Actions run records the actual qualified source
+and both build and integration execution times.
+
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.
