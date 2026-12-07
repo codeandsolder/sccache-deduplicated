@@ -262,4 +262,4 @@ fn compiler_specific_dependency_forwarding_queries() {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(crate) mod artifact_relocation;
+pub mod artifact_relocation;

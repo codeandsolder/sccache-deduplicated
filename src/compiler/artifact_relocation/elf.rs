@@ -253,7 +253,7 @@ impl<'a> Editor<'a> {
         })
     }
 
-    pub(super) fn file(&self) -> &object::File<'a> {
+    pub(super) const fn file(&self) -> &object::File<'a> {
         &self.file
     }
 
