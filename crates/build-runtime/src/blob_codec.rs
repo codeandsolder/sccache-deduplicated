@@ -860,7 +860,7 @@ mod tests {
             let mut out = Vec::new();
             let mut ingest = BlobIngest::new(&mut out, expected, BlobEncoding::ZstdChunks, target)?;
             assert!(ingest.feed(&mut out, &wire).is_err());
-            assert!(out.len() <= HEADER as usize);
+            assert!(out.len() as u64 <= HEADER);
         }
         Ok(())
     }
