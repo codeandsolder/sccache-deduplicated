@@ -4,29 +4,103 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_ref:
+        description: Exact main source SHA for full release validation
+        required: true
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ inputs.release_ref != '' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
+  validation-scope:
+    if: github.event_name == 'pull_request' && inputs.release_ref == ''
+    runs-on: ubuntu-latest
+    outputs:
+      dependency: ${{ steps.scope.outputs.dependency }}
+      host: ${{ steps.scope.outputs.host }}
+      runtime: ${{ steps.scope.outputs.runtime }}
+      windows: ${{ steps.scope.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select optional validation from complete PR diff
+        id: scope
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          scripts/test-ci-validation-scope.sh
+          if [[ "$(git rev-parse HEAD^1)" == "$BASE_SHA" ]] &&
+            scope="$(git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- | scripts/ci-validation-scope.sh)"; then
+            printf '%s\n' "$scope" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not obtain the exact PR merge diff; running full validation"
+            printf '%s\n' dependency=true host=true runtime=true windows=true | tee -a "$GITHUB_OUTPUT"
+          fi
+
   host_tools:
+    needs: validation-scope
+    # Preserve the required check name. If selection fails, run everything
+    # rather than silently skipping validation on a changed PR.
+    if: >-
+      ${{ !cancelled() && (inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request' && (needs.validation-scope.result != 'success'
+      || needs.validation-scope.outputs.dependency == 'true' || needs.validation-scope.outputs.host == 'true'
+      || needs.validation-scope.outputs.runtime == 'true'))) }}
     runs-on: ubuntu-latest
     steps:
       - name: Clone repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.release_ref || github.sha }}
+          persist-credentials: false
+      - name: Verify exact release source
+        if: inputs.release_ref != ''
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.release_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+
+      - name: Verify PR selection policy
+        if: github.event_name == 'pull_request'
+        run: |
+          shellcheck -x scripts/ci-validation-scope.sh scripts/test-ci-validation-scope.sh
+          scripts/test-ci-validation-scope.sh
 
       - name: Validate locked native dependency identities
+        if: >-
+          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.dependency == 'true' }}
         run: |
           scripts/ci-check-native-dependencies.sh --lockfile-only
           scripts/test-native-dependency-identities
 
       - name: Install host validation dependencies
+        if: >-
+          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.host == 'true' }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd
 
       - name: Validate managed host scripts
+        if: >-
+          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.host == 'true' }}
         run: |
           bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
           shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
@@ -56,12 +130,16 @@ jobs:
           contrib/codeandsolder/runtime/test-profile-service
 
       - name: Validate immutable runtime dependency discovery
+        if: >-
+          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.runtime == 'true' }}
         run: |
           runtime=contrib/codeandsolder/runtime
           docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
           "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
 
   linux-tests:
+    if: inputs.release_ref == ''
     name: Linux tests
     permissions:
       contents: read
@@ -71,6 +149,11 @@ jobs:
       tier: routine
 
   windows-rust-response-files:
+    needs: validation-scope
+    if: >-
+      ${{ !cancelled() && (inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request' && (needs.validation-scope.result != 'success'
+      || needs.validation-scope.outputs.windows == 'true'))) }}
     name: Windows Rust response-file regression
     runs-on: windows-2025
     timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_WINDOWS_TIMEOUT_MINUTES || '20') }}
@@ -80,6 +163,18 @@ jobs:
     steps:
       - name: Clone repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.release_ref || github.sha }}
+          persist-credentials: false
+      - name: Verify exact release source
+        if: inputs.release_ref != ''
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.release_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
       - name: Install pinned Rust
         uses: ./.github/actions/rust-toolchain
         id: rust

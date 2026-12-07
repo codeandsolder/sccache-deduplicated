@@ -73,6 +73,14 @@ jobs:
           done
           echo "run=$RESUME_RUN" >> "$GITHUB_OUTPUT"
 
+  release-platform-validation:
+    name: Full release host and Windows validation
+    needs: required-gates
+    if: needs.required-gates.outputs.ready == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_ref: ${{ needs.required-gates.outputs.sha }}
+
   release-tests:
     name: Full release integration tests
     needs: [required-gates, test-build]
@@ -458,8 +466,8 @@ jobs:
           retention-days: 2
 
   publish:
-    needs: [required-gates, release-tests, release-final-tests, package]
-    if: ${{ !cancelled() && !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.release-final-tests.result == 'success' && needs.package.result == 'success' }}
+    needs: [required-gates, release-platform-validation, release-tests, release-final-tests, package]
+    if: ${{ !cancelled() && !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-platform-validation.result == 'success' && needs.release-tests.result == 'success' && needs.release-final-tests.result == 'success' && needs.package.result == 'success' }}
     # Share the previous workflow-wide lock during migration. Only publication
     # is serialized; completed candidates retain their place in the queue.
     concurrency:
