@@ -2,9 +2,16 @@
 
 mod elf;
 
-#[derive(Debug, thiserror::Error)]
-#[error("split DWARF delivery relocation failed")]
+#[derive(Debug)]
 pub(crate) struct RelocationFailure;
+
+impl std::fmt::Display for RelocationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("split DWARF delivery relocation failed")
+    }
+}
+
+impl std::error::Error for RelocationFailure {}
 
 use anyhow::{Context, Result, bail, ensure};
 use elf::{Editor, OffsetReference};
