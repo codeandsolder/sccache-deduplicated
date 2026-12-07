@@ -93,6 +93,11 @@ fn deterministic_environment(
     result.insert("SOURCE_DATE_EPOCH".into(), epoch);
     // LC_ALL overrides the individual locale categories; retaining the
     // shadowed assignments would only fragment exact driver actions.
+    // Make jobserver descriptors and FIFO paths belong to the caller's
+    // process/session, not an isolated compiler action. GCC LTO can invoke
+    // make even through an opaque specs file; never advertise an unusable
+    // caller endpoint to that nested make or lto-wrapper. Preserve the
+    // selected MAKE executable and the compiler's own parallelism flags.
     result.retain(|name, _| {
         !name.as_encoded_bytes().starts_with(b"LC_")
             && !matches!(
@@ -104,6 +109,10 @@ fn deterministic_environment(
                         | "NO_COLOR"
                         | "GCC_COLORS"
                         | "CLANG_FORCE_COLOR_DIAGNOSTICS"
+                        | "CARGO_MAKEFLAGS"
+                        | "MAKEFLAGS"
+                        | "MFLAGS"
+                        | "GNUMAKEFLAGS"
                 )
             )
     });
