@@ -3794,15 +3794,24 @@ mod scheduler_tests {
         );
         assert_incompatible_fixture_platform(&scheduler).await?;
         scheduler.handle_update_job_state(job_alloc.job_id, a, JobState::Complete)?;
-        // The terminal result occupies a reservation until the worker acknowledges it.
-        scheduler.handle_heartbeat_server(
-            a,
-            nonce_a,
-            0.0,
-            &[second.job_id],
-            Box::new(TestJobAuthorizer),
-            queue_capabilities,
-        )?;
+        // A queue-only revision can release dispatch capacity without sampling
+        // CPU, storage or network telemetry again.
+        let mut queue = queue_capabilities.native_placement.queue;
+        queue.jobs.insert(
+            second.job_id,
+            dist::NativeJobProgress {
+                phase: sccache::build_runtime::wire::NativeJobPhase::Executing,
+                phase_nanoseconds: 0,
+                remaining_input_bytes: 0,
+                remaining_input_blobs: 0,
+            },
+        );
+        assert!(
+            scheduler
+                .handle_worker_queue(a, &ServerNonce::new(), queue.clone())?
+                .is_none()
+        );
+        assert!(scheduler.handle_worker_queue(a, &nonce_a, queue)?.is_some());
         let AllocJobResult::Success { job_alloc, .. } =
             tokio::time::timeout(Duration::from_secs(5), waiting).await??
         else {

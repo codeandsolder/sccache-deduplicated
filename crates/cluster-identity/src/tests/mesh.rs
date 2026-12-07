@@ -114,7 +114,8 @@ async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
     let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
     let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
     let link = client.mesh_link().await?;
-    let remote = await_link(&b.mesh()?, a.id()?).await?;
+    let b_mesh = b.mesh()?;
+    let remote = await_link(&b_mesh, a.id()?).await?;
     assert_eq!(remote.call(7, vec![4]).await?, [4]);
     permitted.store(false, Ordering::Release);
     mesh.recheck_authorization();
