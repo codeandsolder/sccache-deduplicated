@@ -184,13 +184,13 @@ impl ProbeWitness {
         }
     }
 
-    pub(super) fn observe_cwd(&mut self) {
+    pub(super) const fn observe_cwd(&mut self) {
         self.cwd_sensitive = true;
     }
 
     /// A successful trace can omit the launch directory only when none of
     /// its operations depended on that directory.
-    #[must_use]
+    #[must_use = "reuse requires a witness applicable to the caller directory"]
     pub fn applies_to(&self, cwd: &Path) -> bool {
         !self.cwd_sensitive
             || self
@@ -201,7 +201,7 @@ impl ProbeWitness {
 
     /// Validate the consumer's launch directory even for independent probes:
     /// a failed chdir must never become a successful memo hit.
-    #[must_use]
+    #[must_use = "reuse requires a current witness for the consumer directory"]
     pub fn is_current_in(&self, cwd: &Path) -> bool {
         self.cwd.is_some()
             && self.applies_to(cwd)
