@@ -1735,13 +1735,13 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_digests = match &context.intent {
-            DiscoveryIntent::Native(preparation) => Some(preparation.toolchain_digests()),
+        let native = match &context.intent {
+            DiscoveryIntent::Native(preparation) => Some(preparation.clone()),
             #[cfg(test)]
             DiscoveryIntent::PlanFixture | DiscoveryIntent::KeyOnly => None,
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_identity = native_digests.is_some();
+        let native_identity = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
         let GenerateHashKeyContext {
@@ -1800,13 +1800,22 @@ where
             parsed_args.common_args.extend(paths.compiler_options());
         }
 
-        let mut extra_hashes = hash_all(&parsed_args.extra_hash_files, &pool.clone()).await?;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let mut extra_hashes = if let Some(native) = &native {
+            native
+                .hash_files(&parsed_args.extra_hash_files, pool)
+                .await?
+        } else {
+            hash_all(&parsed_args.extra_hash_files, pool).await?
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let mut extra_hashes = hash_all(&parsed_args.extra_hash_files, pool).await?;
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(digests) = native_digests
+        let native_toolchain = if let Some(preparation) = native
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
@@ -1830,7 +1839,7 @@ where
                 super::preparation::blocking(pool, move || {
                     use crate::server::activity::{IntervalKind, TraceInterval};
                     let _interval = TraceInterval::new(IntervalKind::CCompilerIdentity);
-                    packager.compiler_identity(language, external_assembler, &digests)
+                    packager.compiler_identity(language, external_assembler, &preparation)
                 })
                 .await??,
             )
@@ -3583,12 +3592,14 @@ impl CToolchainPackager {
         &self,
         language: Language,
         external_assembler: bool,
-        digests: &crate::build_runtime::SourceDigestCache,
+        preparation: &super::native::NativePreparation,
     ) -> Result<CCompilerIdentity> {
-        let hash_file = |path: &Path| -> Result<String> {
-            Ok(crate::util::hex(&digests.file_digest(path)?.id.0))
-        };
-        let driver = hash_file(&self.executable)?;
+        let driver = preparation
+            .installed_file_digests(std::slice::from_ref(&self.executable))?
+            .into_iter()
+            .next()
+            .context("missing driver digest")?;
+        let driver = crate::util::hex(&driver.id.0);
         let mut executables = HashSet::from([self.executable.canonicalize()?]);
         let mut files = super::c_toolchain::selected_compiler_libraries(
             &self.executable,
@@ -3637,8 +3648,8 @@ impl CToolchainPackager {
                 selected.push(path);
             }
         }
-        let implementation = digests
-            .file_digests(&selected, None)?
+        let implementation = preparation
+            .installed_file_digests(&selected)?
             .into_iter()
             .map(|blob| crate::util::hex(&blob.id.0))
             .collect();
@@ -3656,7 +3667,7 @@ impl CToolchainPackager {
                 None,
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
-            for blob in digests.file_digests(&selected, None)? {
+            for blob in preparation.installed_file_digests(&selected)? {
                 identity.update(crate::util::hex(&blob.id.0).as_bytes());
             }
             Some(identity.finish())
@@ -4021,7 +4032,7 @@ mod reachable_stage_tests {
         let tree = builder
             .into_native_toolchain()?
             .mapping
-            .prepare_with_cache(cache)?;
+            .prepare_with_cache(cache, None)?;
         Ok((tree, additional))
     }
 

@@ -14,11 +14,12 @@ const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
 const BAD: &[u8] = b"unavailable artifact";
 const THIRD: &[u8] = b"third artifact";
+const EXECUTABLE: &[u8] = b"#!/bin/sh\nexit 37\n";
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
         ensure!(reference.session == self.session, "wrong test session");
         ensure!(
-            [GOOD, OTHER, BAD, THIRD]
+            [GOOD, OTHER, BAD, THIRD, EXECUTABLE]
                 .iter()
                 .any(|bytes| reference.blob == blob(bytes)),
             "unknown test content"
@@ -32,7 +33,7 @@ impl IntermediateContent for Content {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
         }
-        let bytes = [GOOD, OTHER, THIRD]
+        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE]
             .into_iter()
             .find(|bytes| reference.blob == blob(bytes))
             .context("unknown test content")?;
@@ -112,9 +113,8 @@ fn blob(bytes: &[u8]) -> BlobRef {
     }
 }
 fn publish(path: &Path, session: Ticket, bytes: &[u8]) -> Result<()> {
-    let file = File::create_new(path)?;
-    attach_intermediate(
-        &file,
+    create_intermediate(
+        path,
         IntermediateReference {
             session,
             blob: blob(bytes),
@@ -275,6 +275,47 @@ fn mount_fixture_with_limits(
         limits.map_or_else(|| spool::Limits::for_scratch(&spool), Ok)?,
     )?;
     Ok((scratch, mount, content, filesystem))
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_reference_can_execute_with_publication_descriptor_still_open() -> Result<()> {
+    let session = Ticket([23; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let staging = mount.join("staging");
+    let destination = mount.join("executable");
+    let reference = IntermediateReference {
+        session,
+        blob: blob(EXECUTABLE),
+    };
+    let mut writer = File::create_new(&staging)?;
+    assert!(attach_intermediate(&writer, reference).is_err());
+    writer.write_all(EXECUTABLE)?;
+    writer.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let error = std::process::Command::new(&staging)
+        .status()
+        .expect_err("writable logical inode must not execute");
+    assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+    drop(writer);
+    fs::remove_file(&staging)?;
+    let publication = File::from(rfs::open(
+        &staging,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    attach_intermediate(&publication, reference)?;
+    publication.set_permissions(fs::Permissions::from_mode(0o700))?;
+    fs::rename(&staging, &destination)?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    // Keep the publication descriptor alive across exec. A write-open
+    // descriptor on the same logical inode would produce ETXTBSY.
+    let status = std::process::Command::new(&destination).status()?;
+    assert_eq!(status.code(), Some(37));
+    assert_eq!(publication.metadata()?.len(), reference.blob.size);
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
+    drop(publication);
+    drop(filesystem);
+    Ok(())
 }
 
 #[test]
