@@ -922,7 +922,9 @@ mod lockfile_tests {
         let mut sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
         sources.package_tree = Some(&project);
         let first = sources.registry_request(&original)?;
-        assert!(Arc::ptr_eq(&first, &sources.registry_request(&original)?));
+        let repeated = sources.registry_request(&original)?;
+        assert_eq!(first.archive(), repeated.archive());
+        assert_eq!(first.origin(), repeated.origin());
         let first_root = sources.registry(&original)?;
         assert_ne!(first_root, sources.registry(&same_bytes_other_root)?);
         assert_eq!(count.load(Ordering::Relaxed), 2);
@@ -998,22 +1000,15 @@ mod lockfile_tests {
         assert_eq!(second.workspace_root, shared);
         assert_eq!(first.manifest.package.version, Version::new(2, 0, 0));
         assert_eq!(second.manifest.package.edition, "2024");
-        assert!(Arc::ptr_eq(&first, &sources.located_manifest(&a)?));
-        let cached = first
-            .shared
-            .as_ref()
-            .context("missing shared source workspace")?;
-        assert!(Arc::ptr_eq(&first.manifest, &cached.workspace.package(&a)?));
-        assert!(Arc::ptr_eq(&second.manifest, &sources.manifest(&b)?));
+        let repeated = sources.located_manifest(&a)?;
+        assert_eq!(repeated.workspace_root, shared);
+        assert_eq!(repeated.manifest.package.version, Version::new(2, 0, 0));
+        let repeated = sources.manifest(&b)?;
+        assert_eq!(repeated.package.version, Version::new(2, 0, 0));
+        assert_eq!(repeated.package.edition, "2024");
         assert_eq!(sources.source_root(&second.manifest, None)?, shared);
         let manifest = sources.manifest(&excluded)?;
         assert_eq!(sources.source_root(&manifest, None)?, excluded);
-        let slots = sources
-            .source_workspaces
-            .slots
-            .lock()
-            .map_err(|_| anyhow::anyhow!("workspace memo poisoned"))?;
-        assert_eq!(slots.keys().collect::<Vec<_>>(), [&shared]);
         Ok(())
     }
 

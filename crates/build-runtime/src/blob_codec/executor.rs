@@ -850,14 +850,17 @@ mod tests {
         let mut file = tempfile::tempfile()?;
         file.write_all(&vec![0; CHUNK])?;
         let (mut wire, _) = BlobWireEncoder::new(CHUNK as u64)?;
-        let retained = Arc::new(());
+        let (retained, mut retired) = tokio::sync::oneshot::channel::<()>();
         let window = codec
-            .read_window(&mut wire, Arc::new(file), 0, Arc::clone(&retained), None)
+            .read_window(&mut wire, Arc::new(file), 0, retained, None)
             .await?;
         drop(window);
         assert_eq!(codec.credits.available_permits(), 0);
         assert_eq!(codec.statistics().frames, 1);
-        assert_eq!(Arc::strong_count(&retained), 2);
+        assert!(matches!(
+            retired.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         release.send(())?;
         let permit = tokio::time::timeout(
             Duration::from_secs(3),
@@ -865,6 +868,11 @@ mod tests {
         )
         .await??;
         assert_eq!(codec.statistics().frames, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), retired)
+                .await?
+                .is_err()
+        );
         drop(permit);
         Ok(())
     }

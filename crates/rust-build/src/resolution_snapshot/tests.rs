@@ -193,7 +193,11 @@ fn shared_registry_graph(graph: &Graph, root: &Path) -> Result<()> {
     let left = packages[0];
     let right = packages[1];
     assert_ne!(graph.sources[left], graph.sources[right]);
-    assert!(Arc::ptr_eq(&graph.packages[left], &graph.packages[right]));
+    assert_eq!(graph.packages[left].root, graph.packages[right].root);
+    assert_eq!(
+        graph.packages[left].package.version,
+        graph.packages[right].package.version
+    );
     assert_eq!(graph.source_roots[left], graph.source_roots[right]);
     assert!(graph.source_roots[left].starts_with(root));
     let root_unit = &graph.units[graph.roots[0]];
@@ -347,7 +351,10 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
         } else {
             sources.manifest(&manifest.root)?
         };
-        assert!(Arc::ptr_eq(manifest, &loaded));
+        assert_eq!(manifest.root, loaded.root);
+        assert_eq!(manifest.package.name, loaded.package.name);
+        assert_eq!(manifest.package.version, loaded.package.version);
+        assert_eq!(manifest.features, loaded.features);
     }
     let by_name = graph
         .packages

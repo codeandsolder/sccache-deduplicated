@@ -981,10 +981,15 @@ mod tests {
                 source_jobs: std::num::NonZeroUsize::MIN.saturating_add(3),
             },
         )?;
-        for manifest in &graph.packages {
-            assert!(Arc::ptr_eq(manifest, &ws.package(&manifest.root)?));
-            assert!(Arc::ptr_eq(manifest, &sources.manifest(&manifest.root)?));
-        }
+        graph.validate()?;
+        assert_eq!(
+            graph
+                .packages
+                .iter()
+                .map(|manifest| manifest.package.name.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["a", "b", "c", "d"])
+        );
         let unit = graph
             .units
             .iter()

@@ -306,7 +306,9 @@ mod tests {
         let a = open(&cache, b"one")?;
         let b = open(&cache, b"two")?;
         let alias = cache.open(blob(b"one"), |_| anyhow::bail!("unexpected second fetch"))?;
-        assert!(Arc::ptr_eq(&a, &alias));
+        let mut data = [0; 3];
+        alias.reader()?.read_exact_at(&mut data, 0)?;
+        assert_eq!(&data, b"one");
         assert!(open(&cache, b"three").is_err());
         drop(b);
         let c = open(&cache, b"three")?;
@@ -387,7 +389,12 @@ mod tests {
                         .map_err(|_| anyhow::anyhow!("spool test reader panicked"))?
                 })
                 .collect::<Result<Vec<_>>>()?;
-            assert!(pins.iter().all(|pin| Arc::ptr_eq(pin, &pins[0])));
+            for pin in &pins {
+                let mut bytes = [0; 6];
+                pin.reader()?.read_exact_at(&mut bytes, 0)?;
+                assert_eq!(&bytes, b"shared");
+            }
+            assert!(open(&cache, b"unrelated").is_err());
             Ok(())
         })?;
         assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
