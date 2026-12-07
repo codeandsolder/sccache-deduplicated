@@ -612,6 +612,7 @@ mod tests {
     #[test]
     #[ignore = "requires the pinned stock Cargo and Rustup installation"]
     fn primary_cargo_configuration_is_invocation_scoped() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
         let primary = ScratchLease::create(root.path(), ScratchLayout::RuntimePrimary)?;
         let independent = ScratchLease::create(root.path(), ScratchLayout::Unique)?;
@@ -692,7 +693,6 @@ mod tests {
 
         // Cargo's external-command path does not propagate its own CLI
         // config. The inherited template must still select this lease.
-        use std::os::unix::fs::PermissionsExt;
         let bin = root.path().join("bin");
         fs::create_dir(&bin)?;
         let probe = bin.join("cargo-lease-probe");
