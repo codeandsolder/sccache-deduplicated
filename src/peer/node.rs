@@ -25,7 +25,14 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             socket,
             worker,
             trace_source,
-        } => compose_config(&submission, socket, &worker, trace_source),
+            delegate_compiler_cgroup,
+        } => compose_config(
+            &submission,
+            socket,
+            &worker,
+            trace_source,
+            delegate_compiler_cgroup,
+        ),
         NodeCommand::Validate { submission, worker } => {
             println!("submission={submission} worker={worker}");
             Ok(0)
@@ -39,14 +46,26 @@ fn compose_config(
     socket: PathBuf,
     worker: &Path,
     trace_source: Option<sccache::config::node::TraceSource>,
+    delegate_compiler_cgroup: bool,
 ) -> Result<i32> {
     use sccache::config::{server, try_read_config_file};
+    let mut worker = server::from_path(worker)?.context("missing worker config")?;
+    if delegate_compiler_cgroup {
+        let execution = worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("compiler cgroup requires compute capability")?;
+        execution
+            .compiler_cgroup
+            .get_or_insert(server::CompilerCgroupWeights::BACKGROUND);
+    }
     let config = NodeConfig::compose(
         Submission {
             socket,
             config: try_read_config_file(submission)?.context("missing submission config")?,
         },
-        server::from_path(worker)?.context("missing worker config")?,
+        worker,
         trace_source,
     )?;
     println!("{}", toml::to_string_pretty(&config)?);

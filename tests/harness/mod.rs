@@ -325,6 +325,7 @@ fn sccache_server_cfg(
                 artifact_grace_bytes: None,
                 max_inflight_jobs: None,
                 priority: None,
+                compiler_cgroup: None,
             }),
             package_import: None,
             package_upstreams: std::collections::BTreeMap::new(),

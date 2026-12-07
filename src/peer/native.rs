@@ -61,6 +61,12 @@ fn execution_capability(
             scratch: execution.scratch,
             timeout: Duration::from_secs(execution.execution_timeout_secs),
             max_result_bytes: execution.max_result_bytes,
+            compiler_cgroup: execution
+                .compiler_cgroup
+                .map(|weights| {
+                    sccache::build_runtime::CompilerCgroup::prepare(weights.cpu, weights.io)
+                })
+                .transpose()?,
         },
         renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
         max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),

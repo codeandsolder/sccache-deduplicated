@@ -259,6 +259,14 @@ max_result_bytes = 1073741824
             ..priority
         });
         assert!(NodeConfig::compose(client, worker, None).is_err());
+        let (client, mut worker) = roles()?;
+        worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("missing execution")?
+            .compiler_cgroup = Some(server::CompilerCgroupWeights { cpu: 100, io: 0 });
+        assert!(NodeConfig::compose(client, worker, None).is_err());
         Ok(())
     }
 

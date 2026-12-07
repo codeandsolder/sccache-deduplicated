@@ -166,7 +166,8 @@ fn node_commands(
                         .value_parser(clap::value_parser!(PathBuf))
                         .required(true)
                 }))
-                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"])),
+                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"]))
+                .arg(flag_infer_long("delegate-compiler-cgroup").action(clap::ArgAction::SetTrue).help("Configure a delegated compiler resource domain with fleet background weights")),
         )
         .subcommand(
             ClapCommand::new("validate-node-config")
@@ -457,6 +458,7 @@ fn parse_node_command(
                 socket: path("socket")?,
                 worker: path("worker")?,
                 trace_source,
+                delegate_compiler_cgroup: matches.get_flag("delegate-compiler-cgroup"),
             }
         }
         "validate-node-config" => {

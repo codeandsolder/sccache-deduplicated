@@ -34,6 +34,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
             artifact_grace_bytes: None,
             max_inflight_jobs: NonZeroUsize::new(2),
             priority: None,
+            compiler_cgroup: None,
         }),
         package_import: None,
         package_upstreams: BTreeMap::new(),

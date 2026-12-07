@@ -133,6 +133,7 @@ pub enum NodeCommand {
         socket: std::path::PathBuf,
         worker: std::path::PathBuf,
         trace_source: Option<config::node::TraceSource>,
+        delegate_compiler_cgroup: bool,
     },
     Validate {
         submission: bool,

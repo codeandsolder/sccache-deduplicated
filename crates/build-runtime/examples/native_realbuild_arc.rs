@@ -266,6 +266,7 @@ mod linux {
             scratch: temp_root.to_owned(),
             timeout: Duration::from_secs(90),
             max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
         };
         for index in 0..REPETITIONS {
             run_once(backend, index, &spec, &store, &policy, reference)?;
