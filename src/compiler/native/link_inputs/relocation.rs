@@ -386,6 +386,49 @@ fn observed_path_roles(
     Some((relatives, absolute))
 }
 
+fn collision_free(
+    driver: &DriverPlan,
+    closure: &LinkClosure,
+    absolute: &std::collections::BTreeSet<PathBuf>,
+    root: &Path,
+) -> bool {
+    // Unrewritten absolute operands (including paths in script data) must
+    // not point into the relocated tree. Avoid collisions with our logical
+    // namespace or a caller-selected toolchain inside the moving tree.
+    let collision = |path: &Path| path.starts_with(LOGICAL_ROOT);
+    if absolute
+        .iter()
+        .chain(&driver.tools)
+        .chain(&driver.discovery.executed_files)
+        .chain(&driver.discovery.interpreter_files)
+        .chain(&closure.opaque_files)
+        .any(|path| contains_path(path, root) || collision(path))
+        || closure
+            .files
+            .iter()
+            .chain(&closure.directories)
+            .chain(&closure.outputs)
+            .chain(&driver.discovery.files)
+            .chain(&driver.discovery.directories)
+            .any(|path| collision(path))
+        || driver
+            .discovery
+            .opened_files
+            .iter()
+            .any(|path| contains_path(path, root) && !closure.files.contains(path))
+        || closure.outputs.iter().any(|path| !safe_output_parent(path))
+    {
+        debug!(
+            "link relocation rejected: path collision under {}; absolute={absolute:?}; opened={:?}; outputs={:?}",
+            root.display(),
+            driver.discovery.opened_files,
+            closure.outputs
+        );
+        return false;
+    }
+    true
+}
+
 /// The selected anchor includes every relative traversal, even currently
 /// absent search directories. Moving just cwd would break ../ dependencies.
 pub(super) fn discover(
@@ -426,14 +469,14 @@ pub(super) fn discover(
         })
     {
         debug!(
-            "link relocation rejected: backend={}, opaque driver={}, compilation tools={:?}, generated={:?}, inputs={:?}, opaque closure={}, cwd={:?}, path-observing args={:?}",
+            "link relocation rejected: backend={}, opaque driver={}, compilation tools={:?}, generated={:?}, inputs={:?}, opaque closure={}, cwd={}, path-observing args={:?}",
             driver.native_elf_linker,
             driver.opaque_driver,
             driver.compilation.tools,
             driver.compilation.generated,
             driver.compilation.inputs,
             closure.paths.opaque,
-            capture.cwd,
+            capture.cwd.display(),
             capture
                 .arguments
                 .iter()
@@ -445,42 +488,10 @@ pub(super) fn discover(
     }
     let (relatives, absolute) = observed_path_roles(closure, capture, environment)?;
     let root = anchor(&capture.cwd, relatives.clone()).or_else(|| {
-        debug!(
-            "link relocation rejected: relative path geometry {:?}",
-            relatives
-        );
+        debug!("link relocation rejected: relative path geometry {relatives:?}");
         None
     })?;
-    // Unrewritten absolute operands (including paths in script data) must
-    // not point into the relocated tree. Avoid collisions with our logical
-    // namespace or a caller-selected toolchain inside the moving tree.
-    let collision = |path: &Path| path.starts_with(LOGICAL_ROOT);
-    if absolute
-        .iter()
-        .chain(&driver.tools)
-        .chain(&driver.discovery.executed_files)
-        .chain(&driver.discovery.interpreter_files)
-        .chain(&closure.opaque_files)
-        .any(|path| contains_path(path, &root) || collision(path))
-        || closure
-            .files
-            .iter()
-            .chain(&closure.directories)
-            .chain(&closure.outputs)
-            .chain(&driver.discovery.files)
-            .chain(&driver.discovery.directories)
-            .any(|path| collision(path))
-        || driver
-            .discovery
-            .opened_files
-            .iter()
-            .any(|path| contains_path(path, &root) && !closure.files.contains(path))
-        || closure.outputs.iter().any(|path| !safe_output_parent(path))
-    {
-        debug!(
-            "link relocation rejected: path collision under {root:?}; absolute={absolute:?}; opened={:?}; outputs={:?}",
-            driver.discovery.opened_files, closure.outputs
-        );
+    if !collision_free(driver, closure, &absolute, &root) {
         return None;
     }
     // A literal path can also occur in a non-path option or environment
@@ -493,7 +504,10 @@ pub(super) fn discover(
         .chain(environment.values())
         .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
     {
-        debug!("link relocation rejected: literal reference to {root:?}");
+        debug!(
+            "link relocation rejected: literal reference to {}",
+            root.display()
+        );
         return None;
     }
     // The selected backend and its complete input closure must support
@@ -507,10 +521,13 @@ pub(super) fn discover(
                     .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))
         })
     {
-        debug!("link relocation rejected: object or dynamic input observes path under {root:?}");
+        debug!(
+            "link relocation rejected: object or dynamic input observes path under {}",
+            root.display()
+        );
         return None;
     }
-    debug!("link relocation selected {root:?}");
+    debug!("link relocation selected {}", root.display());
     Some(root)
 }
 
