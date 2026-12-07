@@ -911,7 +911,7 @@ fn compile(
                             match client.control_with_timeout_async::<_, Option<crate::build_runtime::wire::LinkResolution>>("link_request", &(context.ticket, &demand), client.timeout).await {
                                 Ok(Some(resolution)) => break resolution,
                                 Ok(None) => (),
-                                Err(error) if retryable_transport_error(&error) => (),
+                                Err(error) if super::retryable_transport_error(&error) => (),
                                 Err(error) => return Err(error),
                             }
                             tokio::time::sleep(Duration::from_millis(20)).await;
