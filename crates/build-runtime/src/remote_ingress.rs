@@ -16,7 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     BlobRef, NativeLeaseRejected, NativeServiceBusy, OwnerDirectory, PackageCatalog, PeerId,
-    RemoteTree, TreeId, TreeManifest,
+    RemoteTree, TreeId, TreeManifest, VerifiedOwnerManifest,
     wire::{LeaseRenewal, RoutedTreeOffer, Ticket, TreeIngressReply, TreeIngressRequest},
 };
 
@@ -67,8 +67,7 @@ impl Drop for RemoteTicket {
 struct Entry {
     remote: RemoteTicket,
     sender: PeerId,
-    id: TreeId,
-    manifest: TreeManifest,
+    manifest: Arc<VerifiedOwnerManifest<TreeManifest>>,
     expires: Mutex<Instant>,
     committed: AtomicBool,
     _session: OwnedSemaphorePermit,
@@ -125,7 +124,7 @@ impl RemoteInputOffer {
             .request(TreeIngressRequest::Offer {
                 ticket: self.routed.ticket,
                 sender: self.entry.sender,
-                manifest: self.entry.manifest.clone(),
+                manifest: self.entry.manifest.shared_manifest(),
             })
             .await?;
         let TreeIngressReply::Offered { offer, lease } = reply else {
@@ -135,7 +134,7 @@ impl RemoteInputOffer {
             offer.ticket == self.routed.ticket && offer.id == self.routed.id,
             "worker input offer identity changed"
         );
-        let blobs = self.entry.manifest.blobs()?;
+        let blobs = self.entry.manifest.blobs();
         let mut seen = std::collections::BTreeSet::new();
         ensure!(
             offer
@@ -350,9 +349,12 @@ impl RemoteTreeOffers {
 
     /// # Errors
     /// Invalid or oversized metadata, unavailable worker, or storage pressure.
-    pub async fn offer(&self, sender: PeerId, manifest: TreeManifest) -> Result<RoutedTreeOffer> {
+    pub async fn offer(
+        &self,
+        sender: PeerId,
+        verified: Arc<VerifiedOwnerManifest<TreeManifest>>,
+    ) -> Result<RoutedTreeOffer> {
         self.reap()?;
-        let verified = crate::VerifiedOwnerManifest::new(manifest.clone())?;
         let id = verified.id();
         let workers = self.transport.workers()?;
         ensure!(!workers.is_empty(), NativeServiceBusy);
@@ -367,7 +369,7 @@ impl RemoteTreeOffers {
             hash.update(peer.to_string().as_bytes());
             (Some(*peer) != preferred, *hash.finalize().as_bytes())
         });
-        let (routed, entry) = self.create_offer(sender, manifest, candidates).await?;
+        let (routed, entry) = self.create_offer(sender, verified, candidates).await?;
         let mut entries = self.entries()?;
         ensure!(
             !entries.contains_key(&routed.ticket),
@@ -393,7 +395,11 @@ impl RemoteTreeOffers {
             .remove(&worker)
             .ok_or(NativeServiceBusy)?;
         let (routed, entry) = self
-            .create_offer(sender, manifest, vec![(worker, worker_routes)])
+            .create_offer(
+                sender,
+                VerifiedOwnerManifest::new(manifest)?,
+                vec![(worker, worker_routes)],
+            )
             .await?;
         Ok(RemoteInputOffer {
             entry,
@@ -405,11 +411,12 @@ impl RemoteTreeOffers {
     async fn create_offer(
         &self,
         sender: PeerId,
-        manifest: TreeManifest,
+        manifest: Arc<VerifiedOwnerManifest<TreeManifest>>,
         candidates: Vec<(PeerId, RouteSet)>,
     ) -> Result<(RoutedTreeOffer, Arc<Entry>)> {
-        let (id, blobs) = manifest.identity_and_blobs()?;
-        let charge = bincode::serialized_size(&manifest)?
+        let id = manifest.id();
+        let blobs = manifest.blobs();
+        let charge = bincode::serialized_size(manifest.manifest())?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(512))
             .context("remote tree metadata overflow")?;
@@ -441,7 +448,7 @@ impl RemoteTreeOffers {
                     TreeIngressRequest::Offer {
                         ticket: remote.ticket,
                         sender,
-                        manifest: manifest.clone(),
+                        manifest: manifest.shared_manifest(),
                     },
                 )
                 .await;
@@ -476,7 +483,6 @@ impl RemoteTreeOffers {
             let entry = Arc::new(Entry {
                 remote,
                 sender,
-                id,
                 manifest,
                 expires: Mutex::new(expires),
                 committed: AtomicBool::new(false),
@@ -490,17 +496,24 @@ impl RemoteTreeOffers {
 
     /// # Errors
     /// Expired or unauthorized ticket, incomplete transfer, worker failure.
-    pub async fn commit(&self, ticket: Ticket, sender: PeerId) -> Result<TreeManifest> {
+    pub async fn commit(
+        &self,
+        ticket: Ticket,
+        sender: PeerId,
+    ) -> Result<Arc<VerifiedOwnerManifest<TreeManifest>>> {
         let entry = self.get(ticket, sender)?;
         let TreeIngressReply::Committed(id) =
             entry.request(TreeIngressRequest::Commit { ticket }).await?
         else {
             return Err(anyhow!("unexpected worker tree commit reply"));
         };
-        ensure!(id == entry.id, "worker committed a different tree");
+        ensure!(
+            id == entry.manifest.id(),
+            "worker committed a different tree"
+        );
         self.check_current(ticket, &entry)?;
         entry.committed.store(true, Ordering::Release);
-        Ok(entry.manifest.clone())
+        Ok(Arc::clone(&entry.manifest))
     }
 
     fn check_current(&self, ticket: Ticket, entry: &Arc<Entry>) -> Result<()> {
@@ -568,12 +581,14 @@ impl RemoteTreeOffers {
     /// when the general manifest cache has evicted its entry.
     /// # Errors
     /// Registry failure.
-    pub fn manifest(&self, id: TreeId) -> Result<Option<TreeManifest>> {
+    pub fn manifest(&self, id: TreeId) -> Result<Option<Arc<VerifiedOwnerManifest<TreeManifest>>>> {
         let entries = self.entries()?;
         Ok(entries
             .values()
-            .find(|entry| entry.id == id && entry.committed.load(Ordering::Acquire) && entry.live())
-            .map(|entry| entry.manifest.clone()))
+            .find(|entry| {
+                entry.manifest.id() == id && entry.committed.load(Ordering::Acquire) && entry.live()
+            })
+            .map(|entry| Arc::clone(&entry.manifest)))
     }
 
     /// # Errors
