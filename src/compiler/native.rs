@@ -3479,14 +3479,18 @@ mod tests {
         )
     }
 
-    #[test]
-    #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
-    fn native_rust_compiler_plans() -> Result<()> {
+    fn fixture_rustc() -> Result<PathBuf> {
         let sysroot = process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()?;
         ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
-        let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+        Ok(PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc"))
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
+    fn native_rust_compiler_plans() -> Result<()> {
+        let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         for (name, split_link) in [("completed rlib", false), ("split-linked bin", true)] {
             let start = std::time::Instant::now();
@@ -3511,17 +3515,8 @@ mod tests {
         verify_native_incremental(true)
     }
 
-    fn verify_native_incremental(split_link: bool) -> Result<()> {
-        let sysroot = process::Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()?;
-        ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
-        let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
-        let fixture = CompilerPlanFixture::new()?;
-        let cwd = tempfile::tempdir_in(fixture.root.path())?;
-        let cwd = cwd.path().canonicalize()?;
-        std::fs::create_dir(cwd.join("build"))?;
-        let args = [
+    fn incremental_fixture_arguments(split_link: bool) -> [OsString; 8] {
+        [
             "--crate-name=input",
             if split_link {
                 "--crate-type=bin"
@@ -3535,7 +3530,16 @@ mod tests {
             "-Cincremental=caller-state",
             "input.rs",
         ]
-        .map(OsString::from);
+        .map(OsString::from)
+    }
+
+    fn verify_native_incremental(split_link: bool) -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        let args = incremental_fixture_arguments(split_link);
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let plan = |value: u32| {
             let main = if split_link {

@@ -910,7 +910,14 @@ unsafe fn start_internal_server(config: &Config) -> Result<()> {
         // SAFETY: startup has no runtime or owned nonstandard descriptors.
         unsafe { daemonize(&[]) }?;
     }
-    server::start_server(config, &get_addr())
+    #[cfg(any(feature = "dist-server", feature = "dist-client"))]
+    let runtime = crate::http_client::initialize_node_runtime(1024)?;
+    #[cfg(not(any(feature = "dist-server", feature = "dist-client")))]
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(std::cmp::max(20, 2 * crate::util::num_cpus()))
+        .enable_all()
+        .build()?;
+    server::start_server(config, &get_addr(), &runtime)
 }
 
 fn start_server_command(startup_timeout: Option<Duration>) -> Result<()> {

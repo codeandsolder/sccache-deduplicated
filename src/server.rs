@@ -552,15 +552,15 @@ pub fn prepare_managed_submission(
 ///
 /// Returns an error if session initialization, listener setup, or the
 /// server runtime fails.
-pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
+pub fn start_server(
+    config: &Config,
+    addr: &crate::net::SocketAddr,
+    runtime: &Runtime,
+) -> Result<()> {
     info!("start_server: {addr}");
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
     crate::latency_trace::configure(config.traces.as_ref())?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(std::cmp::max(20, 2 * util::num_cpus()))
-        .build()?;
     #[cfg(feature = "direct-metrics")]
     let _runtime_metrics = crate::telemetry::register_runtime(
         crate::telemetry::RuntimeRole::Submission,
@@ -570,7 +570,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     let service = prepare_submission(
         config,
         addr,
-        &runtime,
+        runtime,
         get_idle_timeout(),
         notify.as_ref(),
         NativeClient::from_config(config),

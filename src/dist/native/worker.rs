@@ -603,16 +603,13 @@ impl NativeCacheClient {
             Box::pin(staging),
         )
         .await;
-        let result = async {
-            let mut prepared = result?;
-            if let Some(identity) = prepared.request.incremental {
-                prepared.incremental_predecessors = self
-                    .prepare_incremental(ticket, identity, store, delivery, deadline, &lease)
-                    .await?;
+        let result = match result {
+            Ok(prepared) => {
+                self.prepare_optional_incremental(prepared, store, delivery, deadline, &lease)
+                    .await
             }
-            Ok(prepared)
-        }
-        .await;
+            Err(error) => Err(error),
+        };
         match result {
             Ok(prepared) => Ok(PreparedWorker {
                 lease,
@@ -624,6 +621,22 @@ impl NativeCacheClient {
                 Err(error)
             }
         }
+    }
+
+    async fn prepare_optional_incremental(
+        &self,
+        mut prepared: PreparedExecution,
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        deadline: Instant,
+        lease: &WorkerLease,
+    ) -> Result<PreparedExecution> {
+        if let Some(identity) = prepared.request.incremental {
+            prepared.incremental_predecessors = self
+                .prepare_incremental(lease.ticket, identity, store, delivery, deadline, lease)
+                .await?;
+        }
+        Ok(prepared)
     }
 
     async fn prepare_incremental(
