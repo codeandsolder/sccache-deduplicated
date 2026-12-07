@@ -14,6 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     future::Future,
     io,
+    pin::Pin,
     time::{Duration, Instant},
 };
 
@@ -424,37 +425,31 @@ impl NativeCacheClient {
         value: &T,
         timeout: Duration,
     ) -> Result<R> {
-        self.control_with_metadata_async(operation, value, timeout, |_| Ok(()))
-            .await
-            .map(|(value, ())| value)
-    }
-
-    pub(super) async fn control_with_metadata_async<T, R, H>(
-        &self,
-        operation: &str,
-        value: &T,
-        timeout: Duration,
-        metadata: impl FnOnce(&wreq::Response) -> Result<H>,
-    ) -> Result<(R, H)>
-    where
-        T: Serialize + Sync,
-        R: DeserializeOwned,
-    {
         let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        self.action_wait(Box::pin(deadline.run(async {
+        let bytes = self.control_bytes(operation, data.into(), deadline).await?;
+        Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
+    }
+
+    // Erase the transport future once, independently of request and response types.
+    // The byte boundary keeps nested async control calls small.
+    fn control_bytes<'a>(
+        &'a self,
+        operation: &'a str,
+        data: bytes::Bytes,
+        deadline: RequestDeadline,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
+        Box::pin(self.action_wait(deadline.run(async move {
             let (response, _) = self
-                .send_to_cache_async(operation, data.into(), deadline, None)
+                .send_to_cache_async(operation, data, deadline, None)
                 .await?;
-            let response = response.error_for_status()?;
-            let metadata = metadata(&response)?;
-            Ok((
-                decode_response_async(response, self.metadata_limit).await?,
-                metadata,
-            ))
+            crate::http_client::read_bounded_bytes_async(
+                response.error_for_status()?,
+                usize::try_from(self.metadata_limit)?,
+            )
+            .await
         })))
-        .await
     }
 
     // Only call for operations whose server-side mutation is replayable
@@ -505,10 +500,10 @@ impl NativeCacheClient {
         self.action_wait(retry_native(
             deadline.remaining()?,
             || async {
-                let (response, _) = self
-                    .send_to_cache_async(operation, data.clone(), deadline, None)
+                let bytes = self
+                    .control_bytes(operation, data.clone(), deadline)
                     .await?;
-                decode_response_async(response.error_for_status()?, self.metadata_limit).await
+                Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
             },
             retryable,
         ))
