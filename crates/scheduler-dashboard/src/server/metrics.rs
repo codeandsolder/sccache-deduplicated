@@ -832,7 +832,7 @@ mod tests {
         let panels: Vec<PanelDefinition> = serde_json::from_str(include_str!("../panels.json"))?;
         let mut titles = std::collections::BTreeSet::new();
         for panel in &panels {
-            assert!(!panel.title.trim().is_empty());
+            assert_ne!(panel.title.trim(), "");
             assert!(
                 titles.insert((panel.group, panel.title.as_str())),
                 "duplicate panel {}",
@@ -844,7 +844,7 @@ mod tests {
                 panel.title
             );
             for query in &panel.queries {
-                assert!(!query.expr.trim().is_empty());
+                assert_ne!(query.expr.trim(), "");
                 for obsolete in [
                     "sccache_cache_tier_",
                     "sccache_cache_level_",
