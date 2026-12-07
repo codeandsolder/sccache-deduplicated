@@ -602,9 +602,7 @@ pub trait Compilation: Send {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_gcov_delivery(
-        &self,
-    ) -> Option<std::sync::Arc<super::artifact_relocation::gcov::CoverageDelivery>> {
+    fn native_gcov_delivery(&self) -> Option<std::sync::Arc<super::CoverageDelivery>> {
         None
     }
 

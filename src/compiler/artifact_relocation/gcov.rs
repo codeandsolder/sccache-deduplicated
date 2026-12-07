@@ -9,7 +9,7 @@ use object::{Object, ObjectSection, ObjectSymbol, SectionIndex, SymbolKind};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
-pub(crate) struct CoverageDelivery {
+pub struct CoverageDelivery {
     pub cwd: std::path::PathBuf,
     /// Ordered physical -> virtual filesystem coordinates from the
     /// qualified execution projection.
