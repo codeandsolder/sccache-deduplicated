@@ -298,18 +298,24 @@ impl NativeCacheClient {
     #[must_use = "the snapshot supplies current route costs"]
     pub fn path_rates(&self) -> crate::build_runtime::wire::CachePathRates {
         use sccache_peer_identity::Role;
-        let routes = if let Some(roster) = self.routes.roster_routes() {
-            roster
-                .borrow()
-                .as_ref()
-                .map(|routes| RouteSet::new(self.address, routes.iter()))
-        } else {
-            self.candidates
-                .try_lock()
-                .ok()
-                .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
-        }
-        .unwrap_or_else(|| RouteSet::new(self.address, []));
+        let routes = self
+            .routes
+            .roster_routes()
+            .map_or_else(
+                || {
+                    self.candidates
+                        .try_lock()
+                        .ok()
+                        .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
+                },
+                |roster| {
+                    roster
+                        .borrow()
+                        .as_ref()
+                        .map(|routes| RouteSet::new(self.address, routes.iter()))
+                },
+            )
+            .unwrap_or_else(|| RouteSet::new(self.address, []));
         let peer = self.peer.scheduler_id();
         crate::build_runtime::wire::CachePathRates {
             download: self.routes.best_rate(
@@ -400,6 +406,7 @@ impl NativeCacheClient {
                     let request = self.request_at(operation, address)?;
                     // Client construction and route selection are part of the same
                     // budget. Wreq carries the remaining timeout into the body.
+                    let started = Instant::now();
                     let response = request
                         .timeout(deadline.remaining()?)
                         .body(body.clone())
@@ -414,7 +421,19 @@ impl NativeCacheClient {
                             );
                             last_error = Some(error);
                         }
-                        result => return Ok((result?, address)),
+                        Ok(response) => {
+                            // A real authenticated response is route evidence even
+                            // when the advisory probe has not completed yet.
+                            self.routes.observe_response(
+                                self.peer.scheduler_id(),
+                                sccache_cluster_identity::Role::Scheduler,
+                                address,
+                                started.elapsed(),
+                                &response,
+                            );
+                            return Ok((response, address));
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 Err(last_error.context("native cache route unavailable")?.into())
@@ -790,9 +809,11 @@ mod tests {
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
         let reply = codec().serialize(&advertised)?;
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+        // Reserve a non-listening port for the entire fixture so parallel
+        // tests cannot turn the deliberately unreachable route into a listener.
+        let unavailable = tokio::net::TcpSocket::new_v4()?;
+        unavailable.bind("127.0.0.1:0".parse()?)?;
         let missing = unavailable.local_addr()?;
-        drop(unavailable);
         let expected = RouteSet::new(missing, advertised.iter());
         let router = tls.scheduler_router(
             enrollment,
@@ -814,6 +835,7 @@ mod tests {
                 ),
         )?;
         let server = crate::util::spawn(async move {
+            let _unavailable = unavailable;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {

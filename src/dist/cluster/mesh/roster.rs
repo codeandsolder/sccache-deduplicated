@@ -230,7 +230,7 @@ mod tests {
         roster.advertise(advertisement.clone(), || true)?;
         let mut changed = roster.subscribe();
         // The authenticated path set can shrink without changing the member set.
-        roster.retain_connected(|| [node].into_iter().collect());
+        roster.retain_connected(|| std::iter::once(node).collect());
         assert!(!changed.has_changed()?);
         roster.advertise(advertisement.clone(), || true)?;
         assert!(!changed.has_changed()?);
