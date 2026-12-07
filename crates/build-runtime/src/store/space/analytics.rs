@@ -46,7 +46,7 @@ impl OwnerRoots {
 
 fn record_eviction_summary(
     report: &mut CacheDistribution,
-    root_summaries: &BTreeMap<Root, RootSummary>,
+    root_summaries: &BTreeMap<UsageRoot, RootSummary>,
     observed: u64,
 ) {
     for summary in root_summaries.values() {
@@ -66,23 +66,33 @@ fn record_eviction_summary(
 fn observe_roots(
     pins: &super::super::Pins,
     roots: &[(UsageRoot, Root)],
-    root_summaries: &mut BTreeMap<Root, RootSummary>,
+    root_summaries: &mut BTreeMap<UsageRoot, RootSummary>,
     id: ContentId,
     logical: u64,
     physical: Option<(u64, u64)>,
 ) -> UsageRecord {
     let mut usage = UsageRecord::default();
-    let reclaimable = roots.len() == 1 && !pins.blobs.contains_key(&id);
-    let mut previous_usage = None;
-    for (usage_root, root) in roots {
-        let summary = root_summaries.entry(*root).or_insert_with(|| RootSummary {
-            usage: pins.usage.get(usage_root).copied(),
-            pinned: match root {
-                Root::Action(action) => pins.actions.contains_key(action),
-                Root::Tree(tree) => pins.trees.contains_key(tree),
-            },
-            ..Default::default()
-        });
+    let reclaimable = roots
+        .first()
+        .zip(roots.last())
+        .is_some_and(|(first, last)| first.0 == last.0)
+        && !pins.blobs.contains_key(&id);
+    for group in roots.chunk_by(|first, second| first.0 == second.0) {
+        let usage_root = group[0].0;
+        let summary = root_summaries
+            .entry(usage_root)
+            .or_insert_with(|| RootSummary {
+                usage: pins.usage.get(&usage_root).copied(),
+                pinned: group.iter().any(|(_, root)| match root {
+                    Root::Action(action) => pins.actions.contains_key(action),
+                    Root::Tree(tree) => pins.trees.contains_key(tree),
+                    Root::Result(result) => pins
+                        .results
+                        .get(result)
+                        .is_some_and(|weak| weak.strong_count() != 0),
+                }),
+                ..Default::default()
+            });
         summary.bytes = summary.bytes.saturating_add(logical);
         if reclaimable {
             summary.logical = summary.logical.saturating_add(logical);
@@ -92,13 +102,10 @@ fn observe_roots(
                 summary.unmeasured = true;
             }
         }
-        if previous_usage != Some(*usage_root)
-            && let Some(record) = summary.usage
-        {
+        if let Some(record) = summary.usage {
             usage.hits = usage.hits.saturating_add(record.hits);
             usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
         }
-        previous_usage = Some(*usage_root);
     }
     usage
 }
@@ -127,7 +134,7 @@ impl NativeStore {
             resident_allocated_bytes: super::super::allocation::totals(&read)?.resident()?,
             ..Default::default()
         };
-        let mut root_summaries = BTreeMap::<Root, RootSummary>::new();
+        let mut root_summaries = BTreeMap::<UsageRoot, RootSummary>::new();
         let mut owner_roots = OwnerRoots::default();
         let mut roots = Vec::new();
         for entry in blobs.iter()? {
@@ -351,10 +358,8 @@ mod tests {
         assert_eq!(report.total.touches, 6);
         assert_eq!(report.total.byte_touches, 33);
         assert_eq!(report.total.measured_objects, 2);
-        assert_eq!(
-            report.eviction.pinned_roots + report.eviction.zero_logical_roots,
-            2
-        );
+        assert_eq!(report.eviction.pinned_roots, 1);
+        assert_eq!(report.eviction.zero_logical_roots, 0);
         assert_eq!(
             report.eviction.logical,
             [] as [crate::analytics::CacheBucket; 0]
@@ -362,7 +367,16 @@ mod tests {
         drop(lease);
         let report = store.cache_distribution()?;
         assert_eq!(report.eviction.pinned_roots, 0);
-        assert_eq!(report.eviction.zero_logical_roots, 2);
+        assert_eq!(report.eviction.zero_logical_roots, 0);
+        assert_eq!(
+            report
+                .eviction
+                .logical
+                .iter()
+                .map(|bucket| bucket.weight.logical_bytes)
+                .sum::<u64>(),
+            11
+        );
         Ok(())
     }
 }

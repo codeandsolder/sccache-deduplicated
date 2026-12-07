@@ -29,6 +29,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Root {
     Action(ActionKey),
+    Result(ResultId),
     Tree(TreeId),
 }
 
@@ -66,7 +67,7 @@ impl UsageRoot {
 /// Identity of a root removed by committed space reclamation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvictionTarget {
-    Action(ActionKey, ResultId),
+    Result(ResultId),
     Tree(TreeId),
 }
 
@@ -75,23 +76,36 @@ pub enum EvictionTarget {
 pub struct EvictionObservation {
     pub target: EvictionTarget,
     pub unreferenced_logical_bytes: u64,
+    pub action_aliases: u64,
 }
 
 impl EvictionTarget {
     #[cfg(test)]
-    const fn root(self) -> Root {
+    const fn root(self) -> UsageRoot {
         match self {
-            Self::Action(key, _) => Root::Action(key),
-            Self::Tree(id) => Root::Tree(id),
+            Self::Result(id) => UsageRoot::Result(id),
+            Self::Tree(id) => UsageRoot::Tree(id),
         }
     }
 
-    fn evict(self, store: &NativeStore) -> Result<Eviction> {
+    fn evict(self, store: &NativeStore) -> Result<(Eviction, u64)> {
         match self {
-            Self::Action(key, result) => store.evict_action(key, Some(result)),
-            Self::Tree(id) => store.evict_tree(id),
+            Self::Result(result) => store.evict_result(result),
+            Self::Tree(id) => Ok((store.evict_tree(id)?, 0)),
         }
     }
+}
+
+pub(super) fn result_has_pinned_alias(
+    pins: &super::Pins,
+    aliases: redb::MultimapValue<'_, &[u8; 32]>,
+) -> Result<bool> {
+    for alias in aliases {
+        if pins.actions.contains_key(&ActionKey(*alias?.value())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Usage is buffered in memory and checkpointed in a single transaction.
@@ -525,13 +539,17 @@ impl NativeStore {
                 if !needs_reclaim(free, resident, charges)? {
                     break;
                 }
-                if let Eviction::Removed {
-                    unreferenced_logical_bytes,
-                } = candidate.evict(self)?
+                if let (
+                    Eviction::Removed {
+                        unreferenced_logical_bytes,
+                    },
+                    action_aliases,
+                ) = candidate.evict(self)?
                 {
                     observe_eviction(EvictionObservation {
                         target: candidate,
                         unreferenced_logical_bytes,
+                        action_aliases,
                     });
                     evicted_roots += 1;
                     progress = true;
@@ -637,9 +655,7 @@ impl NativeStore {
     }
 }
 
-/// All aliases of an immutable result have the same reuse score. Reclaim
-/// estimates remain per evictable root: removing just one of several aliases
-/// cannot release that result's physical content.
+/// Rank whole immutable results and trees by their reclaimable allocation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct EvictionScore {
     no_reclaim: bool,
@@ -717,31 +733,19 @@ impl EvictionScan<'_> {
             let result = ResultId(*id.value());
             let aliases = result_actions.get(&result.0)?;
             ensure!(!aliases.is_empty(), "missing native result alias");
-            let disappearing = if aliases.len() == 1 {
-                BTreeSet::from([result.0])
-            } else {
-                BTreeSet::new()
-            };
-            // Decode the immutable manifest at most once, and only if a
-            // candidate is actually evictable. The reverse index provides
-            // action keys without decoding their entire fingerprints.
-            let mut score = None;
-            for alias in aliases {
-                let action = ActionKey(*alias?.value());
-                if self.store.inner.lock_pins()?.actions.contains_key(&action) {
-                    continue;
-                }
-                let rank = if let Some(rank) = score {
-                    rank
-                } else {
-                    let manifest: ResultManifest = encoding().deserialize(value.value())?;
-                    let rank =
-                        self.score(UsageRoot::Result(result), &manifest.blobs()?, &disappearing)?;
-                    score = Some(rank);
-                    rank
-                };
-                self.consider(rank, EvictionTarget::Action(action, result));
+            let pins = self.store.inner.lock_pins()?;
+            let pinned = result_has_pinned_alias(&pins, aliases)?;
+            drop(pins);
+            if pinned {
+                continue;
             }
+            let manifest: ResultManifest = encoding().deserialize(value.value())?;
+            let score = self.score(
+                UsageRoot::Result(result),
+                &manifest.blobs()?,
+                &BTreeSet::from([result.0]),
+            )?;
+            self.consider(score, EvictionTarget::Result(result));
         }
         Ok(())
     }
