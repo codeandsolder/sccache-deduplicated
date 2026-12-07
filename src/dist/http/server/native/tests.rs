@@ -1172,7 +1172,7 @@ fn with_peer_sources(
     let worker = endpoint.worker.current()?;
     let peer = worker.id()?;
     let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+    let recipient = BlobRecipient::Node(endpoint.client.current()?.id()?);
     let grants = blobs
         .iter()
         .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
@@ -3442,10 +3442,8 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
                         sources: vec![BlobSource {
                             peer: producer,
                             routes: endpoint.worker_routes.clone(),
-                            token: authorizer.generate_blob_token(
-                                payloads[1].0,
-                                BlobRecipient::Worker(target),
-                            )?,
+                            token: authorizer
+                                .generate_blob_token(payloads[1].0, BlobRecipient::Node(target))?,
                         }],
                     },
                 ],

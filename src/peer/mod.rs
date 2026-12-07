@@ -1302,17 +1302,6 @@ impl ServerDetails {
     }
 }
 
-fn eligible_blob_source(
-    peer: ServerId,
-    requester: Option<ServerId>,
-    recipient: sccache::build_runtime::wire::BlobRecipient,
-    producer: Option<ServerId>,
-) -> bool {
-    Some(peer) != requester
-        || (producer == Some(peer)
-            && matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Worker(receiver) if receiver == peer))
-}
-
 impl Scheduler {
     #[cfg(feature = "scheduler-dashboard")]
     fn dashboard_changed(&self) {
@@ -2426,7 +2415,8 @@ impl SchedulerIncoming for Scheduler {
                             .is_some_and(|residency| residency.may_contain(blob.id)),
                     )
                 };
-                (eligible_blob_source(*id, requester, recipient, producer)
+                let local = matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Node(receiver) if receiver == *id);
+                ((Some(*id) != requester || local)
                     && (producer == Some(*id)
                         || (details.last_seen.elapsed() < Duration::from_secs(20)
                             && details.last_error.is_none()))
@@ -2439,14 +2429,16 @@ impl SchedulerIncoming for Scheduler {
                         let score = recovery
                             .as_ref()
                             .map_or(0.0, |plan| plan.score(*id, blob.size));
-                        (id, details, locality, score)
+                        (id, details, locality, score, local)
                     })
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable_by(
-            |(a, left, left_predicted, left_score), (b, right, right_predicted, right_score)| {
-                right_predicted
-                    .cmp(left_predicted)
+            |(a, left, left_predicted, left_score, left_local),
+             (b, right, right_predicted, right_score, right_local)| {
+                right_local
+                    .cmp(left_local)
+                    .then_with(|| right_predicted.cmp(left_predicted))
                     .then_with(|| left_score.total_cmp(right_score))
                     .then_with(|| rate(**b).cmp(&rate(**a)))
                     .then_with(|| right.last_seen.cmp(&left.last_seen))
@@ -2464,7 +2456,7 @@ impl SchedulerIncoming for Scheduler {
         let sources = candidates
             .into_iter()
             .take(limit)
-            .map(|(&server, details, _, _)| {
+            .map(|(&server, details, _, _, _)| {
                 Ok(dist::NativeBlobSource {
                     server,
                     token: details
@@ -3186,7 +3178,7 @@ mod scheduler_tests {
         let sources = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(recipient),
+            sccache::build_runtime::wire::BlobRecipient::Node(recipient),
             None,
             None,
         )?;
@@ -3353,7 +3345,7 @@ mod scheduler_tests {
         let direct = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(ServerId::from_digest([4; 32])),
+            sccache::build_runtime::wire::BlobRecipient::Node(ServerId::from_digest([4; 32])),
             Some(empty),
             None,
         )?;
@@ -3362,7 +3354,7 @@ mod scheduler_tests {
         let direct = scheduler.native_blob_sources(
             blob,
             None,
-            sccache::build_runtime::wire::BlobRecipient::Client(ServerId::from_digest([4; 32])),
+            sccache::build_runtime::wire::BlobRecipient::Node(ServerId::from_digest([4; 32])),
             None,
             None,
         )?;
@@ -3381,8 +3373,8 @@ mod scheduler_tests {
         let local = scheduler.native_blob_sources(
             blob,
             Some(requester),
-            sccache::build_runtime::wire::BlobRecipient::Worker(requester),
-            Some(requester),
+            sccache::build_runtime::wire::BlobRecipient::Node(requester),
+            Some(ServerId::from_digest([2; 32])),
             None,
         )?;
         assert_eq!(

@@ -507,8 +507,7 @@ pub enum InputPoll {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlobRecipient {
     Scheduler,
-    Client(crate::PeerId),
-    Worker(crate::PeerId),
+    Node(crate::PeerId),
 }
 
 /// A source for one exact content identity. The grant is never logged.

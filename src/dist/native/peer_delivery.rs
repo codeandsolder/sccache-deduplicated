@@ -997,14 +997,13 @@ impl NativeCacheClient {
             .find(|source| local.owns(source))?
             .clone();
         let credentials = self.peer.current().ok()?;
-        if !matches!(self.role, super::ActionRole::Client)
-            || credentials.renewal_due(Duration::ZERO)
+        if credentials.renewal_due(Duration::ZERO)
             || Instant::now() >= deadline
             || self.check_action().is_err()
         {
             return None;
         }
-        let recipient = BlobRecipient::Client(credentials.id().ok()?);
+        let recipient = BlobRecipient::Node(credentials.id().ok()?);
         let local = local.clone();
         let blob = plan.blob;
         let queued = Instant::now();
@@ -1263,7 +1262,7 @@ mod tests {
             size: u64::try_from(contents.len())?,
         };
         let local = LocalContent::new(peer_id, move |requested, recipient, grant| {
-            if requested != blob || recipient != BlobRecipient::Client(client_id) {
+            if requested != blob || recipient != BlobRecipient::Node(client_id) {
                 return Ok(None);
             }
             match grant {

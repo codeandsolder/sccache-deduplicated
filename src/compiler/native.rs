@@ -51,8 +51,6 @@ struct DirectEndpoint {
     client: std::sync::Mutex<Option<NativeCacheClient>>,
     auth: DistAuth,
     intermediates: crate::dist::native::result_session::Registry,
-    #[cfg(feature = "dist-server")]
-    local_content: Option<crate::dist::native::LocalContent>,
 }
 
 enum Endpoint {
@@ -344,8 +342,6 @@ impl NativeCompilerClient {
                 client: std::sync::Mutex::new(None),
                 auth,
                 intermediates: crate::dist::native::result_session::Registry::default(),
-                #[cfg(feature = "dist-server")]
-                local_content: None,
             })),
             policy,
             toolchain_digests: installed_digest_cache(catalogs, None),
@@ -837,8 +833,6 @@ impl NativeCompilerClient {
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?;
-        #[cfg(feature = "dist-server")]
-        let client = client.with_local_content(endpoint.local_content.clone());
         *saved = Some(client.clone());
         drop(saved);
         Ok(client)

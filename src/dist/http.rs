@@ -546,7 +546,7 @@ mod server {
             id: ContentId::of(b"data"),
             size: 4,
         };
-        let recipient = BlobRecipient::Client(ServerId::from_digest([4; 32]));
+        let recipient = BlobRecipient::Node(ServerId::from_digest([4; 32]));
         let token = authorizer.generate_blob_token(blob, recipient)?;
         authorizer.verify_blob_token(blob, recipient, &token)?;
         assert!(
@@ -575,7 +575,7 @@ mod server {
             authorizer
                 .verify_blob_token(
                     blob,
-                    BlobRecipient::Client(ServerId::from_digest([5; 32])),
+                    BlobRecipient::Node(ServerId::from_digest([5; 32])),
                     &token
                 )
                 .is_err()
@@ -1391,9 +1391,7 @@ mod server {
                         },
                         source_plan: move |blob, recipient, producer| {
                             let requester = match recipient {
-                                crate::build_runtime::wire::BlobRecipient::Worker(peer) => {
-                                    Some(peer)
-                                }
+                                crate::build_runtime::wire::BlobRecipient::Node(peer) => Some(peer),
                                 _ => None,
                             };
                             let sources = source_handler
@@ -1729,7 +1727,7 @@ mod server {
                         return Ok(None);
                     }
                     let blob = BlobRef { id, size };
-                    let sources = source_plan(blob, BlobRecipient::Worker(target), Some(producer))?;
+                    let sources = source_plan(blob, BlobRecipient::Node(target), Some(producer))?;
                     plans.push(BlobSourcePlan { blob, sources });
                 }
                 Ok(Some((target, plans)))
@@ -2261,11 +2259,11 @@ mod server {
         let worker_identity = Arc::clone(peer);
         crate::dist::native::LocalContent::new(id, move |blob, recipient, token| {
             use crate::build_runtime::wire::BlobRecipient;
-            let BlobRecipient::Client(client) = recipient else {
+            if recipient != BlobRecipient::Node(id) {
                 return Ok(None);
-            };
+            }
             if worker_identity.current()?.renewal_due(Duration::ZERO)
-                || !revocations.permits(client)
+                || !revocations.permits(id)
                 || authorizer
                     .verify_blob_token(blob, recipient, token)
                     .is_err()

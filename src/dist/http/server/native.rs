@@ -1011,24 +1011,16 @@ fn serve_peer_content(
     let Some(token) = super::bearer_http_auth(request) else {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     };
-    let id = request.id();
     let recipient = match request.role() {
-        Role::Scheduler => [Some(BlobRecipient::Scheduler), None],
-        Role::Node => [
-            Some(BlobRecipient::Client(id)),
-            Some(BlobRecipient::Worker(id)),
-        ],
-    }
-    .into_iter()
-    .flatten()
-    .find(|recipient| {
-        authorizer
-            .verify_blob_token(blob, *recipient, token)
-            .is_ok()
-    });
-    let Some(recipient) = recipient else {
-        return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
+        Role::Scheduler => BlobRecipient::Scheduler,
+        Role::Node => BlobRecipient::Node(request.id()),
     };
+    if authorizer
+        .verify_blob_token(blob, recipient, token)
+        .is_err()
+    {
+        return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
+    }
     match open(blob)? {
         Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
@@ -1079,7 +1071,7 @@ fn blob_transfer_meter(
     exact: Option<u64>,
 ) -> crate::build_runtime::TransferMeter {
     let peer = match recipient {
-        BlobRecipient::Client(id) | BlobRecipient::Worker(id) => Peer::Node(id),
+        BlobRecipient::Node(id) => Peer::Node(id),
         BlobRecipient::Scheduler => Peer::Other,
     }
     .on_path(request.path());
@@ -1367,7 +1359,7 @@ async fn package_pin_response(
         for selection in confirmed {
             if let Some(source) = (routes.source_plan)(
                 selection.blob,
-                BlobRecipient::Worker(peer),
+                BlobRecipient::Node(peer),
                 Some(selection.owner),
             )?
             .into_iter()
@@ -2015,10 +2007,7 @@ fn dispatch(
                 }
                 sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
-            let recipient = match publisher {
-                Publisher::Client => BlobRecipient::Client(request.id()),
-                Publisher::Worker { peer, .. } => BlobRecipient::Worker(peer),
-            };
+            let recipient = BlobRecipient::Node(request.id());
             let plans = blobs
                 .into_iter()
                 .zip(producers)
