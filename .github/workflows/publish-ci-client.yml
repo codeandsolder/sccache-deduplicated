@@ -452,6 +452,13 @@ jobs:
         with:
           ref: ${{ needs.required-gates.outputs.sha }}
           persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        id: rust
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+        with:
+          rust-toolchain: ${{ steps.rust.outputs.name }}
+          transfer-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: portable-sccache-${{ needs.required-gates.outputs.sha }}
@@ -481,6 +488,10 @@ jobs:
         run: >-
           bash contrib/codeandsolder/verify-release-native-abi.sh
           dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
+
+      - name: Finalize mandatory sccache
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
 
       - name: Preserve verified build bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
