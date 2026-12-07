@@ -1540,6 +1540,16 @@ impl CompilerPlan {
         Ok(())
     }
 
+    fn configure_delivery(&mut self, stdin: Option<&[u8]>, early_metadata: bool) -> Result<()> {
+        if let Some(stdin) = stdin {
+            self.attach_stdin(stdin)?;
+        }
+        if early_metadata {
+            self.enable_early_metadata()?;
+        }
+        Ok(())
+    }
+
     fn rust_response_required(&self) -> bool {
         self.rust_argument_offset.is_some_and(|offset| {
             super::rust_response::needs_response_file(
@@ -2550,12 +2560,7 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
-            if let Some(stdin) = stdin {
-                plan.attach_stdin(&stdin)?;
-            }
-            if internal_artifacts && split.is_none() {
-                plan.enable_early_metadata()?;
-            }
+            plan.configure_delivery(stdin.as_deref(), internal_artifacts && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
         .await??;

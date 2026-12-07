@@ -591,6 +591,9 @@ impl<'a> Planner<'a> {
     }
 
     fn select_early_producers(&mut self, readiness: &BuildGraph) {
+        if self.options.has(crate::PlanFlag::NoMetadataPipelining) {
+            return;
+        }
         self.early_producers = readiness
             .reverse_topological()
             .filter(|&consumer| self.metadata_consumer(consumer))

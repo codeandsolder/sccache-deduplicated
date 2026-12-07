@@ -233,3 +233,7 @@ for terminal success. A speculative consumer cannot release a terminal
 dependency before its upstream producers succeed; producer failure fails the
 build. Cache hits or unavailable early observations use normal completion.
 Internal artifact notifications are excluded from cached diagnostics.
+
+For comparison or troubleshooting, `--no-metadata-pipelining` selects complete
+library dependencies and omits the additional early metadata outputs. It does
+not disable distributed execution or the CAS.
