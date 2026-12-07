@@ -83,7 +83,7 @@ case "$tier" in
         --cargo-metadata "$target/nextest/cargo-metadata.json" \
         --workspace-remap "$PWD" --target-dir-remap "$target" \
         --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-        -E 'binary(=native_dist) & test(=native_final_binary_smoke)'
+        -E '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
     done
     exit
     ;;

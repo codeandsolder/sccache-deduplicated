@@ -2115,12 +2115,17 @@ mod server {
         }
     }
 
+    fn worker_http_threads() -> usize {
+        num_cpus().saturating_mul(8)
+    }
+
     /// An initialized worker whose listener and heartbeat run on the node runtime.
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
         _handler: Arc<S>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
         blocking_threads: usize,
+        registration: tokio::sync::watch::Receiver<bool>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         local_content: crate::dist::native::LocalContent,
     }
@@ -2131,6 +2136,19 @@ mod server {
         #[must_use = "the returned capability authorizes local content delivery"]
         pub fn local_content(&self) -> crate::dist::native::LocalContent {
             self.local_content.clone()
+        }
+
+        /// Close in-process content admission and wait for any active open
+        /// operation to release its reference to the worker before teardown.
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        pub fn close_local_content(&self) {
+            self.local_content.close();
+        }
+
+        /// Observe the first accepted heartbeat of this worker generation.
+        #[must_use = "readiness requires an accepted worker heartbeat"]
+        pub fn registration(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.registration.clone()
         }
 
         /// Blocking capacity required by the worker admission lanes.
@@ -2190,6 +2208,12 @@ mod server {
                 worker_name,
                 handler,
             })
+        }
+
+        /// Blocking capacity reserved for the worker's bounded HTTP lanes.
+        #[must_use = "the node runtime must reserve this blocking capacity"]
+        pub fn required_blocking_threads() -> usize {
+            Listener::required_blocking_threads(worker_http_threads())
         }
 
         /// Start a standalone worker. The listener and heartbeat share one runtime.
@@ -2288,6 +2312,7 @@ mod server {
                     },
                 )
             };
+            let (registered, registration) = tokio::sync::watch::channel(false);
             let heartbeat = async move {
                 let mut last_renewal = Instant::now();
                 let mut active = credentials;
@@ -2365,6 +2390,14 @@ mod server {
                             revoked,
                         }) => {
                             heartbeat_revocations.update(revoked);
+                            registered.send_if_modified(|ready| {
+                                if *ready {
+                                    false
+                                } else {
+                                    *ready = true;
+                                    true
+                                }
+                            });
                             trace!(target: "sccache_heartbeat", "Heartbeat success is_new={is_new}");
                             match heartbeat_handler.handle_reconcile_assignments(
                                 &assigned_job_ids,
@@ -2404,7 +2437,7 @@ mod server {
                     scheduler: scheduler_id,
                     revocations,
                 },
-                num_cpus() * 8,
+                worker_http_threads(),
                 worker_routes(WorkerHttp {
                     network: log::log_enabled!(target: "native_body_transfer", log::Level::Trace)
                         .then(crate::build_runtime::NetworkMeter::default),
@@ -2425,6 +2458,7 @@ mod server {
                 _handler: handler,
                 runner: Some(runner),
                 blocking_threads,
+                registration,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
                 local_content,
             })

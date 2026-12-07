@@ -568,10 +568,12 @@ print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 local_exec_start="$(systemctl show -p ExecStart --value "$LOCAL_SERVICE" 2>/dev/null || true)"
 if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     node_mode=1
-    [[ ",$candidate_capabilities," == *,node-config-v1,* ]] || {
-        echo "sccache-release-update: candidate lacks managed node support" >&2
-        exit 1
-    }
+    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1; do
+        [[ ",$candidate_capabilities," == *",$capability,"* ]] || {
+            echo "sccache-release-update: candidate lacks managed node support: $capability" >&2
+            exit 1
+        }
+    done
     [[ "$local_exec_start" == *"path=$LIVE ;"* ]] &&
     [[ "$local_exec_start" == *" --config $NODE_SERVICE_CONFIG "* || "$local_exec_start" == *" --config=$NODE_SERVICE_CONFIG "* ]] &&
     [[ -f "$NODE_SERVICE_CONFIG" && ! -L "$NODE_SERVICE_CONFIG" ]] || {

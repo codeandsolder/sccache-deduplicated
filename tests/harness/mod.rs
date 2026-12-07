@@ -328,6 +328,8 @@ fn sccache_server_cfg(
                 artifact_grace_secs: 300,
                 artifact_grace_bytes: None,
                 max_inflight_jobs: None,
+                priority: None,
+                compiler_cgroup: None,
             }),
             package_import: None,
             package_upstreams: std::collections::BTreeMap::new(),
@@ -552,22 +554,53 @@ impl DistSystem {
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub fn add_node(&mut self, config: sccache::config::FileConfig) -> ServerHandle {
         let socket = self.tmpdir.join("client.sock");
-        let handle = self.add_peer(&[], |worker, path| {
-            use sccache::config::node::{NodeConfig, Submission};
-            let node = NodeConfig {
-                timeouts: None,
-                submission: Some(Submission {
-                    socket: socket.clone(),
-                    config,
-                }),
-                worker: Some(worker),
-                cas_codec: None,
-                traces: None,
-            };
-            fs::write(path, serde_json::to_vec(&node).unwrap()).unwrap();
-            "node"
-        });
+        let notification_path = self.tmpdir.join("node-ready.sock");
+        let notification = std::os::unix::net::UnixDatagram::bind(&notification_path).unwrap();
+        notification
+            .set_read_timeout(Some(MAX_STARTUP_WAIT))
+            .unwrap();
+        let handle = self.add_peer(
+            &[("NOTIFY_SOCKET", notification_path.to_str().unwrap())],
+            |worker, path| {
+                use sccache::config::node::{NodeConfig, Submission};
+                let node = NodeConfig {
+                    timeouts: None,
+                    submission: Some(Submission {
+                        socket: socket.clone(),
+                        config,
+                    }),
+                    worker: Some(worker),
+                    cas_codec: None,
+                    traces: None,
+                };
+                fs::write(path, serde_json::to_vec(&node).unwrap()).unwrap();
+                "node"
+            },
+        );
+        let mut message = [0; 128];
+        let count = notification
+            .recv(&mut message)
+            .expect("node readiness notification");
+        assert!(
+            std::str::from_utf8(&message[..count])
+                .unwrap()
+                .lines()
+                .any(|line| line == "READY=1")
+        );
         let pid = self.servers[handle.index].child.id();
+        // Observe the actual service process after both roles are ready.
+        // A separate network reactor would leave its own threads alive.
+        let names: Vec<_> = fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path().join("comm")))
+            .filter_map(|name| match name {
+                Ok(name) => Some(name),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("cannot inspect node thread: {error}"),
+            })
+            .collect();
+        assert!(names.iter().any(|name| name.trim() == "sccache-node-io"));
+        assert!(!names.iter().any(|name| name.trim() == "sccache-http-io"));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

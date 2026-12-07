@@ -166,7 +166,18 @@ fn node_commands(
                         .value_parser(clap::value_parser!(PathBuf))
                         .required(true)
                 }))
-                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"])),
+                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"]))
+                .arg(flag_infer_long("delegate-compiler-cgroup").action(clap::ArgAction::SetTrue).help("Configure a delegated compiler resource domain with fleet background weights")),
+        )
+        .subcommand(
+            ClapCommand::new("node-storage-plan")
+                .about("Inventory the dedicated worker ownership roots, excluding other roles")
+                .args(["submission", "worker"].map(|name| {
+                    flag_infer_long(name)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .required(true)
+                }))
+                .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf))),
         )
         .subcommand(
             ClapCommand::new("validate-node-config")
@@ -416,7 +427,11 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
         ),
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         Some((
-            name @ ("node" | "compose-node-config" | "validate-node-config" | "node-status"),
+            name @ ("node"
+            | "compose-node-config"
+            | "node-storage-plan"
+            | "validate-node-config"
+            | "node-status"),
             matches,
         )) => Command::Node(parse_node_command(name, matches)?),
         Some(("server", matches)) => Command::Server(
@@ -458,8 +473,20 @@ fn parse_node_command(
                 socket: path("socket")?,
                 worker: path("worker")?,
                 trace_source,
+                delegate_compiler_cgroup: matches.get_flag("delegate-compiler-cgroup"),
             }
         }
+        "node-storage-plan" => NodeCommand::StoragePlan {
+            submission: matches
+                .get_one::<PathBuf>("submission")
+                .cloned()
+                .context("missing submission path")?,
+            worker: matches
+                .get_one::<PathBuf>("worker")
+                .cloned()
+                .context("missing worker path")?,
+            scheduler: matches.get_one::<PathBuf>("scheduler").cloned(),
+        },
         "validate-node-config" => {
             let node = load_service_config(matches, NodeConfig::from_path)?;
             NodeCommand::Validate {

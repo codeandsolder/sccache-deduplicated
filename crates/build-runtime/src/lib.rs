@@ -178,12 +178,12 @@ mod execution;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
-    CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionTimings, acquire_execution_inputs,
-    execute,
+    CapturedExecution, CompilerCgroup, ExecutionPhase, ExecutionPolicy, ExecutionTimings,
+    acquire_execution_inputs, execute,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{MountedTree, ResidentInputs};
+pub use store::{MountedTree, ResidentInputs, mountinfo_path};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

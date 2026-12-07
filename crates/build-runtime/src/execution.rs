@@ -36,6 +36,9 @@ use crate::{
     store::CapturedStage,
 };
 
+mod cgroup;
+pub use cgroup::CompilerCgroup;
+
 /// Worker-local policy, not part of the client-controlled action.
 ///
 /// The deployment-provided platform digest must match the declared execution
@@ -47,6 +50,7 @@ pub struct ExecutionPolicy {
     pub scratch: PathBuf,
     pub timeout: Duration,
     pub max_result_bytes: u64,
+    pub compiler_cgroup: Option<CompilerCgroup>,
 }
 
 /// Actual execution boundaries, including failures before output capture.
@@ -893,13 +897,15 @@ fn run_child(
     let mut stderr = tempfile::tempfile_in(&policy.scratch)?;
     let mut sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
     check()?;
-    let mut child = RunningChild(
-        plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?
-            .stdin(stdin)
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?,
-    );
+    let mut command = plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
+    command
+        .stdin(stdin)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    if let Some(cgroup) = &policy.compiler_cgroup {
+        cgroup.attach(&mut command)?;
+    }
+    let mut child = RunningChild(command.spawn()?);
     let status = child.wait(deadline, &mut *check)?;
     sandbox_status.rewind()?;
     if let Err(error) = crate::sandbox::verify_status(sandbox_status, status) {
