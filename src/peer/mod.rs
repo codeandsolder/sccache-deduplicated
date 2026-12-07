@@ -3740,16 +3740,18 @@ mod scheduler_tests {
         assert_eq!(scheduler.handle_status()?.available_jobs, 1);
 
         // Model a missed heartbeat without waiting in wall-clock time.
-        {
-            let mut workers = scheduler.servers.lock().unwrap();
-            let worker = workers.get_mut(&peer).context("missing worker")?;
-            worker.last_seen = Instant::now()
-                .checked_sub(
-                    sccache_timing::timeouts().cluster_assignment_freshness()
-                        + Duration::from_secs(1),
-                )
-                .context("heartbeat timestamp underflow")?;
-        }
+        let stale_timestamp = Instant::now()
+            .checked_sub(
+                sccache_timing::timeouts().cluster_assignment_freshness() + Duration::from_secs(1),
+            )
+            .context("heartbeat timestamp underflow")?;
+        scheduler
+            .servers
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .context("missing worker")?
+            .last_seen = stale_timestamp;
         let status = scheduler.handle_status()?;
         assert_eq!(
             (

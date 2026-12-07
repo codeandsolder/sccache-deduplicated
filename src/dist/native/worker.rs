@@ -633,10 +633,13 @@ impl NativeCacheClient {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
-            Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
-                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-            }))
-            .await?
+            // Erase the nested acquisition future at the existing allocation
+            // boundary so callers do not have to resolve its full Send witness.
+            let acquisition: futures::future::BoxFuture<'_, Result<(Arc<TreeLease>, bool)>> =
+                Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
+                    self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+                }));
+            acquisition.await?
         };
         // Cold acquisition may race assignment/admission on another
         // job. Join the same verified resident lease without blocking
