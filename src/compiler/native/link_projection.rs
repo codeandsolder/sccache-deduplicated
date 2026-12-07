@@ -96,7 +96,7 @@ struct Pending {
 }
 
 fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> BTreeMap<ContentId, Pending> {
-    let mut groups = PendingGroups::new();
+    let mut groups = BTreeMap::<ContentId, Pending>::new();
     for path in paths {
         let entry = match source.manifest().entries.get(path) {
             Some(TreeEntry::Hardlink(target)) => source.manifest().entries.get(target),
