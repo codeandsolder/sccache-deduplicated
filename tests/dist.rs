@@ -6,8 +6,9 @@ extern crate sccache;
 extern crate serde_json;
 
 use crate::harness::{
-    WarmDistFixture, cargo_command, get_stats, init_cargo, run_warm_regressions, sccache_command,
-    start_local_daemon, stop_local_daemon, write_json_cfg, write_source,
+    WarmDistCase, WarmDistFixture, cargo_command, get_stats, init_cargo, read_stats,
+    run_warm_regressions, sccache_command, start_local_daemon, stop_local_daemon, write_json_cfg,
+    write_source,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use anyhow::ensure;
@@ -1401,9 +1402,13 @@ use proc_macro::TokenStream;
 // rustc must resolve a transitive metadata dependency through -L dependency
 // even when the client command explicitly names only the immediate extern.
 #[cfg(unix)]
-fn dist_rust_dependency_chain(fixture: &mut WarmDistFixture, relative: Option<&str>) -> Result<()> {
-    let case = fixture.case()?;
-    let root = case.root.path();
+fn dist_rust_dependency_chain(
+    case: &WarmDistCase<'_>,
+    root: &Path,
+    relative: Option<&str>,
+) -> Result<()> {
+    let before = read_stats()?.stats;
+    std::fs::create_dir(root)?;
     let cfg_path = &case.config;
     let cached_cfg = &case.cached_config;
 
@@ -1473,21 +1478,29 @@ fn dist_rust_dependency_chain(fixture: &mut WarmDistFixture, relative: Option<&s
         compile();
         let initial = std::fs::read(&metadata)?;
         assert_ne!(initial, [] as [u8; 0]);
-        let dep_info = std::fs::read_to_string(target.join(format!("{name}-regression.d")))?;
+        let depfile = target.join(format!("{name}-regression.d"));
+        let dep_info = std::fs::read_to_string(&depfile)?;
         assert!(dep_info.contains(
             &format!("{}:", operand.join(format!("lib{name}-regression.{extension}")).display())
         ));
-        verify_warm_dependency_chain(&metadata, &initial, compile)?;
+        let hits = read_stats()?.stats.cache_hits.all();
+        std::fs::remove_file(&metadata)?;
+        std::fs::remove_file(&depfile)?;
+        compile();
+        assert_eq!(hits + 1, read_stats()?.stats.cache_hits.all());
+        assert_eq!(std::fs::read(&metadata)?, initial);
+        assert_eq!(std::fs::read_to_string(&depfile)?, dep_info);
     }
-    get_stats(|info| {
-        let cold = info.stats.dist_compiles.values().sum::<usize>();
-        assert!(cold <= 3);
-        assert_eq!(
-            6,
-            u64::try_from(cold).unwrap() + info.stats.cache_hits.all()
-        );
-        assert_eq!(0, info.stats.dist_errors);
-    });
+    let after = read_stats()?.stats;
+    let workers =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    let cold = workers(&after) - workers(&before);
+    assert!(cold <= 3);
+    assert_eq!(
+        6,
+        u64::try_from(cold)? + after.cache_hits.all() - before.cache_hits.all()
+    );
+    assert_eq!(after.dist_errors, before.dist_errors);
     Ok(())
 }
 
@@ -1514,28 +1527,19 @@ fn prepare_dependency_chain(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn verify_warm_dependency_chain(
-    metadata: &Path,
-    initial: &[u8],
-    compile: impl FnOnce(),
-) -> Result<()> {
-    // A shared native CAS may already contain the cold action from a
-    // different build root. Check the actual warm transition independently.
-    let prior_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let snapshot = prior_hits.clone();
-    get_stats(move |info| {
-        snapshot.store(
-            info.stats.cache_hits.all(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    });
-    std::fs::remove_file(metadata)?;
-    compile();
-    let prior_hits = prior_hits.load(std::sync::atomic::Ordering::Relaxed);
-    get_stats(move |info| {
-        assert_eq!(prior_hits + 1, info.stats.cache_hits.all());
-    });
-    assert_eq!(std::fs::read(metadata)?, initial);
+fn rust_dependency_chain_layouts(fixture: &mut WarmDistFixture) -> Result<()> {
+    let case = fixture.case()?;
+    for (name, relative) in [
+        ("absolute", None),
+        ("nested", Some("out")),
+        ("sibling", Some("../target")),
+    ] {
+        let start = std::time::Instant::now();
+        dist_rust_dependency_chain(&case, &case.root.path().join(name), relative)
+            .with_context(|| format!("dependency chain {name}"))?;
+        eprintln!("dependency chain {name}: {:.2?}", start.elapsed());
+    }
+    assert_eq!(read_stats()?.stats.dist_errors, 0);
     Ok(())
 }
 
@@ -1634,15 +1638,7 @@ fn test_dist_rust_warm_frontends() -> Result<()> {
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
 fn test_dist_rust_warm_artifacts() -> Result<()> {
     run_warm_regressions(&[
-        ("dependency chain absolute", |fixture| {
-            dist_rust_dependency_chain(fixture, None)
-        }),
-        ("dependency chain relative nested", |fixture| {
-            dist_rust_dependency_chain(fixture, Some("out"))
-        }),
-        ("dependency chain relative sibling", |fixture| {
-            dist_rust_dependency_chain(fixture, Some("../target"))
-        }),
+        ("dependency chain layouts", rust_dependency_chain_layouts),
         ("metadata outputs", rust_metadata_outputs),
         #[cfg(target_os = "linux")]
         ("Windows GNU dlltool", rust_windows_gnu_dlltool),

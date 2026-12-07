@@ -15,14 +15,11 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "dist-server")]
 use std::process::Child;
 use std::process::{Command, Stdio};
-use std::str::{self};
 #[cfg(feature = "dist-server")]
 use std::thread;
 #[cfg(feature = "dist-server")]
 use std::time::{Duration, Instant};
 
-use assert_cmd::prelude::*;
-use predicates::prelude::*;
 use serde::Serialize;
 
 #[cfg(feature = "dist-server")]
@@ -112,24 +109,28 @@ pub fn stop_local_daemon() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub fn get_stats<F: 'static + Fn(ServerInfo)>(f: F) {
-    sccache_command()
+/// Read a real client statistics snapshot.
+/// # Errors
+/// Returns an error if the client command or JSON decoding fails.
+pub fn read_stats() -> anyhow::Result<ServerInfo> {
+    let output = sccache_command()
         .args(["--show-stats", "--stats-format=json"])
-        .assert()
-        .success()
-        .stdout(predicate::function(move |output: &[u8]| {
-            let Ok(text) = str::from_utf8(output) else {
-                eprintln!("sccache stats output was not UTF-8: {output:?}");
-                return false;
-            };
-            let Ok(stats) = serde_json::from_str(text) else {
-                eprintln!("failed to parse sccache JSON stats: {text}");
-                return false;
-            };
-            eprintln!("get server stats: {stats:?}");
-            f(stats);
-            true
-        }));
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "statistics request failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Assert behavior against a statistics snapshot.
+/// # Panics
+/// Panics if the fixture statistics cannot be read.
+pub fn get_stats(f: impl FnOnce(ServerInfo)) {
+    let stats = read_stats().expect("read test client statistics");
+    eprintln!("get server stats: {stats:?}");
+    f(stats);
 }
 
 pub fn zero_stats() {
