@@ -581,7 +581,6 @@ impl NativeCacheClient {
     ) -> Result<crate::build_runtime::TreeLease> {
         let (deadline, action_check) = staging;
         action_check()?;
-        let transport = delivery.transport;
         // A worker can start staging before the scheduler finishes
         // committing its assignment. An explicit busy reply has not
         // opened a tree lease; connection loss is not safe to replay.
@@ -627,31 +626,15 @@ impl NativeCacheClient {
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
             drop(reserved);
-            let mut raw_missing = updated.missing().to_vec();
-            raw_missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
-            let mut acquired = Vec::new();
-            let lookahead = transport.parallelism().get().saturating_mul(8).min(256);
-            for chunk in raw_missing.chunks(lookahead) {
-                let plans = self.source_plans_async("blob_sources", ticket, chunk).await;
-                let prefetch = self.plan_prefetch(&plans, chunk);
-                if !prefetch.is_empty() {
-                    self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
-                }
-                let leases = map_bounded(
-                    chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
-                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
-                    },
-                ).await?;
-                for lease in &leases { on_tree(lease); }
-                acquired.extend(leases);
-            }
-            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
+            let raw_missing = updated.missing();
+            let acquired = self.acquire_missing_inputs(ticket, raw_missing, store, delivery, (deadline, check), on_tree).await?;
             if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
                 log::trace!(target: "native_cas_replay", "{}", serde_json::json!({
                     "kind": "tree_transfer", "tree": id, "raw_missing_blobs": raw_missing.len(),
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
+            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
             renewals.finish_async().await?;
             Ok(tree)
         }.await;
@@ -666,6 +649,86 @@ impl NativeCacheClient {
             )
             .await;
         result
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn acquire_missing_inputs(
+        &self,
+        ticket: Ticket,
+        missing: &[BlobRef],
+        store: &crate::build_runtime::NativeStore,
+        delivery: worker::WorkerDelivery<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
+        on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
+    ) -> Result<Vec<std::sync::Arc<crate::build_runtime::TreeLease>>> {
+        let mut missing = missing.to_vec();
+        missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
+        let mut acquired = Vec::new();
+        let lookahead = delivery
+            .transport
+            .parallelism()
+            .get()
+            .saturating_mul(8)
+            .min(256);
+        for chunk in missing.chunks(lookahead) {
+            let local = delivery.owner_leases.available_projections(chunk)?;
+            let remote = chunk
+                .iter()
+                .copied()
+                .filter(|blob| !local.contains(&blob.id))
+                .collect::<Vec<_>>();
+            let plans = self
+                .source_plans_async("blob_sources", ticket, &remote)
+                .await;
+            let prefetch = self.plan_prefetch(&plans, &remote);
+            if !prefetch.is_empty() {
+                self.prefetch_inputs(ticket, prefetch, staging).await?;
+            }
+            let leases = map_bounded(
+                chunk.iter().copied(),
+                std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?,
+                |blob| {
+                    self.fetch_input_blob(
+                        ticket,
+                        blob,
+                        (plans.get(&blob.id), local.contains(&blob.id)),
+                        store,
+                        delivery,
+                        staging,
+                    )
+                },
+            )
+            .await?;
+            for lease in &leases {
+                on_tree(lease);
+            }
+            acquired.extend(leases);
+        }
+        Ok(acquired)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn stage_local_projection(
+        blob: BlobRef,
+        store: &crate::build_runtime::NativeStore,
+        delivery: worker::WorkerDelivery<'_>,
+        check: &LeaseCheck<'_>,
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
+        let permit = delivery.transport.raw_slot(check).await?;
+        let store = store.clone();
+        let owners = std::sync::Arc::clone(delivery.owner_leases);
+        let staged = tokio::task::spawn_blocking(move || {
+            // Cancellation must not release the transfer budget while the
+            // blocking decoder is still consuming the retained original.
+            let _permit = permit;
+            owners
+                .open_projected(blob)?
+                .map(|reader| store.stage_expected(blob, reader))
+                .transpose()
+        })
+        .await??;
+        check()?;
+        Ok(staged)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -689,12 +752,13 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         blob: BlobRef,
-        plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
+        (plan, local): (Option<&crate::build_runtime::wire::BlobSourcePlan>, bool),
         store: &crate::build_runtime::NativeStore,
-        transport: &worker::PackageTransportTracker,
+        delivery: worker::WorkerDelivery<'_>,
         staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
         let (deadline, check) = staging;
+        let transport = delivery.transport;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
@@ -716,6 +780,25 @@ impl NativeCacheClient {
                     .publish_tree_pinned_async(manifest, Vec::new(), reservation)
                     .await;
             }
+            let rediscovered;
+            let plan = if local {
+                if let Some(staged) =
+                    Self::stage_local_projection(blob, store, delivery, check).await?
+                {
+                    return store
+                        .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                        .await;
+                }
+                // The original owner lease may have closed between planning
+                // and staging. Rediscover ordinary exact sources before
+                // requesting any origin backfill.
+                rediscovered = self
+                    .source_plans_async("blob_sources", ticket, &[blob])
+                    .await;
+                rediscovered.get(&blob.id)
+            } else {
+                plan
+            };
             if let Some(staged) =
                 Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
             {
