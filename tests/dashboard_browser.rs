@@ -1,8 +1,5 @@
 #![cfg(all(target_os = "linux", feature = "scheduler-dashboard"))]
 
-#[path = "harness/executable.rs"]
-mod executable;
-
 #[path = "fixtures/dashboard_browser.rs"]
 pub mod fixture;
 
@@ -19,30 +16,30 @@ fn dashboard_fixture_process() -> Result<()> {
 #[ignore = "requires prebuilt dashboard assets and a disposable browser runner"]
 fn dashboard_package_and_browser() -> Result<()> {
     let source = std::env::current_dir()?;
-    let assets =
+    let bundle =
         PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").context("missing CI target directory")?)
-            .join("scheduler-dashboard/pkg");
-    let scheduler = executable::sccache();
+            .join("scheduler-dashboard");
+    let scheduler = bundle.join("sccache");
+    let assets = bundle.join("pkg");
     let test_binary = std::env::current_exe()?;
-    for (script, extra) in [
-        ("test-scheduler-dashboard-package.sh", None),
+    for (script, args) in [
+        (
+            "test-scheduler-dashboard-package.sh",
+            vec![bundle.as_path()],
+        ),
         (
             "test-scheduler-dashboard-browser.sh",
-            Some(test_binary.as_path()),
+            vec![scheduler.as_path(), assets.as_path(), test_binary.as_path()],
         ),
     ] {
-        let mut command = Command::new("bash");
-        command
+        let start = std::time::Instant::now();
+        let status = Command::new("bash")
             .arg(source.join("scripts").join(script))
-            .arg(scheduler)
-            .arg(&assets);
-        if let Some(extra) = extra {
-            command.arg(extra);
-        }
-        ensure!(
-            command.current_dir(&source).status()?.success(),
-            "{script} failed"
-        );
+            .args(args)
+            .current_dir(&source)
+            .status()?;
+        eprintln!("{script}: {:.2?}", start.elapsed());
+        ensure!(status.success(), "{script} failed");
     }
     Ok(())
 }

@@ -107,7 +107,7 @@ jobs:
           (cd "$bundle" && sha256sum --strict -c sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256)
           mkdir -p "$CARGO_TARGET_DIR/scheduler-dashboard"
           tar -xzf "$bundle/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz" \
-            -C "$CARGO_TARGET_DIR/scheduler-dashboard" ./pkg ./sccache
+            -C "$CARGO_TARGET_DIR/scheduler-dashboard"
           for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
             test -s "$CARGO_TARGET_DIR/scheduler-dashboard/pkg/$asset"
           done
