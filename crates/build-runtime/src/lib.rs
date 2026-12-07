@@ -201,8 +201,8 @@ mod source;
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
     InstallationReport, InvocationDigests, MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree,
-    OpenedBlob, PinnedInput, PreparedTree, ReferenceBlobProvider, ReferenceResolver,
-    SourceDigestCache, hash_descriptor,
+    OpenedBlob, PinnedInput, PreparedTree, ReferenceBlobProvider, ReferenceReplacement,
+    ReferenceResolver, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

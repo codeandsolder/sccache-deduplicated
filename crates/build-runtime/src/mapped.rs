@@ -16,6 +16,7 @@ use crate::source::{metadata, unchanged};
 
 mod digest_cache;
 mod installation;
+mod projection;
 use crate::{
     BlobRef, ContentId, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
 };
@@ -25,6 +26,7 @@ pub use digest_cache::{
     MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
+pub use projection::ReferenceReplacement;
 
 /// File metadata contract for a mapped build tree. Normalization is explicit
 /// and affects the actual materialized inode, not merely its cache key.
@@ -61,23 +63,41 @@ enum Source {
 /// A lazy source backed by an authoritative content lease. Cloning it
 /// retains that lease. A consumer always verifies supplied bytes.
 #[derive(Clone)]
-pub struct ReferenceBlobProvider(
-    Arc<dyn Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync>,
-);
+pub struct ReferenceBlobProvider {
+    reader: Arc<dyn Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync>,
+    session: Option<crate::wire::Ticket>,
+}
 
 impl ReferenceBlobProvider {
     #[must_use = "the provider owns the content lease"]
     pub fn new(
         provider: impl Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(provider))
+        Self {
+            reader: Arc::new(provider),
+            session: None,
+        }
+    }
+
+    /// A source authorized by an exact build-retention session. The session
+    /// is routing provenance, not a proof of current authorization. Every
+    /// consumer must still validate its requested blob against that session.
+    #[must_use = "the provider identifies the retained source session"]
+    pub fn retained(
+        session: crate::wire::Ticket,
+        provider: impl Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reader: Arc::new(provider),
+            session: Some(session),
+        }
     }
 
     /// Open immutable content. The receiver must verify the digest and length.
     /// # Errors
     /// Returns an error if the content lease or source is unavailable.
     pub fn open(&self, blob: BlobRef) -> Result<Box<dyn Read + Send>> {
-        (self.0)(blob)
+        (self.reader)(blob)
     }
 }
 
@@ -89,7 +109,7 @@ impl std::fmt::Debug for ReferenceBlobProvider {
 
 impl PartialEq for ReferenceBlobProvider {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.session == other.session && Arc::ptr_eq(&self.reader, &other.reader)
     }
 }
 impl Eq for ReferenceBlobProvider {}
@@ -698,6 +718,20 @@ impl PreparedTree {
         })
     }
 
+    /// Candidate retained sessions for this exact content and length.
+    /// No local bytes are opened and no remote authority is inferred from
+    /// ordinary providers. Multiple independent owners may supply a blob.
+    pub fn retained_sessions(
+        &self,
+        blob: BlobRef,
+    ) -> impl Iterator<Item = crate::wire::Ticket> + '_ {
+        self.references
+            .get(&blob.id)
+            .into_iter()
+            .filter(move |(size, _)| *size == blob.size)
+            .flat_map(|(_, providers)| providers.iter().filter_map(|provider| provider.session))
+    }
+
     /// Select only the requested paths and their directory ancestors without
     /// reopening any content. Selected hardlinks retain their inode topology;
     /// a hardlink whose original file is not selected becomes a regular file
@@ -743,6 +777,14 @@ impl PreparedTree {
                     .insert(path.clone(), TreeEntry::Directory(*metadata));
             }
         }
+        self.with_manifest(manifest, std::iter::empty())
+    }
+
+    fn with_manifest(
+        &self,
+        manifest: TreeManifest,
+        additional: impl IntoIterator<Item = (BlobRef, ReferenceBlobProvider)>,
+    ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
         let sources = self
             .sources
@@ -750,12 +792,19 @@ impl PreparedTree {
             .filter(|(id, _)| blobs.contains_key(id))
             .map(|(id, source)| (*id, source.clone()))
             .collect();
-        let references = self
+        let mut references = self
             .references
             .iter()
             .filter(|(id, _)| blobs.contains_key(id))
             .map(|(id, source)| (*id, source.clone()))
             .collect();
+        for (blob, provider) in additional {
+            ensure!(
+                blobs.get(&blob.id) == Some(&blob.size),
+                "undeclared replacement source"
+            );
+            add_reference(&mut references, blob, provider)?;
+        }
         Ok(Self {
             id,
             manifest: Arc::new(manifest),

@@ -218,7 +218,7 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
 }
 
 pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider {
-    ReferenceBlobProvider::new(move |blob| {
+    ReferenceBlobProvider::retained(reference.session, move |blob| {
         ensure!(
             reference.blob == blob,
             "different requested retained content"
