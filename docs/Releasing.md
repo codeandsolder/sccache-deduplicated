@@ -70,7 +70,9 @@ production assets and use the release workflow.
 
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
-rollout-epoch checks, and rollback policy.
+rollout-epoch checks, and rollback policy. For incompatible wire-only releases, use the
+[explicit coordinated protocol transition](../contrib/codeandsolder/README.md#coordinated-wire-protocol-transition)
+before same-release topology conversion.
 
 
 ## Combined node activation
