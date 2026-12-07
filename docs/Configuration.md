@@ -57,6 +57,7 @@ platform_contract = "site-defined-linux-execution-contract-v1"
 request_timeout_secs = 120
 build_timeout_secs = 600
 renewal_interval_secs = 15
+scheduler_recovery_state = "/run/sccache-shared/scheduler-state"
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 
@@ -67,6 +68,14 @@ The native scheduler and CAS endpoint are required for compilation. Legacy
 fallback are not supported. The scheduler owns admission and result storage;
 workers consume verified CAS trees and publish results under native action keys.
 See [native CAS](NativeCache.md) for storage and worker configuration.
+
+The optional Linux submission-daemon recovery state path must be absolute, in
+the daemon-owned runtime directory. Node submissions default to `scheduler-state`
+beside their configured socket. Managed build supervisors read this same
+file. The daemon atomically publishes its local incarnation, the authenticated
+scheduler incarnation and readiness after a compute worker registers. A
+transport outage alone does not invalidate work; a confirmed replacement
+does. The state is regenerated at every submission-daemon start.
 
 ### Daemon connection admission
 

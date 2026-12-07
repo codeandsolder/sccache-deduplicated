@@ -451,6 +451,43 @@ impl Fleet {
         })
     }
 
+    fn restart_scheduler(&mut self, root: &Path) -> Result<()> {
+        self.scheduler.child.kill()?;
+        self.scheduler.child.wait()?;
+        let config: scheduler::Config =
+            serde_json::from_slice(&fs::read(root.join("scheduler.json"))?)?;
+        let scheduler_listener = TcpListener::bind(config.public_addr)?;
+        let cache_listener = TcpListener::bind(config.native_cache.public_addr)?;
+        self.scheduler = Process::start(
+            root,
+            "scheduler",
+            &config,
+            &[scheduler_listener, cache_listener],
+        )?;
+        wait_for(|| {
+            self.scheduler.check()?;
+            self.worker
+                .as_mut()
+                .context("missing live worker")?
+                .check()?;
+            Ok(self
+                .status()
+                .ok()
+                .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
+        })
+        .with_context(|| {
+            format!(
+                "surviving worker did not re-register: scheduler={}, worker={}",
+                fs::read_to_string(&self.scheduler.log).unwrap_or_default(),
+                self.worker
+                    .as_ref()
+                    .and_then(|worker| fs::read_to_string(&worker.log).ok())
+                    .unwrap_or_default()
+            )
+        })?;
+        Ok(())
+    }
+
     fn start_peer(&self, root: &Path) -> Result<Process> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
@@ -553,6 +590,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
             request_timeout_secs: 60,
             build_timeout_secs: 180,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: None,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
         }),
@@ -639,6 +677,7 @@ fn provisioning_config(root: &Path, fleet: &Fleet) -> Result<PathBuf> {
                 request_timeout_secs: 30,
                 build_timeout_secs: 30,
                 renewal_interval_secs: 1,
+                scheduler_recovery_state: None,
                 max_metadata_bytes: 1024 * 1024,
                 max_result_bytes: 1024 * 1024,
             }),
@@ -1459,6 +1498,225 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC, GNU assembler and isolated scheduler/worker processes"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live fleet exercises restart, lease revocation and durable result reuse together"
+)]
+fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_results() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut fleet = Fleet::start(root, BTreeMap::new())?;
+    let mut service = LocalService::start(root, &fleet)?;
+    let scheduler_state = root.join("scheduler-state");
+    let before = wait_for(|| {
+        Ok(fs::read_to_string(&scheduler_state)
+            .ok()
+            .filter(|state| state.starts_with("ready ")))
+    })
+    .with_context(|| {
+        format!(
+            "initial scheduler marker: {:?}",
+            fs::read_to_string(&scheduler_state)
+        )
+    })?;
+    eprintln!("Initial scheduler generation {before}");
+    let worker_pid = fleet.worker.as_ref().context("missing worker")?.child.id();
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+
+    let (source, input, include) = native_test_assembler_inputs(root)?;
+    let reference = root.join("reference.o");
+    let (toolchain, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&toolchain, &source_tree)?;
+    let inputs = [toolchain, source_tree];
+    let destinations = BTreeMap::from([("object".into(), root.join("delivered.o"))]);
+    let policy = exact_reuse_fixture_policy();
+    let first = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
+    let retention = client.open_retention()?;
+    let NativeAdmission::Hit { ticket, manifest } =
+        client.admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
+    else {
+        anyhow::bail!("missing committed receipt");
+    };
+    client.retain_result(retention, ticket, manifest.id()?)?;
+    client.close(ticket)?;
+    let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
+        anyhow::bail!("missing object");
+    };
+    assert_eq!(
+        client
+            .download_retained(retention, *blob)?
+            .metadata()?
+            .len(),
+        blob.size
+    );
+
+    let mut active = start_scheduler_recovery_attempt(root, &service, &scheduler_state)?;
+    wait_for(|| {
+        active.check()?;
+        Ok(root.join("build-running").exists().then_some(()))
+    })
+    .with_context(|| {
+        format!(
+            "initial managed build: {}",
+            fs::read_to_string(&active.log).unwrap_or_default()
+        )
+    })?;
+    eprintln!("Initial managed build running");
+    let old_reservation = assign_sleeping_action(&client, &inputs[1])?;
+    wait_for(|| Ok((fleet.status()?.in_progress > 0).then_some(())))?;
+
+    eprintln!("Killing scheduler while action and retention are live");
+    fleet.restart_scheduler(root)?;
+    eprintln!("Surviving worker registered");
+    assert_eq!(
+        fleet
+            .worker
+            .as_ref()
+            .context("missing surviving worker")?
+            .child
+            .id(),
+        worker_pid
+    );
+    let after = wait_for(|| {
+        Ok(fs::read_to_string(&scheduler_state)
+            .ok()
+            .filter(|state| state.starts_with("ready ") && *state != before))
+    })
+    .with_context(|| {
+        format!(
+            "scheduler generation did not change: {:?}",
+            fs::read_to_string(&scheduler_state)
+        )
+    })?;
+    eprintln!("Replacement scheduler generation {after}");
+    assert_ne!(before, after);
+    assert!(client.renew_retention(retention).is_err());
+    assert!(client.status(old_reservation).is_err());
+    wait_for(|| {
+        let status = fleet.status()?;
+        Ok((status.in_progress == 0 && status.available_jobs == status.max_jobs).then_some(()))
+    })
+    .with_context(|| format!("worker capacity not recovered: {:?}", fleet.status()))?;
+    let attempt_exit = active.child.wait()?;
+    ensure!(
+        attempt_exit.success(),
+        "managed attempt did not resume: {}",
+        fs::read_to_string(&active.log)?
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("build-attempts"))?
+            .lines()
+            .count(),
+        2
+    );
+    assert!(root.join("build-resumed").exists());
+    fs::remove_file(&destinations["object"])?;
+    let hit = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(hit.source, NativeBuildSource::Hit);
+    assert_eq!(hit.manifest.as_ref(), Some(&manifest));
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(reference)?);
+    let stats = service.stats()?;
+    assert_eq!(stats.cache_hits.all(), 1);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+fn start_scheduler_recovery_attempt(
+    root: &Path,
+    service: &LocalService,
+    scheduler_state: &Path,
+) -> Result<Process> {
+    let state = root.join("update-state");
+    fs::write(&state, "ready unchanged\n")?;
+    fs::write(
+        root.join("probe.c"),
+        "int restart_probe(void) { return 1046; }",
+    )?;
+    let script = root.join("build-attempt");
+    fs::write(
+        &script,
+        r#"
+set -eu
+printf 'attempt\n' >> build-attempts
+rm -f probe.o
+"$1" /usr/bin/gcc -c probe.c -o probe.o
+if [ ! -e completed.sha ]; then
+    sha256sum probe.o > completed.sha
+    touch build-running
+    sleep 60
+fi
+sha256sum -c completed.sha
+touch build-resumed
+"#,
+    )?;
+    let log = root.join("build-attempt.log");
+    let output = File::create(&log)?;
+    let supervisor =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/codeandsolder/sccache-resume");
+    let child = service
+        .command(supervisor)
+        .arg("interrupt")
+        .arg(state)
+        .arg("--scheduler-state")
+        .arg(scheduler_state)
+        .args(["--", "/bin/sh"])
+        .arg(script)
+        .arg(executable::sccache())
+        .current_dir(root)
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .spawn()?;
+    Ok(Process { child, log })
+}
+
+fn assign_sleeping_action(
+    client: &NativeCacheClient,
+    source: &sccache::build_runtime::PreparedTree,
+) -> Result<sccache::build_runtime::wire::Ticket> {
+    let mut discovery = ToolchainPackageBuilder::new();
+    for executable in ["/usr/bin/sh", "/usr/bin/sleep", "/usr/bin/as"] {
+        discovery.add_executable_and_deps(executable.into(), &[], Path::new("/"))?;
+    }
+    let toolchain = discovery.into_native_mapping()?.prepare()?;
+    let mut spec = assembler_fixture_spec(&toolchain, source)?;
+    spec.command.executable = BuildPath::new(b"/usr/bin/sh".to_vec())?;
+    spec.command.arguments = vec![
+        b"-c".to_vec(),
+        b"/usr/bin/sleep 60; exec /usr/bin/as -o object.o /src/input.s".to_vec(),
+    ];
+    let pin = client.push_tree(
+        toolchain.manifest(),
+        |id| toolchain.open_blob(id),
+        Duration::from_secs(1),
+    )?;
+    let source_pin = client.push_tree(
+        source.manifest(),
+        |id| source.open_blob(id),
+        Duration::from_secs(1),
+    )?;
+    let NativeAdmission::Compile { ticket } =
+        client.admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
+    else {
+        anyhow::bail!("expected new long-running action");
+    };
+    client.close_tree(pin)?;
+    client.close_tree(source_pin)?;
+    let ScheduleReply::Assigned(_) = client.schedule(ticket, spec)? else {
+        anyhow::bail!("could not assign active action");
+    };
+    Ok(ticket)
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and isolated scheduler/worker processes"]
 fn native_worker_only_inputs_survive_scheduler_eviction_and_restart() -> Result<()> {
     run_worker_only_inputs(false)
@@ -1764,6 +2022,7 @@ impl LocalService {
             request_timeout_secs: 60,
             build_timeout_secs: fleet.execution_timeout_secs * 3 / 2,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: Some(root.join("scheduler-state")),
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
         });
