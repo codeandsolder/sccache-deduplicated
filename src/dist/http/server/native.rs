@@ -171,6 +171,7 @@ pub(super) type ReplicaPlanner = dyn Fn(
 #[derive(Clone)]
 struct CommitRoutes {
     sessions: Arc<NativeSessions>,
+    worker_name: Arc<dyn Fn(crate::dist::ServerId) -> Option<String> + Send + Sync>,
     observe_result: Arc<ResultObserver<'static>>,
     source_plan: Arc<SourcePlanner<'static>>,
     replicate: Option<Arc<ReplicaPlanner>>,
@@ -442,20 +443,12 @@ where
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
-    let marker = scheduler
-        .maintenance_drain_file()
-        .map(std::path::Path::to_path_buf);
-    let status_scheduler = Arc::clone(&scheduler);
-    let gate = MaintenanceGate::new(
-        Arc::clone(&sessions),
-        marker,
-        move || Ok(status_scheduler.handle_status()?.in_progress),
-        move |frozen| scheduler.set_maintenance_frozen(frozen),
-    );
+    let gate = MaintenanceGate::for_scheduler(Arc::clone(&sessions), Arc::clone(&scheduler));
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
+        worker_name: Arc::new(move |peer| scheduler.handle_get_worker_name(peer).ok().flatten()),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
         replicate,
@@ -588,6 +581,7 @@ where
     QuoteFuture: Future<Output = Response> + Send + 'static,
 {
     let admission_sessions = Arc::clone(&commits.sessions);
+    let worker_name = Arc::clone(&commits.worker_name);
     let recompute_sessions = Arc::clone(&commits.sessions);
     let router = Router::new()
         .route(
@@ -596,7 +590,12 @@ where
                 MethodFilter::POST,
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
-                    admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
+                    admit_response(
+                        request,
+                        Arc::clone(&admission_sessions),
+                        Arc::clone(&worker_name),
+                        metadata_limit,
+                    )
                 },
             ),
         )
@@ -1210,6 +1209,7 @@ async fn package_pin_response(
 fn trace_admission_owner(
     span: &mut crate::latency_trace::SpanGuard,
     owner: AdmissionOwnerEvidence,
+    worker_name: &dyn Fn(crate::dist::ServerId) -> Option<String>,
 ) {
     use crate::build_runtime::ContentId;
     match owner {
@@ -1220,14 +1220,22 @@ fn trace_admission_owner(
             blobs,
         } => {
             span.attribute("sccache.result_id", ContentId(result.0).to_hex());
-            span.attribute("sccache.owner_worker", worker.to_string());
+            span.attribute("sccache.owner_worker_id", worker.to_string());
+            span.attribute(
+                "sccache.owner_worker",
+                worker_name(worker).unwrap_or_else(|| "unknown".into()),
+            );
             span.attribute("sccache.result_logical_bytes", logical_bytes.to_string());
             span.attribute("sccache.result_blobs", blobs.to_string());
         }
         AdmissionOwnerEvidence::Unavailable { previous, evidence } => {
             span.attribute("sccache.previous_result_id", ContentId(previous.0).to_hex());
             if let Some(worker) = evidence.preferred_worker {
-                span.attribute("sccache.owner_preferred_worker", worker.to_string());
+                span.attribute("sccache.owner_preferred_worker_id", worker.to_string());
+                span.attribute(
+                    "sccache.owner_preferred_worker",
+                    worker_name(worker).unwrap_or_else(|| "unknown".into()),
+                );
             }
             for (name, count) in [
                 ("sccache.owner_live_workers", evidence.live_workers),
@@ -1249,6 +1257,7 @@ fn trace_admission_owner(
 async fn admit_response(
     mut request: Request,
     sessions: Arc<NativeSessions>,
+    worker_name: Arc<dyn Fn(crate::dist::ServerId) -> Option<String> + Send + Sync>,
     limit: usize,
 ) -> Response {
     if let Err(response) = request_publisher(&request, "client") {
@@ -1301,7 +1310,7 @@ async fn admit_response(
                     );
                     span.attribute("sccache.admission_reason", decision.reason().name().into());
                     if let Some(owner) = decision.owner() {
-                        trace_admission_owner(span, owner);
+                        trace_admission_owner(span, owner, worker_name.as_ref());
                     }
                     span.succeed();
                 }

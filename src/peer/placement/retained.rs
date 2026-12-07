@@ -4,13 +4,14 @@
 use sccache::build_runtime::{ContentId, ResultManifest};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const MAX_BLOBS: usize = 8192;
 const MAX_INPUT_BLOBS: usize = 65_536;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExpiringBlobs {
     blobs: BTreeMap<ContentId, (u64, Instant)>,
     expiry: BTreeSet<(Instant, ContentId)>,
@@ -69,10 +70,10 @@ impl ExpiringBlobs {
 /// Acquired inputs were verified and pinned at publication, but may be
 /// evicted after the job releases its leases. They bridge the heartbeat
 /// inventory refresh interval, not the artifact-grace period.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RecentResidency {
-    retained: ExpiringBlobs,
-    acquired: ExpiringBlobs,
+    retained: Arc<ExpiringBlobs>,
+    acquired: Arc<ExpiringBlobs>,
 }
 
 impl RecentResidency {
@@ -85,8 +86,15 @@ impl RecentResidency {
     }
 
     pub(crate) fn reap(&mut self, now: Instant) {
-        self.retained.reap(now);
-        self.acquired.reap(now);
+        for tier in [&mut self.retained, &mut self.acquired] {
+            if tier
+                .expiry
+                .first()
+                .is_some_and(|(expires, _)| *expires <= now)
+            {
+                Arc::make_mut(tier).reap(now);
+            }
+        }
     }
 
     pub(crate) fn record(
@@ -99,8 +107,7 @@ impl RecentResidency {
         if let Some(expires) = anchor.checked_add(
             retained_after_begin.min(sccache_timing::timeouts().scheduler_result_hint_lifetime()),
         ) {
-            self.retained
-                .record(manifest.blobs()?, expires, now, MAX_BLOBS);
+            Arc::make_mut(&mut self.retained).record(manifest.blobs()?, expires, now, MAX_BLOBS);
         }
         Ok(())
     }
@@ -113,7 +120,7 @@ impl RecentResidency {
         if let Some(expires) =
             now.checked_add(sccache_timing::timeouts().scheduler_input_hint_lifetime())
         {
-            self.acquired.record(
+            Arc::make_mut(&mut self.acquired).record(
                 inputs.into_iter().map(|(&id, &size)| (id, size)),
                 expires,
                 now,
@@ -134,6 +141,26 @@ mod tests {
             stdout: None,
             stderr: None,
         }
+    }
+
+    #[test]
+    fn forecast_residency_remains_stable_across_live_updates() {
+        let now = Instant::now();
+        let first = ContentId::of(b"first");
+        let second = ContentId::of(b"second");
+        let mut live = RecentResidency::default();
+        live.record_inputs(&BTreeMap::from([(first, 5)]), now);
+        let snapshot = live.clone();
+        live.record_inputs(&BTreeMap::from([(second, 6)]), now);
+        assert!(live.contains(second, 6, now));
+        assert!(!snapshot.contains(second, 6, now));
+        live.reap(now + sccache_timing::timeouts().scheduler_input_hint_lifetime());
+        assert!(snapshot.contains(first, 5, now));
+        assert!(!snapshot.contains(
+            first,
+            5,
+            now + sccache_timing::timeouts().scheduler_input_hint_lifetime()
+        ));
     }
 
     #[test]

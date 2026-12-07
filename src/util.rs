@@ -1442,7 +1442,12 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
 /// nested one takes precedence over the tree that contains it.
 #[must_use = "the returned bytes contain the normalized argument"]
 pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'a, [u8]> {
-    if basedirs.is_empty() || arg.is_empty() {
+    if basedirs.is_empty()
+        || arg.is_empty()
+        || [b"-D", b"/D", b"-U", b"/U"]
+            .iter()
+            .any(|prefix| arg.starts_with(*prefix))
+    {
         return Cow::Borrowed(arg);
     }
 
@@ -1504,16 +1509,28 @@ pub fn strip_basedirs_from_arg<'a>(arg: &'a [u8], basedirs: &[Vec<u8>]) -> Cow<'
 /// See [`strip_basedirs_from_arg`] for what they are and why the rest of the
 /// argument is off limits.
 fn pathname_positions(arg: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    // The value glued to a short option: everything up to the first byte that
-    // cannot be part of an option name. `-I/path` yields 2, `-isystem/path` 8.
-    let glued = if arg.first() == Some(&b'-') {
-        let name_len = arg[1..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-' || **b == b'_')
-            .count();
-        Some(1 + name_len)
-    } else {
-        None
+    // A drive letter is part of the operand, not the option name. Slash
+    // options only have this lexical interpretation for an absolute drive
+    // path; otherwise they can be ordinary absolute source paths.
+    let glued = match arg.first() {
+        Some(b'-' | b'/') => {
+            let end = 1 + arg[1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                .count();
+            let drive = end >= 4
+                && arg[end - 2].is_ascii_alphabetic()
+                && arg[end - 1] == b':'
+                && matches!(arg.get(end), Some(b'/' | b'\\'));
+            if drive {
+                Some(end - 2)
+            } else if arg[0] == b'-' {
+                Some(end)
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
 
     // The whole argument, the value of each `=`-separated option, and the one
@@ -2243,6 +2260,30 @@ mod tests {
     }
 
     #[test]
+    fn glued_drive_paths_are_normalized_without_changing_macro_values() {
+        let basedirs = vec![b"c:/work/project/".to_vec()];
+        for (input, expected) in [
+            ("-ic:/work/project/include", "-iinclude"),
+            ("/ic:/work/project/include", "/iinclude"),
+            ("-external:ic:/work/project/include", "-external:iinclude"),
+            (
+                "-ic:/work/project-other/include",
+                "-ic:/work/project-other/include",
+            ),
+            (
+                "-DROOT=c:/work/project/include",
+                "-DROOT=c:/work/project/include",
+            ),
+            ("/DROOT=c:/work/project", "/DROOT=c:/work/project"),
+        ] {
+            assert_eq!(
+                super::strip_basedirs_from_arg(input.as_bytes(), &basedirs).as_ref(),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    #[test]
     fn test_strip_basedirs_from_arg_skips_positions_inside_a_match() {
         // A directory whose name contains an `=` is legal, and it puts one of
         // the positions where an option value could start inside the basedir
@@ -2788,7 +2829,6 @@ mod tests {
     #[test]
     fn test_write_length_prefixed_bincode_single_write() {
         use super::write_length_prefixed_bincode;
-        use byteorder::{BigEndian, ByteOrder};
         use std::io::Write;
 
         #[derive(Default)]
@@ -2810,7 +2850,10 @@ mod tests {
         assert_eq!(writes.0.len(), 1);
         let frame = &writes.0[0];
         let body = bincode::serialize(&data).unwrap();
-        assert_eq!(BigEndian::read_u32(&frame[..4]) as usize, body.len());
+        assert_eq!(
+            u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+            body.len()
+        );
         assert_eq!(&frame[4..], &body[..]);
     }
 }

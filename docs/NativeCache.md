@@ -281,7 +281,27 @@ its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
 by arbitrary extension code, rather than treating every tool-selection or
-forwarding argument as an extension.
+forwarding argument as an extension. For ordinary GCC and Clang source actions,
+implicit macro values (`-DNAME`) use their canonical explicit spelling
+(`-DNAME=1`) in both the key and the worker command, including compiler-recorded
+command-line metadata and verbose diagnostics. Separated macro operands are
+canonicalized too, including function-like and extended names. Recording does
+not prevent independent object output relocation. Linker diagnostic traces,
+statistics and map displays may report the logical worker namespace.
+
+Equivalent optimization/debug options use canonical frontend arguments.
+The default diagnostic option-name display is implicit; repeated explicit
+display switches collapse to their last effective setting. Warning severity
+and enabled diagnostic categories remain part of the compilation. Clang
+command and DWARF recording use logical paths in the metadata supplied to its
+frontend; preprocessed assembly line markers are normalized in the actual
+worker input as well as its identity. Cached diagnostic streams never trigger
+an exact-identity recompilation merely because they contain messages; they
+may contain the original producer's diagnostic location.
+Named tool lookups omit unrelated frontend/diagnostic arguments and build
+orchestration environment, and ELF loader list queries use their loader
+inputs instead of arbitrary environment. Both execute the reduced command,
+not just a reduced key, and retain witnesses for selected and missing files.
 
 This policy must also be realized during dependency discovery, not merely in
 the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
@@ -685,6 +705,17 @@ Changing Cargo output directories or irrelevant PATH/LD_LIBRARY_PATH entries
 does not change that contract. Actual changes in selected helpers or shared
 libraries remain inputs. Opaque compiler extensions retain exact execution
 identity; arbitrary loader injection is not automatically distributed.
+
+Compiler probe results are shared across caller directories when the
+observed operations do not depend on the launch directory. The witness
+still validates the selected and absent filesystem candidates, executable
+images and consumer directory accessibility. Relative lookups, directory
+queries and unmodeled kernel interfaces retain directory-specific scope;
+these probes use separate memo slots rather than evicting each other.
+A relative C source retains its actual build-relative geometry, independent
+of an incidental enclosing Git repository. Native Rust preparation may
+capture external literal dependencies without abandoning independent
+canonical workspace, output and toolchain coordinates.
 
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including
@@ -1789,3 +1820,59 @@ network replay; verify the exact deployment workload before enabling a
 profile in production.
 
 For traced new-key publications that match an existing catalog receipt, the scheduler emits a `native_duplicate_publication` span. It records the new action and result, output class (payload, zero-byte artifacts or no artifacts), producer, and representative prior action/producer for matching output and exact-result identities. The prior receipt's generation is compared against the admission watermark. A match published before admission is a candidate for investigating avoidable recompilation, not proof of reusable inputs or current worker residency. A representative published later does not rule out an earlier matching receipt. Refreshes and same-key repetitions do not generate new-key duplicate evidence. Evidence is derived in the publication transaction, exported only after commit, and can be joined to the original request's execution stages by trace ID.
+
+## Explicit reproducible command actions
+
+On a Linux client connected to the managed native daemon, run
+`sccache --native-action path/to/action.json`. This is an exact action, not a
+compiler-semantic fingerprint or an automatic shell cache. For example:
+
+```json
+{
+  "reproducible": true,
+  "platform_contract": "your-configured-native-platform",
+  "executable": "/usr/bin/sh",
+  "arguments": ["/src/generate.sh"],
+  "cwd": "/src",
+  "environment": {"LC_ALL": "C", "PATH": "/usr/bin"},
+  "umask": 18,
+  "mounts": {
+    "/usr": {"source": "toolchain/usr"},
+    "/lib": {"source": "toolchain/lib"},
+    "/lib64": {"source": "toolchain/lib64"},
+    "/src": {"source": "source", "timestamps": "normalize"}
+  },
+  "directories": ["/out"],
+  "scratch": ["/scratch"],
+  "stdin": null,
+  "outputs": {
+    "generated": {"path": "/out/generated", "destination": "generated", "kind": "Tree", "required": true}
+  },
+  "receipt": "receipt.json"
+}
+```
+
+Include the interpreter and every dependency, including dynamic loader and
+libraries, in the declared input directories; the example mount layout is
+illustrative and must match the selected toolchain. All physical paths are
+relative to the manifest's parent unless absolute. The logical mount paths,
+tree contents, permissions, timestamps, symlinks, environment, executable,
+arguments, cwd, stdin, umask, platform and output contract identify the action.
+Each mount normalizes modification timestamps by default, including directory
+and symlink timestamps, in the actual worker tree. Independently created
+checkouts with the same contents, topology and permissions can share results.
+Specify `"timestamps": "preserve"` for mounts whose original modification
+times are semantic inputs. Permission bits remain exact in both modes. Output paths and the receipt
+destination are delivery coordinates, not action inputs. Create destination
+parents first; tree outputs and receipts require absent destination paths.
+A verified successful result produces a receipt with action and result digest
+and cache-hit status. Failed commands return their exit status and diagnostics
+without a success receipt. No host environment is implicitly inherited.
+
+Use ordinary CI commands for external mutation, hardware access, live network,
+uncontrolled time or randomness, and any undeclared dependencies. The explicit
+reproducibility declaration is the caller's semantic contract; sandbox isolation
+alone does not make arbitrary scripts deterministic. Acquire remote immutable
+assets by verifying their expected content digest before capturing inputs.
+The platform string must match the managed native configuration. No fallback
+daemon or local execution is attempted.

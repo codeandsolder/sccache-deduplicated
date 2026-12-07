@@ -5,7 +5,7 @@ use sccache::{
     build_runtime::{ContentId, DeliveryReceipt},
     dist::ServerId,
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 pub(super) const SCALE: u64 = 1_000_000;
 pub(super) const LIMIT: usize = 4096;
@@ -26,7 +26,7 @@ impl Sample {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DeliveryHistory {
     pub(super) samples: BTreeMap<Key, Sample>,
 }
@@ -94,7 +94,7 @@ impl DeliveryHistory {
 
 impl CostBook {
     pub(crate) fn observe_delivery(&mut self, receipt: DeliveryReceipt, now: Instant) {
-        if self.receivers.observe(receipt, now) {
+        if Arc::make_mut(&mut self.receivers).observe(receipt, now) {
             self.revision = self.revision.wrapping_add(1);
         }
     }

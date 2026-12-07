@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
-# Same-release, single-host migration. The installed binary must already be
-# qualified and deployed under the old split services.
+# Same-release node topology migration. The fleet updater owns the generation,
+# transaction journal, service interruption/start order and commit decision.
+# This helper never opens admission or starts/stops the submission or worker.
 set -Eeuo pipefail
 umask 077
 fail() { printf 'activate-node: %s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || fail 'run as root'
-[[ $# -ge 3 && $# -le 4 ]] || fail 'usage: activate-node plan|apply RELEASE_SHA SMOKE_USER [submission|worker]'
-mode=$1 sha=$2 smoke_user=$3 trace_source=${4:-}
-[[ "$mode" == plan || "$mode" == apply ]] || fail 'expected plan or apply'
-[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'expected exact qualified release source SHA'
-[[ -z "$trace_source" || "$trace_source" == submission || "$trace_source" == worker ]] || fail 'invalid trace source'
-uid=$(id -u "$smoke_user")
-gid=$(id -g "$smoke_user")
-(( uid != 0 )) || fail 'smoke user must be a non-root submission user'
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+usage() { fail 'usage: activate-node plan RELEASE_SHA [submission|worker] [cpu|cpu-io] | prepare SNAPSHOT RELEASE_SHA [submission|worker] [cpu|cpu-io] | retire|install|rollback|restore-watchdog SNAPSHOT TRANSACTION | verify SNAPSHOT TRANSACTION target|original | smoke SNAPSHOT TRANSACTION USER'; }
+(( $# >= 2 )) || usage
+mode=$1
+shift
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
-source "$here/fleet/node-storage-ownership"
+source "$here/node-storage-ownership"
 live=/usr/local/libexec/sccache-bin/sccache
-updater=/usr/local/libexec/sccache-release-update
 receipt=/var/lib/sccache-autoupdate/release.json
 client=sccache-local.service
 worker=sccache-dist-worker.service
@@ -28,20 +24,9 @@ worker_config=/etc/sccache-dist/server.conf
 node_config=/etc/sccache/node.toml
 client_override=/etc/systemd/system/$client.d/zz-node-daemon.conf
 worker_override=/etc/systemd/system/$worker.d/zz-node-retired.conf
-guard=/etc/systemd/system/sccache-fleet-rollout-drain
-drain=/dev/shm/sccache-maintenance-drain
 sock=/run/sccache-shared/sccache.sock
-exec 9>/run/lock/sccache-autoupdate.lock
-flock -n 9 || fail 'another release transaction owns the update lock'
-[[ ! -e "$guard" && ! -e "$drain" ]] || fail 'another maintenance guard exists'
-[[ -f "$receipt" && -x "$live" && -f "$updater" ]] || fail 'managed installation missing'
-hash=$(sha256sum "$live" | cut -d ' ' -f1)
-jq -e --arg sha "$sha" --arg hash "$hash" '.schema == 2 and .source_sha == $sha and .binary_sha256 == $hash' "$receipt" >/dev/null || fail 'installed release does not match approved SHA'
-capabilities=$("$live" --capabilities)
-for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1; do
-    rg -Fxq "$capability" <<< "$capabilities" || fail "missing capability $capability"
-done
-bash -n "$here/sccache-release-update"
+scheduler_config=/etc/sccache-dist/scheduler.conf
+scheduler=sccache-dist-scheduler.service
 show() { systemctl show -p "$2" --value "$1"; }
 running() {
     local pid
@@ -55,151 +40,128 @@ stopped() {
     state=$(show "$1" ActiveState) || return 1
     [[ "$state" == inactive || "$state" == failed ]] && [[ $(show "$1" MainPID) == 0 ]]
 }
-for unit in "$client" "$worker"; do
-    running "$unit" || fail "$unit not running the approved binary"
-done
-service_user=$(show "$client" User)
-service_group=$(show "$client" Group)
-[[ -z "$service_user" || "$service_user" == root || "$service_user" == 0 ]] || fail 'submission must run as root'
-[[ -z "$service_group" || "$service_group" == root || "$service_group" == 0 ]] || fail 'submission must use the root group'
-worker_user=$(show "$worker" User)
-worker_group=$(show "$worker" Group)
-worker_uid=$(id -u "${worker_user:-root}")
-if [[ -z "$worker_group" ]]; then
-    worker_gid=$(id -g "${worker_user:-root}")
-elif [[ "$worker_group" =~ ^[0-9]+$ ]]; then
-    worker_gid=$worker_group
-else
-    worker_gid=$(getent group "$worker_group" | cut -d: -f3)
-fi
-[[ "$worker_uid" =~ ^[0-9]+$ && "$worker_gid" =~ ^[0-9]+$ ]] || fail 'cannot resolve worker owner'
-worker_owner=$worker_uid:$worker_gid
-worker_roots=()
-scheduler_config=/etc/sccache-dist/scheduler.conf
-scheduler=sccache-dist-scheduler.service
-role_configs=("$submission_config" "$worker_config")
-storage_plan=("$live" --peer node-storage-plan --submission "$submission_config" --worker "$worker_config")
-if [[ -e "$scheduler_config" ]]; then
-    [[ -f "$scheduler_config" && ! -L "$scheduler_config" ]] || fail 'invalid local scheduler configuration'
-    role_configs+=("$scheduler_config")
-    storage_plan+=(--scheduler "$scheduler_config")
-fi
-if systemctl is-active --quiet "$scheduler"; then
-    [[ -f "$scheduler_config" && $(show "$scheduler" ExecStart) == *"argv[]=$live --peer scheduler --config $scheduler_config "* ]] ||
-        fail 'local scheduler has an unexpected configuration'
-fi
-[[ $(show "$client" ExecStart) == *"argv[]=$live ;"* ]] || fail 'unexpected client executable'
-[[ $(show "$worker" ExecStart) == *"argv[]=$live --peer server --config $worker_config "* ]] || fail 'unexpected worker configuration'
-for path in "$node_config" "$client_override" "$worker_override"; do
-    [[ ! -e "$path" && ! -L "$path" ]] || fail "destination already exists: $path"
-done
-for path in "$submission_config" "$worker_config"; do
-    [[ -f "$path" && ! -L "$path" ]] || fail "invalid role configuration: $path"
-done
-worker_enabled=$(show "$worker" UnitFileState)
-[[ "$worker_enabled" == enabled || "$worker_enabled" == disabled ]] || fail 'unexpected worker enablement'
-watchdog_loaded=$(show "$watchdog" LoadState)
-watchdog_enabled=disabled
-watchdog_active=0
-if [[ "$watchdog_loaded" == loaded ]]; then
-    watchdog_enabled=$(show "$watchdog" UnitFileState)
-    [[ "$watchdog_enabled" == enabled || "$watchdog_enabled" == disabled ]] || fail 'unexpected watchdog enablement'
-    if systemctl is-active --quiet "$watchdog"; then watchdog_active=1; fi
-fi
-stage_root=/var/lib/sccache-managed-rollout
-[[ -d "$stage_root" ]] || install -d -m 0700 "$stage_root"
-stage=$(mktemp -d "$stage_root/node-daemon.XXXXXX")
-owned_guard=0 changed=0 client_touched=0 worker_touched=0 watchdog_touched=0 committed=0 ownership_touched=0
-smoke_dir=
-restore() {
-    local rc=$1
-    trap - EXIT
-    set +e
-    [[ -z "$smoke_dir" ]] || rm -rf -- "$smoke_dir"
-    if (( rc != 0 && changed && !committed )); then
-        local failed=0
-        if (( client_touched )); then
-            systemctl stop "$client" || true
-            stopped "$client" || failed=1
-        fi
-        if (( !failed )); then
-            rm -f -- "$client_override" "$worker_override" "$node_config" || failed=1
-            if [[ -f "$stage/old-updater" ]]; then
-                restore_updater || failed=1
-            fi
-            systemctl daemon-reload || failed=1
-        fi
-        if (( !failed && ownership_touched )); then
-            stopped "$worker" && storage_transfer 0:0 "$worker_owner" "${worker_roots[@]}" || failed=1
-        fi
-        if (( !failed && worker_touched )); then
-            if [[ "$worker_enabled" == enabled ]]; then systemctl enable "$worker" || failed=1; fi
-            systemctl start "$worker" && running "$worker" || failed=1
-        fi
-        if (( !failed && client_touched )); then
-            systemctl start "$client" && running "$client" || failed=1
-        fi
-        if (( !failed && watchdog_touched )); then
-            if [[ "$watchdog_enabled" == enabled ]]; then systemctl enable "$watchdog" || failed=1; fi
-            if (( watchdog_active )); then systemctl start "$watchdog" || failed=1; fi
-        fi
-        if (( failed )); then
-            echo "Rollback incomplete; admission remains closed; snapshot: $stage" >&2
-            exit "$rc"
-        fi
-        echo "Split services restored; failed transaction evidence: $stage" >&2
-    fi
-    if (( owned_guard )); then rm -f -- "$guard"; fi
-    if (( !changed )); then rm -rf -- "$stage"; fi
-    exit "$rc"
-}
-trap 'restore "$?"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 install_atomic() {
     local from=$1 to=$2 permissions=$3 temp
     [[ -d "$(dirname -- "$to")" ]] || install -d -m 0755 "$(dirname -- "$to")"
     temp=$(mktemp "$(dirname -- "$to")/.node.XXXXXX") || return
-    if ! install -o root -g root -m "$permissions" "$from" "$temp" || ! mv -Tf -- "$temp" "$to"; then
+    if ! install -o root -g root -m "$permissions" "$from" "$temp" || ! sync "$temp" || ! mv -Tf -- "$temp" "$to"; then
         rm -f -- "$temp"
         return 1
     fi
+    sync "$(dirname -- "$to")"
 }
-restore_updater() {
-    local temp
-    temp=$(mktemp "$(dirname -- "$updater")/.node.XXXXXX") || return
-    if ! cp -aT -- "$stage/old-updater" "$temp" || ! mv -Tf -- "$temp" "$updater"; then
-        rm -f -- "$temp"
-        return 1
+
+# Every phase is independently invocable after process loss. Persist the
+# intent before mutating anything, not a completion flag after the fact.
+record() (
+    local path=$1 temporary
+    temporary=$(mktemp "$stage/.intent.XXXXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    cat > "$temporary"
+    sync "$temporary"
+    mv -Tf -- "$temporary" "$path"
+    sync "$stage"
+)
+stage_valid() {
+    [[ "$stage" == /* && -d "$stage" && ! -L "$stage" && $(realpath -e -- "$stage") == "$stage" &&
+        $(stat -c '%u:%a' -- "$stage") == 0:700 ]] || fail 'snapshot must be a canonical root-owned mode-0700 directory'
+}
+prepare() {
+    local trace_source=$1 sha=$2 profile=$3 controllers=cpu
+    stage_valid
+    [[ -z "$(find "$stage" -mindepth 1 -print -quit)" ]] || fail 'snapshot is not empty'
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'expected exact qualified release source SHA'
+    [[ -z "$trace_source" || "$trace_source" == submission || "$trace_source" == worker ]] || fail 'invalid trace source'
+    [[ "$profile" == cpu || "$profile" == cpu-io ]] || fail 'invalid compiler cgroup profile'
+    if [[ "$profile" == cpu-io ]]; then controllers='cpu io'; fi
+    [[ -f "$receipt" && -x "$live" ]] || fail 'managed installation missing'
+    hash=$(sha256sum "$live" | cut -d ' ' -f1)
+    jq -e --arg sha "$sha" --arg hash "$hash" '.schema == 2 and .source_sha == $sha and .binary_sha256 == $hash' "$receipt" >/dev/null ||
+        fail 'installed release does not match approved SHA'
+    local capabilities capability unit
+    capabilities=$("$live" --capabilities)
+    for capability in node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1; do
+        rg -Fxq "$capability" <<< "$capabilities" || fail "missing capability $capability"
+    done
+    for unit in "$client" "$worker"; do
+        running "$unit" || fail "$unit not running the approved binary"
+    done
+    for unit in sccache-local-root.service sccache-native-root.service sccache-openwrt-root.service sccache-strict-local.service; do
+        if systemctl is-active --quiet "$unit"; then
+            fail "additional submission daemon still running: $unit"
+        fi
+    done
+    service_user=$(show "$client" User)
+    service_group=$(show "$client" Group)
+    [[ -z "$service_user" || "$service_user" == root || "$service_user" == 0 ]] || fail 'submission must run as root'
+    [[ -z "$service_group" || "$service_group" == root || "$service_group" == 0 ]] || fail 'submission must use the root group'
+    worker_user=$(show "$worker" User)
+    worker_group=$(show "$worker" Group)
+    worker_uid=$(id -u "${worker_user:-root}")
+    if [[ -z "$worker_group" ]]; then
+        worker_gid=$(id -g "${worker_user:-root}")
+    elif [[ "$worker_group" =~ ^[0-9]+$ ]]; then
+        worker_gid=$worker_group
+    else
+        worker_gid=$(getent group "$worker_group" | cut -d: -f3)
     fi
-}
-# Snapshot every role config *before* deriving the composed configuration
-# and ownership inventory. Recheck before any service or ownership change.
-sha256sum "${role_configs[@]}" > "$stage/originals.sha256"
-if [[ "$worker_owner" != 0:0 ]]; then
-    "${storage_plan[@]}" > "$stage/worker-storage-plan.json"
-    jq -e '.worker_roots | type == "array" and length > 0 and all(.[]; type == "string" and startswith("/"))' "$stage/worker-storage-plan.json" >/dev/null
-    jq -j '.worker_roots[] | . + "\u0000"' "$stage/worker-storage-plan.json" > "$stage/worker-storage-roots"
-    mapfile -d '' -t worker_roots < "$stage/worker-storage-roots"
-    storage_verify_roots "$worker_owner" "$worker_owner" "${worker_roots[@]}"
-    printf 'Worker ownership migration: %s -> 0:0
-' "$worker_owner"
-    printf '  %s
-' "${worker_roots[@]}"
-fi
-compose=("$live" --peer compose-node-config --submission "$submission_config" --worker "$worker_config" --socket "$sock" --delegate-compiler-cgroup)
-[[ -z "$trace_source" ]] || compose+=(--traces-from "$trace_source")
-"${compose[@]}" > "$stage/node.toml"
-[[ $("$live" --peer validate-node-config --config "$stage/node.toml") == 'submission=true worker=true' ]] || fail 'composition did not enable both capabilities'
-sha256sum --check --status "$stage/originals.sha256"
-cat > "$stage/client.conf" <<UNIT
+    [[ "$worker_uid" =~ ^[0-9]+$ && "$worker_gid" =~ ^[0-9]+$ ]] || fail 'cannot resolve worker owner'
+    worker_owner=$worker_uid:$worker_gid
+    worker_roots=()
+    role_configs=("$submission_config" "$worker_config")
+    storage_plan=("$live" --peer node-storage-plan --submission "$submission_config" --worker "$worker_config")
+    if [[ -e "$scheduler_config" ]]; then
+        [[ -f "$scheduler_config" && ! -L "$scheduler_config" ]] || fail 'invalid local scheduler configuration'
+        role_configs+=("$scheduler_config")
+        storage_plan+=(--scheduler "$scheduler_config")
+    fi
+    if systemctl is-active --quiet "$scheduler"; then
+        [[ -f "$scheduler_config" && $(show "$scheduler" ExecStart) == *"argv[]=$live --peer scheduler --config $scheduler_config "* ]] ||
+            fail 'local scheduler has an unexpected configuration'
+    fi
+    [[ $(show "$client" ExecStart) == *"argv[]=$live ;"* ]] || fail 'unexpected client executable'
+    [[ $(show "$worker" ExecStart) == *"argv[]=$live --peer server --config $worker_config "* ]] || fail 'unexpected worker configuration'
+    for path in "$node_config" "$client_override" "$worker_override"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || fail "destination already exists: $path"
+    done
+    for path in "$submission_config" "$worker_config"; do
+        [[ -f "$path" && ! -L "$path" ]] || fail "invalid role configuration: $path"
+    done
+    worker_enabled=$(show "$worker" UnitFileState)
+    [[ "$worker_enabled" == enabled || "$worker_enabled" == disabled ]] || fail 'unexpected worker enablement'
+    watchdog_loaded=$(show "$watchdog" LoadState)
+    watchdog_enabled=disabled
+    watchdog_active=0
+    if [[ "$watchdog_loaded" == loaded ]]; then
+        watchdog_enabled=$(show "$watchdog" UnitFileState)
+        [[ "$watchdog_enabled" == enabled || "$watchdog_enabled" == disabled ]] || fail 'unexpected watchdog enablement'
+        if systemctl is-active --quiet "$watchdog"; then watchdog_active=1; fi
+    fi
+    # Snapshot every role config *before* deriving the composed configuration
+    # and ownership inventory. Recheck before any service or ownership change.
+    sha256sum "${role_configs[@]}" > "$stage/originals.sha256"
+    if [[ "$worker_owner" != 0:0 ]]; then
+        "${storage_plan[@]}" > "$stage/worker-storage-plan.json"
+        jq -e '.worker_roots | type == "array" and length > 0 and all(.[]; type == "string" and startswith("/"))' "$stage/worker-storage-plan.json" >/dev/null
+        jq -j '.worker_roots[] | . + "\u0000"' "$stage/worker-storage-plan.json" > "$stage/worker-storage-roots"
+        mapfile -d '' -t worker_roots < "$stage/worker-storage-roots"
+        storage_verify_roots "$worker_owner" "$worker_owner" "${worker_roots[@]}"
+        printf 'Worker ownership migration: %s -> 0:0\n' "$worker_owner"
+        printf '  %s\n' "${worker_roots[@]}"
+    fi
+    compose=("$live" --peer compose-node-config --submission "$submission_config" --worker "$worker_config" --socket "$sock" --compiler-cgroup "$profile")
+    [[ -z "$trace_source" ]] || compose+=(--traces-from "$trace_source")
+    "${compose[@]}" > "$stage/node.toml"
+    [[ $("$live" --peer validate-node-config --config "$stage/node.toml") == 'submission=true worker=true' ]] || fail 'composition did not enable both capabilities'
+    sha256sum --check --status "$stage/originals.sha256"
+    cat > "$stage/client.conf" <<UNIT
 [Service]
 Type=notify
 NotifyAccess=main
 TimeoutStartSec=300
 TimeoutStopSec=90
 KillMode=mixed
-Delegate=cpu io
+Delegate=$controllers
 DelegateSubgroup=sccache-daemon
 Slice=system.slice
 Nice=0
@@ -208,60 +170,202 @@ IOSchedulingClass=best-effort
 ExecStart=
 ExecStart=$live --peer node --config $node_config
 UNIT
-printf '[Unit]\nConditionPathExists=!%s\n' "$node_config" > "$stage/worker.conf"
-if [[ "$mode" == plan ]]; then
-    echo "Plan verified: $sha; split services; two capabilities; delegated compiler cgroup; no service changes"
-    exit 0
-fi
-cp -a -- "$updater" "$stage/old-updater"
-printf '%s\n' "$sha" > "$stage/source-sha"
-# Keep the original service state in the recovery directory even if the
-# transaction is interrupted without running its exit handler.
-printf 'client_active=1\nworker_active=1\nworker_enabled=%s\nwatchdog_load=%s\nwatchdog_active=%s\nwatchdog_enabled=%s\nworker_owner=%s\n' \
-    "$worker_enabled" "$watchdog_loaded" "$watchdog_active" "$watchdog_enabled" "$worker_owner" > "$stage/original-services"
-# A persistent guard, unlike the stale-time-limited drain, survives rollback failure.
-(set -o noclobber; : > "$guard") || fail 'maintenance guard acquired by another process'
-owned_guard=1
-changed=1
-if [[ "$watchdog_loaded" == loaded ]]; then
-    watchdog_touched=1
-    systemctl stop "$watchdog"
-    systemctl stop "$watchdog_service"
-    systemctl disable "$watchdog"
-fi
-worker_touched=1
-systemctl stop "$worker"
-stopped "$worker" || fail 'worker did not stop'
-systemctl disable "$worker"
-client_touched=1
-systemctl stop "$client"
-stopped "$client" || fail 'client did not stop'
-sha256sum --check --status "$stage/originals.sha256"
-if [[ "$worker_owner" != 0:0 ]]; then
-    # The worker must be stopped before inventorying transient subtrees.
-    # A nested FUSE/bind mount, external hard link or unexpected owner aborts
-    # the transaction before ownership mutation.
-    "${storage_plan[@]}" > "$stage/stopped-storage-plan.json"
+    printf '[Unit]\nConditionPathExists=!%s\n' "$node_config" > "$stage/worker.conf"
+
+    # Snapshot all original state needed by a fresh rollback process.
+    jq -n --arg hash "$hash" --arg sha "$sha" --arg owner "$worker_owner" \
+        --arg worker_enabled "$worker_enabled" --arg watchdog_loaded "$watchdog_loaded" \
+        --arg watchdog_enabled "$watchdog_enabled" --argjson watchdog_active "$watchdog_active" \
+        '{hash:$hash,sha:$sha,worker_owner:$owner,worker_enabled:$worker_enabled,watchdog_loaded:$watchdog_loaded,
+          watchdog_enabled:$watchdog_enabled,watchdog_active:$watchdog_active}' | record "$stage/original-services.json"
+    find "$stage" -maxdepth 1 -type f -exec sync {} +
+    sync "$stage"
+    printf 'prepared\n' | record "$stage/prepared"
+}
+load_stage() {
+    stage_valid
+    [[ -f "$stage/prepared" && -f "$stage/original-services.json" ]] || fail 'incomplete topology preparation'
+    hash=$(jq -er .hash "$stage/original-services.json")
+    sha=$(jq -er .sha "$stage/original-services.json")
+    worker_owner=$(jq -er .worker_owner "$stage/original-services.json")
+    worker_enabled=$(jq -er .worker_enabled "$stage/original-services.json")
+    watchdog_loaded=$(jq -er .watchdog_loaded "$stage/original-services.json")
+    watchdog_enabled=$(jq -er .watchdog_enabled "$stage/original-services.json")
+    watchdog_active=$(jq -er .watchdog_active "$stage/original-services.json")
+    [[ "$hash" =~ ^[0-9a-f]{64}$ && "$sha" =~ ^[0-9a-f]{40}$ && "$worker_owner" =~ ^[0-9]+:[0-9]+$ &&
+       "$worker_enabled" =~ ^(enabled|disabled)$ && "$watchdog_enabled" =~ ^(enabled|disabled)$ &&
+       "$watchdog_active" =~ ^[01]$ ]] || fail 'invalid topology snapshot'
+    worker_roots=()
+    if [[ "$worker_owner" != 0:0 ]]; then
+        mapfile -d '' -t worker_roots < "$stage/worker-storage-roots"
+        (( ${#worker_roots[@]} > 0 )) || fail 'empty ownership snapshot'
+    fi
+}
+check_generation() {
+    local marker=/etc/sccache/update-state/state
+    [[ "$transaction" =~ ^[0-9a-f-]{36}$ && -f "$marker" && ! -L "$marker" &&
+       $(stat -c '%u:%a' "$marker") == 0:644 && $(<"$marker") == "updating $transaction" ]] ||
+        fail 'fleet coordinator has not closed this generation'
+    if [[ -f "$stage/transaction" ]]; then
+        [[ $(<"$stage/transaction") == "$transaction" ]] || fail 'snapshot belongs to another transaction'
+    else
+        [[ "$mode" == retire || "$mode" == rollback ]] || fail 'topology transaction has not been started'
+        printf '%s\n' "$transaction" | record "$stage/transaction"
+    fi
+}
+verify_binary() {
+    [[ $(sha256sum "$live" | cut -d ' ' -f1) == "$hash" ]] || fail 'topology migration requires the prepared same release'
+    jq -e --arg sha "$sha" --arg hash "$hash" '.schema == 2 and .source_sha == $sha and .binary_sha256 == $hash' "$receipt" >/dev/null ||
+        fail 'release receipt changed after preparation'
+}
+retire_watchdog() {
+    verify_binary
+    [[ ! -e "$stage/install-started" && ! -e "$stage/rolled-back" ]] || fail 'topology installation already started or rolled back'
+    printf 'retire\n' | record "$stage/retire-started"
+    if [[ "$watchdog_loaded" == loaded ]]; then
+        systemctl stop "$watchdog"
+        systemctl stop "$watchdog_service"
+        systemctl disable "$watchdog"
+    fi
+    printf 'retired\n' | record "$stage/retired"
+}
+verify_split_stopped() {
+    if ! stopped "$client" || ! stopped "$worker"; then fail 'both split services must be stopped by the fleet coordinator'; fi
+}
+reclaim_stopped_views() {
+    # Native store locking proves no worker (managed or otherwise) owns
+    # these views. Only the exact native CAS FUSE source is detached.
+    local -a reclaim=("$live" --peer node-reclaim-worker-mounts --submission "$submission_config" --worker "$worker_config")
+    if [[ -e "$scheduler_config" ]]; then reclaim+=(--scheduler "$scheduler_config"); fi
+    "${reclaim[@]}" > "$stage/stopped-storage-plan.json"
     cmp "$stage/worker-storage-plan.json" "$stage/stopped-storage-plan.json"
-    storage_verify_tree "$worker_owner" "$worker_owner" "${worker_roots[@]}"
-    ownership_touched=1
-    storage_transfer "$worker_owner" 0:0 "${worker_roots[@]}"
-fi
-install_atomic "$stage/node.toml" "$node_config" 0600
-install_atomic "$stage/client.conf" "$client_override" 0644
-install_atomic "$stage/worker.conf" "$worker_override" 0644
-install_atomic "$here/sccache-release-update" "$updater" 0755
-systemctl daemon-reload
-[[ $(show "$client" Type) == notify ]] || fail 'readiness unit override not effective'
-systemctl start "$client"
-if ! running "$client" || ! stopped "$worker"; then fail 'combined service not running exclusively'; fi
-"$live" --peer node-status --config "$node_config" >/dev/null
-# Bypass the admission wrapper, not sccache: both compiles use the managed
-# shared socket and require explicit worker/miss and cache/hit evidence.
-smoke_dir=$(mktemp -d /var/tmp/sccache-node-smoke.XXXXXX)
-chmod 0755 "$smoke_dir"
-install -d -o "$uid" -g "$gid" -m 0700 "$smoke_dir/build"
-(
+}
+install_topology() {
+    verify_binary
+    [[ -f "$stage/retired" && ! -e "$stage/rolled-back" ]] || fail 'retire watchdog before installing topology'
+    verify_split_stopped
+    if [[ "$watchdog_loaded" == loaded ]]; then
+        if ! stopped "$watchdog" || ! stopped "$watchdog_service"; then fail 'watchdog still active'; fi
+    fi
+    [[ ! -e "$stage/install-started" ]] || fail 'interrupted installation must be rolled back'
+    for path in "$node_config" "$client_override" "$worker_override"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || fail "destination already exists: $path"
+    done
+    sha256sum --check --status "$stage/originals.sha256"
+    if [[ "$worker_owner" != 0:0 ]]; then
+        reclaim_stopped_views
+        storage_verify_tree "$worker_owner" "$worker_owner" "${worker_roots[@]}"
+    fi
+    printf 'install\n' | record "$stage/install-started"
+    systemctl disable "$worker"
+    if [[ "$worker_owner" != 0:0 ]]; then
+        printf 'ownership\n' | record "$stage/ownership-started"
+        storage_transfer "$worker_owner" 0:0 "${worker_roots[@]}"
+        for root in "${worker_roots[@]}"; do sync -f "$root"; done
+        printf 'ownership complete\n' | record "$stage/ownership-complete"
+    fi
+    install_atomic "$stage/node.toml" "$node_config" 0600
+    install_atomic "$stage/client.conf" "$client_override" 0644
+    install_atomic "$stage/worker.conf" "$worker_override" 0644
+    systemctl daemon-reload
+    [[ $(show "$client" Type) == notify ]] || fail 'readiness unit override not effective'
+    printf 'installed\n' | record "$stage/installed"
+}
+remove_installed() {
+    local source=$1 destination=$2
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        if [[ ! -f "$destination" || -L "$destination" ]] || ! cmp -s -- "$source" "$destination"; then
+            fail "unexpected modification of $destination"
+        fi
+        rm -f -- "$destination"
+        sync "$(dirname -- "$destination")"
+    fi
+}
+rollback_topology() {
+    [[ ! -f "$stage/rolled-back" ]] || return 0
+    if [[ -e "$stage/install-started" ]]; then
+        verify_split_stopped
+        remove_installed "$stage/node.toml" "$node_config"
+        remove_installed "$stage/client.conf" "$client_override"
+        remove_installed "$stage/worker.conf" "$worker_override"
+        if [[ -e "$stage/ownership-started" ]]; then
+            # Forward transfer starts only after all old native views have
+            # been detached. No target can open the store before ownership
+            # completes and its unit is installed. A partial transfer can
+            # have mixed directory owners, so do not re-open the native
+            # reclamation path in that state. Likewise persist the rollback
+            # detachment before beginning the reverse transfer.
+            if [[ -f "$stage/ownership-complete" && ! -f "$stage/rollback-views-reclaimed" ]]; then
+                reclaim_stopped_views
+                printf 'views reclaimed\n' | record "$stage/rollback-views-reclaimed"
+            fi
+            storage_transfer 0:0 "$worker_owner" "${worker_roots[@]}"
+            for root in "${worker_roots[@]}"; do sync -f "$root"; done
+        fi
+        systemctl daemon-reload
+        systemctl "$([[ "$worker_enabled" == enabled ]] && echo enable || echo disable)" "$worker"
+    fi
+    if [[ -f "$stage/retire-started" && "$watchdog_loaded" == loaded ]]; then
+        systemctl "$([[ "$watchdog_enabled" == enabled ]] && echo enable || echo disable)" "$watchdog"
+    fi
+    printf 'rolled-back\n' | record "$stage/rolled-back"
+}
+restore_watchdog() {
+    [[ -f "$stage/rolled-back" ]] || fail 'rollback topology before restoring watchdog'
+    if ! running "$client" || ! running "$worker"; then fail 'restore split services before watchdog'; fi
+    if [[ "$watchdog_loaded" == loaded && "$watchdog_active" == 1 ]]; then
+        systemctl start "$watchdog"
+    fi
+}
+verify_topology() {
+    local target=$1
+    verify_binary
+    if [[ "$target" == target ]]; then
+        [[ -f "$stage/installed" && ! -e "$stage/rolled-back" ]] || fail 'topology not installed'
+        if ! running "$client" || ! stopped "$worker"; then fail 'combined node is not exclusive'; fi
+        [[ $(show "$client" ExecStart) == *"argv[]=$live --peer node --config $node_config "* &&
+           $(show "$client" Type) == notify && $(show "$worker" UnitFileState) == disabled ]] || fail 'combined node unit mismatch'
+        cmp -s "$stage/node.toml" "$node_config"
+        if [[ "$watchdog_loaded" == loaded ]]; then
+            if ! stopped "$watchdog" || ! stopped "$watchdog_service" || [[ $(show "$watchdog" UnitFileState) != disabled ]]; then
+                fail 'retired watchdog still enabled or active'
+            fi
+        fi
+        "$live" --peer node-status --config "$node_config" >/dev/null
+    elif [[ "$target" == original ]]; then
+        if ! running "$client" || ! running "$worker"; then fail 'split service restoration incomplete'; fi
+        for path in "$node_config" "$client_override" "$worker_override"; do
+            [[ ! -e "$path" && ! -L "$path" ]] || fail "topology still installed: $path"
+        done
+        [[ $(show "$client" ExecStart) == *"argv[]=$live ;"* &&
+           $(show "$worker" ExecStart) == *"argv[]=$live --peer server --config $worker_config "* ]] || fail 'split service command mismatch'
+        [[ $(show "$worker" UnitFileState) == "$worker_enabled" ]] || fail 'worker enablement mismatch'
+        if [[ "$watchdog_loaded" == loaded ]]; then
+            [[ $(show "$watchdog" UnitFileState) == "$watchdog_enabled" ]] || fail 'watchdog enablement mismatch'
+            if (( watchdog_active )); then systemctl is-active --quiet "$watchdog"; else stopped "$watchdog"; fi
+        fi
+    else
+        usage
+    fi
+}
+
+
+# A real non-root miss and identical replay are post-commit diagnostics.
+# Failure must never undo a durable fleet commit.
+smoke_topology() (
+    local smoke_user=$1 uid gid smoke_dir digest key source pid
+    uid=$(id -u "$smoke_user")
+    gid=$(id -g "$smoke_user")
+    (( uid != 0 )) || fail 'smoke requires a non-root submission user'
+    [[ $(cat "$stage/transaction") == "$transaction" &&
+       $(cat /etc/sccache/update-state/state) == "ready $transaction" ]] ||
+        fail 'fleet must commit and reopen this generation first'
+    verify_topology target
+    pid=$(show "$client" MainPID)
+    smoke_dir=$(mktemp -d /var/tmp/sccache-node-smoke.XXXXXX)
+    trap 'rm -rf -- "$smoke_dir"' EXIT
+    chmod 0755 "$smoke_dir"
+    install -d -o "$uid" -g "$gid" -m 0700 "$smoke_dir/build"
     cd "$smoke_dir/build"
     printf 'int sccache_node_%s(void) { return %s; }\n' "$(date +%s%N)" "$((RANDOM+1))" > smoke.c
     chown "$uid:$gid" smoke.c
@@ -274,15 +378,56 @@ install -d -o "$uid" -g "$gid" -m 0700 "$smoke_dir/build"
     compile 2>"$stage/first.log"
     [[ $(stat -c '%u:%g:%a' smoke.o) == "$uid:$gid:644" ]]
     digest=$(sha256sum smoke.o | cut -d ' ' -f1)
-    read -r key source < <(awk -v mode=reuse -v exact_source=1 -f "$here/native-action-report.awk" "$stage/first.log")
+    read -r key source < <(awk -v mode=reuse -v exact_source=1 -f "$here/../native-action-report.awk" "$stage/first.log")
     [[ "$source" == worker ]]
     rm smoke.o
     compile 2>"$stage/second.log"
     [[ $(stat -c '%u:%g:%a' smoke.o) == "$uid:$gid:644" ]]
     [[ $(sha256sum smoke.o | cut -d ' ' -f1) == "$digest" ]]
-    [[ $(awk -v mode=reuse -v exact_source=1 -f "$here/native-action-report.awk" "$stage/second.log") == "$key hit" ]]
+    [[ $(awk -v mode=reuse -v exact_source=1 -f "$here/../native-action-report.awk" "$stage/second.log") == "$key hit" ]]
+    verify_topology target
+    [[ $(show "$client" MainPID) == "$pid" && $(cat /etc/sccache/update-state/state) == "ready $transaction" ]]
+    printf '%s\n' "$hash" | record "$stage/qualified-binary-sha256"
+    echo "Combined node qualified: distributed miss and byte-identical hit; evidence: $stage"
 )
-if ! running "$client" || ! stopped "$worker"; then fail 'service changed during qualification'; fi
-printf '%s\n' "$hash" > "$stage/qualified-binary-sha256"
-committed=1
-echo "Combined node qualified; transaction evidence: $stage"
+
+case "$mode" in
+    plan)
+        [[ $# -ge 1 && $# -le 3 ]] || usage
+        exec 9>/run/lock/sccache-autoupdate.lock
+        flock -n 9 || fail 'another release transaction owns the update lock'
+        stage_root=/var/lib/sccache-managed-rollout
+        [[ -d "$stage_root" ]] || install -d -m 0700 "$stage_root"
+        stage=$(mktemp -d "$stage_root/node-plan.XXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        prepare "${2:-}" "$1" "${3:-cpu-io}"
+        echo "Plan verified: $1; split services; two capabilities; delegated compiler cgroup; no service changes"
+        ;;
+    prepare)
+        [[ $# -ge 2 && $# -le 4 ]] || usage
+        stage=$1
+        prepare "${3:-}" "$2" "${4:-cpu-io}"
+        ;;
+    smoke)
+        [[ $# == 3 ]] || usage
+        stage=$1 transaction=$2
+        exec 9>/run/lock/sccache-autoupdate.lock
+        flock -n 9 || fail 'another release transaction owns the update lock'
+        load_stage
+        smoke_topology "$3"
+        ;;
+    retire|install|rollback|restore-watchdog|verify)
+        [[ $# == 2 || ( "$mode" == verify && $# == 3 ) ]] || usage
+        stage=$1 transaction=$2
+        load_stage
+        check_generation
+        case "$mode" in
+            retire) retire_watchdog ;;
+            install) install_topology ;;
+            rollback) rollback_topology ;;
+            restore-watchdog) restore_watchdog ;;
+            verify) [[ $# == 3 ]] || usage; verify_topology "$3" ;;
+        esac
+        ;;
+    *) usage ;;
+esac

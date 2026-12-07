@@ -15,23 +15,24 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow verifies the required routine push gates for the selected
-immutable main revision. A single Ubuntu 24.04 build runner compiles the full
-optimized test graph in the shared release profile with embedded bitcode,
-archives the test binaries, and builds the two production targets with
-final-target fat LTO using the retained dependency intermediates. Dashboard
-WASM is built only once. The Ubuntu 26.04 execution runner runs the archived
-test graph against the same production browser assets without recompiling
-the application. The same extracted harness then smoke-tests both final LTO
-executables, checking CLI identity, one real distributed assembler execution
-and verified cache replay. The full assembler contract is executed once in
-the archived integration suite, not repeated for each final executable.
+immutable main revision. Three independent Ubuntu 24.04 jobs compile the optimized test archive,
+link the native executable with final-target fat LTO, and compile the browser
+WASM, JS and CSS. All compiler jobs use mandatory managed sccache. The package
+job attaches the verified browser generation to a non-loadable ELF resource
+section without relinking. Every fleet role receives that same portable
+executable. Core integration tests start as soon as the test archive is ready;
+the dashboard tests and final-executable smoke wait only for the assembled
+binary and test archive. The final smoke uses the published bytes and checks
+CLI identity, real distributed execution and verified cache replay.
 Publication requires both the build and execution jobs to
 pass and verifies the embedded source revision, ABI, capabilities and asset
 generation before publishing an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
 current main revision is promoted automatically; historical candidates are
 explicit-tag prereleases. Multiple candidates can qualify and build concurrently;
-only immutable publication is queued. A verified build bundle is retained for
-two days so publication can be retried without rebuilding. The workspace is
+only immutable publication is queued. Successful exact-source build artifacts are retained for two days. Resume
+qualification and publication without recompiling using `-f resume_run=RUN_ID`
+with the same verified source SHA. The workflow validates the original run
+and artifact identities before reusing them. The workspace is
 not published to crates.io.
 
 For a fresh full-suite timing or integration qualification without publishing
@@ -50,6 +51,23 @@ build bundle as short-lived workflow artifacts, but skips release tag checks
 and the publication job. The Actions run records the actual qualified source
 and both build and integration execution times.
 
+For a targeted integration change, run only its test target and an explicit
+Nextest selection on a branch (including a PR branch), without the production
+build, archive or release gates:
+
+```sh
+gh workflow run linux-tests.yml \
+  --repo codeandsolder/sccache-deduplicated \
+  --ref <branch> -f test_binary=system \
+  -f 'test_filter=test(=test_sccache_command)'
+```
+
+This manual-only job checks the exact dispatched revision, compiles the chosen
+integration target once with mandatory sccache, and executes the filter in the
+isolated Linux namespace harness. It does not replace routine or complete
+release qualification. Dashboard browser tests still require the verified
+production assets and use the release workflow.
+
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.
@@ -57,48 +75,76 @@ rollout-epoch checks, and rollback policy.
 
 ## Combined node activation
 
-First publish and install a release containing `node-config-v1`,
-`node-compiler-cgroup-v1`, `node-ready-notify-v1`, and `node-storage-plan-v1` under the existing
-split units, following normal release qualification and rollout.
-The process-topology change itself is a same-release transaction: it does
-not change the wire protocol, scheduler service, cache epoch or stored
-content. Use the host tooling from the same reviewed release checkout.
+First publish and install a qualified release containing
+`node-config-v1`, `node-compiler-cgroup-v2`, `node-ready-notify-v1`,
+`node-storage-plan-v1` and `node-reclaim-worker-mounts-v1` under the split
+units on all fleet participants. Install the matching generation-aware
+updater, coordinator and topology helpers as described in the
+[host provisioning instructions](../contrib/codeandsolder/README.md#generation-aware-update-provisioning).
+All roles use the same executable; the scheduler remains an independent
+service.
 
-On a host with both roles, run as root after coordinating a fleet-wide
-build-lifetime drain (tracked in #1034; do not activate while incomplete):
+The topology conversion is a **same-release fleet transaction**. It does
+not replace the binary, restart the scheduler, change the wire protocol
+or change the cache epoch. Review each dual-role host's plan as root:
 
 ```sh
-contrib/codeandsolder/fleet/activate-node plan RELEASE_SHA jan
-contrib/codeandsolder/fleet/activate-node apply RELEASE_SHA jan
+/usr/local/libexec/fleet/activate-node plan RELEASE_SHA submission cpu-io
 ```
 
-Replace `RELEASE_SHA` with the full installed, qualified source SHA and
-`jan` with an authorized non-root submission user. If the role trace
-configurations differ, supply a fourth argument (`submission` or `worker`)
-to choose the shared trace configuration. The plan checks the installed
-receipt, binary, running process hashes, and composition without altering
-services. The apply transaction holds the update lock and fleet admission
-guard, disables the separate worker and its watchdog, installs the
-composed configuration, node service override and node-aware updater,
-then starts the combined unit. A successful worker/miss and byte-identical
-cache/hit from the existing managed endpoint are required before admission
-reopens. The node uses a separate delegated compiler cgroup and explicit
-systemd readiness notification.
+Replace `RELEASE_SHA` with the exact installed source SHA. Choose
+`submission` or `worker` explicitly to select the shared trace settings.
+Select `cpu` instead of `cpu-io` on hosts without an effective I/O weight
+interface (such as WSL kernels using unweighted virtual disks). Set
+`NODE_COMPILER_CGROUP=cpu` for that profile. Set
+`NODE_TRACE_SOURCE=submission` (or `worker`) in the root-owned
+`/etc/sccache/release-update.conf` only on the dual-role hosts to convert.
+With the complete fleet inventory configured, execute on the coordinator:
 
-The old role files remain untouched. If any step fails, the transaction
-restores the old updater and split services, including their enablement
-and watchdog state. Failed rollback leaves admission closed and prints
-the snapshot location. Successful transaction evidence is retained under
-`/var/lib/sccache-managed-rollout/node-daemon.*`.
+```sh
+/usr/local/libexec/sccache-fleet-update /etc/sccache/fleet-update.conf --tag sccache-ci-RELEASE_SHA
+```
+
+All build origins close the same generation before any selected host
+changes its services. Managed attempts are interrupted and automatically
+resumed after the durable commit or abort decision. The coordinator
+retains admission ownership; never independently invoke the topology
+mutation phases. During preparation the helper checks release receipts,
+running executable hashes, unit commands and composition. During activation
+it retires the standalone worker and watchdog, installs the composed
+configuration and unit overrides, and verifies readiness of the combined
+node. Compiler subprocesses have their own delegated cgroup.
+
+If activation fails, the transaction reverses the topology and restores
+the original services and enablement. If the controller disappears, rerun
+the fleet coordinator; it resolves the original journal and decision
+rather than choosing a new release. Failed recovery leaves admission closed.
+The original role files remain untouched. Evidence is retained under
+`/var/lib/sccache-autoupdate/backups/node-topology.*/topology`.
+
+After the committed generation reopens, qualify each converted host as root:
+
+```sh
+/usr/local/libexec/fleet/activate-node smoke SNAPSHOT TRANSACTION_UUID jan
+```
+
+Use the topology snapshot path printed by the participant, its recorded
+transaction UUID, and an authorized non-root submission user. This
+diagnostic checks a distributed cache miss, a byte-identical cache hit,
+output ownership and mode, and unchanged node PID and generation. A
+failed diagnostic is an operational failure, not authorization to reverse
+an already committed fleet transaction.
 
 For a non-root worker, the native storage plan reads the actual role
 configurations and rejects overlaps with protected scheduler and submission
 paths, including bind mounts. After stopping the worker, activation repeats
-the plan, checks for nested mounts, unexpected inode owners, external hard
-links and set-ID files, and transfers only dedicated worker directories.
-Rollback reverses ownership before restoring the original worker. Review
-the printed plan; neither scheduler ownership nor stored bytes change.
-Submission-only hosts do not require this dual-role migration.
+the plan and detaches only abandoned native CAS FUSE views under the
+exclusive store lock. It checks for remaining nested mounts, unexpected inode
+owners, external hard links and set-ID files, and transfers only dedicated
+worker directories. Rollback reverses ownership before restoring the
+original worker. Neither scheduler ownership nor stored bytes change.
+Submission-only hosts participate in the generation transaction but do not
+require dual-role migration.
 
 ## Native performance contracts
 

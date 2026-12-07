@@ -21,7 +21,7 @@ const MAX_ATTEMPTS: usize = 128;
 
 type Question = (Direction, BTreeSet<Peer>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Exploration {
     attempts: BTreeMap<Question, Instant>,
 }

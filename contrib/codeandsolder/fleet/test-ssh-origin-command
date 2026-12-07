@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+mkdir -p "$root/libexec"
+cp "$here/ssh-origin-command" "$root/libexec/"
+cat > "$root/libexec/sccache-release-update" <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*"
+MOCK
+chmod 0755 "$root/libexec/"*
+bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
+    --ro-bind / / --proc /proc --dev /dev --ro-bind "$root/libexec" /usr/local/libexec \
+    /bin/bash -s <<'INNER'
+set -eu
+exe=/usr/local/libexec/sccache-release-update
+forced=/usr/local/libexec/ssh-origin-command
+uuid=01234567-89ab-cdef-0123-456789abcdef
+tag=sccache-ci-1111111111111111111111111111111111111111
+for args in "--fleet-participant origin $uuid" "--fleet-participant origin $uuid $tag" "--fleet-recover $uuid abort" "--fleet-open $uuid commit"; do
+    [[ $(SSH_ORIGINAL_COMMAND="$exe $args" "$forced") == "$args" ]]
+done
+for command in '' 'id' "$exe --check-only" "$exe --fleet-participant scheduler $uuid" \
+    "$exe --fleet-open $uuid commit; id" "$exe --fleet-open $uuid commit extra" \
+    "$exe --fleet-recover not-a-uuid abort" "$exe --fleet-participant origin $uuid arbitrary-tag" \
+    "$exe --fleet-open $uuid commit"$'\nid' "$exe --fleet-open  $uuid commit" \
+    "$exe --fleet-open $uuid commit"$'\r'; do
+    if SSH_ORIGINAL_COMMAND="$command" "$forced"; then exit 1; fi
+done
+echo 'Restricted SSH origin command accepts only participant, recovery and open'
+INNER

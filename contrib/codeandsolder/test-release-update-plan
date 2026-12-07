@@ -14,6 +14,13 @@ cat > "$root/bin/curl" <<'MOCK'
 printf '%s\n' "$*" >> "$(dirname -- "$0")/../curl.log"
 case "${*: -1}" in
     */releases/tags/*) printf '{"published_at":"2026-01-01T00:00:00Z"}\n';;
+    */releases\?per_page=50)
+        case "${MOCK_RELEASE_RESPONSE:-ok}" in
+            failure) echo 'curl: (22) The requested URL returned error: 403' >&2; exit 22;;
+            malformed) printf 'not JSON\n';;
+            ok) printf '[{"draft":false,"prerelease":false,"tag_name":"%s","published_at":"2026-01-01T00:00:00Z","assets":[{"name":"sccache-linux-x86_64-v2"},{"name":"SHA256SUMS"},{"name":"build.txt"}]}]\n' "$MOCK_RELEASE_TAG";;
+        esac
+        ;;
     */compare/*) printf '{"status":"ahead"}\n';;
     *) echo "Unexpected request: $*" >&2; exit 1;;
 esac
@@ -34,9 +41,14 @@ MOCK
 cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 #!/usr/bin/env bash
 case "$1" in
-    --capabilities) printf 'peer\ndirect-metrics\n';;
+    --capabilities) printf 'peer\ndashboard-embedded-v1\ndirect-metrics\n';;
     --version) echo sccache-test;;
-    --peer) [[ "$2" == --version ]] && echo sccache-test;;
+    --peer)
+        case "$2" in
+            --version) echo sccache-test ;;
+            verify-dashboard) printf 'sccache-dashboard-generation-v1:%064d\n' 0 ;;
+            *) exit 1 ;;
+        esac ;;
     *) exit 1;;
 esac
 MOCK
@@ -49,10 +61,11 @@ cat > "$release/build.txt" <<EOF
 source_sha=$new_sha
 rust_toolchain=nightly-2026-11-20
 rustflags=-C target-cpu=x86-64-v2
-features=dist-client,dist-server,direct-metrics
+features=dist-client,dist-server,direct-metrics,scheduler-dashboard
+dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=3
 rollout_epoch=4
-capabilities=peer,direct-metrics
+capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
 checksum() {
     (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
@@ -88,6 +101,21 @@ if "$updater" --timeouts "$root/update-timeouts.conf" --plan-only; then
     echo "Unknown updater setting was accepted" >&2
     exit 1
 fi
+
+# Exercise release discovery itself, not just the explicit tag override.
+result=$(env -u SCCACHE_AUTOUPDATE_TAG MOCK_RELEASE_TAG="$tag" "$updater" --plan-only)
+[[ "$result" == *"plan update_required=1"* ]]
+for response in failure malformed; do
+    if result=$(env -u SCCACHE_AUTOUPDATE_TAG MOCK_RELEASE_RESPONSE="$response" "$updater" --plan-only 2>&1); then
+        echo "Invalid release response was accepted: $response" >&2
+        exit 1
+    fi
+    [[ "$result" == *"keeping installed release"* ]]
+    [[ "$result" != *"Traceback"* ]]
+    cmp "$root/live" "$root/original-live"
+    cmp "$root/state/release.json" "$root/original-state"
+done
+echo 'Release API failures and invalid payloads leave installed release unchanged'
 
 sed -i 's/^dist_protocol=3$/dist_protocol=4/' "$release/build.txt"
 checksum

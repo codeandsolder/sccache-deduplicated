@@ -112,13 +112,10 @@ fn get_clap_command() -> ClapCommand {
     #[cfg(feature = "scheduler-dashboard")]
     let command = command.subcommand(
         ClapCommand::new("verify-dashboard")
-            .about("Verify matching dashboard asset generation and optional source checkout")
-            .arg(
-                flag_infer_long("assets")
-                    .value_parser(clap::value_parser!(PathBuf))
-                    .required(true),
-            )
-            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf))),
+            .about("Verify embedded dashboard generation or explicit build inputs")
+            .arg(flag_infer_long("assets").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("manifest").action(clap::ArgAction::SetTrue)),
     );
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     let command = node_commands(command, &config_with_help_message);
@@ -167,18 +164,21 @@ fn node_commands(
                         .required(true)
                 }))
                 .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"]))
-                .arg(flag_infer_long("delegate-compiler-cgroup").action(clap::ArgAction::SetTrue).help("Configure a delegated compiler resource domain with fleet background weights")),
+                .arg(flag_infer_long("compiler-cgroup").value_parser(["cpu", "cpu-io"]).help("Configure a delegated compiler resource domain with the selected background controllers")),
         )
-        .subcommand(
-            ClapCommand::new("node-storage-plan")
-                .about("Inventory the dedicated worker ownership roots, excluding other roles")
+        .subcommands([
+            ("node-storage-plan", "Inventory the dedicated worker ownership roots, excluding other roles"),
+            ("node-reclaim-worker-mounts", "Detach abandoned native FUSE views from an exclusively locked stopped worker store"),
+        ].map(|(name, help)| {
+            ClapCommand::new(name)
+                .about(help)
                 .args(["submission", "worker"].map(|name| {
                     flag_infer_long(name)
                         .value_parser(clap::value_parser!(PathBuf))
                         .required(true)
                 }))
-                .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf))),
-        )
+                .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf)))
+        }))
         .subcommand(
             ClapCommand::new("validate-node-config")
                 .about("Validate node configuration and print enabled capabilities without starting either service")
@@ -363,10 +363,8 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
     Ok(match matches.subcommand() {
         #[cfg(feature = "scheduler-dashboard")]
         Some(("verify-dashboard", matches)) => Command::VerifyDashboard {
-            assets: matches
-                .get_one::<PathBuf>("assets")
-                .context("missing dashboard assets")?
-                .clone(),
+            assets: matches.get_one::<PathBuf>("assets").cloned(),
+            manifest: matches.get_flag("manifest"),
             source: matches.get_one::<PathBuf>("source").cloned(),
         },
         Some(("cluster-init", matches)) => Command::ClusterInit {
@@ -433,6 +431,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             name @ ("node"
             | "compose-node-config"
             | "node-storage-plan"
+            | "node-reclaim-worker-mounts"
             | "validate-node-config"
             | "node-status"),
             matches,
@@ -476,10 +475,17 @@ fn parse_node_command(
                 socket: path("socket")?,
                 worker: path("worker")?,
                 trace_source,
-                delegate_compiler_cgroup: matches.get_flag("delegate-compiler-cgroup"),
+                compiler_cgroup: matches.get_one::<String>("compiler-cgroup").map(|mode| {
+                    if mode == "cpu" {
+                        config::server::CompilerCgroupWeights::CPU_BACKGROUND
+                    } else {
+                        config::server::CompilerCgroupWeights::BACKGROUND
+                    }
+                }),
             }
         }
-        "node-storage-plan" => NodeCommand::StoragePlan {
+        "node-storage-plan" | "node-reclaim-worker-mounts" => NodeCommand::StoragePlan {
+            reclaim_stopped_views: name == "node-reclaim-worker-mounts",
             submission: matches
                 .get_one::<PathBuf>("submission")
                 .cloned()

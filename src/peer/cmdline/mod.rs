@@ -29,7 +29,8 @@ pub enum PeerConfigRole {
 pub enum Command {
     #[cfg(feature = "scheduler-dashboard")]
     VerifyDashboard {
-        assets: std::path::PathBuf,
+        assets: Option<std::path::PathBuf>,
+        manifest: bool,
         source: Option<std::path::PathBuf>,
     },
     Auth(AuthSubcommand),
@@ -135,9 +136,10 @@ pub enum NodeCommand {
         socket: std::path::PathBuf,
         worker: std::path::PathBuf,
         trace_source: Option<config::node::TraceSource>,
-        delegate_compiler_cgroup: bool,
+        compiler_cgroup: Option<config::server::CompilerCgroupWeights>,
     },
     StoragePlan {
+        reclaim_stopped_views: bool,
         submission: std::path::PathBuf,
         worker: std::path::PathBuf,
         scheduler: Option<std::path::PathBuf>,

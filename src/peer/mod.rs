@@ -294,16 +294,40 @@ fn package_report(
 }
 
 #[cfg(feature = "scheduler-dashboard")]
-fn verify_dashboard(assets: &Path, source: Option<&Path>) -> Result<i32> {
-    sccache_dashboard::server::verify_assets(assets, source)?;
-    println!("{}", sccache_dashboard::GENERATION);
+fn verify_dashboard(assets: Option<&Path>, source: Option<&Path>, manifest: bool) -> Result<i32> {
+    let assets = sccache_dashboard::server::verify_assets(assets, source)?;
+    if manifest {
+        println!(
+            "{}",
+            serde_json::json!({"generation": sccache_dashboard::GENERATION, "assets": assets.checksums()})
+        );
+    } else {
+        println!("{}", sccache_dashboard::GENERATION);
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_system_packages(
+    client_config: &Path,
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    jobs: std::num::NonZeroUsize,
+) -> Result<i32> {
+    let client = package_client(client_config)?;
+    let report = system_packages::sync_packages(&client, paths, cache_dir, jobs)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
 
 unsafe fn run(command: Command) -> Result<i32> {
     match command {
         #[cfg(feature = "scheduler-dashboard")]
-        Command::VerifyDashboard { assets, source } => verify_dashboard(&assets, source.as_deref()),
+        Command::VerifyDashboard {
+            assets,
+            source,
+            manifest,
+        } => verify_dashboard(assets.as_deref(), source.as_deref(), manifest),
         Command::NativeDecodePackage {
             compression,
             max_tar_bytes,
@@ -354,12 +378,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             paths,
             cache_dir,
             jobs,
-        } => {
-            let client = package_client(&client_config)?;
-            let report = system_packages::sync_packages(&client, &paths, &cache_dir, jobs)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(0)
-        }
+        } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
         Command::NativeSyncRust {
             root,
             client_config,
@@ -1140,8 +1159,8 @@ pub struct Scheduler {
     maintenance_drain_file: Option<PathBuf>,
     maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
-    // Placement is serialized by the worker-state lock. Queue contenders
-    // asynchronously instead of allocating a blocked OS thread per request.
+    // Serialize competing reservations, not worker-state updates.
+    // Queue contenders asynchronously before taking a forecast snapshot.
     placement_slot: Arc<tokio::sync::Semaphore>,
 
     // Currently running jobs, can never be Complete
@@ -1162,6 +1181,7 @@ impl Drop for DashboardChange<'_> {
     }
 }
 
+#[derive(Clone)]
 struct ServerDetails {
     // Native input closures are reserved with the assignment, even before transfer.
     jobs_assigned: HashMap<JobId, placement::AssignedNative>,
@@ -1175,7 +1195,21 @@ struct ServerDetails {
     worker_name: Option<String>,
     capabilities: dist::WorkerCapabilities,
     recent_residency: placement::RecentResidency,
-    job_authorizer: Box<dyn JobAuthorizer>,
+    job_authorizer: Arc<dyn JobAuthorizer>,
+}
+
+struct BlobSourceCandidate {
+    id: ServerId,
+    nonce: ServerNonce,
+    seen: Instant,
+    locality: u8,
+    rate: u64,
+    score: f64,
+}
+
+struct BlobSourceSnapshot {
+    candidates: Vec<BlobSourceCandidate>,
+    recovery_rates: Option<BTreeMap<Peer, placement::PlacementPathRates>>,
 }
 
 impl ServerDetails {
@@ -1221,6 +1255,24 @@ impl ServerDetails {
 
     const fn reservation_capacity(&self) -> usize {
         self.capabilities.native_placement.queue.capacity as usize
+    }
+
+    fn source_available(&self, id: ServerId, producer: Option<ServerId>) -> bool {
+        producer == Some(id)
+            || (self.last_seen.elapsed()
+                < sccache_timing::timeouts().scheduler_placement_freshness()
+                && self.last_error.is_none())
+    }
+
+    fn replica_available(&self, total: u64) -> bool {
+        self.last_seen.elapsed() < sccache_timing::timeouts().cluster_assignment_freshness()
+            && self.last_error.is_none()
+            && self
+                .capabilities
+                .native_placement
+                .replication
+                .max_replica_bytes
+                .is_some_and(|max| max.get() >= total)
     }
 
     fn native_headroom(&self) -> usize {
@@ -1425,33 +1477,10 @@ fn native_capacity_failure(
     })
 }
 
-fn native_transfer_plan<'a>(
-    native: &'a NativeAssignment,
-    network: &'a NetworkSnapshot,
-    servers: &HashMap<ServerId, ServerDetails>,
-    packages: &'a sccache::build_runtime::PackageCatalog,
-    cost_book: &placement::CostBook,
-    assigned_at: Instant,
-) -> NativeTransferPlan<'a> {
-    let receiver = native.receiver.as_ref();
-    let remote_fraction = native.recompute.map_or_else(
-        || {
-            receiver
-                .zip(native.delivery_profile)
-                .map_or(1_000_000, |((requester, _), profile)| {
-                    cost_book.delivery_fraction(*requester, profile, assigned_at)
-                })
-        },
-        |constraint| constraint.remote_fraction,
-    );
-    NativeTransferPlan::new(
-        network,
-        servers,
-        Some(packages),
-        Some(&native.input_blobs),
-        receiver,
-    )
-    .with_remote_fraction(remote_fraction)
+struct ForecastCosts {
+    learned: BTreeMap<ServerId, placement::ActionCost>,
+    remote_fraction: u64,
+    estimated_result_bytes: Option<u64>,
 }
 
 struct CandidateSet {
@@ -1461,20 +1490,32 @@ struct CandidateSet {
     predictions: BTreeMap<ServerId, placement::PlacementEstimate>,
 }
 
+struct PreparedPlacement {
+    server_id: ServerId,
+    nonce: ServerNonce,
+    last_error: Option<Instant>,
+    authorizer: Arc<dyn JobAuthorizer>,
+    host_prior: placement::ActionCost,
+    class: placement::ActionClass,
+    candidates: CandidateSet,
+    estimated_result_bytes: Option<u64>,
+    exploration: Exploration,
+}
+
 fn trace_native_assignment(
     job_id: JobId,
     server_id: ServerId,
     class: Option<placement::ActionClass>,
     candidates: &CandidateSet,
     estimated_result_bytes: Option<u64>,
-    server_details: &ServerDetails,
+    host_prior: placement::ActionCost,
 ) {
     if let Some(class) = class {
         trace!(target: "native_placement_replay", "{}", serde_json::json!({
             "kind": "assigned", "job": job_id.0, "worker": server_id, "class": class,
             "candidates": candidates.predictions,
             "estimated_result_bytes": estimated_result_bytes,
-            "host_prior": placement::ActionCost::baseline(&server_details.capabilities.native_placement),
+            "host_prior": host_prior,
             "healthy": candidates.healthy.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         }));
     }
@@ -1507,10 +1548,8 @@ impl CandidateSet {
 fn collect_candidates(
     servers: &HashMap<ServerId, ServerDetails>,
     native: &NativeAssignment,
-    class: placement::ActionClass,
     transfer_plan: &NativeTransferPlan<'_>,
-    cost_book: &placement::CostBook,
-    now: Instant,
+    learned: &BTreeMap<ServerId, placement::ActionCost>,
 ) -> CandidateSet {
     let platform = native.spec.platform;
     let mut healthy = Vec::new();
@@ -1521,21 +1560,13 @@ fn collect_candidates(
         if details.capabilities.native_platform != Some(platform) {
             continue;
         }
-        let placement = &details.capabilities.native_placement;
         if details.native_headroom() == 0 {
             saturated_native = true;
             continue;
         }
-        let learned = cost_book.predict(
-            placement::WorkerScope {
-                peer: server_id,
-                platform,
-            },
-            class,
-            placement,
-            now,
-        );
-        let Some(forecast) = placement::WorkerForecast::new(details, Some(learned)) else {
+        let Some(forecast) =
+            placement::WorkerForecast::new(details, learned.get(&server_id).copied())
+        else {
             continue;
         };
         let estimate = native_estimate(
@@ -1562,111 +1593,226 @@ fn collect_candidates(
 }
 
 impl Scheduler {
-    fn select_candidate(
+    fn forecast_costs(
         &self,
+        servers: &HashMap<ServerId, ServerDetails>,
+        assignment: &NativeAssignment,
+        class: placement::ActionClass,
+        now: Instant,
+    ) -> ForecastCosts {
+        let platform = assignment.spec.platform;
+        let book = self
+            .cost_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let learned = servers
+            .iter()
+            .filter(|(_, details)| {
+                details.capabilities.native_platform == Some(platform)
+                    && details.native_headroom() != 0
+            })
+            .map(|(&peer, details)| {
+                (
+                    peer,
+                    book.predict(
+                        placement::WorkerScope { peer, platform },
+                        class,
+                        &details.capabilities.native_placement,
+                        now,
+                    ),
+                )
+            })
+            .collect();
+        let remote_fraction = assignment.recompute.map_or_else(
+            || {
+                assignment
+                    .receiver
+                    .as_ref()
+                    .zip(assignment.delivery_profile)
+                    .map_or(1_000_000, |((requester, _), profile)| {
+                        book.delivery_fraction(*requester, profile, now)
+                    })
+            },
+            |constraint| constraint.remote_fraction,
+        );
+        let estimated_result_bytes = book.result_reservation(platform, class, now);
+        ForecastCosts {
+            learned,
+            remote_fraction,
+            estimated_result_bytes,
+        }
+    }
+
+    fn select_candidate(
         native_inputs: &dist::NativeInputBlobs,
         transfer_plan: &NativeTransferPlan<'_>,
         servers: &HashMap<ServerId, ServerDetails>,
         candidates: &CandidateSet,
+        history: &mut Exploration,
         now: Instant,
     ) -> Option<ServerId> {
         [&candidates.healthy, &candidates.retry]
             .into_iter()
             .find_map(|group| {
-                let mut history = self
-                    .exploration
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 choose_worker(
                     group,
                     servers,
                     native_inputs,
                     &candidates.predictions,
                     transfer_plan,
-                    &mut history,
+                    history,
                     now,
                 )
             })
+    }
+
+    fn forecast_job(
+        &self,
+        assignment: &NativeAssignment,
+        network: &NetworkSnapshot,
+        packages: &sccache::build_runtime::PackageCatalog,
+        assigned_at: Instant,
+    ) -> Result<std::result::Result<PreparedPlacement, NoCapacity>> {
+        let platform = assignment.spec.platform;
+        let inputs = &assignment.input_blobs;
+        let class = placement::ActionClass::from_spec(&assignment.spec)?;
+        let snapshot = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            if let Some(mut failure) = native_capacity_failure(&servers, platform) {
+                if assignment.recompute.is_some() {
+                    failure.saturated_native = false;
+                }
+                return Ok(Err(failure));
+            }
+            servers.clone()
+        };
+
+        // The placement slot still serializes forecasts through reservation.
+        // Heartbeats, completions and other registry readers can progress
+        // while we traverse immutable input closures and model shared links.
+        let costs = self.forecast_costs(&snapshot, assignment, class, assigned_at);
+        let transfer_plan = NativeTransferPlan::new(
+            network,
+            &snapshot,
+            Some(packages),
+            Some(inputs),
+            assignment.receiver.as_ref(),
+        )
+        .with_remote_fraction(costs.remote_fraction);
+        let now = Instant::now();
+        let candidates = collect_candidates(&snapshot, assignment, &transfer_plan, &costs.learned);
+        let estimated_result_bytes = costs.estimated_result_bytes;
+        let mut exploration = self
+            .exploration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let selected = assignment.recompute.map_or_else(
+            || {
+                Self::select_candidate(
+                    inputs,
+                    &transfer_plan,
+                    &snapshot,
+                    &candidates,
+                    &mut exploration,
+                    now,
+                )
+            },
+            |constraint| candidates.recompute_worker(constraint, Instant::now()),
+        );
+        let Some(server_id) = selected else {
+            return Ok(Err(if assignment.recompute.is_some() {
+                NoCapacity {
+                    servers: snapshot.len(),
+                    saturated_native: false,
+                }
+            } else {
+                candidates.no_capacity(snapshot.len())
+            }));
+        };
+        let previous = &snapshot[&server_id];
+        Ok(Ok(PreparedPlacement {
+            server_id,
+            nonce: previous.server_nonce.clone(),
+            last_error: previous.last_error,
+            authorizer: Arc::clone(&previous.job_authorizer),
+            host_prior: placement::ActionCost::baseline(&previous.capabilities.native_placement),
+            class,
+            candidates,
+            estimated_result_bytes,
+            exploration,
+        }))
     }
 
     fn reserve_job(
         &self,
         assignment: &NativeAssignment,
         network: &NetworkSnapshot,
-        packages: &std::sync::Arc<sccache::build_runtime::PackageCatalog>,
+        packages: &Arc<sccache::build_runtime::PackageCatalog>,
         assigned_at: Instant,
     ) -> Result<std::result::Result<Reservation, NoCapacity>> {
+        let PreparedPlacement {
+            server_id,
+            nonce,
+            last_error,
+            authorizer,
+            host_prior,
+            class,
+            candidates,
+            estimated_result_bytes,
+            exploration,
+        } = match self.forecast_job(assignment, network, packages, assigned_at)? {
+            Ok(forecast) => forecast,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let platform = assignment.spec.platform;
-        let inputs = &assignment.input_blobs;
-        let class = placement::ActionClass::from_spec(&assignment.spec)?;
         #[cfg(feature = "scheduler-dashboard")]
         let description = Some(dashboard::describe_native(assignment));
-        // LOCKS
+        let job_id = self.next_job_id();
+        let auth = authorizer
+            .generate_token(job_id)
+            .context("Could not create an auth token for this job")?;
+        let prediction = candidates.predictions.get(&server_id).copied();
+
         let mut servers = self
             .servers
             .lock()
             .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-
-        if let Some(mut failure) = native_capacity_failure(&servers, platform) {
+        let now = Instant::now();
+        if self.is_draining()
+            || assignment.recompute.is_some_and(|constraint| {
+                prediction.is_none_or(|estimate| {
+                    !Duration::try_from_secs_f64(estimate.seconds)
+                        .is_ok_and(|cost| cost < constraint.deadline.saturating_duration_since(now))
+                })
+            })
+        {
+            return Ok(Err(NoCapacity {
+                servers: servers.len(),
+                saturated_native: false,
+            }));
+        }
+        // A forecast is advisory. Never let a superseded incarnation,
+        // new failure or newly full queue consume an actual reservation.
+        let Some(server_details) = servers.get_mut(&server_id).filter(|details| {
+            details.server_nonce == nonce
+                && details.last_error == last_error
+                && details.capabilities.native_platform == Some(platform)
+                && details.native_headroom() > 0
+        }) else {
+            let mut failure = native_capacity_failure(&servers, platform).unwrap_or(NoCapacity {
+                servers: servers.len(),
+                saturated_native: true,
+            });
             if assignment.recompute.is_some() {
                 failure.saturated_native = false;
             }
             return Ok(Err(failure));
-        }
-
-        let cost_book = self
-            .cost_book
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let transfer_plan = native_transfer_plan(
-            assignment,
-            network,
-            &servers,
-            packages,
-            &cost_book,
-            assigned_at,
-        );
-        let now = Instant::now();
-        let candidates =
-            collect_candidates(&servers, assignment, class, &transfer_plan, &cost_book, now);
-        let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
-        drop(cost_book);
-        // A quote is not a reservation: reprice under the allocation lock.
-        let selected = assignment.recompute.map_or_else(
-            || self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now),
-            |constraint| candidates.recompute_worker(constraint, now),
-        );
-        let Some(server_id) = selected else {
-            return Ok(Err(if assignment.recompute.is_some() {
-                NoCapacity {
-                    servers: servers.len(),
-                    saturated_native: false,
-                }
-            } else {
-                candidates.no_capacity(servers.len())
-            }));
         };
-        let server_details = servers.get_mut(&server_id).ok_or_else(|| {
-            anyhow::anyhow!("selected worker disappeared while scheduler lock held")
-        })?;
-        let job_id = self.next_job_id();
-        // Unique while holding the servers lock: every allocation
-        // advances job_count, including assignments that later fail.
-        // Token generation may fail. Never reserve worker capacity
-        // until an auth token is ready to send.
-        let auth = server_details
-            .job_authorizer
-            .generate_token(job_id)
-            .context("Could not create an auth token for this job")?;
-        let prediction = candidates.predictions.get(&server_id).copied();
-        trace_native_assignment(
-            job_id,
-            server_id,
-            Some(class),
-            &candidates,
-            estimated_result_bytes,
-            server_details,
-        );
         let assigned = placement::AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: description,
@@ -1678,6 +1824,18 @@ impl Scheduler {
         };
         server_details.reserve(job_id, assigned);
         drop(servers);
+        *self
+            .exploration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = exploration;
+        trace_native_assignment(
+            job_id,
+            server_id,
+            Some(class),
+            &candidates,
+            estimated_result_bytes,
+            host_prior,
+        );
         info!("Job {job_id} created and will be assigned to server {server_id:?}");
         Ok(Ok(Reservation {
             #[cfg(feature = "scheduler-dashboard")]
@@ -2052,6 +2210,94 @@ fn validate_heartbeat(
     Ok(())
 }
 
+impl Scheduler {
+    fn blob_source_snapshot(
+        &self,
+        blob: sccache::build_runtime::BlobRef,
+        requester: Option<ServerId>,
+        recipient: sccache::build_runtime::wire::BlobRecipient,
+        producer: Option<ServerId>,
+        recovery_network: Option<&NetworkSnapshot>,
+    ) -> Result<BlobSourceSnapshot> {
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        // Result receipts may name a just-produced blob that has not yet
+        // appeared in a heartbeat. For result recovery prefer positive
+        // inventory hints, but allow other native workers to answer exactly.
+        let receiver_rates = requester
+            .and_then(|id| servers.get(&id))
+            .map_or_default(|details| {
+                details
+                    .capabilities
+                    .native_placement
+                    .peer_download_rates
+                    .as_slice()
+            });
+        let rate = |source: ServerId| {
+            receiver_rates
+                .binary_search_by_key(&source, |rate| rate.peer)
+                .ok()
+                .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
+        };
+        let recovery_rates =
+            recovery_network.map(|network| placement::PeerRecoveryPlan::rates(network, &servers));
+        let now = Instant::now();
+        let candidates = servers
+            .iter()
+            .filter_map(|(&id, details)| {
+                if !eligible_blob_source(id, requester, recipient, producer)
+                    || !details.source_available(id, producer)
+                {
+                    return None;
+                }
+                let placement = &details.capabilities.native_placement;
+                let pinned = details.jobs_assigned.iter().any(|(id, assigned)| {
+                    placement
+                        .queue
+                        .jobs
+                        .get(id)
+                        .is_some_and(|progress| progress.phase.inputs_ready())
+                        && assigned.inputs.get(&blob.id) == Some(&blob.size)
+                });
+                let locality = if producer == Some(id) {
+                    4_u8
+                } else if pinned || details.recent_residency.retained(blob.id, blob.size, now) {
+                    3_u8
+                } else if details.recent_residency.contains(blob.id, blob.size, now) {
+                    2_u8
+                } else {
+                    u8::from(
+                        placement
+                            .residency
+                            .as_ref()
+                            .is_some_and(|residency| residency.may_contain(blob.id)),
+                    )
+                };
+                (locality > 0
+                    || (matches!(
+                        recipient,
+                        sccache::build_runtime::wire::BlobRecipient::Scheduler
+                    ) && requester.is_none()))
+                .then(|| BlobSourceCandidate {
+                    id,
+                    nonce: details.server_nonce.clone(),
+                    seen: details.last_seen,
+                    locality,
+                    rate: rate(id),
+                    score: 0.0,
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(servers);
+        Ok(BlobSourceSnapshot {
+            candidates,
+            recovery_rates,
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl SchedulerIncoming for Scheduler {
     async fn handle_alloc_native_job(
@@ -2104,26 +2350,21 @@ impl SchedulerIncoming for Scheduler {
             "invalid selected result fraction"
         );
         let class = placement::ActionClass::from_spec(&assignment.spec)?;
-        let servers = self
+        let snapshot = self
             .servers
             .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-        let costs = self
-            .cost_book
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
+        let costs = self.forecast_costs(&snapshot, assignment, class, Instant::now());
         let plan = NativeTransferPlan::new(
             network,
-            &servers,
+            &snapshot,
             Some(packages),
             Some(&assignment.input_blobs),
             assignment.receiver.as_ref(),
         )
         .with_remote_fraction(remote_fraction);
-        let candidates = collect_candidates(&servers, assignment, class, &plan, &costs, now);
-        drop(costs);
-        drop(servers);
+        let candidates = collect_candidates(&snapshot, assignment, &plan, &costs.learned);
         let best = candidates
             .healthy
             .iter()
@@ -2138,6 +2379,21 @@ impl SchedulerIncoming for Scheduler {
             .predictions
             .get(worker)
             .context("missing quote prediction")?;
+        let current = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        if self.is_draining()
+            || !current.get(worker).is_some_and(|details| {
+                details.server_nonce == snapshot[worker].server_nonce
+                    && details.last_error.is_none()
+                    && details.capabilities.native_platform == Some(assignment.spec.platform)
+                    && details.native_headroom() > 0
+            })
+        {
+            return Ok(None);
+        }
+        drop(current);
         Ok(Some(RecomputeQuote {
             witness,
             worker: *worker,
@@ -2228,66 +2484,82 @@ impl SchedulerIncoming for Scheduler {
         blobs: &BTreeMap<sccache::build_runtime::ContentId, u64>,
         trusted: &std::collections::BTreeSet<ServerId>,
     ) -> Result<Option<ServerId>> {
-        let servers = self
-            .servers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-        let ephemeral = servers
-            .get(&producer)
-            .is_some_and(|details| details.capabilities.native_placement.replication.ephemeral);
-        if !ephemeral {
-            return Ok(None);
-        }
         let total = blobs
             .values()
             .try_fold(0_u64, |sum, &size| sum.checked_add(size))
             .context("replica closure length overflow")?;
-        let target = trusted
-            .iter()
-            .filter_map(|&id| {
-                if id == producer {
-                    return None;
-                }
-                let details = servers.get(&id)?;
-                let placement = &details.capabilities.native_placement;
-                if details.last_seen.elapsed()
-                    >= sccache_timing::timeouts().cluster_assignment_freshness()
-                    || details.last_error.is_some()
-                    || placement
-                        .replication
-                        .max_replica_bytes
-                        .is_none_or(|max| max.get() < total)
-                {
-                    return None;
-                }
+        let (producer_nonce, candidates) = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            let Some(source) = servers
+                .get(&producer)
+                .filter(|details| details.capabilities.native_placement.replication.ephemeral)
+            else {
+                return Ok(None);
+            };
+            let candidates = trusted
+                .iter()
+                .filter_map(|&id| {
+                    let details = servers.get(&id)?;
+                    if id == producer || !details.replica_available(total) {
+                        return None;
+                    }
+                    let placement = &details.capabilities.native_placement;
+                    let rate = placement
+                        .peer_download_rates
+                        .iter()
+                        .find(|rate| rate.peer == producer)
+                        .map_or(16_u64 << 20, |rate| rate.logical_bytes_per_second);
+                    Some((
+                        id,
+                        details.server_nonce.clone(),
+                        placement.residency.clone(),
+                        rate,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let nonce = source.server_nonce.clone();
+            drop(servers);
+            (nonce, candidates)
+        };
+        // The receiver checks the exact closure and physical admission.
+        let mut ranked = candidates
+            .into_iter()
+            .map(|(id, nonce, inventory, rate)| {
                 let missing = blobs
                     .iter()
                     .filter(|(id, _)| {
-                        placement
-                            .residency
+                        inventory
                             .as_ref()
                             .is_none_or(|inventory| !inventory.may_contain(**id))
                     })
                     .map(|(_, size)| u128::from(*size))
                     .sum::<u128>();
-                let rate = placement
-                    .peer_download_rates
-                    .iter()
-                    .find(|rate| rate.peer == producer)
-                    .map_or(16_u64 << 20, |rate| rate.logical_bytes_per_second);
-                // Advisory placement only. The receiver checks the exact closure,
-                // routes, actual resident admission and remaining time itself.
-                Some((
-                    missing
-                        .saturating_mul(1_000_000_000)
-                        .div_ceil(u128::from(rate)),
-                    id,
-                ))
+                let cost = missing
+                    .saturating_mul(1_000_000_000)
+                    .div_ceil(u128::from(rate));
+                (cost, id, nonce)
             })
-            .min()
-            .map(|(_, id)| id);
+            .collect::<Vec<_>>();
+        ranked.sort_unstable_by_key(|(cost, id, _)| (*cost, *id));
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        if !servers.get(&producer).is_some_and(|source| {
+            source.server_nonce == producer_nonce
+                && source.capabilities.native_placement.replication.ephemeral
+        }) {
+            return Ok(None);
+        }
+        let selected = ranked.into_iter().find_map(|(_, id, nonce)| {
+            let current = servers.get(&id)?;
+            (current.server_nonce == nonce && current.replica_available(total)).then_some(id)
+        });
         drop(servers);
-        Ok(target)
+        Ok(selected)
     }
 
     fn native_blob_sources(
@@ -2298,85 +2570,24 @@ impl SchedulerIncoming for Scheduler {
         producer: Option<ServerId>,
         recovery_network: Option<&NetworkSnapshot>,
     ) -> Result<Vec<dist::NativeBlobSource>> {
-        let servers = self
-            .servers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-        // Result receipts may name a just-produced blob that has not yet
-        // appeared in a heartbeat. For result recovery prefer positive
-        // inventory hints, but allow other native workers to answer exactly.
-        let receiver_rates = requester
-            .and_then(|id| servers.get(&id))
-            .map_or_default(|details| {
-                details
-                    .capabilities
-                    .native_placement
-                    .peer_download_rates
-                    .as_slice()
-            });
-        let rate = |source: ServerId| {
-            receiver_rates
-                .binary_search_by_key(&source, |rate| rate.peer)
-                .ok()
-                .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
-        };
-        let recovery =
-            recovery_network.map(|network| placement::PeerRecoveryPlan::new(network, &servers));
-        let mut candidates = servers
-            .iter()
-            .filter_map(|(id, details)| {
-                let placement = &details.capabilities.native_placement;
-                let now = Instant::now();
-                let pinned = details.jobs_assigned.iter().any(|(id, assigned)| {
-                    placement
-                        .queue
-                        .jobs
-                        .get(id)
-                        .is_some_and(|progress| progress.phase.inputs_ready())
-                        && assigned.inputs.get(&blob.id) == Some(&blob.size)
-                });
-                let locality = if producer == Some(*id) {
-                    4_u8
-                } else if pinned || details.recent_residency.retained(blob.id, blob.size, now) {
-                    3_u8
-                } else if details.recent_residency.contains(blob.id, blob.size, now) {
-                    2_u8
-                } else {
-                    u8::from(
-                        placement
-                            .residency
-                            .as_ref()
-                            .is_some_and(|residency| residency.may_contain(blob.id)),
-                    )
-                };
-                (eligible_blob_source(*id, requester, recipient, producer)
-                    && (producer == Some(*id)
-                        || (details.last_seen.elapsed()
-                            < sccache_timing::timeouts().scheduler_placement_freshness()
-                            && details.last_error.is_none()))
-                    && (matches!(
-                        recipient,
-                        sccache::build_runtime::wire::BlobRecipient::Scheduler
-                    ) && requester.is_none()
-                        || locality > 0))
-                    .then(|| {
-                        let score = recovery
-                            .as_ref()
-                            .map_or(0.0, |plan| plan.score(*id, blob.size));
-                        (id, details, locality, score)
-                    })
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_unstable_by(
-            |(a, left, left_predicted, left_score), (b, right, right_predicted, right_score)| {
-                right_predicted
-                    .cmp(left_predicted)
-                    .then_with(|| left_score.total_cmp(right_score))
-                    .then_with(|| rate(**b).cmp(&rate(**a)))
-                    .then_with(|| right.last_seen.cmp(&left.last_seen))
-                    .then_with(|| a.cmp(b))
-            },
-        );
+        let BlobSourceSnapshot {
+            mut candidates,
+            recovery_rates,
+        } = self.blob_source_snapshot(blob, requester, recipient, producer, recovery_network)?;
+        if let Some((network, rates)) = recovery_network.zip(recovery_rates) {
+            let recovery = placement::PeerRecoveryPlan::new(network, rates);
+            for candidate in &mut candidates {
+                candidate.score = recovery.score(candidate.id, blob.size);
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            b.locality
+                .cmp(&a.locality)
+                .then_with(|| a.score.total_cmp(&b.score))
+                .then_with(|| b.rate.cmp(&a.rate))
+                .then_with(|| b.seen.cmp(&a.seen))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let limit = if matches!(
             recipient,
             sccache::build_runtime::wire::BlobRecipient::Scheduler
@@ -2385,20 +2596,47 @@ impl SchedulerIncoming for Scheduler {
         } else {
             sccache::build_runtime::wire::MAX_BLOB_SOURCES
         };
-        let sources = candidates
-            .into_iter()
-            .take(limit)
-            .map(|(&server, details, _, _)| {
-                Ok(dist::NativeBlobSource {
-                    server,
-                    token: details
-                        .job_authorizer
-                        .generate_blob_token(blob, recipient)?,
+        let authorizers = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    let current = servers.get(&candidate.id)?;
+                    (current.server_nonce == candidate.nonce
+                        && current.source_available(candidate.id, producer))
+                    .then(|| {
+                        (
+                            candidate.id,
+                            candidate.nonce,
+                            Arc::clone(&current.job_authorizer),
+                        )
+                    })
                 })
+                .take(limit)
+                .collect::<Vec<_>>()
+        };
+        let sources = authorizers
+            .into_iter()
+            .map(|(server, nonce, authorizer)| {
+                let token = authorizer.generate_blob_token(blob, recipient)?;
+                Ok((dist::NativeBlobSource { server, token }, nonce))
             })
-            .collect();
-        drop(servers);
-        sources
+            .collect::<Result<Vec<_>>>()?;
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        Ok(sources
+            .into_iter()
+            .filter_map(|(source, nonce)| {
+                let current = servers.get(&source.server)?;
+                (current.server_nonce == nonce && current.source_available(source.server, producer))
+                    .then_some(source)
+            })
+            .collect())
     }
 
     fn handle_heartbeat_server(
@@ -2484,7 +2722,7 @@ impl SchedulerIncoming for Scheduler {
                 worker_name: None,
                 capabilities,
                 recent_residency: placement::RecentResidency::default(),
-                job_authorizer,
+                job_authorizer: job_authorizer.into(),
             },
         );
         drop(servers);
@@ -3862,7 +4100,9 @@ mod scheduler_tests {
                 release();
                 result
             })?;
-            assert!(result.is_err());
+            assert!(
+                matches!(result, Err(error) if error.is::<sccache_dashboard::server::SnapshotBusy>())
+            );
             Ok(())
         }
         let scheduler = Scheduler::new();
@@ -3870,6 +4110,8 @@ mod scheduler_tests {
         assert_busy(&scheduler, || drop(servers))?;
         let jobs = scheduler.jobs.lock().unwrap();
         assert_busy(&scheduler, || drop(jobs))?;
+        let clients = scheduler.dashboard_clients.lock().unwrap();
+        assert_busy(&scheduler, || drop(clients))?;
         assert!(scheduler.handle_dashboard_snapshot().is_ok());
         Ok(())
     }
@@ -4495,6 +4737,158 @@ mod scheduler_tests {
         ) -> Result<()> {
             Ok(())
         }
+    }
+
+    struct PausedAuthorizer {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl PausedAuthorizer {
+        fn fixture() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered, observed) = tokio::sync::oneshot::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            (
+                Self {
+                    entered: Mutex::new(Some(entered)),
+                    resume: Mutex::new(wait),
+                },
+                observed,
+                resume,
+            )
+        }
+
+        fn sign(&self) -> Result<String> {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .context("unexpected repeated token generation")?
+                .send(())
+                .map_err(|()| anyhow::anyhow!("test signer observer closed"))?;
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))?;
+            Ok("old-incarnation".to_owned())
+        }
+    }
+
+    impl JobAuthorizer for PausedAuthorizer {
+        fn generate_token(&self, _job_id: JobId) -> Result<String> {
+            self.sign()
+        }
+
+        fn verify_token(&self, _job_id: JobId, _token: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn generate_blob_token(
+            &self,
+            _blob: sccache::build_runtime::BlobRef,
+            _recipient: sccache::build_runtime::wire::BlobRecipient,
+        ) -> Result<String> {
+            self.sign()
+        }
+
+        fn verify_blob_token(
+            &self,
+            _blob: sccache::build_runtime::BlobRef,
+            _recipient: sccache::build_runtime::wire::BlobRecipient,
+            _token: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_restart_during_placement_reprices_without_stale_reservation() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let worker = ServerId::from_digest([1; 32]);
+        let (authorizer, entered, resume) = PausedAuthorizer::fixture();
+        scheduler.handle_heartbeat_server(
+            worker,
+            ServerNonce::new(),
+            1.0,
+            &[],
+            Box::new(authorizer),
+            test_capabilities(),
+        )?;
+        let allocation = tokio::spawn(test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'a'));
+        tokio::time::timeout(Duration::from_secs(5), entered).await??;
+        let heartbeat = tokio::task::spawn_blocking({
+            let scheduler = Arc::clone(&scheduler);
+            move || {
+                register_test_server(&scheduler, worker, ServerNonce::new());
+                assert_eq!(scheduler.handle_status()?.in_progress, 0);
+                Ok::<_, anyhow::Error>(())
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), heartbeat).await;
+        resume.send(())?;
+        result???;
+        let AllocJobResult::Success { job_alloc } =
+            tokio::time::timeout(Duration::from_secs(5), allocation).await???
+        else {
+            bail!("allocation did not retry the replacement worker");
+        };
+        assert_eq!(job_alloc.server_id, worker);
+        assert!(
+            job_alloc.auth.is_empty(),
+            "old incarnation signed the new reservation"
+        );
+        assert_eq!(scheduler.handle_status()?.in_progress, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_restart_during_source_signing_does_not_return_old_capability() -> Result<()> {
+        use sccache::build_runtime::{BlobRef, ContentId, wire::BlobRecipient};
+        let scheduler = Arc::new(Scheduler::new());
+        let worker = ServerId::from_digest([1; 32]);
+        let (authorizer, entered, resume) = PausedAuthorizer::fixture();
+        scheduler.handle_heartbeat_server(
+            worker,
+            ServerNonce::new(),
+            1.0,
+            &[],
+            Box::new(authorizer),
+            test_capabilities(),
+        )?;
+        let lookup = tokio::task::spawn_blocking({
+            let scheduler = Arc::clone(&scheduler);
+            move || {
+                scheduler.native_blob_sources(
+                    BlobRef {
+                        id: ContentId::of(b"result"),
+                        size: 6,
+                    },
+                    None,
+                    BlobRecipient::Scheduler,
+                    Some(worker),
+                    None,
+                )
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered).await??;
+        let heartbeat = tokio::task::spawn_blocking({
+            let scheduler = Arc::clone(&scheduler);
+            move || register_test_server(&scheduler, worker, ServerNonce::new())
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), heartbeat).await;
+        resume.send(())?;
+        result??;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), lookup)
+                .await???
+                .is_empty()
+        );
+        assert_eq!(scheduler.handle_status()?.in_progress, 0);
+        Ok(())
     }
 
     #[tokio::test]

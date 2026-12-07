@@ -13,10 +13,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::build_runtime::wire::{LeaseRenewal, Ticket};
 
-use super::{NativeCacheClient, retryable_transport_error};
+use super::{NativeCacheClient, lease_revoked, retryable_transport_error};
+
+struct RenewalFailure {
+    message: String,
+    revoked: bool,
+}
 
 pub(super) struct Renewal {
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Arc<Mutex<Option<RenewalFailure>>>,
     stop: CancellationToken,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
 }
@@ -104,7 +109,10 @@ impl Renewal {
                 result = renewal_loop(interval, timeout, renew) => {
                     if let Err(error) = result {
                         *shared.lock().map_err(|_| anyhow!("native renewal state poisoned"))? =
-                            Some(format!("{error:#}"));
+                            Some(RenewalFailure {
+                                message: format!("{error:#}"),
+                                revoked: lease_revoked(&error),
+                            });
                     }
                     Ok(())
                 },
@@ -124,7 +132,12 @@ impl Renewal {
             .lock()
             .map_err(|_| anyhow!("native renewal state poisoned"))?;
         if let Some(error) = &*failure {
-            return Err(anyhow!("native scheduler lease renewal failed: {error}"));
+            let message = format!("native scheduler lease renewal failed: {}", error.message);
+            return if error.revoked {
+                Err(anyhow!(crate::build_runtime::NativeLeaseRejected::Expired).context(message))
+            } else {
+                Err(anyhow!(message))
+            };
         }
         drop(failure);
         ensure!(
@@ -346,6 +359,27 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(Instant::now() - start, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn renewal_guard_preserves_authoritative_lease_revocation() -> Result<()> {
+        let (entered, observed) = std::sync::mpsc::channel();
+        let lease = Renewal::spawn(
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            move |_| {
+                let _ = entered.send(());
+                std::future::ready(Err(
+                    crate::build_runtime::NativeLeaseRejected::Expired.into()
+                ))
+            },
+        )?;
+        observed.recv_timeout(Duration::from_secs(5))?;
+        let error = lease
+            .finish()
+            .expect_err("revoked lease must not be usable");
+        assert!(lease_revoked(&error), "{error:#}");
+        Ok(())
     }
 
     #[test]

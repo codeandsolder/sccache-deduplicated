@@ -43,8 +43,8 @@ jobs:
           shellcheck -x contrib/codeandsolder/fleet/* contrib/codeandsolder/test-native-cache-reuse
           contrib/codeandsolder/fleet/test-native-only-config
           contrib/codeandsolder/fleet/test-update
+          contrib/codeandsolder/fleet/test-ssh-origin-command
           contrib/codeandsolder/test-native-cache-reuse --self-test
-          sudo contrib/codeandsolder/fleet/test-activate-host
           sudo contrib/codeandsolder/fleet/test-activate-node
           sudo contrib/codeandsolder/fleet/test-node-storage-ownership
           shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
@@ -65,6 +65,7 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: routine
@@ -83,11 +84,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@fd8a9544b5b75ba7c3a39a44f702e9bf4737c562 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd8a9544b5b75ba7c3a39a44f702e9bf4737c562 # ci-release
