@@ -9,7 +9,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ActionControl {
+pub struct ActionControl {
     until: Instant,
     cancellation: CancellationToken,
 }
@@ -30,7 +30,7 @@ impl ActionControl {
         self.until
     }
 
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub(crate) const fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
 
@@ -70,7 +70,7 @@ impl ActionControl {
 /// Retain the join handle until completion or explicit cancellation. A
 /// detached blocking actor cannot outlive its action resources unnoticed.
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) struct ActionTask<T: Send + 'static> {
+pub struct ActionTask<T: Send + 'static> {
     control: ActionControl,
     runtime: tokio::runtime::Handle,
     task: Option<tokio::task::JoinHandle<Result<T>>>,
@@ -150,12 +150,6 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     #[tokio::test]
     async fn dropped_blocking_owner_cancels_and_releases_actor_resources() -> Result<()> {
-        let control = ActionControl::new(Duration::from_secs(60))?;
-        let runtime = tokio::runtime::Handle::current();
-        let actor_runtime = runtime.clone();
-        let actor = control.clone();
-        let (started, running) = tokio::sync::oneshot::channel();
-        let (released, cleanup) = tokio::sync::oneshot::channel();
         struct Resource(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for Resource {
             fn drop(&mut self) {
@@ -164,6 +158,12 @@ mod tests {
                 }
             }
         }
+        let control = ActionControl::new(Duration::from_secs(60))?;
+        let runtime = tokio::runtime::Handle::current();
+        let actor_runtime = runtime.clone();
+        let actor = control.clone();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (released, cleanup) = tokio::sync::oneshot::channel();
         let task = ActionTask::spawn(&runtime, control.clone(), move || {
             let _resource = Resource(Some(released));
             started

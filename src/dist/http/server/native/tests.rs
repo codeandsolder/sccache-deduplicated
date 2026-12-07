@@ -1322,6 +1322,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
             1
         );
         fixture.client.close(ticket)?;
+        drop(fixture);
         Ok(())
     })
 }

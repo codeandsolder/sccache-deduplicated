@@ -443,7 +443,7 @@ impl NativeCacheClient {
         let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        self.action_wait(deadline.run(async {
+        self.action_wait(Box::pin(deadline.run(async {
             let (response, _) = self
                 .send_to_cache_async(operation, data.into(), deadline, None)
                 .await?;
@@ -453,7 +453,7 @@ impl NativeCacheClient {
                 decode_response_async(response, self.metadata_limit).await?,
                 metadata,
             ))
-        }))
+        })))
         .await
     }
 

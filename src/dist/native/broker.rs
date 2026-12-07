@@ -395,14 +395,13 @@ pub async fn run_action(
                 "unexpected native stream start response"
             );
             let result = run_inner(
-                &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors),
+                &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors, action),
                 &policy,
                 &spec,
                 mode,
                 &inputs,
                 &destinations,
                 retained,
-                &action,
             );
             let request = if result.is_ok() {
                 TransferRequest::NativeEnd
@@ -435,7 +434,6 @@ fn run_inner(
     inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
-    action: &super::action::ActionControl,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
     let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
@@ -458,7 +456,7 @@ fn run_inner(
     let event_limit = policy.event_limit()?;
     let mut next = None;
     loop {
-        action.check()?;
+        stream.action().check()?;
         let event = match next.take() {
             Some(event) => event,
             None => receive_result_event(
@@ -514,7 +512,7 @@ fn run_inner(
                     Event::Done => {
                         let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                         let references = destinations.stage(&manifest, delivery_umask)?;
-                        let output = action.install(|| {
+                        let output = stream.action().install(|| {
                             let output = staged.install()?;
                             references.install()?;
                             Ok(output)

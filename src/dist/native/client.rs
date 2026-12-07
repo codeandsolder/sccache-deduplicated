@@ -860,18 +860,7 @@ impl NativeCacheClient {
                 !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    let pin = Pin {
-                        client: self,
-                        ticket,
-                        trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
-                    self.check_action()?;
-                    if resumed {
-                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
-                    }
+                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
                     ensure!(
                         mode == ActionMode::Reuse,
                         "forced execution returned a cache hit"
@@ -932,18 +921,7 @@ impl NativeCacheClient {
                     }
                 }
                 NativeAdmission::Compile { ticket } => {
-                    let pin = Pin {
-                        client: self,
-                        ticket,
-                        trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
-                    self.check_action()?;
-                    if resumed {
-                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
-                    }
+                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
                     if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
@@ -956,6 +934,29 @@ impl NativeCacheClient {
                 }
             }
         }
+    }
+
+    fn admission_pin(
+        &self,
+        ticket: Ticket,
+        trace: Option<TraceContext>,
+        selected: &BTreeSet<String>,
+        resumed: bool,
+        inputs: &mut impl InputProvider,
+    ) -> Result<Pin<'_>> {
+        let pin = Pin {
+            client: self,
+            ticket,
+            trace,
+            assigned: false,
+            selected: selected.clone(),
+            delivery: None,
+        };
+        self.check_action()?;
+        if resumed {
+            inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+        }
+        Ok(pin)
     }
 
     fn schedule_with_retry(

@@ -244,6 +244,7 @@ pub(super) struct CallerStream<'a> {
     chunk_bytes: usize,
     bytes: Cursor<Vec<u8>>,
     descriptors: Option<Arc<NativeDescriptors>>,
+    action: ActionControl,
 }
 
 impl<'a> CallerStream<'a> {
@@ -255,13 +256,19 @@ impl<'a> CallerStream<'a> {
         connection: &'a mut ServerConnection,
         chunk_bytes: usize,
         descriptors: Option<Arc<NativeDescriptors>>,
+        action: ActionControl,
     ) -> Self {
         Self {
             connection,
             chunk_bytes,
             bytes: Cursor::new(Vec::new()),
             descriptors,
+            action,
         }
+    }
+
+    pub(super) const fn action(&self) -> &ActionControl {
+        &self.action
     }
 
     pub(super) fn descriptors(&self) -> Option<&NativeDescriptors> {
