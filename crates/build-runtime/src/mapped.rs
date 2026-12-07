@@ -474,10 +474,19 @@ fn prepare_file(
         *blob
     } else if let Some(memo) = observed {
         memo.digest_input(&input)?
-    } else if resolver.is_some() {
-        hash_open_source(&input.open_data()?, &stat, check)?
     } else {
-        hash_open_source(input.file(), &stat, check)?
+        let opened;
+        let data = if resolver.is_some() {
+            opened = input.open_data()?;
+            &opened
+        } else {
+            input.file()
+        };
+        hash_source(
+            data,
+            &stat,
+            crate::checkpoint::CheckedReader::new(data, check),
+        )?
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
@@ -635,16 +644,8 @@ fn open_source(path: &Path) -> Result<(File, Stat)> {
     Ok((file, stat))
 }
 
-fn hash_open_source(
-    file: &File,
-    stat: &Stat,
-    check: &mut crate::Checkpoint<'_>,
-) -> Result<BlobRef> {
-    hash_source(
-        file,
-        stat,
-        crate::checkpoint::CheckedReader::new(file, check),
-    )
+fn hash_open_source(file: &File, stat: &Stat) -> Result<BlobRef> {
+    hash_source(file, stat, file)
 }
 
 fn hash_source(file: &File, stat: &Stat, reader: impl Read) -> Result<BlobRef> {
