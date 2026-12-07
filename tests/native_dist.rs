@@ -1944,7 +1944,7 @@ fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> R
 
 fn report_compiler_phases(output: &std::process::Output) {
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if line.starts_with("compiler phase ") {
+        if line.starts_with("compiler phase ") || line.starts_with("compiler replay ") {
             eprintln!("{line}");
         }
     }
