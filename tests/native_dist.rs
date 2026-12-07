@@ -9569,6 +9569,10 @@ fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBu
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler, shell, coreutils and ldd"]
 fn native_action_result_contracts() -> Result<()> {
+    type Stage = (
+        &'static str,
+        fn(&Path, &Fleet, &NativeCacheClient) -> Result<()>,
+    );
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let start = Instant::now();
@@ -9580,10 +9584,6 @@ fn native_action_result_contracts() -> Result<()> {
         1024 * 1024,
     )?;
     eprintln!("native action fleet setup: {:.2?}", start.elapsed());
-    type Stage = (
-        &'static str,
-        fn(&Path, &Fleet, &NativeCacheClient) -> Result<()>,
-    );
     let stages: [Stage; 3] = [
         (
             "test baseline and scope",
