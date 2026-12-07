@@ -21,7 +21,8 @@ impl Transfer {
         // Reserve the entire missing write forecast against filesystem
         // headroom; resident capacity is admitted only after verification.
         let bytes = reservation.missing().iter().try_fold(0_u64, |sum, blob| {
-            sum.checked_add(blob.size).context("transfer size overflow")
+            sum.checked_add(store.staging_forecast(blob.size, NativeStore::physical_encoding())?)
+                .context("transfer allocation forecast overflow")
         })?;
         let budget = store.reserve_transfer(bytes)?;
         Ok(Self {

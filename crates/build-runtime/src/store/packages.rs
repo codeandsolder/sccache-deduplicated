@@ -674,8 +674,8 @@ struct ArchiveStager {
 impl ArchiveStager {
     fn new(store: &NativeStore, identity: PackageIdentity, length: ArchiveLength) -> Result<Self> {
         let mut budget = StageBudget::new(store);
-        // Reserve exactly the permitted compressed input, not a second archive.
-        budget.grow_to(length.maximum())?;
+        // Reserve the permitted original archive's physical extents.
+        budget.grow_for_blob(length.maximum(), crate::BlobEncoding::Raw)?;
         let (file, path) =
             tempfile::NamedTempFile::new_in(store.inner.root.join("staging"))?.into_parts();
         Ok(Self {

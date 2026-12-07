@@ -846,7 +846,8 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
     let mut limit = policy();
     let input_bytes = allocation_for(temp.path(), b"abc")?;
     let result_bytes = allocation_for(temp.path(), b"result!")?;
-    let output_forecast = 7;
+    let output_forecast = super::super::allocation::Forecast::new(temp.path())?
+        .file(7, crate::BlobEncoding::ZstdChunks)?;
     let ceiling = input_bytes.max(3) + result_bytes.max(output_forecast);
     limit.max_resident_bytes = Some(ceiling);
     limit.target_resident_bytes = Some(ceiling);
@@ -928,7 +929,8 @@ fn rejected_reserved_upload_releases_its_charge() -> Result<()> {
     limit.max_resident_bytes = Some(10);
     limit.target_resident_bytes = Some(10);
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
-    let mut budget = store.reserve_staging(10)?;
+    let blob_forecast = store.staging_forecast(3, crate::BlobEncoding::ZstdChunks)?;
+    let mut budget = store.reserve_staging(blob_forecast + 7)?;
     assert!(
         budget
             .stage_expected(
@@ -1246,5 +1248,59 @@ fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() ->
     assert_eq!(report.forecast_bytes, 0);
     assert!(report.minimum_satisfied);
     assert_eq!(lease.manifest(), &manifest);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
+    use crate::BlobEncoding;
+    let dir = tempfile::tempdir_in("/dev/shm")?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    for size in [0, 1, 4056, 4057, 262_144, 262_145] {
+        let mut input = vec![0; size];
+        blake3::Hasher::new().finalize_xof().fill(&mut input);
+        let expected = BlobRef {
+            id: ContentId::of(&input),
+            size: size as u64,
+        };
+        let forecast = store.staging_forecast(expected.size, NativeStore::physical_encoding())?;
+        let mut stage = store.prepare_physical(expected, BlobEncoding::Raw)?;
+        assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+        stage.read_from(input.as_slice())?;
+        assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+        let staged = stage.finish()?;
+        assert!(staged.allocated_bytes()? <= forecast);
+        assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+        drop(staged);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Result<()> {
+    struct FailingReader<'a>(&'a NativeStore);
+    impl std::io::Read for FailingReader<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let forecast = self
+                .0
+                .staging_forecast(0, NativeStore::physical_encoding())
+                .map_err(std::io::Error::other)?;
+            let status = self.0.space_status().map_err(std::io::Error::other)?;
+            assert_eq!(status.forecast_bytes, Some(forecast));
+            Err(std::io::Error::other("cancelled unknown stream"))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let error = store
+        .stage(FailingReader(&store))
+        .err()
+        .context("unexpected staged result")?;
+    assert!(format!("{error:#}").contains("cancelled unknown stream"));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert_eq!(std::fs::read_dir(dir.path().join("staging"))?.count(), 0);
     Ok(())
 }

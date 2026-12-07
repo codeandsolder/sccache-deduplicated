@@ -493,7 +493,8 @@ impl PhysicalStager {
         if !self.shared_reservation {
             self.reservation.reconcile(
                 &self.store,
-                self.expected.size,
+                self.store
+                    .staging_forecast(self.expected.size, NativeStore::physical_encoding())?,
                 allocation::bytes(&metadata)?,
             )?;
             self.reservation.admit(&self.store, 0)?;
@@ -520,7 +521,7 @@ impl StagedBlob {
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
         self.reservation.reconcile(
             store,
-            self.reference.size,
+            store.staging_forecast(self.reference.size, self.encoding)?,
             allocation::bytes(&self.metadata)?,
         )
     }
@@ -735,6 +736,7 @@ struct Inner {
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
+    allocation_forecast: allocation::Forecast,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     space_wakeup: tokio::sync::Notify,
@@ -1152,7 +1154,9 @@ impl<R: Read> Read for ReservingReader<'_, R> {
             .checked_add(count as u64)
             .ok_or_else(|| io::Error::other("native stage size overflow"))?;
         if !self.bounded {
-            self.budget.grow_to(next).map_err(io::Error::other)?;
+            self.budget
+                .grow_for_blob(next, BlobEncoding::ZstdChunks)
+                .map_err(io::Error::other)?;
         }
         self.seen = next;
         Ok(count)
@@ -1446,6 +1450,7 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
+        let allocation_forecast = allocation::Forecast::new(&root.join("staging"))?;
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1459,6 +1464,7 @@ impl NativeStore {
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,
+            allocation_forecast,
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
@@ -1520,17 +1526,14 @@ impl NativeStore {
         self.stage_compressed_inner(reader, None, space::StageBudget::new(self))
     }
 
-    // Reserve the raw upper bound even though actual physical storage is compressed.
-    // This preserves the managed store's conservative allocation policy.
+    // Reserve the canonical physical extent forecast before the header or data writes.
     pub(crate) fn stage_compressed_inner(
         &self,
         reader: impl Read,
         bound: Option<u64>,
         mut budget: space::StageBudget,
     ) -> Result<StagedBlob> {
-        if let Some(bound) = bound {
-            budget.grow_to(bound)?;
-        }
+        budget.grow_for_blob(bound.unwrap_or(0), BlobEncoding::ZstdChunks)?;
         let mut staged = NamedTempFile::new_in(self.inner.root.join("staging"))?;
         let reference = blob_codec::encode(
             ReservingReader {
@@ -1584,10 +1587,15 @@ impl NativeStore {
         expected: BlobRef,
         encoding: BlobEncoding,
     ) -> Result<PhysicalStager> {
-        let reservation = self.reserve_transfer(expected.size)?;
+        let reservation = self
+            .reserve_transfer(self.staging_forecast(expected.size, Self::physical_encoding())?)?;
         let mut stager = self.prepare_physical_reserved(expected, encoding, reservation)?;
         stager.shared_reservation = false;
         Ok(stager)
+    }
+
+    pub(crate) fn staging_forecast(&self, size: u64, encoding: BlobEncoding) -> Result<u64> {
+        self.inner.allocation_forecast.file(size, encoding)
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
@@ -1632,7 +1640,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an invalid stream, digest/length mismatch or I/O failure.
     pub fn stage_expected(&self, expected: BlobRef, reader: impl Read) -> Result<StagedBlob> {
-        self.reserve_staging(expected.size)?
+        self.reserve_staging(self.staging_forecast(expected.size, BlobEncoding::ZstdChunks)?)?
             .stage_expected(expected, reader)
     }
 

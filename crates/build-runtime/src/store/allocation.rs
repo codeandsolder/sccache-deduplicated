@@ -41,6 +41,34 @@ pub(super) fn bytes(metadata: &fs::Metadata) -> Result<u64> {
         .context("CAS allocation overflow")
 }
 
+/// Forecast one dense file without assuming compression or sparse extents.
+/// statvfs gives the filesystem-reported allocation quantum. This is a
+/// data-extent budget, not an upper bound on filesystem metadata, COW or
+/// replication overhead. In particular ZFS reports its recordsize.
+#[derive(Clone, Copy)]
+pub(super) struct Forecast {
+    quantum: u64,
+}
+
+impl Forecast {
+    pub fn new(path: &Path) -> Result<Self> {
+        let quantum = rustix::fs::statvfs(path)?.f_frsize;
+        ensure!(quantum > 0, "invalid CAS allocation quantum");
+        Ok(Self { quantum })
+    }
+
+    pub fn file(self, size: u64, encoding: crate::BlobEncoding) -> Result<u64> {
+        let physical = crate::blob_codec::physical_bound(size, encoding)?;
+        // Even a raw empty file consumes an inode. Charge one extent as a
+        // conservative per-file minimum, independently of logical length.
+        physical
+            .div_ceil(self.quantum)
+            .max(1)
+            .checked_mul(self.quantum)
+            .context("CAS allocation forecast overflow")
+    }
+}
+
 pub(super) fn measure(path: &Path) -> Result<u64> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -136,4 +164,29 @@ pub(super) fn allocated(
     read: &ReadTransaction,
 ) -> Result<redb::ReadOnlyTable<&'static [u8; 32], u64>> {
     Ok(read.open_table(OBJECTS)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BlobEncoding;
+
+    #[test]
+    fn forecast_rounds_each_inode_and_checks_overflow() -> Result<()> {
+        for quantum in [512, 4096, 131_072] {
+            let forecast = Forecast { quantum };
+            for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+                assert_eq!(forecast.file(0, encoding)?, quantum);
+                for size in [1, quantum - 1, quantum, quantum + 1, 262_144, 262_145] {
+                    let bytes = crate::blob_codec::physical_bound(size, encoding)?;
+                    let charge = forecast.file(size, encoding)?;
+                    assert!(charge >= bytes);
+                    assert!(charge - bytes < quantum);
+                    assert_eq!(charge % quantum, 0);
+                }
+            }
+            assert!(forecast.file(u64::MAX, BlobEncoding::Raw).is_err());
+        }
+        Ok(())
+    }
 }

@@ -715,7 +715,7 @@ impl super::Pins {
     }
 }
 
-/// Prospective raw write capacity. This is intentionally independent of
+/// Prospective physical write capacity. This is intentionally independent of
 /// the resident allocation limit; verified files are charged only after fsync.
 pub struct StageBudget {
     store: NativeStore,
@@ -782,7 +782,10 @@ impl StageBudget {
             .size
             .checked_add(1)
             .context("blob length overflow")?;
-        let child = self.split(expected.size)?;
+        let child = self.split(
+            self.store
+                .staging_forecast(expected.size, crate::BlobEncoding::ZstdChunks)?,
+        )?;
         let staged =
             self.store
                 .stage_compressed_inner(reader.take(limit), Some(expected.size), child)?;
@@ -828,14 +831,17 @@ impl StageBudget {
         reader: impl std::io::Read,
     ) -> Result<Option<super::CapturedStage>> {
         use std::os::unix::fs::PermissionsExt as _;
-        match self.grow_to(size) {
+        let forecast = self
+            .store
+            .staging_forecast(size, NativeStore::physical_encoding())?;
+        match self.grow_to(forecast) {
             Ok(()) => (),
             Err(error) if error.is::<StageSpaceExhausted>() || error.is::<StageSpaceTooLarge>() => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         }
-        let budget = self.split(size)?;
+        let budget = self.split(forecast)?;
         let limit = size.checked_add(1).context("blob length overflow")?;
         let mut file = tempfile::NamedTempFile::new_in(self.store.inner.root.join("staging"))?;
         let encoding = NativeStore::physical_encoding();
@@ -865,6 +871,10 @@ impl StageBudget {
             file,
             store: self.store.clone(),
         }))
+    }
+
+    pub(super) fn grow_for_blob(&mut self, size: u64, encoding: crate::BlobEncoding) -> Result<()> {
+        self.grow_to(self.store.staging_forecast(size, encoding)?)
     }
 
     pub(super) fn grow_to(&mut self, size: u64) -> Result<()> {
