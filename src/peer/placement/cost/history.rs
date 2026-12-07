@@ -8,6 +8,7 @@ use sccache::{
 };
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,11 +24,11 @@ pub struct WorkerScope {
     pub platform: ContentId,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CostBook {
-    pub(super) workers: BTreeMap<WorkerScope, ActionCosts>,
+    pub(super) workers: BTreeMap<WorkerScope, Arc<ActionCosts>>,
     pub(super) revision: u64,
-    pub(super) receivers: super::receiver::DeliveryHistory,
+    pub(super) receivers: Arc<super::receiver::DeliveryHistory>,
 }
 
 fn median(mut values: Vec<u64>) -> Option<u64> {
@@ -91,7 +92,7 @@ impl CostBook {
         now: Instant,
     ) -> ActionCost {
         let baseline = ActionCost::baseline(placement);
-        let target = self.workers.get(&scope);
+        let target = self.workers.get(&scope).map(Arc::as_ref);
         let mut phase = target.map_or_else(super::PhaseCost::default, |history| {
             history.overhead.estimate(now)
         });
@@ -152,7 +153,7 @@ impl CostBook {
     /// clock and compiler command. A missing receipt is not a sample.
     pub(crate) fn observe_commit(&mut self, scope: WorkerScope, elapsed: Duration, now: Instant) {
         if let Some(history) = self.workers.get_mut(&scope) {
-            history.overhead.observe_commit(elapsed, now);
+            Arc::make_mut(history).overhead.observe_commit(elapsed, now);
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -199,10 +200,12 @@ impl CostBook {
         {
             self.workers.remove(&oldest);
         }
-        self.workers
-            .entry(scope)
-            .or_default()
-            .observe(class, observation, result_bytes, now);
+        Arc::make_mut(self.workers.entry(scope).or_default()).observe(
+            class,
+            observation,
+            result_bytes,
+            now,
+        );
         self.revision = self.revision.wrapping_add(1);
     }
 }
@@ -302,6 +305,33 @@ mod tests {
         assert_eq!(
             book.predict(fast, class, &placement, now + MAX_AGE),
             ActionCost::baseline(&placement)
+        );
+    }
+
+    #[test]
+    fn forecast_history_is_unchanged_by_new_observations() {
+        let now = Instant::now();
+        let worker = scope(1);
+        let class = ActionClass(ContentId::of(b"compiler"));
+        let mut book = CostBook::default();
+        for _ in 0..4 {
+            book.observe(worker, class, observation(100_000_000), 100, now);
+        }
+        let snapshot = book.clone();
+        let placement = NativePlacement::default();
+        let before = snapshot.predict(worker, class, &placement, now);
+        for _ in 0..4 {
+            book.observe(worker, class, observation(400_000_000), 400, now);
+        }
+        assert_eq!(snapshot.predict(worker, class, &placement, now), before);
+        assert!(
+            book.predict(worker, class, &placement, now)
+                .execution_nanoseconds
+                > before.execution_nanoseconds
+        );
+        assert!(
+            book.result_reservation(worker.platform, class, now)
+                > snapshot.result_reservation(worker.platform, class, now)
         );
     }
 

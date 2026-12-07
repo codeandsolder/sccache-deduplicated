@@ -10,7 +10,7 @@ pub(super) struct TimedMean {
     pub seen: Instant,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct OverheadHistory {
     pub staging: Option<TimedMean>,
     pub publication: Option<TimedMean>,
