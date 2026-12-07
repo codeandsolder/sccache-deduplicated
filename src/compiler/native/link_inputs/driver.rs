@@ -32,11 +32,49 @@ impl PluginLoader {
             Self::Bfd
         } else if version.starts_with(b"GNU gold") {
             Self::Gold
-        } else if version.starts_with(b"LLD ") {
+        } else if lld_version(version) {
             Self::Ignored
         } else {
             Self::Deferred
         }
+    }
+}
+
+/// LLVM permits arbitrary vendor branding before the LLD version
+/// marker. Distribution builds must not lose the ELF backend contract.
+fn lld_version(version: &[u8]) -> bool {
+    let line = version
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let mut tokens = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty());
+    while let Some(token) = tokens.next() {
+        if token == b"LLD" {
+            return tokens
+                .next()
+                .is_some_and(|number| number.first().is_some_and(u8::is_ascii_digit));
+        }
+    }
+    false
+}
+
+#[test]
+fn vendor_lld_preserves_link_backend_contract() {
+    for version in [
+        b"LLD 23.1.4 (compatible with GNU linkers)".as_slice(),
+        b"Ubuntu LLD 18.1.3 (compatible with GNU linkers)",
+        b"Debian LLVM Project LLD 20.1.2 (compatible with GNU linkers)",
+    ] {
+        assert!(PluginLoader::from_version(version) == PluginLoader::Ignored);
+    }
+    for version in [
+        b"GNU ld (GNU Binutils) 2.45".as_slice(),
+        b"mold 2.42.1",
+        b"not LLD version",
+    ] {
+        assert!(!lld_version(version));
     }
 }
 
@@ -673,7 +711,7 @@ impl DriverPlan {
             links: true,
             linker: Some(linker),
             plugin_loader,
-            native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
+            native_elf_linker: native && !coff && (bfd || plugin_loader == PluginLoader::Ignored),
             opaque_driver,
             tools,
             gcc_lto,
