@@ -2456,10 +2456,11 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
         zero_stats();
         let mut artifacts = Vec::new();
         for (root, directory, absolute, refresh) in [
-            ("first", "out", true, false),
+            ("first", "out", false, false),
             ("second", "out", false, false),
-            ("second", "out", true, true),
-            ("second", "other", true, false),
+            ("second", "out", false, true),
+            ("second", "other", false, false),
+            ("second", "out", true, false),
         ] {
             let cwd = case.root.path().join(name).join(root);
             fs::create_dir_all(cwd.join(directory))?;
@@ -2485,7 +2486,7 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
             command.assert().success();
             let object = fs::read(cwd.join(&relative))?;
             let dwo = fs::read(cwd.join(relative.with_extension("dwo")))?;
-            let companion = relative.with_extension("dwo");
+            let companion = output.with_extension("dwo");
             let companion = companion.as_os_str().as_encoded_bytes();
             assert!(
                 object
@@ -2498,9 +2499,10 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
         assert_eq!(artifacts[0], artifacts[1]);
         assert_eq!(artifacts[0], artifacts[2]);
         assert_ne!(artifacts[0].0, artifacts[3].0);
+        assert_ne!(artifacts[0].0, artifacts[4].0);
         get_stats(|info| {
             assert_eq!(1, info.stats.cache_hits.all());
-            assert_eq!(3, info.stats.cache_misses.all());
+            assert_eq!(4, info.stats.cache_misses.all());
         });
     }
     Ok(())
