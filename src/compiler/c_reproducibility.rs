@@ -1,0 +1,205 @@
+//! Compiler-realized reproducibility options. Never discard an option from
+//! the result key without applying the same lowering to the worker command.
+use super::Language;
+use super::c::{CCompilerKind, ParsedArguments, hash_length_prefixed};
+use super::canonical_native::NativeSourcePaths;
+use crate::build_runtime::ContentId;
+use crate::util::CompilerKeyHasher;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+
+fn random_seed_option(argument: &OsStr) -> bool {
+    let bytes = argument.as_encoded_bytes();
+    bytes.starts_with(b"-frandom-seed=") || matches!(bytes, b"-frandom-seed" | b"-fno-random-seed")
+}
+
+/// GCC uses a random seed for generated names and an independent time-based
+/// coverage stamp unless explicitly seeded. Use the actual frontend input
+/// and logical translation unit, not a single seed shared by every unit.
+/// The seed is a backend option; ordinary preprocessing does not use it.
+#[derive(Clone, Copy)]
+pub(super) struct SeedInput<'a> {
+    pub kind: CCompilerKind,
+    pub args: &'a ParsedArguments,
+    pub cwd: &'a Path,
+    pub paths: Option<&'a NativeSourcePaths>,
+    pub compiler: ContentId,
+    pub preprocessed: &'a [u8],
+}
+
+pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
+    let SeedInput {
+        kind,
+        args,
+        cwd,
+        paths,
+        compiler,
+        preprocessed,
+    } = input;
+    if kind != CCompilerKind::Gcc
+        || !matches!(
+            args.language,
+            Language::C
+                | Language::Cxx
+                | Language::ObjectiveC
+                | Language::ObjectiveCxx
+                | Language::CPreprocessed
+                | Language::CxxPreprocessed
+                | Language::ObjectiveCPreprocessed
+                | Language::ObjectiveCxxPreprocessed
+        )
+        || super::canonical_native::observes_invocation(args)
+        || args
+            .common_args
+            .iter()
+            .chain(&args.preprocessor_args)
+            .chain(&args.arch_args)
+            .any(|arg| random_seed_option(arg))
+    {
+        return None;
+    }
+    let mut digest = CompilerKeyHasher::new();
+    digest.delimiter(b"native-gcc-translation-unit-seed-v2");
+    digest.update(compiler.as_bytes());
+    digest.delimiter(args.language.as_str().as_bytes());
+    let source = cwd.join(&args.input);
+    let bytes = source.as_os_str().as_encoded_bytes();
+    let logical = paths.map_or_else(
+        || std::borrow::Cow::Borrowed(args.input.as_os_str().as_encoded_bytes()),
+        |paths| paths.map_bytes(bytes),
+    );
+    hash_length_prefixed(&mut digest, &logical);
+    // Distinguish same-named independent units with different frontend
+    // input, but do not include backend switches: equivalent options must
+    // not acquire different generated names, stamps or DWARF producers.
+    digest.update(preprocessed);
+    // GCC accepts a numeric seed directly. Set the high bit so a zero seed
+    // can never request its implicit random fallback.
+    let id = digest.finish();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&id.as_bytes()[..8]);
+    let seed = u64::from_le_bytes(bytes) | (1 << 63);
+    Some(format!("-frandom-seed=0x{seed:016x}").into())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod target {
+    use super::{OsStr, OsString, ParsedArguments, Path};
+    use crate::mock_command::{CommandCreatorSync, RunCommand};
+    use crate::util::run_input_output;
+
+    fn tuning(argument: &OsStr) -> bool {
+        argument.as_encoded_bytes().starts_with(b"-mtune=")
+    }
+
+    /// The compiler's own effective target/parameter table is the authority
+    /// on whether an explicit tuning request is redundant. A configured
+    /// default varies with target, ABI, architecture, and compiler build.
+    /// Keep target/ISA switches (including native selection) intact.
+    pub(in crate::compiler) async fn normalize_tuning<T: CommandCreatorSync>(
+        creator: &T,
+        executable: &Path,
+        args: &mut ParsedArguments,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        pool: &tokio::runtime::Handle,
+    ) {
+        if super::super::canonical_native::observes_invocation(args)
+            || args
+                .common_args
+                .iter()
+                .any(|arg| super::super::c::is_native_codegen_arg(arg))
+            || environment.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
+                ) && !value.is_empty()
+            })
+            || !args.common_args.iter().any(|arg| tuning(arg))
+            || args.language.is_c_like_header()
+        {
+            return;
+        }
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let _ = pool;
+        let language = args.language;
+        let arch_args = &args.arch_args;
+        let query = |common: &[OsString]| {
+            let arguments = common
+                .iter()
+                .chain(arch_args)
+                .cloned()
+                .chain(
+                    [
+                        "-Q",
+                        "--help=target",
+                        "--help=params",
+                        "-x",
+                        super::super::c::native_probe_language(language),
+                        "/dev/null",
+                        "-S",
+                        "-o",
+                        "/dev/null",
+                    ]
+                    .into_iter()
+                    .map(OsString::from),
+                )
+                .collect::<Vec<_>>();
+            async move {
+                #[cfg(all(
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                if let Some(memo) = super::super::preparation::probe_memo() {
+                    let invocation = super::super::probe_memo::Invocation::new(
+                        executable,
+                        cwd,
+                        environment,
+                        arguments,
+                        None,
+                    );
+                    return super::super::preparation::blocking(pool, move || {
+                        memo.run_sync(invocation)
+                    })
+                    .await?;
+                }
+                let mut command = creator.clone().new_command_sync(executable);
+                command
+                    .args(&arguments)
+                    .current_dir(cwd)
+                    .env_clear()
+                    .envs(environment.to_vec());
+                run_input_output(command, None).await
+            }
+        };
+        let without = args
+            .common_args
+            .iter()
+            .filter(|arg| !tuning(arg))
+            .cloned()
+            .collect::<Vec<_>>();
+        let Ok(original) = query(&args.common_args).await else {
+            return;
+        };
+        let Ok(implicit) = query(&without).await else {
+            return;
+        };
+        if original.status.success()
+            && implicit.status.success()
+            && original.stdout == implicit.stdout
+            && original.stderr == implicit.stderr
+            && original
+                .stdout
+                .windows(b"-mtune=".len())
+                .any(|bytes| bytes == b"-mtune=")
+        {
+            args.common_args = without;
+        }
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use target::normalize_tuning;
