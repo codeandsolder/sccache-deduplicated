@@ -44,7 +44,10 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             println!("submission={submission} worker={worker}");
             Ok(0)
         }
-        NodeCommand::Status(config) => super::cluster_status_with_config(*config),
+        NodeCommand::Status {
+            config,
+            maintenance,
+        } => super::cluster_status_with_config(*config, maintenance),
     }
 }
 

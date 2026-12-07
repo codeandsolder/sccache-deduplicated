@@ -591,6 +591,10 @@ impl RemoteTreeOffers {
             .map(|entry| Arc::clone(&entry.manifest)))
     }
 
+    pub(crate) fn count(&self) -> Result<usize> {
+        Ok(self.entries()?.len())
+    }
+
     /// # Errors
     /// Registry failure.
     pub fn reap(&self) -> Result<usize> {
