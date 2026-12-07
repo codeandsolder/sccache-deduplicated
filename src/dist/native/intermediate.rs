@@ -75,13 +75,13 @@ impl Content {
             file.stream_position()? == length,
             "trailing package tree metadata"
         );
-        package.validate_registry(locator.identity, stem)?;
         ensure!(
             locator
                 .expected_size
                 .is_none_or(|size| size == package.receipt.source.size),
             "incorrect original package length"
         );
+        let verified = package.verify_registry(locator.identity, stem)?;
         {
             // The daemon already authorized every member of this exact
             // package closure. No per-file IPC round trips during projection.
@@ -89,19 +89,20 @@ impl Content {
                 .packages
                 .lock()
                 .map_err(|_| anyhow::anyhow!("package authorization map poisoned"))?;
-            for (id, size) in package.manifest.blobs()? {
-                ensure!(
-                    retained.get(&id).is_none_or(|old| *old == size),
-                    "conflicting package content length"
-                );
-                retained.insert(id, size);
-            }
+            ensure!(
+                verified
+                    .blobs()
+                    .iter()
+                    .all(|(id, size)| retained.get(id).is_none_or(|old| old == size)),
+                "conflicting package content length"
+            );
+            retained.extend(verified.blobs().iter().map(|(&id, &size)| (id, size)));
         }
         let parent = destination
             .parent()
             .context("missing package destination parent")?;
         std::fs::create_dir_all(parent)?;
-        project_registry_package(&package, locator.identity, stem, self.session, destination)?;
+        project_registry_package(&verified, self.session, destination)?;
         Ok(true)
     }
 }

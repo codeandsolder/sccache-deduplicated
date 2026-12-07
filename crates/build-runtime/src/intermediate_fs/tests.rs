@@ -509,15 +509,13 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
     let first = mount.join("first");
     let second = mount.join("second");
     let invalid = mount.join("invalid");
-    assert!(project_registry_package(&package, identity, "wrong", session, &invalid).is_err());
+    assert!(package.verify_registry(identity, "wrong").is_err());
+    let verified = package.verify_registry(identity, "crate-1.0.0")?;
     assert!(!invalid.exists());
-    assert!(
-        project_registry_package(&package, identity, "crate-1.0.0", Ticket([0; 32]), &invalid)
-            .is_err()
-    );
+    assert!(project_registry_package(&verified, Ticket([0; 32]), &invalid).is_err());
     assert!(!invalid.exists());
-    project_registry_package(&package, identity, "crate-1.0.0", session, &first)?;
-    project_registry_package(&package, identity, "crate-1.0.0", session, &second)?;
+    project_registry_package(&verified, session, &first)?;
+    project_registry_package(&verified, session, &second)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     let a = first.join("crate-1.0.0/Cargo.toml");
     let b = second.join("crate-1.0.0/Cargo.toml");
@@ -527,7 +525,7 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
             .blob,
         blob(GOOD)
     );
-    assert!(project_registry_package(&package, identity, "crate-1.0.0", session, &first).is_err());
+    assert!(project_registry_package(&verified, session, &first).is_err());
     fs::write(&a, b"private mutation")?;
     assert_eq!(fs::read(&a)?, b"private mutation");
     assert_eq!(fs::read(&b)?, GOOD);

@@ -1296,7 +1296,7 @@ mod tests {
             PackageDecoder::InProcess,
         )?;
         let retained = first.retained_package();
-        retained.validate_registry(source.identity, "sample-1.0.0")?;
+        retained.verify_registry(source.identity, "sample-1.0.0")?;
         let second = store
             .lookup_package(source.identity, policy())?
             .context("missing package")?;
