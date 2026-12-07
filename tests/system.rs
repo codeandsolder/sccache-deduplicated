@@ -29,7 +29,7 @@ use predicates::prelude::*;
 use serial_test::serial;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
 use std::path::Path;
@@ -472,6 +472,12 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     trace!("test -g -gsplit-dwarf with different output");
     zero_stats();
     write_source(tempdir, SRC, "int test(){}");
+    for name in ["test1.o", "test1.dwo", "test2.o", "test2.dwo"] {
+        let path = tempdir.join(name);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
     let mut args = compile_cmdline(name, exe.clone(), SRC, "test1.o", Vec::new());
     args.extend(vec_from!(OsString, "-g"));
     args.extend(vec_from!(OsString, "-gsplit-dwarf"));
@@ -487,6 +493,13 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
         assert_eq!(1, info.stats.cache_misses.all());
         assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
     });
+    let reference = ["test1.o", "test1.dwo"].map(|name| {
+        let path = tempdir.join(name);
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        fs::remove_file(path).unwrap();
+        bytes
+    });
     // Compile the same source again to ensure we can get a cache hit.
     trace!("compile source.c (2)");
     sccache_command()
@@ -501,6 +514,9 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
         assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
         assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
     });
+    for (name, bytes) in ["test1.o", "test1.dwo"].into_iter().zip(reference) {
+        assert_eq!(fs::read(tempdir.join(name)).unwrap(), bytes);
+    }
     // Compile the same source again with different output
     // to ensure we can force generate new object file.
     let mut args2 = compile_cmdline(name, exe, SRC, "test2.o", Vec::new());
@@ -519,32 +535,18 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
         assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
         assert_eq!(&2, info.stats.cache_misses.get("C/C++").unwrap());
     });
-}
-
-fn test_gcc_clang_no_warnings_from_macro_expansion(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_gcc_clang_no_warnings_from_macro_expansion: {name}");
-    // Compile a source file.
-    copy_to_tempdir(&[INPUT_MACRO_EXPANSION], tempdir);
-
-    trace!("compile");
-    sccache_command()
-        .args(
-            [
-                &compile_cmdline(name, exe, INPUT_MACRO_EXPANSION, OUTPUT, Vec::new())[..],
-                &vec_from!(OsString, "-Wunreachable-code")[..],
-            ]
-            .concat(),
-        )
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success()
-        .stderr(predicates::str::contains("warning:").from_utf8().not());
+    assert!(!fs::read(tempdir.join("test2.dwo")).unwrap().is_empty());
+    let relocated = fs::read(tempdir.join("test2.o")).unwrap();
+    assert!(
+        relocated
+            .windows(b"test2.dwo".len())
+            .any(|name| name == b"test2.dwo")
+    );
+    assert!(
+        !relocated
+            .windows(b"test1.dwo".len())
+            .any(|name| name == b"test1.dwo")
+    );
 }
 
 fn test_compile_with_define(compiler: Compiler, tempdir: &Path) {
@@ -573,61 +575,74 @@ fn test_compile_with_define(compiler: Compiler, tempdir: &Path) {
         .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
-fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_gcc_clang_depfile: {name}");
-    copy_to_tempdir(&[INPUT], tempdir);
-    fs::copy(tempdir.join(INPUT), tempdir.join("same-content.c")).unwrap();
-
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            exe.clone(),
-            INPUT,
-            OUTPUT,
-            Vec::new(),
-        ))
-        .args(vec_from!(OsString, "-MD", "-MF", "first.d"))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    sccache_command()
-        .args(compile_cmdline(
-            name,
-            exe,
+// A single source exercises the explicit define and unreachable macro
+// diagnostic contracts while the same-content alias tests depfile coordinates.
+fn test_gcc_clang_defines_diagnostics_and_depfiles(compiler: &Compiler, tempdir: &Path) {
+    println!(
+        "test_gcc_clang_defines_diagnostics_and_depfiles: {}",
+        compiler.name
+    );
+    copy_to_tempdir(&[INPUT_MACRO_EXPANSION], tempdir);
+    fs::copy(
+        tempdir.join(INPUT_MACRO_EXPANSION),
+        tempdir.join("same-content.c"),
+    )
+    .unwrap();
+    for (source, object, depfile, other_source) in [
+        (INPUT_MACRO_EXPANSION, OUTPUT, "first.d", "same-content.c"),
+        (
             "same-content.c",
             "same-content.o",
-            Vec::new(),
-        ))
-        .args(vec_from!(OsString, "-MD", "-MF", "second.d"))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    let mut first = String::new();
-    let mut second = String::new();
-    File::open(tempdir.join("first.d"))
-        .unwrap()
-        .read_to_string(&mut first)
-        .unwrap();
-    File::open(tempdir.join("second.d"))
-        .unwrap()
-        .read_to_string(&mut second)
-        .unwrap();
-    assert_ne!(first, second);
+            "second.d",
+            INPUT_MACRO_EXPANSION,
+        ),
+    ] {
+        let destination = tempdir.join(object);
+        for path in [&destination, &tempdir.join(depfile)] {
+            if path.exists() {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        sccache_command()
+            .args(compile_cmdline(
+                compiler.name,
+                &compiler.exe,
+                source,
+                object,
+                Vec::new(),
+            ))
+            .args([
+                "-DSCCACHE_TEST_DEFINE",
+                "-Wunreachable-code",
+                "-MD",
+                "-MF",
+                depfile,
+            ])
+            .current_dir(tempdir)
+            .envs(compiler.env_vars.clone())
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("warning:").from_utf8().not());
+        assert!(!fs::read(destination).unwrap().is_empty());
+        let dependencies = fs::read_to_string(tempdir.join(depfile)).unwrap();
+        let (target, prerequisites) = dependencies.split_once(':').unwrap();
+        assert_eq!(target.trim(), object);
+        assert!(prerequisites.split_whitespace().any(|name| name == source));
+        assert!(
+            !prerequisites
+                .split_whitespace()
+                .any(|name| name == other_source)
+        );
+    }
 }
 
 fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
     if compiler.name != "clang++" {
         test_basic_output_replay(&compiler, tempdir);
     }
-    test_compile_with_define(compiler.clone(), tempdir);
+    if !matches!(compiler.name, "gcc" | "clang" | "clang++") {
+        test_compile_with_define(compiler.clone(), tempdir);
+    }
     if compiler.name == "cl.exe" {
         test_msvc_deps(compiler.clone(), tempdir);
         test_msvc_responsefile(compiler.clone(), tempdir);
@@ -637,9 +652,8 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
         test_gcc_fprofile_generate_source_changes(compiler.clone(), tempdir);
     }
     if compiler.name == "clang" || compiler.name == "gcc" {
-        test_gcc_clang_no_warnings_from_macro_expansion(compiler.clone(), tempdir);
         test_split_dwarf_object_generate_output_dir_changes(compiler.clone(), tempdir);
-        test_gcc_clang_depfile(compiler.clone(), tempdir);
+        test_gcc_clang_defines_diagnostics_and_depfiles(&compiler, tempdir);
     }
     if compiler.name == "clang++" {
         test_clang_multicall(compiler.clone(), tempdir);
@@ -1333,12 +1347,13 @@ fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
             exe,
             INPUT_CLANG_MULTICALL,
             OUTPUT,
-            Vec::new(),
+            vec!["-DSCCACHE_TEST_DEFINE".into()],
         ))
         .current_dir(tempdir)
         .envs(env_vars)
         .assert()
-        .success();
+        .success()
+        .stderr(predicates::str::contains("warning:").from_utf8().not());
 }
 
 fn test_source_location_cache_contract(compiler: Compiler, tempdir: &Path) {
