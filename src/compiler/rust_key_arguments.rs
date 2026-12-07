@@ -7,6 +7,17 @@ use std::ffi::{OsStr, OsString};
 
 pub(super) type ArgumentPair = (OsString, Option<OsString>);
 
+/// The modern frontend is enabled by default on nightly since 2026-11-14.
+/// Qualify the current generation, including its fixed metadata ordering,
+/// rather than silently treating old experimental parallel frontends alike.
+pub(super) fn parallel_frontend_qualified(verbose_version: &str) -> bool {
+    verbose_version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .and_then(|release| semver::Version::parse(release).ok())
+        .is_some_and(|version| (version.major, version.minor) >= (1, 102))
+}
+
 /// rustc's option lookup treats underscores and hyphens identically. Some
 /// higher-level rustc consumers still look at literal spellings (notably -O),
 /// so callers must not use this to rewrite arbitrary execution arguments.

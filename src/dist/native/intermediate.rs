@@ -9,7 +9,7 @@ use crate::{
             intermediate_session, project_registry_package,
         },
         materialize_tree,
-        wire::Ticket,
+        wire::{EarlyArtifactReceipt, Ticket},
     },
     client::{ServerConnection, connect_to_server},
     protocol::{TransferReply, TransferRequest},
@@ -235,6 +235,7 @@ pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider 
 pub(super) struct Destinations {
     pub eager: BTreeMap<String, PathBuf>,
     lazy: BTreeMap<String, (PathBuf, Ticket)>,
+    installed: Mutex<BTreeMap<String, EarlyArtifactReceipt>>,
 }
 impl Destinations {
     pub(super) fn new(
@@ -245,6 +246,7 @@ impl Destinations {
         let mut result = Self {
             eager: BTreeMap::new(),
             lazy: BTreeMap::new(),
+            installed: Mutex::default(),
         };
         for (name, path) in destinations {
             if spec.outputs[&name].kind == OutputKind::AppendFile
@@ -269,13 +271,88 @@ impl Destinations {
     pub(super) fn sessions(&self) -> BTreeSet<Ticket> {
         self.lazy.values().map(|(_, session)| *session).collect()
     }
+    pub(super) fn early_sessions(&self, spec: &ExecutionSpec) -> BTreeMap<String, Ticket> {
+        self.lazy
+            .iter()
+            .filter(|(name, _)| spec.early_outputs.contains(*name))
+            .map(|(name, (_, session))| (name.clone(), *session))
+            .collect()
+    }
+
+    /// The daemon has already authorized the exact bytes under this mount's
+    /// build group. Install the reference atomically, before readiness.
+    pub(super) fn install_early(
+        &self,
+        requested: &BTreeSet<String>,
+        receipt: EarlyArtifactReceipt,
+        umask: Option<u32>,
+        action: &super::action::ActionControl,
+    ) -> Result<()> {
+        ensure!(
+            requested.contains(&receipt.name),
+            "unrequested early output"
+        );
+        ensure!(receipt.mode <= 0o777, "invalid early file mode");
+        let (path, session) = self
+            .lazy
+            .get(&receipt.name)
+            .context("early output is not a leased intermediate")?;
+        let mut installed = self
+            .installed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("early output map poisoned"))?;
+        if let Some(previous) = installed.get(&receipt.name) {
+            ensure!(previous == &receipt, "conflicting early output");
+            return Ok(());
+        }
+        let mut staged = super::client::StagedIntermediates::default();
+        staged.reference(
+            path.clone(),
+            Some(super::client::delivery_mode(receipt.mode, umask)),
+            |file| {
+                attach_intermediate(
+                    file,
+                    IntermediateReference {
+                        session: *session,
+                        blob: receipt.blob,
+                    },
+                )
+            },
+        )?;
+        action.install(|| staged.install())?;
+        log::debug!(
+            "installed early artifact {} ({} bytes)",
+            path.display(),
+            receipt.blob.size
+        );
+        installed.insert(receipt.name.clone(), receipt);
+        drop(installed);
+        Ok(())
+    }
+
     pub(super) fn stage(
         &self,
         manifest: &ResultManifest,
         delivery_umask: Option<u32>,
     ) -> Result<super::client::StagedIntermediates> {
+        let installed = self
+            .installed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("early output map poisoned"))?
+            .clone();
+        for (name, receipt) in &installed {
+            ensure!(
+                manifest.outputs.get(name) == Some(&receipt.artifact()),
+                "final result differs from installed early artifact"
+            );
+        }
         let mut staged = super::client::StagedIntermediates::default();
         for (name, (path, session)) in &self.lazy {
+            // Do not replace an already visible immutable inode during
+            // downstream input discovery.
+            if installed.contains_key(name) {
+                continue;
+            }
             let Some(artifact) = manifest.outputs.get(name) else {
                 continue;
             };
@@ -390,6 +467,47 @@ mod tests {
         }
     }
 
+    fn verify_early_installation(mount: &Path, session: Ticket, blob: BlobRef) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = mount.join("lib.rmeta");
+        let destinations = Destinations {
+            eager: BTreeMap::new(),
+            lazy: BTreeMap::from([("metadata".into(), (path.clone(), session))]),
+            installed: Mutex::default(),
+        };
+        let requested = BTreeSet::from(["metadata".into()]);
+        let receipt = EarlyArtifactReceipt {
+            name: "metadata".into(),
+            blob,
+            mode: 0o644,
+        };
+        let action = super::super::action::ActionControl::new(std::time::Duration::from_secs(10))?;
+        destinations.install_early(&requested, receipt.clone(), Some(0o027), &action)?;
+        let before = fs::metadata(&path)?;
+        assert_eq!(before.mode() & 0o777, 0o640);
+        let pinned = crate::build_runtime::PinnedInput::open(&path, false)?;
+        assert_eq!(
+            crate::build_runtime::intermediate_fs::intermediate_reference(&pinned)?,
+            Some(IntermediateReference { session, blob })
+        );
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([("metadata".into(), receipt.artifact())]),
+            stdout: None,
+            stderr: None,
+        };
+        destinations.install_early(&requested, receipt, Some(0o027), &action)?;
+        destinations.stage(&manifest, Some(0o027))?.install()?;
+        assert_eq!(fs::metadata(&path)?.ino(), before.ino());
+        pinned.verify()?;
+        assert_eq!(fs::read(&path)?, b"leased output");
+        let changed = ResultManifest {
+            outputs: BTreeMap::new(),
+            ..manifest
+        };
+        assert!(destinations.stage(&changed, Some(0o027)).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a real /dev/fuse mount and fusermount3"]
     fn generated_result_staging_preserves_lazy_references_and_restrictive_modes() -> Result<()> {
@@ -454,6 +572,7 @@ mod tests {
         let destinations = Destinations {
             eager: BTreeMap::new(),
             lazy: BTreeMap::from([("generated".into(), (mount.clone(), session))]),
+            installed: Mutex::default(),
         };
         let staged = destinations.stage(&manifest, None)?;
         assert_eq!(content.fetches.load(Ordering::Relaxed), 0);
@@ -469,6 +588,7 @@ mod tests {
         );
         assert_eq!(fs::read(mount.join("generated-1"))?, b"leased output");
         assert_eq!(content.fetches.load(Ordering::Relaxed), 1);
+        verify_early_installation(&mount, session, blob)?;
         Ok(())
     }
 }

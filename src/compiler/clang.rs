@@ -473,6 +473,8 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     ),
     take_arg!("-gcc-toolchain", OsString, Separated, PassThrough),
     flag!("-gcodeview", PassThroughFlag),
+    flag!("-gcodeview-command-line", PassThroughFlag),
+    flag!("-gno-codeview-command-line", PassThroughFlag),
     take_arg!(
         "-include-pch",
         PathBuf,
@@ -495,6 +497,12 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     flag!("-mrelax-all", PassThroughFlag),
     flag!("-no-integrated-as", NoIntegratedAs),
     flag!("-no-opaque-pointers", PreprocessorArgumentFlag),
+    take_arg!(
+        "-object-file-name",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
     take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),

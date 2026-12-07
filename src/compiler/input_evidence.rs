@@ -1,7 +1,11 @@
 //! Bounded compiler-input trace evidence, independent of cache identity.
 use crate::build_runtime::ContentId;
 use crate::{server::activity, util::CompilerKeyHasher};
-use std::{collections::BTreeMap, ffi::OsStr};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+};
 
 // Keep independent identities for each role even for large input sets.
 // Four bounded roles fit the existing 512-field trace evidence envelope.
@@ -44,6 +48,83 @@ pub(super) fn indexed_fields(
             .map(|(index, digest)| (format!("{role}/{index:08x}"), digest))
             .collect(),
     )
+}
+
+/// Keep option names visible while hashing all values and occurrences. An
+/// insertion or removal should not turn every following option into a change.
+/// Positional evidence still records inter-option ordering independently.
+pub(super) fn c_option_families(
+    arguments: &[OsString],
+    canonical: &[Cow<'_, [u8]>],
+) -> Vec<(String, ContentId)> {
+    use super::{
+        args::{ArgsIter, Argument},
+        clang, gcc,
+    };
+    let mut groups = BTreeMap::<String, CompilerKeyHasher>::new();
+    let consumed = std::cell::Cell::new(0);
+    let tokens = arguments
+        .iter()
+        .cloned()
+        .inspect(|_| consumed.set(consumed.get() + 1));
+    let mut offset = 0;
+    for argument in ArgsIter::new(tokens, (gcc::ARGS, clang::ARGS)).with_double_dashes() {
+        let end = consumed.get();
+        let family = match argument {
+            Ok(Argument::Raw(_)) => "operand".into(),
+            Ok(Argument::UnknownFlag(flag)) => option_family(&flag),
+            Ok(Argument::Flag(flag, _) | Argument::WithValue(flag, _, _)) => {
+                option_family(OsStr::new(flag))
+            }
+            Err(_) => "unclassified".into(),
+        };
+        let group = groups.entry(format!("option/{family}")).or_default();
+        // Hash exactly the consumed key tokens, rather than reserializing
+        // the parsed argument (which may have a different spelling).
+        group.update(&((end - offset) as u128).to_le_bytes());
+        for bytes in &canonical[offset..end] {
+            super::c::hash_length_prefixed(group, bytes);
+        }
+        offset = end;
+    }
+    bounded_role(
+        "option",
+        groups
+            .into_iter()
+            .map(|(name, hash)| (name, hash.finish()))
+            .collect(),
+    )
+}
+
+fn option_family(flag: &OsStr) -> String {
+    let Some(flag) = flag.to_str() else {
+        return "unknown".into();
+    };
+    let name = flag.split(['=', ',']).next().unwrap_or(flag);
+    if name.len() > 100
+        || !name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return "unknown".into();
+    }
+    if matches!(
+        name,
+        "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Og" | "-Os" | "-Oz" | "-Ofast"
+    ) {
+        return "-O".into();
+    }
+    if matches!(name, "-g" | "-g0" | "-g1" | "-g2" | "-g3") {
+        return "-g".into();
+    }
+    if let Some((prefix, suffix)) = ["-f", "-m", "-W"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix).map(|suffix| (*prefix, suffix)))
+    {
+        return format!("{prefix}{}", suffix.strip_prefix("no-").unwrap_or(suffix));
+    }
+    name.into()
 }
 
 pub(super) fn emit(kind: &str, digest: ContentId, fields: Vec<(String, ContentId)>) {

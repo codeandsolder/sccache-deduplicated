@@ -29,12 +29,49 @@ wait_generation() {
     done
 }
 
+# The submission daemon publishes only authenticated scheduler observations.
+# A transport outage is not an epoch change. Keep the token of the last
+# confirmed process until a new incarnation is authenticated.
+read_scheduler() {
+    local state=$1 value
+    IFS= read -r value <"$state" || return 78
+    [[ "$value" =~ ^(ready|unavailable)\ [a-zA-Z0-9._-]+$ ]] || return 78
+    printf '%s\n' "$value"
+}
+
+wait_scheduler() {
+    local state=$1 value announced=0
+    [[ -n "$state" ]] || return 0
+    while true; do
+        if value=$(read_scheduler "$state" 2>/dev/null) && [[ "$value" == ready\ * ]]; then
+            printf '%s\n' "${value#ready }"
+            return 0
+        fi
+        if (( !announced )); then
+            echo 'sccache: waiting for authenticated scheduler recovery' >&2
+            announced=1
+        fi
+        sleep .05
+    done
+}
+
+attempt_changed() {
+    local state=$1 generation=$2 scheduler_state=$3 scheduler_generation=$4 current
+    if ! IFS= read -r current <"$state" || [[ "$current" != "$generation" ]]; then return 0; fi
+    if [[ -n "$scheduler_state" ]] &&
+       IFS= read -r current <"$scheduler_state" 2>/dev/null &&
+       [[ "$current" =~ ^(ready|unavailable)\ [a-zA-Z0-9._-]+$ && "${current#* }" != "$scheduler_generation" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # Interrupt whole build attempts, including phases with no compiler activity.
 # The separate process group contains only the invocation we launched.
 # Docker attempts also clean up their named container before returning.
 run_interruptible() {
-    local state=$1 generation=$2
-    shift 2
+    local state=$1 generation=$2 scheduler_state=$3 scheduler_generation=$4
+    shift 4
     local pid watcher rc=0
     # Keep stdin connected when the caller uses a pipeline or a terminal.
     setsid --wait "$@" <&0 &
@@ -44,7 +81,7 @@ run_interruptible() {
         # Avoid spawning a shell and a sleep process on every observation.
         exec {delay}<> <(:)
         while kill -0 "$pid" 2>/dev/null; do
-            if ! IFS= read -r current < "$state" || [[ "$current" != "$generation" ]]; then
+            if attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then
                 # Maintenance is deliberately disruptive. Runtime cleanup
                 # is owned by the surviving supervisor, not this attempt.
                 kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
@@ -61,7 +98,7 @@ run_interruptible() {
     wait "$watcher" 2>/dev/null || true
     # Terminating the launcher alone must not leave a compiler subtree
     # from the interrupted attempt writing into the next attempt's outputs.
-    if [[ $(read_generation "$state") != "$generation" ]]; then
+    if attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then
         kill -KILL -- "-$pid" 2>/dev/null || true
     fi
     trap - INT TERM
@@ -73,27 +110,45 @@ run_interruptible() {
 resume_after_attempt() { :; }
 
 resume_main() {
-    local mode=$1 state=$2 generation current rc
+    local mode=$1 state=$2 generation current rc scheduler_state='' scheduler_generation scheduler_current
     shift 2
+    if [[ ${1:-} == --scheduler-state ]]; then
+        [[ $# -ge 4 && $2 == /* ]] || return 64
+        scheduler_state=$2
+        shift 2
+    fi
     [[ ${1:-} == -- && $# -ge 2 ]] || return 64
     shift
     while true; do
         generation=$(wait_generation "$state") || return
+        scheduler_generation=$(wait_scheduler "$scheduler_state") || return
+        # The local updater may have closed admission while the scheduler
+        # was reconnecting. Never begin an attempt against mismatched state.
+        if attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then continue; fi
         rc=0
         if [[ "$mode" == interrupt ]]; then
-            run_interruptible "$state" "$generation" "$@" || rc=$?
+            run_interruptible "$state" "$generation" "$scheduler_state" "$scheduler_generation" "$@" || rc=$?
         else
             "$@" || rc=$?
         fi
         resume_after_attempt || return
-        current=$(read_generation "$state") || return
-        # A standalone completed compile already materialized valid output;
-        # do not redo it merely because maintenance began as it finished.
-        if [[ "$current" == "$generation" ]] || { [[ "$mode" == retry ]] && (( rc == 0 )); }; then
-            return "$rc"
-        fi
-        # Explicit user cancellation is not a request to restart.
         (( rc != 130 )) || return "$rc"
+        # Successful materialization is already committed. Never replay a
+        # completed direct compiler invocation just because recovery began.
+        if [[ "$mode" == retry ]] && (( rc == 0 )); then return 0; fi
+        current=$(read_generation "$state") || return
+        if [[ "$current" == "$generation" ]]; then
+            if (( rc == 0 )); then
+                if ! attempt_changed "$state" "$generation" "$scheduler_state" "$scheduler_generation"; then return 0; fi
+            else
+                # A failed RPC synchronously confirms epoch loss in the daemon.
+                # If that confirmation lost transport, wait for the watch to
+                # authenticate a scheduler before deciding whether to replay.
+                scheduler_current=$(wait_scheduler "$scheduler_state") || return
+                current=$(read_generation "$state") || return
+                if [[ "$current" == "$generation" && "$scheduler_current" == "$scheduler_generation" ]]; then return "$rc"; fi
+            fi
+        fi
         echo 'sccache: generation changed; restarting interrupted work' >&2
     done
 }
@@ -102,6 +157,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 case "${1:-}" in
     wait) [[ $# == 2 ]] || exit 64; wait_generation "$2" ;;
     retry|interrupt) resume_main "$@" ;;
-    *) echo 'Usage: sccache-resume wait STATE | retry|interrupt STATE -- COMMAND [ARG...]' >&2; exit 64 ;;
+    *) echo 'Usage: sccache-resume wait STATE | retry|interrupt STATE [--scheduler-state FILE] -- COMMAND [ARG...]' >&2; exit 64 ;;
 esac
 fi

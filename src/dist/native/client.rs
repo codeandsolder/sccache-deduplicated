@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use futures::{StreamExt as _, stream::FuturesUnordered};
 mod staged_file;
 use staged_file::{StageDirectories, StagedFile};
 
@@ -24,9 +25,9 @@ use crate::build_runtime::{
     ActionMode, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob, OutputKind,
     PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
-        BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
-        NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
-        RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
+        BlobSourcePlan, ClientDeliveryObservation, EarlyArtifactReceipt, InputDemand, InputPoll,
+        NativeAdmission, NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply,
+        RecomputeQuoteRequest, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
     },
 };
 
@@ -170,6 +171,8 @@ impl NativeProgress {
     }
 }
 
+pub(super) type EarlyGroups = BTreeMap<String, Arc<super::result_session::NativeResultSession>>;
+
 pub(super) trait InputProvider {
     fn trace_context(&self) -> Option<TraceContext> {
         activity::trace_context()
@@ -179,11 +182,28 @@ pub(super) trait InputProvider {
         progress.apply();
         Ok(())
     }
+    fn early_groups(&self) -> EarlyGroups {
+        BTreeMap::new()
+    }
+
+    fn early_artifact(&mut self, _receipt: EarlyArtifactReceipt) -> Result<()> {
+        bail!("unexpected early artifact")
+    }
+
     fn manifest(&mut self, tree: TreeId) -> Result<TreeManifest>;
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>>;
 }
 
-pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>);
+pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>, Option<EarlyLocal<'a>>);
+
+struct EarlyLocal<'a> {
+    requested: &'a BTreeSet<String>,
+    destinations: &'a super::intermediate::Destinations,
+    groups: EarlyGroups,
+    umask: Option<u32>,
+    max_result_bytes: u64,
+    action: &'a super::action::ActionControl,
+}
 
 impl<'a> LocalInputs<'a> {
     pub(super) fn new(spec: &ExecutionSpec, inputs: &'a [PreparedTree]) -> Result<Self> {
@@ -196,7 +216,30 @@ impl<'a> LocalInputs<'a> {
             inputs.keys().copied().collect::<BTreeSet<_>>() == spec.input_trees(),
             "prepared native inputs differ from the action declaration"
         );
-        Ok(Self(inputs))
+        Ok(Self(inputs, None))
+    }
+
+    fn enable_early(
+        &mut self,
+        spec: &'a ExecutionSpec,
+        destinations: &'a super::intermediate::Destinations,
+        groups: &BTreeMap<Ticket, Arc<super::result_session::NativeResultSession>>,
+        policy: &NativeBuildPolicy,
+        action: &'a super::action::ActionControl,
+    ) -> Result<()> {
+        let groups =
+            super::result_session::early_groups(destinations.early_sessions(spec), groups)?;
+        if !groups.is_empty() {
+            self.1 = Some(EarlyLocal {
+                requested: &spec.early_outputs,
+                destinations,
+                groups,
+                umask: policy.delivery_umask,
+                max_result_bytes: policy.max_result_bytes,
+                action,
+            });
+        }
+        Ok(())
     }
 
     fn matching_sources(&self, id: ContentId) -> impl Iterator<Item = OpenedBlob> + '_ {
@@ -224,6 +267,23 @@ impl<'a> LocalInputs<'a> {
 }
 
 impl InputProvider for LocalInputs<'_> {
+    fn early_groups(&self) -> EarlyGroups {
+        self.1
+            .as_ref()
+            .map_or_else(BTreeMap::new, |early| early.groups.clone())
+    }
+
+    fn early_artifact(&mut self, receipt: EarlyArtifactReceipt) -> Result<()> {
+        let early = self.1.as_ref().context("unexpected early output")?;
+        ensure!(
+            receipt.blob.size <= early.max_result_bytes,
+            "early output exceeds result size limit"
+        );
+        early
+            .destinations
+            .install_early(early.requested, receipt, early.umask, early.action)
+    }
+
     fn manifest(&mut self, tree: TreeId) -> Result<TreeManifest> {
         Ok(self.tree(tree)?.manifest().clone())
     }
@@ -724,21 +784,20 @@ impl NativeCacheClient {
         self.check_action()?;
         let policy = selection.build;
         let started = Instant::now();
-        let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
         let destinations = super::intermediate::Destinations::new(
             spec,
             destinations,
             policy.relocate_split_dwarf,
         )?;
+        let mut inputs = LocalInputs::new(spec, inputs)?;
         retained.extend(destinations.sessions());
-        let groups = retained
-            .into_iter()
-            .map(|token| {
-                let (registry, uid) = retention.context("retention registry unavailable")?;
-                registry.get(uid, token)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let groups = super::result_session::resolve_groups(retained, retention)?;
+        let action = self
+            .action
+            .as_ref()
+            .context("missing native action lifetime")?;
+        inputs.enable_early(spec, &destinations, &groups, policy, action)?;
         let selected = destinations.eager.keys().cloned().collect();
         let mut outcome = self.acquire_action_checked(spec, &mut inputs, selection, &selected)?;
         loop {
@@ -796,15 +855,13 @@ impl NativeCacheClient {
                     };
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
-                        for group in groups {
-                            delivery.retain(&group, &manifest, policy.renewal_interval)?;
+                        for group in groups.values() {
+                            delivery.retain(group, &manifest, policy.renewal_interval)?;
                         }
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let output = staged.install_action(
-                        self.action
-                            .as_ref()
-                            .context("missing native action lifetime")?,
+                        action,
                         &destinations,
                         &manifest,
                         policy.delivery_umask,
@@ -1123,7 +1180,7 @@ impl NativeCacheClient {
         let allocation = allocation.clone();
         let ticket = pin.ticket;
         let max_result_bytes = policy.max_result_bytes;
-        let worker = crate::util::spawn_on(runtime, async move {
+        let mut worker = crate::util::spawn_on(runtime, async move {
             observer
                 .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
                 .await
@@ -1145,11 +1202,44 @@ impl NativeCacheClient {
         if !terminal {
             supply?;
         }
-        runtime.block_on(self.action_wait(async {
-            worker
-                .await
-                .context("native worker observation task failed")?
-        }))
+        // Start watches only once input demands are serviced. Each requested
+        // output is independently authorized under the exact destination mount.
+        // The synchronous input provider remains the sole IPC stream owner.
+        let mut early = inputs
+            .early_groups()
+            .into_iter()
+            .map(|(name, group)| async move {
+                group
+                    .retain_early(
+                        self,
+                        ticket,
+                        &name,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+            })
+            .collect::<FuturesUnordered<_>>();
+        loop {
+            let ready = runtime.block_on(self.action_wait(async {
+                tokio::select! {
+                    biased;
+                    result = &mut worker => Ok(std::ops::ControlFlow::Break(
+                        result.context("native worker observation task failed")??,
+                    )),
+                    receipt = early.next(), if !early.is_empty() => Ok(std::ops::ControlFlow::Continue(receipt)),
+                }
+            }))?;
+            match ready {
+                std::ops::ControlFlow::Break(result) => return Ok(result),
+                std::ops::ControlFlow::Continue(Some(Ok(Some(receipt)))) => {
+                    inputs.early_artifact(receipt)?;
+                }
+                std::ops::ControlFlow::Continue(Some(Err(error))) => {
+                    debug!("early output unavailable: {error:#}");
+                }
+                std::ops::ControlFlow::Continue(_) => {}
+            }
+        }
     }
 
     fn finish_remote<'a>(
@@ -1719,6 +1809,7 @@ mod result_tests {
         }
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

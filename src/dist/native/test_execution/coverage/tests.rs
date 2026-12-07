@@ -26,6 +26,7 @@ fn case(name: &str) -> Result<TestCase> {
     let root = TreeId(ContentId::of(b"fixture root").0);
     let spec = ProfileMode::Exit.configure(
         ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: BTreeSet::new(),
             scratch: BTreeSet::new(),
