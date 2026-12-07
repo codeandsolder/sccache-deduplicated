@@ -430,12 +430,8 @@ impl CommandInputs {
         if flag == b"--oformat" {
             self.observes_archive_layout = true;
         }
-        if (flag == b"--trace-symbol" || flag.starts_with(b"-y"))
-            && value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some()
-        {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok((flag == b"--trace-symbol" || flag.starts_with(b"-y"))
+            && value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some())
     }
 
     /// Handle mode and output policy independently of file operands.

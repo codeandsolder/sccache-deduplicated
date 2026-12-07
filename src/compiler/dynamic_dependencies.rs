@@ -186,7 +186,7 @@ fn resolve_loader(
         return memo.run_sync(super::probe_memo::Invocation::from_environment(
             interpreter,
             cwd,
-            environment.clone(),
+            environment,
             arguments,
             None,
         ));
