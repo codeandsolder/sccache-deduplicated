@@ -1660,6 +1660,7 @@ fn cancelled_action(
         renewal_interval: Duration::from_secs(2),
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
+        exact_diagnostics: false,
     };
     thread::scope(|scope| {
         let (done, completion) = std::sync::mpsc::channel();
@@ -2078,6 +2079,7 @@ fn verify_overlapping_result(
         renewal_interval: Duration::from_secs(2),
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
+        exact_diagnostics: false,
     };
     let output = client.run_action(
         spec,
@@ -2683,6 +2685,7 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
                 renewal_interval: Duration::from_secs(1),
                 max_result_bytes: limits().max_result_bytes,
                 delivery_umask: None,
+                exact_diagnostics: false,
             },
         );
         let Err(error) = result else {

@@ -45,7 +45,7 @@ use anyhow::ensure;
 use super::DiscoveryIntent;
 use super::NativeEligibility;
 use super::c_tokens::{identifier_continue, word_at, word_len};
-use super::canonical_native::{NativeCargoPaths, PreprocessedAnalysis, relocatable_object};
+use super::canonical_native::{NativeSourcePaths, PreprocessedAnalysis, relocatable_object};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -1017,7 +1017,7 @@ fn direct_native_target_preserves_actual_lto_linker_state() -> Result<()> {
 /// and then fingerprint a state different from the actual compilation.
 /// For assembly/other modes with no C frontend, use a C frontend solely to
 /// determine CPU codegen flags, not the syntax of the source.
-const fn native_probe_language(language: Language) -> &'static str {
+pub(super) const fn native_probe_language(language: Language) -> &'static str {
     match language {
         Language::Cxx | Language::CxxHeader | Language::CxxPreprocessed | Language::CxxModule => {
             "c++"
@@ -1783,6 +1783,19 @@ where
         };
         let mut parsed_args = self.parsed_args.clone();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
+            super::c_reproducibility::normalize_tuning(
+                creator,
+                &self.executable,
+                &mut parsed_args,
+                &cwd,
+                &env_vars,
+                pool,
+            )
+            .await;
+        }
+        let key_args = parsed_args.clone();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let null_input = if native_identity
             && matches!(
                 self.compiler.kind(),
@@ -1803,12 +1816,22 @@ where
         } else {
             false
         };
-        let canonical_native = NativeCargoPaths::discover(
-            &env_vars,
-            self.compiler.kind(),
-            self.compiler.version().as_deref(),
-            &parsed_args,
-        );
+        let canonical_native = if native_identity {
+            NativeSourcePaths::discover_native(
+                &env_vars,
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &parsed_args,
+                &cwd,
+            )
+        } else {
+            NativeSourcePaths::discover(
+                &env_vars,
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &parsed_args,
+            )
+        };
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
         }
@@ -1887,7 +1910,7 @@ where
         let native_resolution = native_codegen_resolution(
             creator,
             &self.executable,
-            &self.parsed_args,
+            &key_args,
             &cwd,
             &env_vars,
             self.compiler.kind(),
@@ -2014,7 +2037,11 @@ where
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|error| anyhow::anyhow!("invalid source argument: {error:?}"))?;
                 for value in strings {
-                    hash_length_prefixed(&mut digest, value.as_bytes());
+                    let value = canonical_native.as_ref().map_or_else(
+                        || OsString::from(&value),
+                        |paths| paths.argument_identity(OsStr::new(&value)),
+                    );
+                    hash_length_prefixed(&mut digest, value.as_encoded_bytes());
                 }
             }
             // PATH and loader selection are represented by the actual
@@ -2310,12 +2337,12 @@ where
             )
             && parsed_args.language == Language::AssemblerToPreprocess
         {
-            super::gcc::dist_common_args(&self.parsed_args, false)
+            super::gcc::dist_common_args(&key_args, false)
         } else {
-            self.parsed_args.common_args.clone()
+            key_args.common_args.clone()
         };
         #[cfg(not(feature = "dist-client"))]
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
+        let mut common_and_arch_args = key_args.common_args.clone();
         // Native workers execute the lowered target arguments. Key that
         // exact representation instead of both the request and a separate
         // fingerprint of its expansion.
@@ -2323,7 +2350,13 @@ where
         if native_identity && let Some(resolution) = &native_resolution {
             common_and_arch_args = resolution.rewrite_arguments(common_and_arch_args);
         }
-        common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        common_and_arch_args.extend(key_args.arch_args.clone());
+        if let Some(paths) = &canonical_native {
+            common_and_arch_args = common_and_arch_args
+                .iter()
+                .map(|argument| paths.argument_identity(argument))
+                .collect();
+        }
         let debug_compilation_dir = (!canonical_section_assembly
             && matches!(
                 self.compiler.kind(),
@@ -2353,10 +2386,40 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
+        // Preserve the actual filesystem and option identity when the
+        // compiler can serialize paths that are not ordinary debug markers.
+        // We still realize the requested/default debug maps, and still use
+        // deterministic backend options, but cannot alias these receipts.
+        let exact_source_coordinates = native_identity
+            && (super::canonical_native::serialized_compiler_paths(&parsed_args)
+                || (canonical_native.is_some()
+                    && super::canonical_native::assembly_observes_coordinates(
+                        parsed_args.language,
+                        &preprocessor_output,
+                    )));
+        if exact_source_coordinates {
+            let mut digest = CompilerKeyHasher::audited("c-serialized-source-coordinates");
+            digest.delimiter(b"native-c-physical-source-coordinates-v1");
+            hash_length_prefixed(&mut digest, cwd.as_os_str().as_encoded_bytes());
+            hash_length_prefixed(
+                &mut digest,
+                parsed_args.input.as_os_str().as_encoded_bytes(),
+            );
+            for arguments in [
+                &parsed_args.preprocessor_args,
+                &parsed_args.common_args,
+                &parsed_args.arch_args,
+            ] {
+                hash_arguments(&mut digest, arguments, &[]);
+            }
+            extra_hashes.push(digest.finish());
+        }
+
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let relative = source_observation
-            .as_ref()
-            .is_some_and(|(_, _, absolute)| !absolute);
+        let relative = !exact_source_coordinates
+            && source_observation
+                .as_ref()
+                .is_some_and(|(_, _, absolute)| !absolute);
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let relative = false;
         let analysis = {
@@ -2368,10 +2431,10 @@ where
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source_replay = source_observation.map(|(_, paths, absolute_identity)| {
-            let prefix_maps = if absolute_identity {
+            let prefix_maps = if absolute_identity || exact_source_coordinates {
                 Vec::new()
             } else {
-                let mut maps = NativeCargoPaths::relative_source_maps(
+                let mut maps = NativeSourcePaths::relative_source_maps(
                     &cwd,
                     &parsed_args.input,
                     &paths,
@@ -2388,6 +2451,11 @@ where
                 prefix_maps,
             }
         });
+        if let Some(identity) = canonical_native.as_ref().and_then(|paths| {
+            paths.builtin_file_identity(&preprocessor_output, &key_args, &cwd, self.compiler.kind())
+        }) {
+            extra_hashes.push(identity);
+        }
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
             if !relocate_native_object {
@@ -2415,10 +2483,12 @@ where
             }
             canonical_assembly.as_deref().map_or_else(
                 || {
-                    if debug_compilation_dir.is_some() || native_source {
+                    if exact_source_coordinates {
+                        Cow::Borrowed(preprocessor_output.as_slice())
+                    } else if debug_compilation_dir.is_some() || native_source {
                         Cow::Borrowed(mapped_input.as_ref())
                     } else {
-                        NativeCargoPaths::native_line_marker_identity(&mapped_input)
+                        NativeSourcePaths::native_line_marker_identity(&mapped_input)
                     }
                 },
                 Cow::Borrowed,
@@ -2439,6 +2509,21 @@ where
         } else {
             session.basedirs()
         };
+
+        if native_identity
+            && let Some(seed) =
+                super::c_reproducibility::implicit_gcc_seed(super::c_reproducibility::SeedInput {
+                    kind: self.compiler.kind(),
+                    args: &parsed_args,
+                    cwd: &cwd,
+                    paths: canonical_native.as_ref(),
+                    compiler: compiler_digest,
+                    preprocessed: &key_input,
+                })
+        {
+            common_and_arch_args.push(seed.clone());
+            parsed_args.common_args.push(seed);
+        }
 
         let key = HashKeyParams::new(
             compiler_digest,
