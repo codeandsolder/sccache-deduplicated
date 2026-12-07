@@ -1159,7 +1159,7 @@ fn result_eviction_claim_blocks_all_aliases_but_not_unrelated_results() -> Resul
     let b = store
         .publish(&action("b"), &manifest, vec![], ActionMode::Reuse)?
         .action;
-    let mut other = manifest.clone();
+    let mut other = manifest;
     other.stderr = Some(blob);
     let c = store
         .publish(&action("c"), &other, vec![], ActionMode::Reuse)?
