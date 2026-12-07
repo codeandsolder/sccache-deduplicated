@@ -173,15 +173,23 @@ mod tests {
                 .phase,
             "cache_lookup"
         );
+        let expiry = now
+            + Duration::from_secs(2)
+            + sccache_timing::timeouts().scheduler_live_trace_lifetime();
         assert_eq!(
-            registry.snapshot(now + Duration::from_secs(12))?.rows,
+            registry.snapshot(expiry - Duration::from_millis(1))?.active,
+            2
+        );
+        assert_eq!(
+            registry.snapshot(expiry)?.rows,
             [] as [crate::wire::LiveTraceRow; 0]
         );
-        registry.report(peer, report.clone(), now + Duration::from_secs(13))?;
+        registry.report(peer, report.clone(), expiry)?;
         report.active = 0;
         report.requests.clear();
-        registry.report(peer, report, now + Duration::from_secs(14))?;
-        assert_eq!(registry.snapshot(now + Duration::from_secs(14))?.active, 0);
+        let cleared = expiry + Duration::from_secs(1);
+        registry.report(peer, report, cleared)?;
+        assert_eq!(registry.snapshot(cleared)?.active, 0);
         Ok(())
     }
 }

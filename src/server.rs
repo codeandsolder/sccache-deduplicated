@@ -3081,22 +3081,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn control_rpc_heartbeats_do_not_extend_deadline() -> Result<()> {
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let budget = heartbeat * 2 + heartbeat / 2;
+        let started = time::Instant::now();
         let (tx, mut rx) = mpsc::unbounded();
         let mut sink = tx.sink_err_into::<Error>();
         let monitor = SccacheService::<ProcessCommandCreator>::monitor_control(
             &mut sink,
             future::pending::<Result<()>>(),
-            Duration::from_secs(31),
+            budget,
         );
         tokio::pin!(monitor);
         let result = async {
-            for _ in 0..2 {
+            for tick in 1..=2 {
                 assert!(matches!(
                     rx.next().await,
                     Some(Frame::Message {
                         message: Response::Heartbeat
                     })
                 ));
+                assert_eq!(started.elapsed(), heartbeat * tick);
             }
             assert!(matches!(
                 rx.next().await,
@@ -3104,6 +3108,7 @@ mod tests {
                     message: Response::RequestAborted(_)
                 })
             ));
+            assert_eq!(started.elapsed(), budget);
             Ok::<_, Error>(())
         };
         let (error, received) = tokio::join!(monitor, result);
@@ -3115,6 +3120,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeat_reports_age_without_resetting_phase_deadline() -> Result<()> {
         let (service, request) = watchdog_fixture(31);
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let budget = service.compile_limits.budget(Phase::DetectCompiler);
         let registration = service.activities.begin(&request);
         let activity = Arc::clone(&registration.activity);
         let (tx, mut rx) = mpsc::unbounded();
@@ -3122,7 +3129,8 @@ mod tests {
         let monitor =
             service.monitor_compile(&activity, &mut sink, future::pending::<Result<()>>());
         tokio::pin!(monitor);
-        for elapsed in [15_000, 30_000] {
+        let mut elapsed = heartbeat;
+        while elapsed < budget {
             let frame = tokio::select! {
                 message = rx.next() => message.context("heartbeat channel closed")?,
                 result = &mut monitor => bail!("premature watchdog completion: {result:?}"),
@@ -3134,11 +3142,13 @@ mod tests {
                 bail!("not a progress notification");
             };
             assert_eq!(snapshot.phase, Phase::DetectCompiler);
-            assert_eq!(snapshot.phase_age_ms, elapsed);
+            assert_eq!(Duration::from_millis(snapshot.phase_age_ms), elapsed);
+            elapsed += heartbeat;
         }
         let error = monitor.await.expect_err("stranded phase must expire");
         assert!(error.to_string().contains("DetectCompiler phase deadline"));
-        assert_eq!(activity.snapshot().phase_age_ms, 45_000);
+        let age = Duration::from_millis(activity.snapshot().phase_age_ms);
+        assert!(age >= budget && age < budget + heartbeat);
         drop(registration);
         assert_eq!(
             service.activities.snapshots(),
@@ -3150,19 +3160,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn real_phase_transition_allows_long_compilation_and_completion() -> Result<()> {
         let (service, request) = watchdog_fixture(20);
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let transition = Duration::from_secs(11);
+        let execution = Duration::from_secs(60);
         let registration = service.activities.begin(&request);
         let activity = &registration.activity;
         let (tx, mut rx) = mpsc::unbounded();
         let mut sink = tx.sink_err_into::<Error>();
         let work = activity::scope(activity, async {
-            time::sleep(Duration::from_secs(10)).await;
+            time::sleep(transition).await;
             activity::phase(Phase::CompilerQuery);
-            time::sleep(Duration::from_secs(60)).await;
+            time::sleep(execution).await;
             Ok::<_, Error>(42)
         });
         let monitor = service.monitor_compile(activity, &mut sink, work);
         tokio::pin!(monitor);
-        for age in [5_000, 20_000, 35_000, 50_000] {
+        let mut elapsed = heartbeat;
+        while elapsed < transition + execution {
             let frame = tokio::select! {
                 message = rx.next() => message.context("heartbeat channel closed")?,
                 result = &mut monitor => bail!("premature watchdog completion: {result:?}"),
@@ -3173,8 +3187,14 @@ mod tests {
             else {
                 bail!("not a progress notification");
             };
-            assert_eq!(snapshot.phase, Phase::CompilerQuery);
-            assert_eq!(snapshot.phase_age_ms, age);
+            let (phase, age) = if elapsed < transition {
+                (Phase::DetectCompiler, elapsed)
+            } else {
+                (Phase::CompilerQuery, elapsed - transition)
+            };
+            assert_eq!(snapshot.phase, phase);
+            assert_eq!(Duration::from_millis(snapshot.phase_age_ms), age);
+            elapsed += heartbeat;
         }
         assert_eq!(monitor.await?, 42);
         Ok(())
