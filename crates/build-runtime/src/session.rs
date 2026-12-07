@@ -229,6 +229,7 @@ impl PendingAction {
 
 struct TreeDelivery {
     action: Ticket,
+    origin: crate::PeerId,
     id: TreeId,
     input: Arc<InputManifest>,
     packages: BTreeMap<ContentId, RemoteTree>,
@@ -1347,6 +1348,11 @@ impl NativeSessions {
                 .get(&id)
                 .context("missing admitted input manifest")?,
         );
+        let origin = state
+            .allocation
+            .as_ref()
+            .context("missing delegated action allocation")?
+            .requester;
         let manifest = input.manifest.clone();
         drop(state);
         let ticket = self.register(
@@ -1354,6 +1360,7 @@ impl NativeSessions {
             reader,
             Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
                 action: action_ticket,
+                origin,
                 id,
                 input,
                 packages: BTreeMap::new(),
@@ -1645,7 +1652,7 @@ impl NativeSessions {
     }
 
     /// Authorize exact content delivery under a live result or input-tree
-    /// lease. Return the known worker producer, if any.
+    /// lease. Return per-blob authoritative producer evidence in request order.
     ///
     /// # Errors
     /// Returns an error for expired tickets, invalid leases or undeclared content.
@@ -1654,7 +1661,7 @@ impl NativeSessions {
         ticket: Ticket,
         reader: Publisher,
         blobs: &[BlobRef],
-    ) -> Result<Option<crate::PeerId>> {
+    ) -> Result<Vec<Option<crate::PeerId>>> {
         ensure!(
             !blobs.is_empty() && blobs.len() <= crate::wire::MAX_SOURCE_BATCH,
             "invalid content source batch"
@@ -1675,10 +1682,16 @@ impl NativeSessions {
             Phase::Ready(Ready::Result(lease)) => {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 ensure!(declared(lease.blobs()), "undeclared result source");
-                return Ok(Some(lease.worker()));
+                Ok(vec![Some(lease.worker()); blobs.len()])
             }
             Phase::Ready(Ready::Tree(delivery)) => {
                 ensure!(declared(&delivery.input.blobs), "undeclared input source");
+                let Publisher::Worker { peer, .. } = reader else {
+                    bail!("input source requires a delegated worker");
+                };
+                let origin = delivery.origin;
+                drop(state);
+                self.retained.input_sources(origin, peer, blobs)
             }
             _ => {
                 let preview = state
@@ -1688,11 +1701,9 @@ impl NativeSessions {
                     declared(&preview.blobs()?),
                     "undeclared negotiated result source"
                 );
-                return Ok(producer);
+                Ok(vec![producer; blobs.len()])
             }
         }
-        drop(state);
-        Ok(None)
     }
 
     /// Register only the exact content the assigned worker still lacks.

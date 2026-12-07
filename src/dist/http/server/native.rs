@@ -1726,8 +1726,7 @@ fn dispatch(
                     .map(Some)
                     .collect::<Vec<_>>()
             } else {
-                let producer = sessions.authorize_blob_sources(ticket, publisher, &blobs)?;
-                vec![producer; blobs.len()]
+                sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
             let recipient = match publisher {
                 Publisher::Client => BlobRecipient::Client(request.id()),

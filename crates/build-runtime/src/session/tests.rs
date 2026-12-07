@@ -338,7 +338,7 @@ fn decoded_download(
     if let Some(blob) = result_blob {
         assert_eq!(
             service.authorize_blob_sources(ticket, publisher, &[blob])?,
-            Some(test_peer(1))
+            vec![Some(test_peer(1))]
         );
         let (file, encoding) = service
             .worker
@@ -1084,7 +1084,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        Some(worker)
+        vec![Some(worker)]
     );
     service.renew(ticket, Publisher::Client)?;
 
@@ -1274,7 +1274,7 @@ fn verify_failed_publication(
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, missing)?,
-        Some(worker)
+        vec![Some(worker)]
     );
     let mut bytes = Vec::new();
     decoded_download(service, ticket, Publisher::Client, missing[0].id)?.read_to_end(&mut bytes)?;
@@ -1639,6 +1639,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         receiver,
         Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
             action: Ticket([0; 32]),
+            origin: test_peer(3),
             id,
             input: Arc::new(InputManifest {
                 blobs: Arc::new(manifest.blobs()?),
@@ -1860,7 +1861,7 @@ fn verify_worker_tree_fetch(
     verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
-        None
+        vec![None]
     );
     assert!(
         service
@@ -3001,5 +3002,118 @@ fn retained_archive_projection_registers_only_authorized_derived_content() -> Re
     );
     service.close_retention(unrelated, other)?;
     drop(service);
+    Ok(())
+}
+
+#[test]
+fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<()> {
+    use crate::{OwnerProjection, TreeEntry, TreePath, archive::small_test_archive};
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let origin = test_peer(2);
+    let unrelated = test_peer(3);
+    let group = service.open_retention(origin)?;
+    let other_group = service.open_retention(unrelated)?;
+    let original = retain_projection_fixture(
+        &service,
+        group,
+        origin,
+        &small_test_archive(b"frontend metadata")?,
+    )?;
+    let projected =
+        match run(service.project_retained_archives(group, origin, &[original]))?.as_slice() {
+            [OwnerProjection::Projected(blob)] => *blob,
+            _ => bail!("expected a projected archive"),
+        };
+    let other = retain_projection_fixture(&service, other_group, unrelated, b"other owner")?;
+    let metadata = empty_root().root;
+    let tree = TreeManifest {
+        root: metadata,
+        entries: BTreeMap::from([
+            (
+                TreePath::new(b"projected".to_vec())?,
+                TreeEntry::File {
+                    blob: projected,
+                    metadata,
+                },
+            ),
+            (
+                TreePath::new(b"other".to_vec())?,
+                TreeEntry::File {
+                    blob: other,
+                    metadata,
+                },
+            ),
+        ]),
+    };
+    let id = tree.id()?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(metadata, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Refresh,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("expected fresh input action");
+    };
+    // A different receiver tests inter-worker routing. The fixture owner
+    // service itself resides on peer 1.
+    let peer = test_peer(4);
+    let worker = Publisher::Worker { peer, job: 17 };
+    service.schedule(ticket, &request, origin, selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            peer,
+            job: 17,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
+            auth: "test".into(),
+        }))
+    })?;
+    let read = service.open_tree(id, worker, ticket)?;
+    let batch = [projected, other, projected];
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &batch)?,
+        vec![Some(test_peer(1)), None, Some(test_peer(1))]
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, worker, &[original])
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(
+                read.ticket,
+                worker,
+                &[BlobRef {
+                    size: projected.size + 1,
+                    ..projected
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, Publisher::Worker { peer, job: 18 }, &batch)
+            .is_err()
+    );
+    assert_eq!(
+        service
+            .retained
+            .reap(Instant::now() + Duration::from_secs(11))?,
+        2
+    );
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &batch)?,
+        vec![None; 3]
+    );
+    service.close(read.ticket, worker)?;
+    service.close(ticket, Publisher::Client)?;
     Ok(())
 }

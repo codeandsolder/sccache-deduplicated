@@ -2253,7 +2253,12 @@ impl SchedulerIncoming for Scheduler {
                             .is_some_and(|residency| residency.may_contain(blob.id)),
                     )
                 };
-                (Some(*id) != requester
+                ((Some(*id) != requester
+                    || (producer == Some(*id)
+                        && matches!(
+                            recipient,
+                            sccache::build_runtime::wire::BlobRecipient::Worker(_)
+                        )))
                     && (producer == Some(*id)
                         || (details.last_seen.elapsed() < Duration::from_secs(20)
                             && details.last_error.is_none()))
@@ -3005,6 +3010,21 @@ mod scheduler_tests {
         )?;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].server, peer);
+        // A proven logical owner can serve its own missing physical blob.
+        let local = scheduler.native_blob_sources(
+            blob,
+            Some(requester),
+            sccache::build_runtime::wire::BlobRecipient::Worker(requester),
+            Some(requester),
+            None,
+        )?;
+        assert_eq!(
+            local
+                .first()
+                .context("missing local retained source")?
+                .server,
+            requester
+        );
         let recovery = scheduler.native_blob_sources(
             blob,
             None,
