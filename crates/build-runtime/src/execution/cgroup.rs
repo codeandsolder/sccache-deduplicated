@@ -40,7 +40,7 @@ pub struct CompilerCgroup {
 impl CompilerCgroup {
     /// Prepare a CPU/I/O-weighted sibling of the daemon subgroup. The service
     /// manager must delegate both controllers and launch the daemon in
-    /// `sccache-daemon` (systemd DelegateSubgroup).
+    /// `sccache-daemon` (systemd `DelegateSubgroup`).
     /// # Errors
     /// Invalid weights, missing delegation, occupied compiler group or kernel
     /// rejection of a controller or its configured weights.
