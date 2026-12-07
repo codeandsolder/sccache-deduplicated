@@ -925,6 +925,11 @@ mod tests {
         );
         resolver.finish_edges();
         let graph = resolver.graph;
+        assert_acquired_graph(&graph, parent)?;
+        Ok(())
+    }
+
+    fn assert_acquired_graph(graph: &Graph, parent: usize) -> Result<()> {
         let edges = &graph.units[parent].edges;
         assert_eq!(edges.len(), 2);
         for edge in edges {
@@ -934,7 +939,7 @@ mod tests {
             match edge.alias.as_str() {
                 "a" => {
                     assert_eq!(unit.features, BTreeSet::from([String::from("extra")]));
-                    assert!(unit.edges.is_empty());
+                    assert_eq!(unit.edges, Vec::<Edge>::new());
                 }
                 "b" => {
                     assert!(unit.features.is_empty());
