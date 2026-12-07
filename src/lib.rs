@@ -38,6 +38,8 @@ mod compiler;
 mod runtime_requirements;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod script_supervisor;
 pub mod session;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -103,6 +105,16 @@ pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 /// Must be called at fresh single-threaded executable startup, before any
 /// runtime initialization or acquisition of owned nonstandard descriptors.
 pub unsafe fn main() {
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(result) = script_supervisor::run_if_requested() {
+        std::process::exit(match result {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("sccache build script supervisor: {error:#}");
+                2
+            }
+        });
+    }
     #[cfg(target_os = "linux")]
     if let Some(result) = server::shared::run_if_requested() {
         std::process::exit(match result {
