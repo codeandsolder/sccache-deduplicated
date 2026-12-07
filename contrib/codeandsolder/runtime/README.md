@@ -116,15 +116,16 @@ frontend selects the same policy automatically. The managed build still
 runs as the caller UID in a read-only image, with no Docker socket. This
 policy is for trusted managed builds only; ordinary sessions without leased
 intermediates retain Docker's default restrictions.
-The exclusive top-level managed Cargo command uses a stable primary
-intermediate path inside the private runtime. A runtime-owned read-only
-Cargo configuration assigns nested subprocess Cargo calls a distinct
-workspace-hashed directory in that same leased filesystem. Both primary and
-nested outputs remain leased and reclaimed together. Concurrent independent
-runtime invocations have separate physical /tmp mounts; they do not share
-locks or files. An explicit CARGO_BUILD_BUILD_DIR is caller-owned and does
-not install the runtime's default primary/nested policy. Arbitrary shell
-sessions and direct host invocations retain independent per-command leases.
+The runtime explicitly selects the exclusive primary Cargo launcher. Its
+private /tmp has a stable primary intermediate directory for the outer
+stock Cargo invocation, selected by Cargo's own command-line configuration.
+Recursive stock Cargo and external Cargo subcommands inherit a
+workspace-hashed template inside the same lease. This avoids applying an
+ancestor-directory configuration to unrelated Cargo processes. An
+independent launcher that clears the inherited build-directory selection
+creates a separate unique lease, including inside the managed runtime.
+Concurrent runtimes own separate physical /tmp mounts; they do not share
+locks or files. Explicit caller-owned build directories remain unchanged.
 The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
 inside the container.
