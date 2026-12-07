@@ -292,6 +292,13 @@ impl Incoming {
                     Some(handler) => match handler(link.remote, body).await {
                         Ok(bytes) if bytes.len() <= MAX_BODY => Ok(bytes),
                         Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
+                        Err(error)
+                            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                error.kind() == std::io::ErrorKind::WouldBlock
+                            }) =>
+                        {
+                            Err(Fault::Busy)
+                        }
                         Err(error) => {
                             let mut message = format!("{error:#}");
                             message.truncate(message.floor_char_boundary(2048));

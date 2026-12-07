@@ -102,6 +102,15 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
     Ok(())
 }
 
+struct Exit(Option<oneshot::Sender<()>>);
+impl Drop for Exit {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
 #[tokio::test]
 async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -113,14 +122,6 @@ async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     let (entered, waiting) = oneshot::channel();
     let (exited, done) = oneshot::channel();
     let state = std::sync::Mutex::new(Some((entered, exited)));
-    struct Exit(Option<oneshot::Sender<()>>);
-    impl Drop for Exit {
-        fn drop(&mut self) {
-            if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
-            }
-        }
-    }
     let _wait = mesh.register(8, move |_, _| {
         let channels = state
             .lock()

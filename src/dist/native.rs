@@ -388,8 +388,25 @@ impl NativeCacheClient {
             .await
     }
 
+    #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn poll_input(&self, ticket: Ticket) -> Result<InputPoll> {
         self.control("poll_input", &ticket)
+    }
+
+    pub(super) async fn watch_input(
+        &self,
+        ticket: Ticket,
+        deadline: transport::RequestDeadline,
+    ) -> Result<InputPoll> {
+        self.mesh_watch(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            crate::build_runtime::wire::MESH_WAIT_INPUT,
+            &ticket,
+            deadline,
+        )
+        .await
     }
 
     #[cfg(all(test, feature = "dist-server"))]
@@ -1198,7 +1215,7 @@ fn interrupted_http(error: &wreq::Error) -> bool {
         || error.is_decode()
 }
 
-fn retryable_transport_error(error: &anyhow::Error) -> bool {
+pub(super) fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
         return interrupted_http(error)
             || error.status().is_some_and(|status| {

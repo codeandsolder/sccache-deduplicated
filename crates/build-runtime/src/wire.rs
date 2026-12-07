@@ -419,7 +419,9 @@ pub struct InputDemand {
     pub blob: BlobRef,
 }
 
-/// Origin polling ends as soon as the executor has pinned every input.
+pub const MESH_WAIT_INPUT: u16 = 5;
+
+/// Input observation ends as soon as the executor has pinned every input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,

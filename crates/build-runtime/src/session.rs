@@ -284,6 +284,7 @@ struct Backfill {
     blob: BlobRef,
     requester: crate::PeerId,
     state: Mutex<BackfillState>,
+    changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -900,6 +901,7 @@ impl NativeSessions {
             let mut pending = flight.lock()?;
             if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
                 pending.claim = None;
+                flight.changes.send_replace(());
             }
         }
         Ok(())
@@ -1927,6 +1929,7 @@ impl NativeSessions {
                     blob,
                     requester,
                     state: Mutex::default(),
+                    changes: watch::channel(()).0,
                 });
                 flights.insert(key, Arc::downgrade(&flight));
                 flight
@@ -1934,6 +1937,7 @@ impl NativeSessions {
             action.demands.insert(blob.id, (tree, flight));
         }
         drop(flights);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }
@@ -1969,6 +1973,7 @@ impl NativeSessions {
             let mut flight_state = flight.lock()?;
             flight_state.complete = true;
             flight_state.claim = None;
+            flight.changes.send_replace(());
             drop(flight_state);
         }
         drop(state);
@@ -2003,11 +2008,13 @@ impl NativeSessions {
                     .is_some_and(|claim| claim.ticket == ticket)
                 {
                     pending.claim = None;
+                    flight.changes.send_replace(());
                 }
             }
             action.demands.clear();
             action.unavailable.clear();
             action.inputs_staged = true;
+            state.changes.send_replace(());
         }
         drop(state);
         Ok(())
@@ -2046,6 +2053,7 @@ impl NativeSessions {
             let mut pending = flight.lock()?;
             if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
                 pending.claim = None;
+                flight.changes.send_replace(());
             }
             if pending.complete {
                 continue;
@@ -2144,6 +2152,57 @@ impl NativeSessions {
             input: demand,
             offer: Box::new(routed),
         })
+    }
+
+    fn input_observers(&self, ticket: Ticket) -> Result<Vec<watch::Receiver<()>>> {
+        let session = self.get(ticket)?;
+        let state = Self::lock(&session)?;
+        let mut observers = vec![state.changes.subscribe()];
+        if let Phase::Pending(pending) = &state.phase {
+            observers.extend(
+                pending
+                    .demands
+                    .values()
+                    .map(|(_, flight)| flight.changes.subscribe()),
+            );
+        }
+        drop(state);
+        Ok(observers)
+    }
+
+    /// Wait for a sender-bound input offer or for staging to complete. The
+    /// subscription precedes selection so demand changes, claim release, and
+    /// session closure cannot be lost between the state check and the wait.
+    /// # Errors
+    /// Invalid origin, expired action, or worker ingress failure.
+    pub async fn wait_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        loop {
+            let mut observers = self.input_observers(ticket)?;
+            let result = self.poll_input(ticket, sender).await?;
+            if !matches!(result, InputPoll::Waiting) {
+                return Ok(result);
+            }
+            // Do not retain the session or shared claim while waiting.
+            let mut changes = observers
+                .iter_mut()
+                .map(|observer| Box::pin(observer.changed()))
+                .collect::<Vec<_>>();
+            poll_fn(|cx| {
+                if changes
+                    .iter_mut()
+                    .any(|change| change.as_mut().poll(cx).is_ready())
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
     }
 
     /// Commit the verified upload on its receiving worker. Replays are
@@ -2275,6 +2334,7 @@ impl NativeSessions {
             .is_some_and(|claim| claim.ticket == ticket)
         {
             pending.claim = None;
+            flight.changes.send_replace(());
         }
         action.unavailable.insert((declined, blob.id));
         if let Some((&alternate, _)) = action.inputs.iter().find(|(id, input)| {
@@ -2284,6 +2344,7 @@ impl NativeSessions {
             *tree = alternate;
         }
         drop(pending);
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }
