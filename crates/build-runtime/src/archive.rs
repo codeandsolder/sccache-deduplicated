@@ -8,6 +8,8 @@ use object::read::{
 use std::{borrow::Cow, io::Write};
 
 mod projection;
+#[cfg(all(test, unix, feature = "store"))]
+pub(crate) use projection::tests::small_test_archive;
 pub use projection::{ArchiveProjection, ProjectionReader};
 
 struct GnuArchive<'a, D> {

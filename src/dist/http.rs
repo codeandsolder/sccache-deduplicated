@@ -199,6 +199,7 @@ pub mod paths {
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
     pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
+    pub const WORKER_ARCHIVE_PROJECTION: &str = "/api/v1/distserver/archive_projection";
 
     #[must_use = "the path identifies the cluster RPC"]
     pub fn scheduler_job_state(job_id: JobId) -> String {
@@ -1233,11 +1234,27 @@ mod server {
                             let limit = state.handler.native_metadata_limit();
                             let operation: crate::build_runtime::wire::OwnerLeaseRequest =
                                 try_or_400_log!(req_id, native::metadata(request, limit));
+                            if matches!(operation, crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
                             let reply = try_or_500_log!(
                                 req_id,
                                 state.handler.handle_owner_lease(operation)
                             );
                             prepare_response(request, &reply)
+                        })
+                    },
+                ),
+            )
+            .route(
+                paths::WORKER_ARCHIVE_PROJECTION,
+                route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit().min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40)),
+                    |state: &WorkerHttp<S>, request| {
+                        logged(&state.request_count, request, |_| {
+                            native::owner_projection_response(request, state.handler.native_metadata_limit(), |operation| state.handler.handle_owner_lease(operation))
                         })
                     },
                 ),
@@ -1833,6 +1850,14 @@ mod server {
                 // replayable on the exact same group and immutable object.
                 // A lost response must not create another group or change
                 // the worker whose content the caller is retaining.
+                let path = if matches!(
+                    request,
+                    crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
+                ) {
+                    paths::WORKER_ARCHIVE_PROJECTION
+                } else {
+                    paths::WORKER_OWNER_LEASE
+                };
                 let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
                 drop(request);
                 let addresses = self.endpoints(server_id)?;
@@ -1846,7 +1871,7 @@ mod server {
                         let client = self.endpoint(server_id, address)?;
                         let result = async {
                             let response = client
-                                .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                                .request(http::Method::POST, path)?
                                 .timeout(timeout)
                                 .header("Content-Type", "application/octet-stream")
                                 .body(data)

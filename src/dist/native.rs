@@ -896,6 +896,28 @@ impl NativeCacheClient {
         self.control("retain_package", &(group, package))
     }
 
+    /// Derive link-facing identities from already retained exact originals.
+    ///
+    /// # Errors
+    /// Invalid batch, expired lease or invalid owner reply.
+    pub fn project_retained_archives(
+        &self,
+        group: Ticket,
+        originals: &[BlobRef],
+    ) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+        ensure!(
+            !originals.is_empty()
+                && originals.len() <= crate::build_runtime::wire::MAX_SOURCE_BATCH,
+            "invalid archive projection batch"
+        );
+        let outcomes: Vec<_> = self.replay_control("retain_projection", &(group, originals))?;
+        ensure!(
+            outcomes.len() == originals.len(),
+            "invalid archive projection response count"
+        );
+        Ok(outcomes)
+    }
+
     /// Renew a build lease in one RPC regardless of its artifact count.
     /// # Errors
     /// Returns an error for an expired or unauthorized lease.

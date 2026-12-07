@@ -139,6 +139,13 @@ impl NativeTransfer {
                 self.client.intermediate(uid, session)?.authorize(&blobs)?;
                 Ok(TransferReply::Ack)
             }
+            TransferRequest::IntermediateProjectArchives { session, originals } => {
+                let group = self.client.intermediate(uid, session)?;
+                let outcomes =
+                    tokio::task::spawn_blocking(move || group.project_archives(&originals))
+                        .await??;
+                Ok(TransferReply::IntermediateProjected(outcomes))
+            }
             TransferRequest::IntermediateRead { session, blob } => {
                 ensure!(
                     self.intermediate_read.is_none(),

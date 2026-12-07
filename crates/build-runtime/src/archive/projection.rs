@@ -322,4 +322,4 @@ impl<W: Write> Write for VerifiedWriter<'_, W> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -155,6 +155,21 @@ impl OwnerObject {
     }
 }
 
+/// Result of deriving the link-facing archive for an exact retained original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerProjection {
+    /// A derived identity is now retained by the group.
+    Projected(BlobRef),
+    /// The original is unchanged or does not admit a metadata-only projection.
+    Unchanged,
+    /// The original bytes could not be opened.
+    Unavailable,
+    /// The requested owner group is no longer live.
+    Expired,
+    /// Keeping this recipe would exceed the active owner metadata budget.
+    Capacity,
+}
+
 /// A scheduler-authorized retention group on one worker. A group can pin
 /// multiple exact result and tree closures; renewal is independent of object count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,9 +187,14 @@ pub enum OwnerLeaseRequest {
     Release {
         group: Ticket,
     },
+    /// Derive only from original content already retained by this group.
+    ProjectArchives {
+        group: Ticket,
+        originals: Vec<BlobRef>,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnerLeaseReply {
     Acquired(LeaseRenewal),
     Renewed(LeaseRenewal),
@@ -183,6 +203,8 @@ pub enum OwnerLeaseReply {
     Expired,
     Capacity,
     Released,
+    /// One outcome per original in request order.
+    Projections(Vec<OwnerProjection>),
 }
 
 /// Identity of the authenticated party permitted to publish a result.
@@ -461,6 +483,8 @@ pub const MAX_PACKAGE_OWNER_ASSOCIATIONS: usize = 4096;
 pub const MAX_PACKAGE_PINS: usize = 256;
 
 pub const MAX_SOURCE_BATCH: usize = 256;
+/// Limit cold archive derivation work per worker RPC.
+pub const MAX_ARCHIVE_PROJECTION_BATCH: usize = 64;
 pub const MAX_BLOB_SOURCES: usize = 4;
 
 /// Fixed header of an upload. Physical bytes follow in the declared encoding.

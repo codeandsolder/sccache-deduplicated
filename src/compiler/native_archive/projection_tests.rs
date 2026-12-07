@@ -105,13 +105,26 @@ fn verify_link(
     Ok(())
 }
 
-#[test]
-fn native_rust_archive_projection_preserves_real_link_outputs() -> Result<()> {
-    let rustc = std::env::var_os("RUSTC")
+fn oracle_rustc() -> Result<std::path::PathBuf> {
+    std::env::var_os("RUSTC")
         .or_else(|| option_env!("RUSTC").map(Into::into))
         .map(std::path::PathBuf::from)
         .or_else(|| which::which("rustc").ok())
-        .context("rustc not found")?;
+        .context("rustc not found")
+}
+
+#[cfg(feature = "dist-server")]
+pub fn projection_archive_fixture() -> Result<Vec<u8>> {
+    let rustc = oracle_rustc()?;
+    let temp = tempfile::tempdir()?;
+    std::fs::create_dir(temp.path().join("deps"))?;
+    let (bytes, _, _) = build_dependency(&rustc, temp.path(), "HTTP projection fixture", true, 42)?;
+    Ok(bytes)
+}
+
+#[test]
+fn native_rust_archive_projection_preserves_real_link_outputs() -> Result<()> {
+    let rustc = oracle_rustc()?;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::create_dir(root.join("deps"))?;

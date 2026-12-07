@@ -127,6 +127,10 @@ pub enum TransferRequest {
         offline: bool,
     },
     Abort,
+    IntermediateProjectArchives {
+        session: crate::build_runtime::wire::Ticket,
+        originals: Vec<crate::build_runtime::BlobRef>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +139,7 @@ pub enum TransferReply {
     Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
     Ack,
     IntermediateOpened(crate::build_runtime::wire::Ticket),
+    IntermediateProjected(Vec<crate::build_runtime::OwnerProjection>),
 }
 
 impl TransferRequest {
@@ -146,6 +151,7 @@ impl TransferRequest {
                 | Self::IntermediateRead { .. }
                 | Self::IntermediateChunk
                 | Self::IntermediatePackage { .. }
+                | Self::IntermediateProjectArchives { .. }
         )
     }
 }
@@ -165,6 +171,7 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediateChunk => "IntermediateChunk",
             Self::IntermediatePackage { .. } => "IntermediatePackage",
             Self::Abort => "Abort",
+            Self::IntermediateProjectArchives { .. } => "IntermediateProjectArchives",
         };
         f.write_str(name)
     }
@@ -177,6 +184,7 @@ impl std::fmt::Debug for TransferReply {
             Self::Chunk(bytes) => f.debug_tuple("Chunk").field(&bytes.len()).finish(),
             Self::Ack => f.write_str("Ack"),
             Self::IntermediateOpened(_) => f.write_str("IntermediateOpened"),
+            Self::IntermediateProjected(_) => f.write_str("IntermediateProjected"),
         }
     }
 }

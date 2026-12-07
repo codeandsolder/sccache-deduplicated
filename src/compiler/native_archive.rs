@@ -601,3 +601,10 @@ mod tests {
 
 #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
 mod projection_tests;
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    feature = "dist-server",
+    target_os = "linux"
+))]
+pub use projection_tests::projection_archive_fixture;

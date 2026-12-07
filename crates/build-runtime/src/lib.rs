@@ -112,8 +112,7 @@ mod owner_leases;
 mod owner_test_support;
 #[cfg(all(unix, feature = "store"))]
 pub use owner_leases::OwnerLeases;
-#[cfg(all(unix, feature = "store", feature = "archive"))]
-pub use owner_leases::OwnerProjection;
+pub use wire::OwnerProjection;
 
 #[cfg(all(unix, feature = "store"))]
 mod remote_owners;

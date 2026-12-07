@@ -19,6 +19,7 @@ pub(super) struct RetentionGroups {
 enum RetainedObject {
     Result(ResultId),
     Package(PackageIdentity),
+    Projection(PeerId),
 }
 
 struct Group {
@@ -29,6 +30,7 @@ struct Group {
     packages: BTreeMap<PackageIdentity, Arc<RemotePackage>>,
     workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
     blobs: BTreeMap<ContentId, (u64, RetainedObject)>,
+    projections: BTreeMap<ContentId, BlobRef>,
     add_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -105,7 +107,15 @@ impl Group {
         next_bytes: u64,
     ) {
         for (&blob, &size) in lease.blobs() {
-            self.blobs.entry(blob).or_insert((size, object));
+            self.blobs
+                .entry(blob)
+                .and_modify(|previous| {
+                    // A materialized original is a stronger source than a view.
+                    if matches!(previous.1, RetainedObject::Projection(_)) {
+                        *previous = (size, object);
+                    }
+                })
+                .or_insert((size, object));
         }
         self.workers
             .entry(lease.worker())
@@ -142,9 +152,19 @@ impl Group {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 Ok(lease.worker())
             }
+            RetainedObject::Projection(worker) => {
+                let group = self
+                    .workers
+                    .get(worker)
+                    .context("retained projection owner missing")?;
+                ensure!(group.valid(), NativeLeaseRejected::Expired);
+                Ok(*worker)
+            }
         }
     }
 }
+
+mod projection;
 
 impl NativeSessions {
     /// Start a bounded, peer-owned retention group independent of compile
@@ -173,6 +193,7 @@ impl NativeSessions {
                 packages: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
+                projections: BTreeMap::new(),
                 add_gate: Arc::new(tokio::sync::Mutex::new(())),
             },
         );

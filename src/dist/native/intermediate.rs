@@ -34,6 +34,28 @@ pub struct Content {
     packages: Mutex<BTreeMap<ContentId, u64>>,
 }
 
+/// Request owner-derived identities through the existing authenticated daemon.
+/// The caller must establish the exact linker role of every original.
+///
+/// # Errors
+/// Invalid or expired local session, or invalid projection reply.
+pub fn project_archives(
+    session: Ticket,
+    originals: Vec<crate::build_runtime::BlobRef>,
+) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+    let count = originals.len();
+    let TransferReply::IntermediateProjected(outcomes) = connection()?
+        .transfer(TransferRequest::IntermediateProjectArchives { session, originals })?
+    else {
+        anyhow::bail!("unexpected archive projection reply");
+    };
+    ensure!(
+        outcomes.len() == count,
+        "invalid archive projection response count"
+    );
+    Ok(outcomes)
+}
+
 impl Content {
     /// Resolve and pin a registry package through the managed daemon, then
     /// atomically publish its private source tree without copying file data.
