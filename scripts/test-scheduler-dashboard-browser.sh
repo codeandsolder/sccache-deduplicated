@@ -171,7 +171,7 @@ scheduler_id="$("$binary" --peer cluster-id --directory "$root/cluster")"
 mkdir -p "$root/client"
 jq -n --arg endpoint "https://$scheduler_endpoint" --arg id "$scheduler_id" --arg root "$root" '{dist:{scheduler_url:$endpoint,auth:{type:"token",token:"test-client"},cluster:{directory:($root+"/client"),ca_certificate:($root+"/cluster/ca.pem"),scheduler_id:$id}}}' > "$root/client.json"
 "$binary" --peer cluster-status --client-config "$root/client.json" >/dev/null
-await_js 'return document.querySelector("#topology").innerText.includes("2 identities") && [...document.querySelectorAll("#topology select option")].some(x => x.textContent.includes("Client"))'
+await_js 'return document.querySelector("#topology").innerText.includes("2 identities") && [...document.querySelectorAll("#topology select option")].some(x => x.textContent.includes("Node"))'
 # The browser sees actual maintenance state changes without page reload.
 touch "$root/drain"
 await_js 'return document.body.innerText.includes("DRAINING")'

@@ -335,7 +335,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
         snapshot.topology.hosts.push(node(
             id,
             worker.name.clone(),
-            HostRole::Worker,
+            HostRole::Node,
             if stale { "Heartbeat delayed" } else { "Online" },
             &placement.interfaces,
         ));
@@ -355,13 +355,24 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
         if now.saturating_duration_since(*seen) > dist::http::HEARTBEAT_TIMEOUT {
             continue;
         }
-        snapshot.topology.hosts.push(node(
-            id,
-            format!("Client {}", &id.to_string()[..12]),
-            HostRole::Client,
-            "Recently requested work",
-            &rates.interfaces,
-        ));
+        let identity = id.to_string();
+        // A submission is another observation of the same node. In
+        // particular it must not overwrite the registered name or online
+        // status with a synthetic origin-only topology row.
+        if !snapshot
+            .topology
+            .hosts
+            .iter()
+            .any(|host| host.id == identity)
+        {
+            snapshot.topology.hosts.push(node(
+                id,
+                format!("Node {}", &identity[..12]),
+                HostRole::Node,
+                "Recently requested work",
+                &rates.interfaces,
+            ));
+        }
         peer_links(&mut snapshot, id, &rates.peers);
     }
     drop(clients);

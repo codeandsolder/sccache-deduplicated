@@ -133,8 +133,7 @@ pub struct ConcurrentGroup {
 #[serde(rename_all = "snake_case")]
 pub enum HostRole {
     Scheduler,
-    Worker,
-    Client,
+    Node,
     Upstream,
 }
 

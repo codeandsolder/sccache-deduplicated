@@ -127,7 +127,7 @@ impl PackageService {
         Ok((package, false))
     }
     async fn import(&self, request: &mut Request) -> Result<(VerifiedPackage, bool)> {
-        let peer = Peer::Client(request.id()).on_path(request.path());
+        let peer = Peer::Node(request.id()).on_path(request.path());
         let stream = request
             .body_stream()
             .context("missing original package body")?;
@@ -1079,8 +1079,7 @@ fn blob_transfer_meter(
     exact: Option<u64>,
 ) -> crate::build_runtime::TransferMeter {
     let peer = match recipient {
-        BlobRecipient::Client(id) => Peer::Client(id),
-        BlobRecipient::Worker(id) => Peer::Worker(id),
+        BlobRecipient::Client(id) | BlobRecipient::Worker(id) => Peer::Node(id),
         BlobRecipient::Scheduler => Peer::Other,
     }
     .on_path(request.path());
@@ -1275,7 +1274,7 @@ pub(super) async fn worker_ingress_upload(
         return StatusCode::FORBIDDEN.into_response();
     }
     let sender = request.id();
-    let peer = Peer::Client(sender).on_path(request.path());
+    let peer = Peer::Node(sender).on_path(request.path());
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }

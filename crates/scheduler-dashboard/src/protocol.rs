@@ -305,8 +305,8 @@ mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.topology.hosts = vec![
             host("a", HostRole::Scheduler),
-            host("b", HostRole::Worker),
-            host("c", HostRole::Client),
+            host("b", HostRole::Node),
+            host("c", HostRole::Node),
         ];
         snapshot.topology.links = vec![NetworkLink {
             id: "a-b".into(),

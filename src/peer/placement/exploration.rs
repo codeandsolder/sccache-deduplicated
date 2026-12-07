@@ -144,7 +144,7 @@ impl Opportunity {
         plan: &NativeTransferPlan<'_>,
     ) -> Self {
         let inputs = additional_inputs(details, requested);
-        let peer = plan.path_peer(Peer::Worker(server), Direction::Send);
+        let peer = plan.path_peer(Peer::Node(server), Direction::Send);
         let logical = logical_size(&inputs);
         let encoded = prediction.map_or_else(
             || plan.send.wire_bytes(peer, logical),
@@ -170,7 +170,7 @@ impl Opportunity {
         history: &Exploration,
         now: Instant,
     ) -> Option<Question> {
-        let peer = Peer::Worker(self.server);
+        let peer = Peer::Node(self.server);
         question(
             &plan.send,
             Direction::Send,

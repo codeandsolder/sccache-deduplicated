@@ -160,7 +160,7 @@ fn marginal_completion(
     let relevant = |other: Peer| {
         other == peer
             || (direction == Direction::Send
-                && matches!(peer.principal(), Peer::Worker(_))
+                && matches!(peer.principal(), Peer::Node(_))
                 && other.principal() == peer.principal())
     };
     if network.shared.is_empty() {
@@ -344,7 +344,7 @@ fn direct_input_forecasts(
             }
         }
         if !direct.is_empty() {
-            forecasts.insert(Peer::Worker(receiver), direct);
+            forecasts.insert(Peer::Node(receiver), direct);
         }
     }
     forecasts
@@ -362,7 +362,7 @@ fn path_rates(
             if !rates.valid() {
                 return None;
             }
-            let peer = Peer::Worker(id);
+            let peer = Peer::Node(id);
             if let Some(report) = worker_interfaces.get(&peer) {
                 if let Some(rate) = &mut rates.download
                     && let Some(path) = rate.caller_path
@@ -455,7 +455,7 @@ impl PeerRecoveryPlan {
     }
 
     pub(super) fn score(&self, id: ServerId, size: u64) -> f64 {
-        let principal = Peer::Worker(id);
+        let principal = Peer::Node(id);
         let rate = self.rates.get(&principal).and_then(|rates| rates.upload);
         let peer = predicted_peer(principal, rate);
         let fallback = u64::try_from(self.receive.wire_bytes(peer, 128_u128 << 20))
@@ -494,7 +494,7 @@ fn worker_interfaces(
         .filter_map(|(&id, details)| {
             let placement = &details.capabilities.native_placement;
             (details.last_seen.elapsed() < Duration::from_secs(20))
-                .then(|| (Peer::Worker(id), placement.interfaces.clone()))
+                .then(|| (Peer::Node(id), placement.interfaces.clone()))
         })
         .collect()
 }
@@ -533,7 +533,7 @@ fn requester_upload_paths(
     let mut snapshot = DirectionSnapshot::default();
     let mut paths = BTreeMap::new();
     for rate in &requester.uploads {
-        let peer = Peer::Worker(rate.peer);
+        let peer = Peer::Node(rate.peer);
         if !workers.contains_key(&rate.peer) || !rate.valid() {
             continue;
         }
@@ -634,9 +634,9 @@ impl<'a> NativeTransferPlan<'a> {
             for (&id, details) in servers {
                 let placement = &details.capabilities.native_placement;
                 let rate = path_rates
-                    .get(&Peer::Worker(id))
+                    .get(&Peer::Node(id))
                     .and_then(|rates| rates.download);
-                let peer = predicted_peer(Peer::Worker(id), rate);
+                let peer = predicted_peer(Peer::Node(id), rate);
                 let Some(forecast) = WorkerForecast::new(details, None) else {
                     continue;
                 };
@@ -651,7 +651,7 @@ impl<'a> NativeTransferPlan<'a> {
                     &dist::NativeInputBlobs::new(),
                     None,
                     rates,
-                    direct_inputs.get(&Peer::Worker(id)),
+                    direct_inputs.get(&Peer::Node(id)),
                 )
                 .traffic;
                 if traffic.wire_bytes > 0 {
@@ -693,7 +693,7 @@ impl<'a> NativeTransferPlan<'a> {
         let full =
             (u128::from(cost.result_bytes) * u128::from(self.remote_fraction)).div_ceil(1_000_000);
         let direct_rate = match worker.principal() {
-            Peer::Worker(source) => rates
+            Peer::Node(source) => rates
                 .peers
                 .binary_search_by_key(&source, |rate| rate.peer)
                 .ok()
@@ -884,7 +884,7 @@ mod tests {
     use sccache::build_runtime::wire::EndpointFlow;
 
     fn worker(port: u16) -> Peer {
-        Peer::Worker(ServerId::from_digest(std::array::from_fn(|index| {
+        Peer::Node(ServerId::from_digest(std::array::from_fn(|index| {
             port.to_le_bytes()[index % 2]
         })))
     }
@@ -1026,7 +1026,7 @@ mod tests {
             dist::{SchedulerIncoming, ServerNonce},
         };
         let scheduler = Scheduler::new();
-        let Peer::Worker(id) = worker(1) else {
+        let Peer::Node(id) = worker(1) else {
             unreachable!()
         };
         scheduler.handle_heartbeat_server(

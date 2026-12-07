@@ -1620,7 +1620,7 @@ fn collect_candidates(
         let estimate = native_estimate(
             forecast,
             &native.input_blobs,
-            Peer::Worker(server_id),
+            Peer::Node(server_id),
             transfer_plan,
         );
         predictions.insert(server_id, estimate);
@@ -3071,7 +3071,7 @@ mod scheduler_tests {
         let empty = HashMap::new();
         let network = NetworkSnapshot::default();
         let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
-        let peer = Peer::Worker(ServerId::from_digest([1; 32]));
+        let peer = Peer::Node(ServerId::from_digest([1; 32]));
         let eta = |capacity, assigned: &HashMap<_, _>, placement: &dist::NativePlacement| {
             native_estimate(
                 placement::WorkerForecast {
@@ -3331,7 +3331,7 @@ mod scheduler_tests {
         let mut network = NetworkSnapshot::default();
         for (id, rate, remaining) in [(requester, 100 << 20, 100 << 20), (peer, 10 << 20, 0)] {
             network.receive.peers.insert(
-                Peer::Worker(id),
+                Peer::Node(id),
                 sccache::build_runtime::PeerCapacity {
                     observed_bytes_per_second: rate,
                     isolated_bytes_per_second: rate,
