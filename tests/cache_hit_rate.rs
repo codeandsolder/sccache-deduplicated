@@ -14,7 +14,8 @@ use serial_test::serial;
 #[test]
 #[serial]
 fn test_cache_hit_rate() -> Result<()> {
-    let test_info = SccacheTest::new(None)?;
+    let mut fleet = harness::WarmDistFixture::new(&[])?;
+    let test_info = SccacheTest::new(&mut fleet)?;
     let run = |subcommand: &str, color: &str| {
         let mut command = test_cargo_command();
         command

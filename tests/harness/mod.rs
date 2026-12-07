@@ -804,6 +804,101 @@ fn wait_for<F: Fn() -> Result<(), String>>(f: F, interval: Duration, max_wait: D
     panic!("wait timed out, last error result: {lasterr}")
 }
 
+/// One worker per compatible group, with a fresh client daemon per case.
+///
+/// Keeping the worker alive also retains verified extracted toolchains.
+/// Tests that require a cold result index or installation use their own fleet.
+#[cfg(all(unix, feature = "dist-server"))]
+pub struct WarmDistFixture {
+    system: DistSystem,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+/// Exclusive, fresh client session on a retained worker and scheduler.
+pub struct WarmDistCase<'a> {
+    pub root: tempfile::TempDir,
+    pub config: PathBuf,
+    pub cached_config: PathBuf,
+    _fleet: &'a mut WarmDistFixture,
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+impl WarmDistFixture {
+    /// Start a warm-input fleet.
+    /// # Errors
+    /// Returns an error if its private root cannot be created.
+    /// # Panics
+    /// Panics if scheduler or worker startup fails.
+    pub fn new(environment: &[(&str, &str)]) -> anyhow::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let mut system = DistSystem::new(&sccache_path(), root.path());
+        system.add_scheduler();
+        let _worker = system.add_server(environment);
+        Ok(Self {
+            system,
+            _root: root,
+        })
+    }
+
+    /// Start an independent client session with fresh counters and output root.
+    /// # Errors
+    /// Returns an error if the case root cannot be created.
+    /// # Panics
+    /// Panics if fixture configuration or daemon startup fails.
+    pub fn case(&mut self) -> anyhow::Result<WarmDistCase<'_>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let mut cfg = sccache_client_cfg();
+        self.system.configure_client(&mut cfg);
+        let config = path.join("sccache-cfg.json");
+        let cached_config = path.join("sccache-cached-cfg");
+        write_json_cfg(path, "sccache-cfg.json", &cfg);
+        let _ = stop_local_daemon();
+        start_local_daemon(&config, &cached_config);
+        Ok(WarmDistCase {
+            root,
+            config,
+            cached_config,
+            _fleet: self,
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+impl Drop for WarmDistCase<'_> {
+    fn drop(&mut self) {
+        let _ = stop_local_daemon();
+        if std::thread::panicking()
+            && let Ok(log) = std::fs::read_to_string(self.config.with_extension("log"))
+        {
+            eprintln!("{log}");
+        }
+    }
+}
+
+/// Named independent stages that share a worker and retain its result index.
+#[cfg(all(unix, feature = "dist-server"))]
+pub type WarmRegression = (&'static str, fn(&mut WarmDistFixture) -> anyhow::Result<()>);
+
+#[cfg(all(unix, feature = "dist-server"))]
+/// Execute compatible cases in order while recording setup and stage timings.
+/// # Errors
+/// Returns the first failing case or fixture setup error.
+pub fn run_warm_regressions(cases: &[WarmRegression]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let start = std::time::Instant::now();
+    let mut fixture = WarmDistFixture::new(&[])?;
+    eprintln!("distributed fixture setup: {:.2?}", start.elapsed());
+    for (name, case) in cases {
+        let start = std::time::Instant::now();
+        let result = case(&mut fixture).with_context(|| format!("distributed regression: {name}"));
+        eprintln!("{name}: {:.2?}", start.elapsed());
+        result?;
+    }
+    Ok(())
+}
+
 /// Fixture compilations test the compiler cache, not the outer test harness's
 /// instrumentation or build directory.
 #[must_use = "the returned command must be executed to invoke Cargo"]
