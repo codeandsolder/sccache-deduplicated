@@ -1,7 +1,5 @@
 //! Completion acknowledgement is independent of compiler and publication slots.
-use super::{
-    Instant, JobId, JobState, PoisonError, RESULT_RETENTION, Shared, UpdateJobStateResult,
-};
+use super::{Instant, JobId, JobState, PoisonError, Shared, UpdateJobStateResult};
 use sccache::dist::ServerOutgoing;
 use std::{sync::Arc, time::Duration};
 use tokio::{task::JoinSet, time::Instant as AsyncInstant};
@@ -18,7 +16,6 @@ fn due(shared: &Shared, slots: usize) -> (Vec<Request>, Option<Instant>) {
         .reservations
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    state.reap(now, RESULT_RETENTION);
     let mut ready = Vec::new();
     let mut next = None;
     for (&id, receipt) in &mut state.receipts {
@@ -48,7 +45,7 @@ fn acknowledge(shared: &Shared, (id, generation, result): Report) {
         return;
     };
     if matches!(result, Ok(UpdateJobStateResult::Success)) {
-        receipt.reporter = None;
+        state.reconcile_reporter(id);
     } else {
         receipt.next_report = Some(Instant::now() + receipt.retry_delay);
         receipt.retry_delay = (receipt.retry_delay * 2).min(Duration::from_secs(2));

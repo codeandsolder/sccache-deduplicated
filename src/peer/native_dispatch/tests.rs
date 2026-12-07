@@ -2,7 +2,8 @@ use super::*;
 use sccache::{
     build_runtime::{
         BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, SpacePolicy, TreeId,
-        TreeMetadata, TreeRecipe, TreeTimestamp, wire::Ticket,
+        TreeMetadata, TreeRecipe, TreeTimestamp,
+        wire::{ReceiptClaim, Ticket},
     },
     config::{HTTPUrl, server::NativeWorkerConfig},
 };
@@ -95,10 +96,26 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
 
 struct RecordingRequester {
     states: mpsc::Sender<(JobId, JobState)>,
+    releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
 }
 
 #[async_trait::async_trait]
 impl ServerOutgoing for RecordingRequester {
+    async fn watch_receipt_release(&self, claims: Vec<ReceiptClaim>) -> Result<Vec<ReceiptClaim>> {
+        let mut releases = self.releases.clone();
+        loop {
+            let released: Vec<_> = claims
+                .iter()
+                .copied()
+                .filter(|claim| releases.borrow().contains(&JobId(claim.job)))
+                .collect();
+            if !released.is_empty() {
+                return Ok(released);
+            }
+            releases.changed().await?;
+        }
+    }
+
     async fn do_update_job_state(
         &self,
         id: JobId,
@@ -227,7 +244,8 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         );
         assert!(!directory.path().join("scratch").exists());
         let (states, _) = mpsc::channel();
-        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states });
+        let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
+        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states, releases });
         assert!(
             dispatcher
                 .handle_assign_native_job(requester, JobId(1), assignment(1)?)
@@ -259,7 +277,11 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         let dispatcher =
             NativeDispatcher::new(worker(directory.path(), url, peer)?, Arc::clone(&queue))?;
         let (state_tx, states) = mpsc::channel();
-        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states: state_tx });
+        let (release, releases) = tokio::sync::watch::channel(HashSet::new());
+        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester {
+            states: state_tx,
+            releases,
+        });
         let first = JobId(1);
         let second = JobId(2);
         let third = JobId(3);
@@ -333,6 +355,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
             &states,
             &mut delegation_tx,
             &queue,
+            &release,
         )?;
         Ok(())
     })();
@@ -584,13 +607,14 @@ fn verify_stale_heartbeat_delegation(
     states: &mpsc::Receiver<(JobId, JobState)>,
     delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
     queue: &ExecutionQueue,
+    release: &tokio::sync::watch::Sender<HashSet<JobId>>,
 ) -> Result<()> {
     let (second, third) = (JobId(2), JobId(3));
     // An older heartbeat cannot cancel a new assignment. A scheduler
     // that declines delegation must never observe Started.
     assert!(verification_rx.try_recv().is_err());
     assert!(states.try_recv().is_err());
-    verify_terminal_expiry(dispatcher, second, third)?;
+    verify_terminal_ownership(dispatcher, second, third, release)?;
     delegation_tx
         .remove(&third)
         .context("third authorization")?
@@ -613,19 +637,19 @@ fn verify_stale_heartbeat_delegation(
     Ok(())
 }
 
-// Age real reservations without sleeping through the five-minute retention
-// interval. The transport fixture still owns the active job's authorization.
-fn verify_terminal_expiry(
+// An arbitrarily old receipt remains readable until its exact owner releases it.
+fn verify_terminal_ownership(
     dispatcher: &NativeDispatcher,
     completed: JobId,
     active: JobId,
+    release: &tokio::sync::watch::Sender<HashSet<JobId>>,
 ) -> Result<()> {
     let failure = terminal(dispatcher, completed)?;
     assert!(
         matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
     );
     let old = Instant::now()
-        .checked_sub(RESULT_RETENTION + Duration::from_secs(1))
+        .checked_sub(Duration::from_secs(3600))
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();
@@ -635,12 +659,31 @@ fn verify_terminal_expiry(
             .context("missing active job")?;
         running.accepted_at = old;
         running.phase_since = old;
-        reservations.reap(
-            Instant::now() + RESULT_RETENTION + Duration::from_secs(1),
-            RESULT_RETENTION,
-        );
+        reservations
+            .receipts
+            .get_mut(&completed)
+            .context("missing terminal receipt")?
+            .completed_at = old;
         drop(reservations);
     }
+    assert_eq!(dispatcher.poll(completed, NativeRunRequest::Poll)?, failure);
+    release.send_modify(|released| {
+        released.insert(completed);
+    });
+    sccache::http_client::io_runtime()?.block_on(async {
+        let mut changes = dispatcher.shared.queue_changed.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if dispatcher.poll(completed, NativeRunRequest::Poll)?
+                    == NativeRunResult::JobNotFound
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                changes.changed().await?;
+            }
+        })
+        .await?
+    })?;
     assert_eq!(
         dispatcher.poll(completed, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound

@@ -790,6 +790,13 @@ pub trait SchedulerOutgoing: Send + Sync {
 #[cfg(feature = "dist-server")]
 #[async_trait]
 pub trait ServerOutgoing: Send + Sync {
+    /// Wait for one or more exact terminal receipt owners to be released.
+    /// # Errors
+    /// The subscription could not establish authoritative release evidence.
+    async fn watch_receipt_release(
+        &self,
+        claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
+    ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
     // To Scheduler
     /// # Errors
     /// The scheduler could not accept or acknowledge the state update.

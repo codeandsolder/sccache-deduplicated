@@ -574,7 +574,7 @@ fn fixture_worker_listener(
 ) -> Result<Listener> {
     let worker_credential = worker.current()?;
     let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
+    revocations.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
     Listener::bind(
         "127.0.0.1:0".parse()?,
         Arc::new(ClusterListener::new(&worker_credential)?),
@@ -1109,7 +1109,7 @@ fn with_peer_sources(
         .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
         .collect::<Result<Vec<_>>>()?;
     let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
+    revocations.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
     let router = routes(
         Router::new().route(
             "/api/v3/distserver/native_blob",

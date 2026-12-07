@@ -3182,3 +3182,50 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     drop(service);
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_receipt_waits_for_exact_action_ownership() -> Result<()> {
+    use crate::wire::ReceiptClaim;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = test_peer(1);
+    let owner = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        owner,
+        ActionMode::Reuse,
+        std::collections::BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let claim = ReceiptClaim { job: 42, ticket };
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        service.wait_receipt_release(ReceiptClaim { job: 43, ticket }, worker),
+    )
+    .await??;
+    let mut waiting = Box::pin(service.wait_receipt_release(claim, worker));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.fail(ticket, owner)?;
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.close(ticket, Publisher::Client)?;
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    Ok(())
+}

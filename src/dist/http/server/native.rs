@@ -527,7 +527,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 2],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 3],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -543,11 +543,60 @@ fn spawn_native_listener(
 fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 3]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
+        register_receipt_watch(tls, sessions)?,
     ])
+}
+
+fn register_receipt_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{MESH_WATCH_RECEIPTS, ReceiptClaim};
+    use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
+    static WATCH_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(262_144);
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh().register(MESH_WATCH_RECEIPTS, move |peer, body| {
+        let sessions = sessions.clone();
+        async move {
+            ensure!(
+                peer.role == Role::Worker,
+                "receipt ownership requires worker identity"
+            );
+            let claims: Vec<ReceiptClaim> = sccache_cluster_identity::mesh::decode(&body)?;
+            ensure!(
+                !claims.is_empty()
+                    && claims.len() <= crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize,
+                "invalid receipt watch size"
+            );
+            let _budget = WATCH_BUDGET.try_acquire_many(u32::try_from(claims.len())?)?;
+            let sessions = sessions
+                .upgrade()
+                .context("native cache is shutting down")?;
+            let mut pending = claims
+                .into_iter()
+                .map(|claim| {
+                    let sessions = Arc::clone(&sessions);
+                    async move {
+                        sessions
+                            .wait_receipt_release(claim, peer.id)
+                            .await
+                            .map(|()| claim)
+                    }
+                })
+                .collect::<FuturesUnordered<_>>();
+            drop(sessions);
+            let mut released = vec![pending.next().await.context("empty receipt watch")??];
+            while let Some(Some(next)) = pending.next().now_or_never() {
+                released.push(next?);
+            }
+            drop(pending);
+            sccache_cluster_identity::mesh::encode(&released)
+        }
+    })
 }
 
 fn register_publication_watch(

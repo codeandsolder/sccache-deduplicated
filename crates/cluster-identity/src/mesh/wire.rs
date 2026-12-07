@@ -96,23 +96,6 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         .deserialize(bytes)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn application_decode_rejects_trailing_or_truncated_payloads() -> Result<()> {
-        let mut bytes = encode(&vec![1_u32, 2, 3])?;
-        assert_eq!(decode::<Vec<u32>>(&bytes)?, [1, 2, 3]);
-        bytes.push(0);
-        assert!(decode::<Vec<u32>>(&bytes).is_err());
-        bytes.truncate(bytes.len() - 2);
-        assert!(decode::<Vec<u32>>(&bytes).is_err());
-        assert!(decode::<Vec<u8>>(&u64::MAX.to_le_bytes()).is_err());
-        Ok(())
-    }
-}
-
 pub trait WireMessage {
     fn binary(bytes: Bytes) -> Self;
     fn into_binary(self) -> Result<Option<Bytes>>;
@@ -170,4 +153,21 @@ where
     let bytes = codec().serialize(value)?;
     socket.send(M::binary(Bytes::from(bytes))).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_decode_rejects_trailing_or_truncated_payloads() -> Result<()> {
+        let mut bytes = encode(&vec![1_u32, 2, 3])?;
+        assert_eq!(decode::<Vec<u32>>(&bytes)?, [1, 2, 3]);
+        bytes.push(0);
+        assert!(decode::<Vec<u32>>(&bytes).is_err());
+        bytes.truncate(bytes.len() - 2);
+        assert!(decode::<Vec<u32>>(&bytes).is_err());
+        assert!(decode::<Vec<u8>>(&u64::MAX.to_le_bytes()).is_err());
+        Ok(())
+    }
 }

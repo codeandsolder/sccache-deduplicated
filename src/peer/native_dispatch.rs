@@ -36,12 +36,11 @@ use tokio_util::sync::CancellationToken;
 
 mod completion;
 mod priority;
+mod receipt_watch;
 mod receipts;
 use completion::spawn_completion_reporter;
 use receipts::Reservations;
 use sccache::config::server::ExecutionPriority;
-
-const RESULT_RETENTION: Duration = Duration::from_mins(5);
 
 enum Terminal {
     Stored,
@@ -92,6 +91,7 @@ impl Terminal {
 }
 
 struct Reservation {
+    ticket: sccache::build_runtime::wire::Ticket,
     declaration: ContentId,
     accepted_at: Instant,
     phase_since: Instant,
@@ -173,6 +173,7 @@ struct Shared {
     queue: Arc<ExecutionQueue>,
     reservations: Mutex<Reservations>,
     completion_changed: tokio::sync::Notify,
+    receipt_changes: [tokio::sync::watch::Sender<()>; receipt_watch::SHARDS],
     queue_changed: tokio::sync::watch::Sender<()>,
     capacity: usize,
 }
@@ -245,6 +246,7 @@ impl Shared {
         if let Some(entry) = completed {
             entry.changes.send_replace(NativeJobPhase::Terminal);
             self.completion_changed.notify_one();
+            self.receipt_changes[receipt_watch::shard(job.id)].send_replace(());
             self.queue_changed.send_replace(());
             if let Some(trace) = entry.trace {
                 trace.finish(failed);
@@ -581,6 +583,7 @@ pub struct NativeDispatcher {
     placement_task: tokio::task::JoinHandle<()>,
     completion_stop: CancellationToken,
     completion_task: tokio::task::JoinHandle<()>,
+    receipt_task: tokio::task::JoinHandle<()>,
 }
 
 impl ServerIncoming for NativeDispatcher {
@@ -696,6 +699,7 @@ impl NativeDispatcher {
             queue,
             reservations: Mutex::new(Reservations::new(capacity, worker_result_limit)),
             completion_changed: tokio::sync::Notify::new(),
+            receipt_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             queue_changed: tokio::sync::watch::channel(()).0,
             capacity,
         });
@@ -709,6 +713,7 @@ impl NativeDispatcher {
         let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
         let completion_stop = CancellationToken::new();
         let completion_task = spawn_completion_reporter(runtime, &shared, completion_stop.clone());
+        let receipt_task = receipt_watch::spawn(runtime, &shared, completion_stop.clone());
         Ok(Self {
             shared,
             compute,
@@ -717,6 +722,7 @@ impl NativeDispatcher {
             placement_task,
             completion_stop,
             completion_task,
+            receipt_task,
         })
     }
 
@@ -763,7 +769,6 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        reservations.reap(Instant::now(), RESULT_RETENTION);
         if let Some(previous) = reservations.active.get(&id) {
             ensure!(
                 previous.declaration == declaration && !previous.cancelled.load(Ordering::Acquire),
@@ -799,6 +804,7 @@ impl NativeDispatcher {
             trace.phase("staging_queue");
         }
         entry.insert(Reservation {
+            ticket: spec.ticket,
             declaration,
             accepted_at: now,
             phase_since: now,
@@ -833,12 +839,11 @@ impl NativeDispatcher {
         if self.shared.capacity == 0 {
             return NativeQueueSnapshot::storage_only();
         }
-        let mut reservations = self
+        let reservations = self
             .shared
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        reservations.reap(Instant::now(), RESULT_RETENTION);
         let now = Instant::now();
         NativeQueueSnapshot {
             capacity: u32::try_from(self.shared.capacity)
@@ -862,7 +867,7 @@ impl NativeDispatcher {
     }
 
     pub(super) fn reconcile(&self, known: &HashSet<JobId>, cutoff: Instant) -> usize {
-        let reservations = self
+        let mut reservations = self
             .shared
             .reservations
             .lock()
@@ -878,7 +883,11 @@ impl NativeDispatcher {
                     && !entry.cancelled.swap(true, Ordering::AcqRel)
             })
             .count();
+        let reconciled = reservations.reconcile_reporters(known, cutoff);
         drop(reservations);
+        if reconciled {
+            self.shared.queue_changed.send_replace(());
+        }
         removed
     }
 
@@ -924,7 +933,6 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        reservations.reap(Instant::now(), RESULT_RETENTION);
         if request == NativeRunRequest::Acknowledge {
             ensure!(
                 !reservations.active.contains_key(&id),
@@ -976,6 +984,7 @@ impl Drop for NativeDispatcher {
         join_async_stage(&mut self.maintenance_task);
         self.completion_stop.cancel();
         join_async_stage(&mut self.completion_task);
+        join_async_stage(&mut self.receipt_task);
     }
 }
 

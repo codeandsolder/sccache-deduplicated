@@ -1018,6 +1018,14 @@ pub enum NativeRunRequest {
 /// the same capability used to retrieve the terminal diagnostic receipt.
 pub const MESH_WATCH_JOB: u16 = 1;
 pub const MESH_WATCH_PUBLICATION: u16 = 2;
+pub const MESH_WATCH_RECEIPTS: u16 = 10;
+
+/// Exact allocation whose terminal receipt is retained by its worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReceiptClaim {
+    pub job: u64,
+    pub ticket: Ticket,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct JobWatch {

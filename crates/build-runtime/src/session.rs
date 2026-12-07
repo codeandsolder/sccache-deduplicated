@@ -460,6 +460,7 @@ impl Drop for AllocationClaim {
                 .is_some_and(|current| Arc::ptr_eq(current, &self.intent))
         {
             state.allocating = None;
+            state.changes.send_replace(());
         }
     }
 }
@@ -534,6 +535,7 @@ impl ScheduleReservation {
             };
         }
         state.expires = Instant::now() + self.idle_timeout;
+        state.changes.send_replace(());
         drop(state);
         Ok(reply)
     }
@@ -1800,6 +1802,53 @@ impl NativeSessions {
                 .changed()
                 .await
                 .map_err(|_| NativeLeaseRejected::Expired)?;
+        }
+    }
+
+    /// Wait until an exact delegated action no longer owns its worker receipt.
+    /// A failed action still owns its diagnostics; publication, failure and
+    /// worker completion are not a release. Observing does not renew the lease.
+    /// # Errors
+    /// Session access is poisoned or otherwise unavailable.
+    pub async fn wait_receipt_release(
+        &self,
+        claim: crate::wire::ReceiptClaim,
+        worker: crate::PeerId,
+    ) -> Result<()> {
+        let owner = Publisher::Worker {
+            peer: worker,
+            job: claim.job,
+        };
+        loop {
+            let mut changes = {
+                let session = match self.get(claim.ticket) {
+                    Ok(session) => session,
+                    Err(error)
+                        if error.downcast_ref::<NativeLeaseRejected>()
+                            == Some(&NativeLeaseRejected::Expired) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let state = Self::lock(&session)?;
+                if state.kind != Kind::Action
+                    || (state.allocating.is_none()
+                        && (state.publisher != owner
+                            || (state.expires <= Instant::now()
+                                && !matches!(state.phase, Phase::Publishing(_)))))
+                {
+                    return Ok(());
+                }
+                // A failed assignment can finish before the allocation reply
+                // arrives. Wait for that exact scheduling intent to resolve.
+                let changes = state.changes.subscribe();
+                drop(state);
+                changes
+            };
+            if changes.changed().await.is_err() {
+                return Ok(());
+            }
         }
     }
 

@@ -2204,6 +2204,22 @@ mod server {
 
     #[async_trait::async_trait]
     impl dist::ServerOutgoing for ServerRequester {
+        async fn watch_receipt_release(
+            &self,
+            claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
+        ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
+            use crate::build_runtime::wire::MESH_WATCH_RECEIPTS;
+            let scheduler = self.peer.scheduler_id();
+            let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+            let link = self
+                .routes
+                .mesh_link(scheduler, Role::Scheduler, &routes)
+                .await?;
+            let body = sccache_cluster_identity::mesh::encode(&claims)?;
+            let reply = link.call(MESH_WATCH_RECEIPTS, body).await?;
+            sccache_cluster_identity::mesh::decode(&reply)
+        }
+
         async fn do_update_job_state(
             &self,
             job_id: JobId,
