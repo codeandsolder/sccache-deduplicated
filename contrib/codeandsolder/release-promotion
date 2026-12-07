@@ -35,6 +35,13 @@ release_target() {
 
 case "${1:?expected gates or publish}" in
   gates)
+    shift
+    qualification_only=false
+    if [[ ${1:-} == --qualification-only ]]; then
+      qualification_only=true
+      shift
+    fi
+    [[ $# == 0 ]] || { echo 'Unexpected release gate arguments' >&2; exit 2; }
     # An explicit release request may select an exact, previously
     # verified main ancestor even while development continues.
     # Branch-only CI or a divergent commit cannot qualify.
@@ -62,7 +69,11 @@ case "${1:?expected gates or publish}" in
       echo "::error::The exact main-history revision has not passed every fleet release gate."
       exit 1
     fi
-    release_target "$sha" "$latest"
+    # Qualification does not create a tag or publish a bundle. Keep every
+    # exact-main CI gate, but do not require publication-specific tag rights.
+    if [[ "$qualification_only" == false ]]; then
+      release_target "$sha" "$latest"
+    fi
     echo "ready=true" >> "$GITHUB_OUTPUT"
     ;;
   publish)
