@@ -925,7 +925,7 @@ fn compile(
                             trace_tree_access(id, &lease, hit)?;
                             leases.push(lease);
                         }
-                        client.announce_worker_inputs(context.ticket, deadline.saturating_duration_since(Instant::now()), check).await?;
+                        client.announce_worker_inputs(context.ticket, deadline, check).await?;
                         Ok::<_, anyhow::Error>(resolution)
                     })?;
                     root = resolution.root.clone();

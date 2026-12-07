@@ -1,7 +1,12 @@
 //! Extend a live compiler's immutable linker namespace while retaining the
 //! original writable views. Late inputs in writable regions are privately
 //! installed, checked and removed before output capture.
-use super::*;
+use super::{
+    Arc, BTreeMap, BlobEncoding, BlobRef, BuildPath, CheckedReader, Checkpoint, Context, Errno,
+    File, MetadataExt, Mode, MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild,
+    ResolveFlags, Result, SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing,
+    ensure, openat2, relative, sandbox_plan_from_root,
+};
 use rustix::fs::{
     AtFlags, Timestamps, fchmod, futimens, linkat, mkdirat, statat, symlinkat, unlinkat, utimensat,
 };
@@ -151,7 +156,7 @@ impl LateInputs {
             }
         }
         let mut hardlinks = Vec::new();
-        let start = self.installed.len();
+        let first_new = self.installed.len();
         for (path, entry) in &next.entries {
             check()?;
             if previous.entries.contains_key(path) {
@@ -224,9 +229,15 @@ impl LateInputs {
                 stat: None,
             });
         }
+        self.finish_installation(first_new, check)?;
+        self.root = Some(lease);
+        Ok(())
+    }
+
+    fn finish_installation(&mut self, first_new: usize, check: &mut Checkpoint<'_>) -> Result<()> {
         // Set directory metadata after children, and capture the final inode
         // versions after creating hardlinks (which changes ctime).
-        for item in self.installed[start..].iter().rev() {
+        for item in self.installed[first_new..].iter().rev() {
             if let TreeEntry::Directory(metadata) = &item.entry {
                 let (dir, name) = parent(&item.root, &item.relative)?;
                 let fd = openat2(&dir, &name, DIRECTORY, Mode::empty(), RESOLVE)?;
@@ -240,7 +251,6 @@ impl LateInputs {
             let stat = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
             item.stat = Some(stat);
         }
-        self.root = Some(lease);
         Ok(())
     }
 

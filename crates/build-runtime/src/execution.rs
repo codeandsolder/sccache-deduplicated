@@ -861,14 +861,21 @@ impl RunningChild {
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
             let notifications = relay.as_ref().map(|relay| relay.notifications());
-            let mut fds = vec![PollFd::new(&pidfd, PollFlags::IN)];
+            let mut fds = [
+                PollFd::new(&pidfd, PollFlags::IN),
+                PollFd::new(&pidfd, PollFlags::IN),
+                PollFd::new(&pidfd, PollFlags::IN),
+            ];
+            let mut count = 1;
             if let Some((events, _)) = &early {
-                fds.push(PollFd::new(&events.watch, PollFlags::IN));
+                fds[count] = PollFd::new(&events.watch, PollFlags::IN);
+                count += 1;
             }
             if let Some(notifications) = &notifications {
-                fds.push(PollFd::new(notifications, PollFlags::IN));
+                fds[count] = PollFd::new(notifications, PollFlags::IN);
+                count += 1;
             }
-            let result = poll(&mut fds, Some(&interval));
+            let result = poll(&mut fds[..count], Some(&interval));
             let changed = early.is_some() && !fds[1].revents().is_empty();
             if changed && let Some((events, capture)) = &mut early {
                 events.drain(stderr, capture, progress)?;
