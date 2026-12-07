@@ -825,7 +825,7 @@ pub(super) enum ListenerKind {
 
 #[cfg(feature = "direct-metrics")]
 impl ListenerKind {
-    fn metrics_role(self) -> crate::telemetry::RuntimeRole {
+    const fn metrics_role(self) -> crate::telemetry::RuntimeRole {
         use crate::telemetry::RuntimeRole;
         match self {
             Self::SchedulerControl => RuntimeRole::SchedulerControl,

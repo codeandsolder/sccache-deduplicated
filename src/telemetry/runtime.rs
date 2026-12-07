@@ -31,7 +31,7 @@ impl RuntimeRole {
 }
 
 #[derive(Clone)]
-pub(crate) struct AdmissionLane {
+pub struct AdmissionLane {
     pub class: &'static str,
     pub capacity: usize,
     pub permits: Arc<Semaphore>,
@@ -105,7 +105,7 @@ pub fn register_runtime(
 }
 
 #[cfg(any(feature = "dist-server", target_os = "linux", test))]
-pub(crate) fn register_admission(
+pub fn register_admission(
     role: RuntimeRole,
     lanes: impl IntoIterator<Item = AdmissionLane>,
 ) -> Option<Registration> {
