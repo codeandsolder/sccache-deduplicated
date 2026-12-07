@@ -1782,6 +1782,35 @@ where
         };
         let mut parsed_args = self.parsed_args.clone();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && matches!(
+                parsed_args.language,
+                Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+            )
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && !self
+                .original_arguments
+                .iter()
+                .any(|arg| arg == "-Xclang" || arg.as_encoded_bytes().starts_with(b"-Xclang="))
+            && !env_vars.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                ) && !value.is_empty()
+            })
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+        {
+            parsed_args.common_args = super::gcc::canonical_scalar_options(
+                &parsed_args.common_args,
+                self.compiler.kind(),
+            )?;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
             super::c_reproducibility::normalize_tuning(
                 creator,
@@ -2557,6 +2586,19 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
+        // The integrated assembler can checksum its preprocessed input in
+        // DWARF. Normalize the actual stream rather than merely its key.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let preprocessor_output = if native_identity
+            && !native_source
+            && parsed_args.language == Language::AssemblerToPreprocess
+            && !exact_source_coordinates
+            && canonical_native.is_some()
+        {
+            mapped_input.into_owned()
+        } else {
+            preprocessor_output
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source = CSourceInput::new(
             source_replay,
@@ -3366,7 +3408,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let parsed = &self.parsed_args;
         self.eligibility.require_ready()?;
-        self.compiler.generate_native_command(CCompileContext {
+        let command = self.compiler.generate_native_command(CCompileContext {
             path_transformer,
             executable: &self.executable,
             parsed_args: parsed,
@@ -3383,7 +3425,27 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                     false
                 }
             },
-        })
+        })?;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let command = {
+            let mut command = command;
+            if self.compiler.kind() == CCompilerKind::Clang
+                && !super::canonical_native::observes_invocation(parsed)
+                && !self
+                    .env_vars
+                    .iter()
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+                && let CSourceInput::Replay { prefix_maps, .. } = &self.source
+            {
+                super::clang::normalize_recorded_command(
+                    &mut command,
+                    prefix_maps,
+                    self.relocate_native_object,
+                )?;
+            }
+            command
+        };
+        Ok(command)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -4395,7 +4457,7 @@ pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
 /// Modifiers such as `-gcolumn-info`, `-gz`, and `-gstrict-dwarf` do not
 /// enable it by themselves; treating every `-g*` option as an enabler would
 /// unnecessarily partition cache entries for ordinary optimized builds.
-fn enables_debug_information(arg: &[u8]) -> bool {
+pub(super) fn enables_debug_information(arg: &[u8]) -> bool {
     matches!(
         arg,
         b"-g" | b"-ggdb" | b"-gline-tables-only" | b"-gmlt" | b"-gmodules" | b"-gcodeview"

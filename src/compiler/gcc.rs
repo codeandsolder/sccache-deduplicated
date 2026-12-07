@@ -221,6 +221,67 @@ pub(super) fn canonical_macro_options(arguments: &[OsString]) -> Result<Vec<OsSt
     Ok(result)
 }
 
+/// Canonicalize aliases and explicit defaults for ordinary C-family frontend
+/// actions. Work on parsed tokens to avoid treating an operand as an option.
+/// Preserve ordering when other optimization/debug selectors are present.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn canonical_scalar_options(
+    arguments: &[OsString],
+    kind: CCompilerKind,
+) -> Result<Vec<OsString>> {
+    let parsed = ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let count = |prefix: &[u8]| {
+        parsed
+            .iter()
+            .filter(|arg| {
+                !matches!(arg, Argument::Raw(_))
+                    && arg.flag_or_raw().as_encoded_bytes().starts_with(prefix)
+            })
+            .count()
+    };
+    let optimization = count(b"-O");
+    let debug = parsed
+        .iter()
+        .filter(|arg| {
+            !matches!(arg, Argument::Raw(_))
+                && super::c::enables_debug_information(arg.flag_or_raw().as_encoded_bytes())
+        })
+        .count();
+    let mut result = Vec::new();
+    for arg in parsed {
+        if let Argument::UnknownFlag(flag) = &arg {
+            let canonical = match flag.to_str() {
+                Some("-O0") if optimization == 1 => continue,
+                Some("-g0") if debug == 0 => continue,
+                Some("-O") => Some("-O1"),
+                Some("-g") => Some("-g2"),
+                Some("-frecord-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-frecord-command-line")
+                }
+                Some("-fno-record-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-fno-record-command-line")
+                }
+                Some("-grecord-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-grecord-command-line")
+                }
+                Some("-gno-record-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-gno-record-command-line")
+                }
+                _ => None,
+            };
+            if let Some(canonical) = canonical {
+                result.push(canonical.into());
+                continue;
+            }
+        }
+        result.extend(arg.iter_os_strings());
+    }
+
+    Ok(result)
+}
+
 pub(super) fn dist_common_args(
     parsed_args: &ParsedArguments,
     worker_reprocesses: bool,

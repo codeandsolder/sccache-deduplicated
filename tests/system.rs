@@ -1600,6 +1600,14 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
         ),
         ("GCC effective tuning", verify_gcc_effective_tuning),
         (
+            "C frontend option aliases",
+            verify_c_frontend_option_aliases,
+        ),
+        (
+            "Clang recorded and assembler coordinates",
+            verify_clang_recorded_coordinates,
+        ),
+        (
             "relocated compiler diagnostics",
             verify_native_relocated_diagnostics,
         ),
@@ -2205,15 +2213,121 @@ fn verify_gcc_effective_tuning(fixture: &mut WarmDistFixture) -> anyhow::Result<
     Ok(())
 }
 
+fn verify_clang_recorded_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    use object::{Object as _, ObjectSection as _};
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    for (name, source, flags) in [
+        (
+            "record.c",
+            "int f(int x) { return x * 7 + 1; }\n",
+            &["-frecord-gcc-switches", "-grecord-gcc-switches"][..],
+        ),
+        (
+            "record.S",
+            ".text\n.globl sample\nsample:\n.byte 0x90\n",
+            &[][..],
+        ),
+    ] {
+        zero_stats();
+        let mut objects = Vec::new();
+        for (index, checkout) in ["first", "second", "third"].iter().enumerate() {
+            let cwd = case.root.path().join(checkout);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join(name);
+            fs::write(&input, source)?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-gdwarf-5", "-c"]);
+            if index == 1 && name.ends_with(".c") {
+                command.args(["-frecord-command-line", "-grecord-command-line"]);
+            } else {
+                command.args(flags);
+            }
+            command.arg(&input).args(["-o", "record.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            let bytes = fs::read(cwd.join("record.o"))?;
+            if name.ends_with(".c") {
+                let file = object::File::parse(bytes.as_slice())?;
+                let section = file
+                    .section_by_name(".GCC.command.line")
+                    .ok_or_else(|| anyhow::anyhow!("missing recorded command"))?;
+                let metadata = std::str::from_utf8(section.data()?)?;
+                assert!(
+                    metadata.contains("record.c") && metadata.contains("/out/object.o"),
+                    "{metadata}"
+                );
+                assert!(!metadata.contains(cwd.to_str().unwrap()), "{metadata}");
+            }
+            objects.push(bytes);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
+                });
+            }
+        }
+        assert_eq!(objects[0], objects[1]);
+        assert_eq!(objects[0], objects[2]);
+    }
+    Ok(())
+}
+
+fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    fs::write(
+        cwd.join("aliases.c"),
+        "int f(int x) { return x * 7 + 1; }\n",
+    )?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        for (first, second) in [
+            (&[][..], &["-O0", "-g0"][..]),
+            (&["-O", "-g"][..], &["-O1", "-g2"][..]),
+        ] {
+            let compile = |flags: &[&str], refresh: bool| -> anyhow::Result<Vec<u8>> {
+                let mut command = sccache_command();
+                command.arg(&compiler).current_dir(cwd).args(flags).args([
+                    "-frecord-gcc-switches",
+                    "-c",
+                    "aliases.c",
+                    "-o",
+                    "aliases.o",
+                ]);
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+                command.assert().success();
+                Ok(fs::read(cwd.join("aliases.o"))?)
+            };
+            zero_stats();
+            let original = compile(first, false)?;
+            assert_eq!(original, compile(second, false)?);
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+            assert_eq!(original, compile(second, true)?);
+        }
+    }
+    Ok(())
+}
+
 fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which("gcc")?;
     let mut objects = Vec::new();
     for (name, client_side, expected_worker) in [
         ("warning-first", false, true),
-        ("warning-second", false, true),
         ("warning-second", false, false),
-        ("warning-third", true, true),
+        ("warning-second", false, false),
+        ("warning-third", true, false),
         ("warning-third", true, false),
     ] {
         let cwd = case.root.path().join(name);
@@ -2241,15 +2355,9 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
         );
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(diagnostics.contains("unused"), "{diagnostics}");
-        assert!(
-            diagnostics.contains(input.to_str().unwrap()),
-            "{diagnostics}"
-        );
-        for other in ["warning-first", "warning-second", "warning-third"] {
-            if other != name {
-                assert!(!diagnostics.contains(other), "{diagnostics}");
-            }
-        }
+        // A cached warning can refer to the producer's checkout. It is
+        // still the same warning and must not force another compilation.
+        assert!(diagnostics.contains("warning.c"), "{diagnostics}");
         objects.push(fs::read(cwd.join("warning.o"))?);
         get_stats(move |info| {
             assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());

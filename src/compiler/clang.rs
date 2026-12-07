@@ -139,6 +139,111 @@ impl CCompilerImpl for Clang {
     }
 }
 
+/// Clang normally copies the raw driver argv into its command-line and DWARF
+/// records, including physical prefix-map operands. Supply the logical argv
+/// through the frontend's explicit metadata options instead. Actual input
+/// paths and compiler options are unchanged.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn normalize_recorded_command(
+    command: &mut crate::compiler::NativeCommand,
+    maps: &[(Vec<u8>, Vec<u8>)],
+    relocatable: bool,
+) -> Result<()> {
+    use super::args::{ArgsIter, Argument};
+    let mut record = false;
+    let mut dwarf = false;
+    let mut execution = Vec::new();
+    let mut display = vec![command.executable.clone()];
+    let mut end_options = None;
+    for arg in ArgsIter::new(
+        command.arguments.iter().map(OsString::from),
+        (gcc::ARGS, ARGS),
+    )
+    .with_double_dashes()
+    {
+        let arg = arg?;
+        let flag = match &arg {
+            Argument::UnknownFlag(flag) => flag.to_str(),
+            _ => None,
+        };
+        match flag {
+            Some("-frecord-command-line" | "-frecord-gcc-switches") => {
+                record = true;
+                continue;
+            }
+            Some("-fno-record-command-line" | "-fno-record-gcc-switches") => {
+                record = false;
+                continue;
+            }
+            Some("-grecord-command-line" | "-grecord-gcc-switches") => {
+                dwarf = true;
+                continue;
+            }
+            Some("-gno-record-command-line" | "-gno-record-gcc-switches") => {
+                dwarf = false;
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(&arg, Argument::Raw(value) if value == "--") {
+            end_options.get_or_insert(execution.len());
+        }
+        let output = matches!(&arg, Argument::WithValue("-o", _, _));
+        for (index, token) in arg.iter_os_strings().enumerate() {
+            let token = token
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 compiler argument"))?;
+            let mut canonical = if output && relocatable && index == 1 {
+                "/out/object.o".to_owned()
+            } else {
+                token.clone()
+            };
+            // Prefix maps are ordered least-specific first. Apply only to
+            // metadata text, never to executable arguments or source literals.
+            for (from, to) in maps.iter().rev() {
+                if let (Ok(from), Ok(to)) = (std::str::from_utf8(from), std::str::from_utf8(to))
+                    && !from.is_empty()
+                {
+                    canonical = canonical.replace(from, to);
+                }
+            }
+            display.push(canonical);
+            execution.push(token);
+        }
+    }
+    if !record && !dwarf {
+        return Ok(());
+    }
+    if record {
+        display.push("-frecord-command-line".into());
+    }
+    if dwarf {
+        display.push("-grecord-command-line".into());
+    }
+    let description = shlex::try_join(display.iter().map(String::as_str))
+        .map_err(|_| anyhow::anyhow!("cannot quote canonical compiler metadata"))?;
+    let mut metadata = Vec::new();
+    for (enabled, option) in [
+        (record, "-record-command-line"),
+        (dwarf, "-dwarf-debug-flags"),
+    ] {
+        if enabled {
+            metadata.extend([
+                "-Xclang".to_owned(),
+                option.to_owned(),
+                "-Xclang".to_owned(),
+                description.clone(),
+            ]);
+        }
+    }
+    execution.splice(
+        end_options.unwrap_or(execution.len())..end_options.unwrap_or(execution.len()),
+        metadata,
+    );
+    command.arguments = execution;
+    Ok(())
+}
+
 pub const fn language_to_clang_arg(lang: Language) -> Option<&'static str> {
     lang.to_clang_arg()
 }
