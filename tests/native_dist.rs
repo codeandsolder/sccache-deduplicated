@@ -5551,14 +5551,21 @@ fn native_effective_assembler_targets(fixture: &DirectCompilerFixture<'_>) -> Re
             let first = action_report(&run(&[], false)?)?;
             assert_eq!(first.1, "worker");
             let original = fs::read(fixture.cwd.join("target.o"))?;
-            let explicit = ["-march=x86-64", "-m64"];
+            // An explicit width is equivalent on this host. The baseline ISA
+            // itself may be x86-64-v3, not x86-64: do not change the
+            // preprocessor's target macros in the equivalence case.
+            let explicit: &[&str] = if source == "target.s" && compiler.ends_with("gcc") {
+                &["-march=x86-64", "-m64"]
+            } else {
+                &["-m64"]
+            };
             assert_eq!(
-                action_report(&run(&explicit, false)?)?,
+                action_report(&run(explicit, false)?)?,
                 (first.0.clone(), "hit".into())
             );
             assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
             assert_eq!(
-                action_report(&run(&explicit, true)?)?,
+                action_report(&run(explicit, true)?)?,
                 (first.0.clone(), "worker".into())
             );
             assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
@@ -5575,10 +5582,11 @@ fn native_effective_assembler_targets(fixture: &DirectCompilerFixture<'_>) -> Re
                 assert_eq!(fs::read(fixture.cwd.join("target.o"))?, other);
             }
             if source == "target.S" {
-                let changed = action_report(&run(&["-mavx2"], false)?)?;
-                assert_ne!(changed.0, first.0);
-                assert_eq!(changed.1, "worker");
-                assert_ne!(fs::read(fixture.cwd.join("target.o"))?, original);
+                let disabled = action_report(&run(&["-mno-avx2"], false)?)?;
+                let without_avx2 = fs::read(fixture.cwd.join("target.o"))?;
+                let enabled = action_report(&run(&["-mavx2"], false)?)?;
+                assert_ne!(enabled.0, disabled.0);
+                assert_ne!(fs::read(fixture.cwd.join("target.o"))?, without_avx2);
             }
         }
     }
