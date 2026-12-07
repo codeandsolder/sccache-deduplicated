@@ -184,10 +184,10 @@ pub fn verify_assets(directory: Option<&Path>, source: Option<&Path>) -> Result<
             "compiled dashboard does not match the source checkout"
         );
     }
-    match directory {
-        Some(directory) => DashboardAssets::from_directory(directory),
-        None => DashboardAssets::from_executable(),
-    }
+    directory.map_or_else(
+        DashboardAssets::from_executable,
+        DashboardAssets::from_directory,
+    )
 }
 
 /// Bind only a loopback listener and serve an already verified immutable generation.

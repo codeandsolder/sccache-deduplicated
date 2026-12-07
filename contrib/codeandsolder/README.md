@@ -197,25 +197,25 @@ interface; no additional cache or resident service is started.
 ## Host-native release policy
 
 The portable GitHub release is the source-revision and protocol authority.
-Run the exact checked-out revision's \`build-host-native ABSENT_OUTPUT_DIRECTORY\`
+Run the exact checked-out revision's `build-host-native ABSENT_OUTPUT_DIRECTORY`
 as the normal managed build user. Native Rust/C/C++ compilation and the browser
 build run independently through the existing managed compiler cache. The
 packager then attaches the verified dashboard resources to the same executable
-used by all roles. The output contains three regular files: \`sccache\`,
-\`build.txt\`, and \`SHA256SUMS\`.
+used by all roles. The output contains three regular files: `sccache`,
+`build.txt`, and `SHA256SUMS`.
 
 An administrator installs the verified bundle under the root-owned,
 non-group/world-writable directory
-\`/var/lib/sccache-native-bundles/<full source SHA>\`. Install
-\`host-native-metadata\` beside \`sccache-release-update\` and set
-\`SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=/var/lib/sccache-native-bundles\` in
+`/var/lib/sccache-native-bundles/<full source SHA>`. Install
+`host-native-metadata` beside `sccache-release-update` and set
+`SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=/var/lib/sccache-native-bundles` in
 its service environment. The updater verifies all checksums, CPU identity,
 source, protocol, toolchain, features, capabilities and embedded generation
 against the published metadata before activation. It never silently falls
 back to the portable binary when native bundles are configured.
 
 The scheduler uses loopback port 10604, with the fleet metrics source
-\`https://liberta.onhir.eu\` scoped to \`sccache.onhir.eu\`. Its assets come
+`https://liberta.onhir.eu` scoped to `sccache.onhir.eu`. Its assets come
 from its executing ELF. The generation manifest is validated before service
 interruption and HTTP readiness checks compare all served resource digests.
 Rollback restores the executable and configuration as one generation.
@@ -269,17 +269,17 @@ in its unique scratch directory.
 ## Unified peer deployment
 
 Install the same executable for every role at
-\`/usr/local/libexec/sccache-bin/sccache\`. The release contains the native ELF
+`/usr/local/libexec/sccache-bin/sccache`. The release contains the native ELF
 and its embedded browser generation, never a separate scheduler variant.
 The service commands are:
 
-- Worker: \`/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf\`
-- Scheduler: \`/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf\`
+- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf`
+- Scheduler: `/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf`
 
 Epoch 20 is a packaging/configuration migration from epoch 19. Stage and verify
 all exact-source bundles, snapshot the executable, configuration, updater,
 receipt and old asset link, and close every origin generation before stopping
-services. The new scheduler configuration migration removes \`dashboard.assets\`.
+services. The new scheduler configuration migration removes `dashboard.assets`.
 Install the new tooling and binary, start scheduler, workers and clients, verify
 readiness and commit on every host before reopening origins. Retain the old
 asset link and files only in the rollback generation until acceptance. Restore

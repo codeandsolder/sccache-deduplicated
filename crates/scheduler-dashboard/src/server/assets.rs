@@ -244,7 +244,7 @@ impl Assets {
     }
 
     /// Exact hashes of the verified in-memory resource generation.
-    #[must_use]
+    #[must_use = "the caller must compare the verified resource digests"]
     pub fn checksums(&self) -> BTreeMap<String, String> {
         self.0
             .iter()

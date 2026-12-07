@@ -622,7 +622,7 @@ sccache --peer verify-dashboard
 sccache --peer verify-dashboard --manifest
 ```
 
-Add \`--source /path/to/checkout\` to validate the source inputs as well.
+Add `--source /path/to/checkout` to validate the source inputs as well.
 At startup the scheduler opens its own executing ELF, verifies every embedded
 asset and serves an immutable generation under generation-specific URLs.
 The worker and client do not load these resources. Configure the listener:
@@ -799,11 +799,11 @@ across clients. Managed-heat percentiles are heat proxies, not observed hits.
 
 ### Portable release package
 
-The release publishes a single \`sccache-linux-x86_64-v2\` ELF together with
-\`build.txt\` and \`SHA256SUMS\`. It supports client, worker, scheduler and native
+The release publishes a single `sccache-linux-x86_64-v2` ELF together with
+`build.txt` and `SHA256SUMS`. It supports client, worker, scheduler and native
 administration roles, including the verified embedded dashboard generation.
 A host-native build tunes that same feature set to the local CPU. The updater
 checks the embedded generation before activation; no dashboard sidecar or
 asset-selection symlink is required. Rollout epoch 20 removes the old
-\`dashboard.assets\` setting through an explicit configuration migration;
+`dashboard.assets` setting through an explicit configuration migration;
 wire protocol and persistent CAS epoch are unchanged by this packaging change.
