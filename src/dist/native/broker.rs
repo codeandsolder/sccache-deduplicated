@@ -521,7 +521,7 @@ fn run_inner(
     let event_limit = policy.event_limit()?;
     let mut next = None;
     let early = EarlyInstall {
-        spec,
+        requested: &spec.early_outputs,
         destinations: &destinations,
         umask: delivery_umask,
         max_result_bytes: policy.max_result_bytes,
@@ -706,7 +706,7 @@ fn download_result_run(
 
 /// Drain input and progress messages until a result transition is reached.
 struct EarlyInstall<'a> {
-    spec: &'a ExecutionSpec,
+    requested: &'a BTreeSet<String>,
     destinations: &'a super::intermediate::Destinations,
     umask: Option<u32>,
     max_result_bytes: u64,
@@ -730,7 +730,7 @@ fn receive_result_event(
                     "early output exceeds result size limit"
                 );
                 early.destinations.install_early(
-                    early.spec,
+                    early.requested,
                     receipt,
                     early.umask,
                     stream.action(),

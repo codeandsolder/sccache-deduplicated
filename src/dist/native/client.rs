@@ -195,7 +195,7 @@ pub(super) trait InputProvider {
 pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>, Option<EarlyLocal<'a>>);
 
 struct EarlyLocal<'a> {
-    spec: &'a ExecutionSpec,
+    requested: &'a BTreeSet<String>,
     destinations: &'a super::intermediate::Destinations,
     groups: EarlyGroups,
     umask: Option<u32>,
@@ -229,7 +229,7 @@ impl<'a> LocalInputs<'a> {
             super::result_session::early_groups(destinations.early_sessions(spec), groups)?;
         if !groups.is_empty() {
             self.1 = Some(EarlyLocal {
-                spec,
+                requested: &spec.early_outputs,
                 destinations,
                 groups,
                 umask: policy.delivery_umask,
@@ -279,7 +279,7 @@ impl InputProvider for LocalInputs<'_> {
         );
         early
             .destinations
-            .install_early(early.spec, receipt, early.umask, early.action)
+            .install_early(early.requested, receipt, early.umask, early.action)
     }
 
     fn manifest(&mut self, tree: TreeId) -> Result<TreeManifest> {

@@ -280,13 +280,13 @@ impl Destinations {
     /// build group. Install the reference atomically, before readiness.
     pub(super) fn install_early(
         &self,
-        spec: &ExecutionSpec,
+        requested: &BTreeSet<String>,
         receipt: EarlyArtifactReceipt,
         umask: Option<u32>,
         action: &super::action::ActionControl,
     ) -> Result<()> {
         ensure!(
-            spec.early_outputs.contains(&receipt.name),
+            requested.contains(&receipt.name),
             "unrequested early output"
         );
         ensure!(receipt.mode <= 0o777, "invalid early file mode");
@@ -317,6 +317,11 @@ impl Destinations {
             },
         )?;
         action.install(|| staged.install())?;
+        log::debug!(
+            "installed early artifact {} ({} bytes)",
+            path.display(),
+            receipt.blob.size
+        );
         installed.insert(receipt.name.clone(), receipt);
         drop(installed);
         Ok(())
@@ -459,6 +464,47 @@ mod tests {
         }
     }
 
+    fn verify_early_installation(mount: &Path, session: Ticket, blob: BlobRef) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = mount.join("lib.rmeta");
+        let destinations = Destinations {
+            eager: BTreeMap::new(),
+            lazy: BTreeMap::from([("metadata".into(), (path.clone(), session))]),
+            installed: Mutex::default(),
+        };
+        let requested = BTreeSet::from(["metadata".into()]);
+        let receipt = EarlyArtifactReceipt {
+            name: "metadata".into(),
+            blob,
+            mode: 0o644,
+        };
+        let action = super::super::action::ActionControl::new(std::time::Duration::from_secs(10))?;
+        destinations.install_early(&requested, receipt.clone(), Some(0o027), &action)?;
+        let before = fs::metadata(&path)?;
+        assert_eq!(before.mode() & 0o777, 0o640);
+        let pinned = crate::build_runtime::PinnedInput::open(&path, false)?;
+        assert_eq!(
+            crate::build_runtime::intermediate_fs::intermediate_reference(&pinned)?,
+            Some(IntermediateReference { session, blob })
+        );
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([("metadata".into(), receipt.artifact())]),
+            stdout: None,
+            stderr: None,
+        };
+        destinations.install_early(&requested, receipt, Some(0o027), &action)?;
+        destinations.stage(&manifest, Some(0o027))?.install()?;
+        assert_eq!(fs::metadata(&path)?.ino(), before.ino());
+        pinned.verify()?;
+        assert_eq!(fs::read(&path)?, b"leased output");
+        let changed = ResultManifest {
+            outputs: BTreeMap::new(),
+            ..manifest
+        };
+        assert!(destinations.stage(&changed, Some(0o027)).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a real /dev/fuse mount and fusermount3"]
     fn generated_result_staging_preserves_lazy_references_and_restrictive_modes() -> Result<()> {
@@ -539,6 +585,7 @@ mod tests {
         );
         assert_eq!(fs::read(mount.join("generated-1"))?, b"leased output");
         assert_eq!(content.fetches.load(Ordering::Relaxed), 1);
+        verify_early_installation(&mount, session, blob)?;
         Ok(())
     }
 }
