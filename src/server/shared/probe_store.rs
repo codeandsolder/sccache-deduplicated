@@ -39,7 +39,7 @@ impl RetainedRecord {
         let size = bytes.len();
         if budget
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(size).filter(|next| *next <= budget.limit)
             })
             .is_err()
@@ -319,13 +319,15 @@ mod tests {
             Ok(((), Update::Keep))
         })?;
         store.transact(a, [43; 32], |_| Ok(((), Update::Publish(vec![3]))))?;
-        store.transact(b, key, |candidate| {
-            assert!(candidate.is_none());
-            Ok(((), Update::Discard))
-        })?;
+        // Observe the recently used entry before the next distinct key
+        // needs a new slot at the deliberately tiny index limit.
         store.transact(a, key, |candidate| {
             assert_eq!(candidate, Some([1].as_slice()));
             Ok(((), Update::Keep))
+        })?;
+        store.transact(b, key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Discard))
         })?;
         assert!(
             store
