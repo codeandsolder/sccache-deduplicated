@@ -524,13 +524,13 @@ impl NativeCacheClient {
     {
         let started = Instant::now();
         let deadline = started
-            .checked_add(policy.timeout)
+            .checked_add(sccache_timing::timeouts().native_staging())
             .context("native input staging deadline overflow")?;
         let lease = WorkerLease::start(
             self.clone(),
             ticket,
             spec,
-            deadline,
+            deadline.min(started + sccache_timing::timeouts().native_authorization()),
             delivery.renewal_interval,
             preparation.cancelled,
         )
@@ -680,7 +680,7 @@ impl NativeCacheClient {
         };
         let publication_started = Instant::now();
         let deadline = publication_started
-            .checked_add(context.policy.timeout)
+            .checked_add(sccache_timing::timeouts().native_publication())
             .context("native publication deadline overflow")?;
         super::wait_for_worker_phase(
             (deadline, check),
@@ -899,11 +899,18 @@ impl WorkerLease {
             (deadline, &check),
             "assignment authorization",
             Box::pin(async {
-                super::retry_staging_control((deadline, &check), lease.client.timeout, |timeout| {
+                super::retry_staging_control(
+                    (deadline, &check),
                     lease
                         .client
-                        .control_with_timeout_async("verify", &request, timeout)
-                })
+                        .timeout
+                        .min(sccache_timing::timeouts().cluster_control()),
+                    |timeout| {
+                        lease
+                            .client
+                            .control_with_timeout_async("verify", &request, timeout)
+                    },
+                )
                 .await?;
                 super::renewal::Renewal::start(lease.client.clone(), ticket, interval)
             }),

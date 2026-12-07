@@ -35,8 +35,8 @@ pub struct CompileLimits {
 impl Default for CompileLimits {
     fn default() -> Self {
         Self {
-            phase_timeout_secs: 1800,
-            execution_timeout_secs: 7200,
+            phase_timeout_secs: 900,
+            execution_timeout_secs: 3600,
         }
     }
 }

@@ -80,9 +80,27 @@ heartbeat/expiry or header bounds are rejected during startup. Restart the
 affected processes to apply changes. A private shared-daemon executor uses
 its parent's validated policy, not the submitting user's policy.
 
+The defaults favor rapid failure detection without expiring owned work:
+
+- IPC connections and cluster TCP connections have three-second limits; daemon
+  startup gets 30 seconds. Managed daemons do not shut themselves down when idle.
+- TLS handshakes get ten seconds including admission. The HTTP header/idle
+  connection limit is two minutes, with a 90-second client keepalive pool.
+- Healthy heartbeats run every three seconds. New placement stops after 15 seconds
+  of silence, but existing assignments and peer identity are retained for 120
+  seconds. Lease renewal is independent of this freshness test.
+- Advisory routing/package probes are subsecond or low-single-digit seconds.
+  Actual transfers have progress-based idle timers and cost-dependent budgets.
+- Native action lifetime defaults to 3600 seconds; worker execution defaults to
+  2700 seconds. Worker authorization, staging and publication have separate
+  30-second, 15-minute and five-minute caps. A client action can expire earlier.
+  Native request budget defaults to 180 seconds, scheduler idle lease to 300
+  seconds, and renewal cadence to ten seconds.
+
 These are phase-specific budgets, not independent extensions of an action's
-absolute deadline. The existing `server_startup_timeout_ms`,
-`connection_limits.idle_request_timeout_secs`, `[compile_limits]`, native
+absolute deadline. The separately configurable `server_startup_timeout_ms` (default 30000),
+`connection_limits.idle_request_timeout_secs` (default 30), `[compile_limits]`
+(default 900-second phase / 3600-second execution limits), native
 request/build/worker execution deadlines and lease durations still apply.
 When changing peer lifetimes, keep heartbeat intervals and lease policies
 compatible across the cluster. Existing `SCCACHE_IDLE_TIMEOUT` and
@@ -117,6 +135,9 @@ http_control_body_ms = 5_000
 legacy_control_ms = 30_000
 auth_request_ms = 20_000
 oauth_shutdown_ms = 2_000
+native_authorization_ms = 30_000
+native_staging_ms = 900_000
+native_publication_ms = 300_000
 native_cleanup_ms = 3_000
 native_renewal_request_ms = 8_000
 native_trace_report_ms = 1_000
@@ -135,14 +156,14 @@ scheduler_placement_freshness_ms = 12_000
 scheduler_live_trace_lifetime_ms = 15_000
 scheduler_unclaimed_pending_ms = 120_000
 scheduler_unclaimed_ready_ms = 60_000
-scheduler_completion_replay_ms = 600_000
+scheduler_completion_replay_ms = 900_000
 scheduler_admission_idle_ms = 120_000
 scheduler_peer_discovery_ms = 100
 scheduler_package_placement_ms = 300
 scheduler_package_discovery_ms = 3_000
 scheduler_package_pin_ms = 5_000
 worker_result_replay_ms = 600_000
-worker_completion_ack_ms = 1_000
+worker_completion_ack_ms = 500
 package_upstream_connect_ms = 5_000
 compiler_discovery_ms = 120_000
 zfs_settlement_ms = 60_000

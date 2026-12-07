@@ -3718,6 +3718,67 @@ mod scheduler_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn stale_heartbeat_pauses_placement_without_losing_running_job() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let peer = ServerId::from_digest([3; 32]);
+        let nonce = ServerNonce::new();
+        let caps = fixture_queue_capabilities(test_platform());
+        scheduler.handle_heartbeat_server(
+            peer,
+            nonce.clone(),
+            1.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            caps.clone(),
+        )?;
+        let assignment = native_test_assignment(test_platform(), BTreeMap::new())?;
+        let running = fixture_allocate_native(&scheduler, assignment.clone()).await?;
+        scheduler.handle_update_job_state(running.job_id, peer, JobState::Ready)?;
+        scheduler.handle_update_job_state(running.job_id, peer, JobState::Started)?;
+        assert_eq!(scheduler.handle_status()?.available_jobs, 1);
+
+        // Model a missed heartbeat without waiting in wall-clock time.
+        {
+            let mut workers = scheduler.servers.lock().unwrap();
+            let worker = workers.get_mut(&peer).context("missing worker")?;
+            worker.last_seen = Instant::now()
+                .checked_sub(
+                    sccache_timing::timeouts().cluster_assignment_freshness()
+                        + Duration::from_secs(1),
+                )
+                .context("heartbeat timestamp underflow")?;
+        }
+        let status = scheduler.handle_status()?;
+        assert_eq!(
+            (
+                status.num_servers,
+                status.in_progress,
+                status.available_jobs
+            ),
+            (1, 1, 0)
+        );
+        let waiting = fixture_allocate_native(&scheduler, assignment);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        scheduler.handle_heartbeat_server(
+            peer,
+            nonce,
+            1.0,
+            &[running.job_id],
+            Box::new(TestJobAuthorizer),
+            caps,
+        )?;
+        let next = tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        assert_eq!(next.server_id, peer);
+        assert_eq!(scheduler.handle_status()?.in_progress, 2);
+        Ok(())
+    }
+
     fn fixture_queue_capabilities(
         platform: sccache::build_runtime::ContentId,
     ) -> dist::WorkerCapabilities {

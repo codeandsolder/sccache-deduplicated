@@ -55,6 +55,9 @@ macro_rules! policy {
                 if self.scheduler_allocation_ms >= self.cluster_body_idle_ms {
                     return Err("scheduler allocation window must be shorter than cluster body idle timeout");
                 }
+                if self.native_authorization_ms > self.native_staging_ms {
+                    return Err("authorization must fit within staging");
+                }
                 if self.peer_header_min_ms > self.peer_header_max_ms {
                     return Err("peer_header_min_ms must not exceed peer_header_max_ms");
                 }
@@ -100,6 +103,9 @@ policy! {
     legacy_control_ms, legacy_control, 30_000;
     auth_request_ms, auth_request, 20_000;
     oauth_shutdown_ms, oauth_shutdown, 2_000;
+    native_authorization_ms, native_authorization, 30_000;
+    native_staging_ms, native_staging, 900_000;
+    native_publication_ms, native_publication, 300_000;
     native_cleanup_ms, native_cleanup, 3_000;
     native_renewal_request_ms, native_renewal_request, 8_000;
     native_trace_report_ms, native_trace_report, 1_000;
@@ -118,14 +124,14 @@ policy! {
     scheduler_live_trace_lifetime_ms, scheduler_live_trace_lifetime, 15_000;
     scheduler_unclaimed_pending_ms, scheduler_unclaimed_pending, 120_000;
     scheduler_unclaimed_ready_ms, scheduler_unclaimed_ready, 60_000;
-    scheduler_completion_replay_ms, scheduler_completion_replay, 600_000;
+    scheduler_completion_replay_ms, scheduler_completion_replay, 900_000;
     scheduler_admission_idle_ms, scheduler_admission_idle, 120_000;
     scheduler_peer_discovery_ms, scheduler_peer_discovery, 100;
     scheduler_package_placement_ms, scheduler_package_placement, 300;
     scheduler_package_discovery_ms, scheduler_package_discovery, 3_000;
     scheduler_package_pin_ms, scheduler_package_pin, 5_000;
     worker_result_replay_ms, worker_result_replay, 600_000;
-    worker_completion_ack_ms, worker_completion_ack, 1_000;
+    worker_completion_ack_ms, worker_completion_ack, 500;
     package_upstream_connect_ms, package_upstream_connect, 5_000;
     compiler_discovery_ms, compiler_discovery, 120_000;
     zfs_settlement_ms, zfs_settlement, 60_000;

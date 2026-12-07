@@ -1174,7 +1174,7 @@ remote cleanup.
 Native run protocol v5 returns short, idempotent, observational status replies
 (queued, staging, ready, executing, awaiting publication or publishing).
 Polling never initiates a job. A terminal result is replayable until the
-client acknowledges it or the five-minute retention expires. The native
+client acknowledges it or the ten-minute retention expires. The native
 session retains the original allocation and exact declaration digest even
 after successful or failed execution, so a lost schedule response can be
 retried without assigning another job. The scheduler's verified result
@@ -1190,8 +1190,9 @@ may retry using its own authorized action; other consumers remain independent.
 The staging deadline and lease cancellation apply to producers as well as
 followers, including advisory source discovery. An abandoned producer
 releases its known scheduler tree ticket independently of the staging deadline.
-Worker authorization, input pinning, tree acquisition and the input-ready
-acknowledgement share one staging deadline; retries do not reset it. Cleanup
+Worker authorization (30 seconds by default), input pinning, tree acquisition
+and the input-ready acknowledgement share one 15-minute staging deadline;
+retries do not reset it. These caps are independent of compiler execution. Cleanup
 of a known worker assignment is also independent of cancellation.
 
 Every successful native result is first durably published in the executing
@@ -1200,7 +1201,8 @@ is admitted against allocated resident capacity atomically, and independently
 published duplicates are pinned instead of charged twice. Transient
 resident pressure is retryable without recompiling or re-encoding outputs.
 Local sealing, resident admission, durable CAS publication and scheduler
-commit use the same publication deadline and observe lease cancellation.
+commit use the same publication deadline (five minutes by default) and observe
+lease cancellation.
 An already queued durable CAS transaction retains its own resources until
 completion, even when the action stops waiting.
 An impossible closure or a worker storage failure is an infrastructure

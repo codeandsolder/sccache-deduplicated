@@ -189,7 +189,6 @@ impl Default for DistAuth {
     }
 }
 
-/// Explicit scheduler-owned cache and execution policy for a native client.
 const fn default_native_request_timeout_secs() -> u64 {
     180
 }
@@ -199,13 +198,16 @@ const fn default_native_build_timeout_secs() -> u64 {
 const fn default_native_renewal_interval_secs() -> u64 {
     10
 }
+#[cfg(feature = "dist-server")]
 const fn default_native_idle_timeout_secs() -> u64 {
     300
 }
+#[cfg(feature = "dist-server")]
 const fn default_native_execution_timeout_secs() -> u64 {
     2700
 }
 
+/// Explicit scheduler-owned cache and execution policy for a native client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClientConfig {
@@ -2310,6 +2312,25 @@ max_result_bytes = 1073741824
     assert!(
         make(&input.replace("renewal_interval_secs = 15", "renewal_interval_secs = 0")).is_err()
     );
+    let implicit = input
+        .replace("request_timeout_secs = 120\n", "")
+        .replace("build_timeout_secs = 600\n", "")
+        .replace("renewal_interval_secs = 15\n", "");
+    let defaults = make(&implicit)?
+        .dist
+        .native
+        .context("native configuration missing")?;
+    assert_eq!(defaults.request_timeout_secs, 180);
+    assert_eq!(defaults.build_timeout_secs, 3600);
+    assert_eq!(defaults.renewal_interval_secs, 10);
+    let explicit = make(input)?
+        .dist
+        .native
+        .context("native configuration missing")?;
+    assert_eq!(explicit.request_timeout_secs, 120);
+    assert_eq!(explicit.build_timeout_secs, 600);
+    assert_eq!(explicit.renewal_interval_secs, 15);
+
     assert!(make(&input.replace("scheduler_url = \"http://127.0.0.1:10500\"", "")).is_err());
     assert!(make(&format!("client_side_mode = true\n{input}"))?.client_side_mode);
     Ok(())
