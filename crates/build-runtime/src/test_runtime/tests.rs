@@ -18,6 +18,7 @@ pub(super) fn test_id(name: &str) -> TestId {
 fn spec(name: &str, input: &[u8]) -> Result<ExecutionSpec> {
     let root = TreeId(ContentId::of(input).0);
     Ok(ExecutionSpec {
+        late_link: None,
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch: BTreeSet::new(),

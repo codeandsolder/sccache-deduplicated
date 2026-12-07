@@ -27,6 +27,7 @@ fn tree(name: &[u8], bytes: &[u8]) -> Result<TreeManifest> {
 fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
     let id = tree.id()?;
     Ok(ExecutionSpec {
+        late_link: None,
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(identity),
         }),

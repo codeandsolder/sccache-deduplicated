@@ -97,6 +97,39 @@ impl OwnerCompilePermit {
         self.recompute_target
     }
 
+    /// Publish a complete result first, then its independent discovery receipt.
+    /// The original permit reserves discovery, never an incompletely keyed executable.
+    pub(crate) async fn publish_link(
+        self,
+        producer: PeerId,
+        discovery: ResultManifest,
+        fingerprint: ActionFingerprint,
+        manifest: ResultManifest,
+        timeout: Duration,
+    ) -> Result<RemoteResult> {
+        let final_lease = tokio::time::timeout(timeout, async {
+            loop {
+                match self
+                    .results
+                    .admit(self.trace, fingerprint.clone(), self.mode)
+                    .await?
+                {
+                    OwnerAdmission::Hit(lease) => return Ok(lease),
+                    OwnerAdmission::Compile(permit) => {
+                        return permit.publish(producer, manifest).await;
+                    }
+                    OwnerAdmission::InFlight(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                }
+            }
+        })
+        .await
+        .context("timed out admitting resolved link")??;
+        self.publish(producer, discovery).await?;
+        Ok(final_lease)
+    }
+
     /// Publish only the reserved action, after exact worker acquisition.
     /// The detached transaction retains its exclusive compile permit.
     /// # Errors

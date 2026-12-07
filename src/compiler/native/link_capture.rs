@@ -111,6 +111,21 @@ done
 : > "$out/complete"
 "#;
 
+const LIVE_WAIT: &str = r#"
+/usr/bin/mkfifo -m 600 "$out/reply"
+exec 3<>"$out/reply"
+printf '%s\n' "$n" > "$base/requests"
+read -r kind value <&3
+exec 3>&-
+/usr/bin/cat "$out/stdout"
+/usr/bin/cat "$out/stderr" >&2
+case "$kind" in
+    exit) exit "$value" ;;
+    signal) kill -"$value" "$$"; exit 1 ;;
+    *) exit 1 ;;
+esac
+"#;
+
 const WRAPPER: &str = r#"
 expected=$1
 shift
@@ -185,6 +200,95 @@ fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
     Ok(script)
 }
 
+fn package_relay(
+    plan: &mut CompilerPlan,
+    basename: &OsStr,
+    cache: &SourceDigestCache,
+    live: bool,
+) -> Result<PathBuf> {
+    let mut components = Path::new(basename).components();
+    ensure!(
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+        "invalid linker relay basename"
+    );
+    let relay = Path::new(CAPTURE_ROOT).join("bin").join(basename);
+    let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
+    let relative =
+        |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
+    let mut mapping = MappedTree::new(directories);
+    mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
+    let mut script = relay_script(plan)?;
+    if live {
+        script.extend_from_slice(LIVE_WAIT.as_bytes());
+    }
+    mapping.add_bytes(
+        relative(&relay)?,
+        script,
+        TreeMetadata {
+            mode: 0o755,
+            modified: directories.modified,
+        },
+    )?;
+    let mut tools = pkg::ToolchainPackageBuilder::new();
+    let mut utilities = vec![
+        "/bin/sh",
+        "/usr/bin/env",
+        "/usr/bin/cat",
+        "/usr/bin/mkdir",
+        "/usr/bin/xargs",
+        "/usr/bin/realpath",
+    ];
+    if live {
+        utilities.push("/usr/bin/mkfifo");
+    }
+    for path in utilities {
+        // These relay utilities are internal, with no caller-specific
+        // loader search contract. Package the system runtime closure.
+        tools.add_executable_and_deps(PathBuf::from(path), &[], Path::new("/"))?;
+    }
+    plan.extend_inputs(vec![
+        mapping.prepare()?,
+        tools
+            .into_native_mapping()?
+            .prepare_with_cache(cache, None)?,
+    ])?;
+
+    Ok(relay)
+}
+
+pub(super) fn configure_live(
+    plan: &mut CompilerPlan,
+    basename: &OsStr,
+    expected: usize,
+    cache: &SourceDigestCache,
+) -> Result<()> {
+    ensure!(
+        expected > 0,
+        "live relay must expect at least one invocation"
+    );
+    let relay = package_relay(plan, basename, cache, true)?;
+    let control = BuildPath::new(CAPTURE_OUTPUT.as_bytes().to_vec())?;
+    plan.spec.scratch.insert(control.clone());
+    let mut relay_arguments = plan.spec.command.arguments.clone();
+    let mut linker = b"-Clinker=".to_vec();
+    linker.extend_from_slice(relay.as_os_str().as_bytes());
+    let index = relay_arguments
+        .iter()
+        .position(|arg| arg == b"--")
+        .unwrap_or(relay_arguments.len());
+    relay_arguments.insert(index, linker);
+    plan.spec.late_link = Some(crate::build_runtime::wire::LinkContinuation {
+        control,
+        relay_arguments,
+        max_requests: u32::try_from(
+            expected
+                .checked_mul(4)
+                .context("link request limit overflow")?,
+        )?,
+    });
+    plan.spec.validate()
+}
+
 impl LinkCapture {
     pub(super) fn configure(
         mut plan: CompilerPlan,
@@ -193,47 +297,8 @@ impl LinkCapture {
         scratch: &Path,
         cache: &SourceDigestCache,
     ) -> Result<(Self, CompilerPlan)> {
-        let mut components = Path::new(basename).components();
-        ensure!(
-            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
-            "invalid linker relay basename"
-        );
         ensure!(expected > 0, "capture must expect at least one invocation");
-        let relay = Path::new(CAPTURE_ROOT).join("bin").join(basename);
-        let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
-        let relative =
-            |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
-        let mut mapping = MappedTree::new(directories);
-        mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
-        let script = relay_script(&plan)?;
-        mapping.add_bytes(
-            relative(&relay)?,
-            script,
-            TreeMetadata {
-                mode: 0o755,
-                modified: directories.modified,
-            },
-        )?;
-        let mut tools = pkg::ToolchainPackageBuilder::new();
-        for path in [
-            "/bin/sh",
-            "/usr/bin/env",
-            "/usr/bin/cat",
-            "/usr/bin/mkdir",
-            "/usr/bin/xargs",
-            "/usr/bin/realpath",
-        ] {
-            // These relay utilities are internal, with no caller-specific
-            // loader search contract. Package the system runtime closure.
-            tools.add_executable_and_deps(PathBuf::from(path), &[], Path::new("/"))?;
-        }
-        plan.extend_inputs(vec![
-            mapping.prepare()?,
-            tools
-                .into_native_mapping()?
-                .prepare_with_cache(cache, None)?,
-        ])?;
-
+        let relay = package_relay(&mut plan, basename, cache, false)?;
         let compiler = plan.spec.command.executable.as_bytes().to_vec();
         let mut compiler_arguments = std::mem::take(&mut plan.spec.command.arguments);
         let mut linker = b"-Clinker=".to_vec();
@@ -337,6 +402,39 @@ fn resolved_paths(cwd: &Path, raw: &[u8], resolved: &[u8]) -> Result<BTreeMap<Pa
 }
 
 impl CapturedInvocation {
+    pub(super) fn from_live(request: &crate::build_runtime::wire::LinkRequest) -> Self {
+        let cwd = PathBuf::from(OsStr::from_bytes(request.cwd.as_bytes()));
+        Self {
+            arguments: request
+                .arguments
+                .iter()
+                .map(|arg| OsString::from_vec(arg.clone()))
+                .collect(),
+            environment: request
+                .environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        OsString::from_vec(key.clone()),
+                        OsString::from_vec(value.clone()),
+                    )
+                })
+                .collect(),
+            responses: request.responses.clone(),
+            existing_paths: request
+                .existing_paths
+                .iter()
+                .map(|(name, target)| {
+                    (
+                        cwd.join(OsStr::from_bytes(name)),
+                        PathBuf::from(OsStr::from_bytes(target.as_bytes())),
+                    )
+                })
+                .collect(),
+            cwd,
+        }
+    }
+
     fn read(path: &Path) -> Result<Self> {
         ensure!(
             path.join("complete").is_file() && !path.join("duplicate").exists(),

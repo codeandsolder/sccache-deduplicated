@@ -62,6 +62,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_blobs: BTreeMap::new(),
         input_closure: sccache::dist::NativeInputClosure::default(),
         spec: ExecutionSpec {
+            late_link: None,
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

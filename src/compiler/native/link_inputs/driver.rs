@@ -166,7 +166,7 @@ pub(super) fn environment(
     Ok(result)
 }
 
-fn locate(
+pub(super) fn locate(
     name: &OsStr,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,

@@ -236,7 +236,7 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
-/// #         compiler_result: None,
+/// #         late_link: None, compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #         platform: ContentId::of(b"example-linux-runtime-v1"),
 /// #         root: ExecutionRoot::resolve(
@@ -269,6 +269,7 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    pub late_link: Option<crate::wire::LinkContinuation>,
     pub compiler_result: Option<CompilerResultIdentity>,
     /// Root-relative destinations of recipe layers whose files belong to this
     /// action's generated output tree. Other input files remain immutable.
@@ -290,6 +291,13 @@ impl ExecutionSpec {
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
         self.root.recipe.validate()?;
+        if let Some(continuation) = &self.late_link {
+            continuation.validate()?;
+            ensure!(
+                self.scratch.contains(&continuation.control) && self.compiler_result.is_none(),
+                "linker relay requires declared private scratch and exact action identity"
+            );
+        }
         for target in self.mounts.keys() {
             target.validate()?;
             ensure!(
@@ -564,6 +572,7 @@ impl ExecutionSpec {
             }
         });
         Ok(ActionRequest {
+            late_link: self.late_link.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
                 schema: "native-linux-bwrap-v4".into(),
@@ -585,6 +594,7 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            late_link: None,
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

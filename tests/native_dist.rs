@@ -5159,10 +5159,16 @@ fn native_rust_kbuild_host_link_contract() -> Result<()> {
                 let before = fixture.service.stats()?;
                 run()?;
                 let cold = fixture.service.stats()?;
-                assert!(
-                    cold.dist_compiles.values().sum::<usize>()
-                        > before.dist_compiles.values().sum::<usize>()
-                );
+                let compiled = cold.dist_compiles.values().sum::<usize>()
+                    - before.dist_compiles.values().sum::<usize>();
+                if bootstrap.is_none() {
+                    assert_eq!(
+                        compiled, 1,
+                        "stable host link must codegen and link in one distributed action"
+                    );
+                } else {
+                    assert!(compiled > 0);
+                }
                 let first = fs::read(&binary)?;
                 let first_dep = fs::read(&dep)?;
                 assert!(
@@ -9425,6 +9431,7 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        late_link: None,
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
         scratch: std::collections::BTreeSet::default(),

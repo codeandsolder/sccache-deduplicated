@@ -213,6 +213,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
     let spec = ExecutionSpec {
+        late_link: None,
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch,
@@ -241,6 +242,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
     let receipt = validate_delivery(base, declaration.receipt, &destinations, &physical_inputs)?;
     Ok((
         ActionSubmission {
+            link_resolver: None,
             spec,
             mode: ActionMode::Reuse,
             inputs,

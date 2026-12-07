@@ -55,6 +55,7 @@ fn add(
     let input = tree(files)?;
     let id = input.id()?;
     let spec = ExecutionSpec {
+        late_link: None,
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch: BTreeSet::new(),
@@ -376,6 +377,7 @@ fn cyclic_generated_dependencies_are_not_complete_provenance() -> Result<()> {
 fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
+        late_link: None,
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch: BTreeSet::new(),

@@ -222,6 +222,7 @@ mod tests {
         };
         let input = expected_tree.id()?;
         let spec = ExecutionSpec {
+            late_link: None,
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

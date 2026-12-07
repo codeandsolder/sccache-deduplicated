@@ -168,7 +168,23 @@ impl NativeProgress {
     }
 }
 
+pub(crate) type OriginLinkResolver = Box<
+    dyn FnMut(
+            &crate::build_runtime::wire::LinkDemand,
+        ) -> Result<(
+            crate::build_runtime::wire::LinkResolution,
+            Vec<PreparedTree>,
+        )> + Send,
+>;
+
 pub(super) trait InputProvider {
+    fn resolve_link(
+        &mut self,
+        _demand: &crate::build_runtime::wire::LinkDemand,
+    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        bail!("native action has no origin linker resolver")
+    }
+
     fn trace_context(&self) -> Option<TraceContext> {
         activity::trace_context()
     }
@@ -181,20 +197,25 @@ pub(super) trait InputProvider {
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>>;
 }
 
-pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>);
+pub(super) struct LocalInputs(BTreeMap<TreeId, PreparedTree>, Option<OriginLinkResolver>);
 
-impl<'a> LocalInputs<'a> {
-    pub(super) fn new(spec: &ExecutionSpec, inputs: &'a [PreparedTree]) -> Result<Self> {
+impl LocalInputs {
+    pub(super) fn new(spec: &ExecutionSpec, inputs: &[PreparedTree]) -> Result<Self> {
         spec.validate()?;
         let inputs = inputs
             .iter()
-            .map(|tree| (tree.id(), tree))
+            .map(|tree| (tree.id(), tree.clone()))
             .collect::<BTreeMap<_, _>>();
         ensure!(
             inputs.keys().copied().collect::<BTreeSet<_>>() == spec.input_trees(),
             "prepared native inputs differ from the action declaration"
         );
-        Ok(Self(inputs))
+        Ok(Self(inputs, None))
+    }
+
+    pub(super) fn with_link_resolver(mut self, resolver: Option<OriginLinkResolver>) -> Self {
+        self.1 = resolver;
+        self
     }
 
     fn matching_sources(&self, id: ContentId) -> impl Iterator<Item = OpenedBlob> + '_ {
@@ -206,7 +227,6 @@ impl<'a> LocalInputs<'a> {
     pub(super) fn tree(&self, id: TreeId) -> Result<&PreparedTree> {
         self.0
             .get(&id)
-            .copied()
             .context("scheduler requested undeclared input tree")
     }
 
@@ -221,7 +241,19 @@ impl<'a> LocalInputs<'a> {
     }
 }
 
-impl InputProvider for LocalInputs<'_> {
+impl InputProvider for LocalInputs {
+    fn resolve_link(
+        &mut self,
+        demand: &crate::build_runtime::wire::LinkDemand,
+    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        let (resolution, trees) =
+            self.1.as_mut().context("missing origin linker resolver")?(demand)?;
+        for tree in trees {
+            self.0.insert(tree.id(), tree);
+        }
+        Ok(resolution)
+    }
+
     fn manifest(&mut self, tree: TreeId) -> Result<TreeManifest> {
         Ok(self.tree(tree)?.manifest().clone())
     }
@@ -645,6 +677,7 @@ impl NativeCacheClient {
             ActionSelection::ordinary(policy),
             None,
             BTreeSet::new(),
+            None,
         )
     }
 
@@ -670,6 +703,7 @@ impl NativeCacheClient {
             },
             None,
             BTreeSet::new(),
+            None,
         )
     }
 
@@ -681,6 +715,7 @@ impl NativeCacheClient {
         policy: &NativeBuildPolicy,
         retention: (&super::result_session::Registry, u32),
         retained: BTreeSet<Ticket>,
+        resolver: Option<OriginLinkResolver>,
     ) -> Result<NativeBuildResult> {
         self.run_action_inner(
             spec,
@@ -689,6 +724,7 @@ impl NativeCacheClient {
             ActionSelection::ordinary(policy),
             Some(retention),
             retained,
+            resolver,
         )
     }
 
@@ -700,6 +736,7 @@ impl NativeCacheClient {
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
         retained: BTreeSet<Ticket>,
+        resolver: Option<OriginLinkResolver>,
     ) -> Result<NativeBuildResult> {
         let client = if self.action.is_some() {
             self.clone()
@@ -707,7 +744,15 @@ impl NativeCacheClient {
             self.clone()
                 .for_action(super::action::ActionControl::new(selection.build.timeout)?)
         };
-        client.run_action_scoped(spec, inputs, destinations, selection, retention, retained)
+        client.run_action_scoped(
+            spec,
+            inputs,
+            destinations,
+            selection,
+            retention,
+            retained,
+            resolver,
+        )
     }
 
     fn run_action_scoped(
@@ -718,11 +763,12 @@ impl NativeCacheClient {
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
         mut retained: BTreeSet<Ticket>,
+        resolver: Option<OriginLinkResolver>,
     ) -> Result<NativeBuildResult> {
         self.check_action()?;
         let policy = selection.build;
         let started = Instant::now();
-        let mut inputs = LocalInputs::new(spec, inputs)?;
+        let mut inputs = LocalInputs::new(spec, inputs)?.with_link_resolver(resolver);
         let destinations = verify_destinations(spec, destinations)?;
         let destinations = super::intermediate::Destinations::new(spec, destinations)?;
         retained.extend(destinations.sessions());
@@ -753,7 +799,10 @@ impl NativeCacheClient {
                         policy.max_result_bytes,
                         policy.delivery_umask,
                     )?;
-                    if source == NativeBuildSource::Hit && selection.expected.is_none() {
+                    if source == NativeBuildSource::Hit
+                        && selection.expected.is_none()
+                        && spec.late_link.is_none()
+                    {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                         if let Some(replacement) = delivery.consider_recompute(
                             spec,
@@ -840,7 +889,8 @@ impl NativeCacheClient {
         validate_policy(policy)?;
         let mut mode = policy.mode;
         spec.validate()?;
-        let input_trees = spec.input_trees();
+        let mut spec = spec.clone();
+        let mut input_trees = spec.input_trees();
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
@@ -854,11 +904,59 @@ impl NativeCacheClient {
                 start.elapsed() < policy.timeout,
                 "native admission timed out"
             );
-            let admission = reservation.admit(trace, spec, mode, &declared)?;
+            let admission = reservation.admit(trace, &spec, mode, &declared)?;
             let resumed =
                 !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
+                    if let Some(config) = &spec.late_link {
+                        use crate::build_runtime::wire::{LinkDemand, LinkDiscovery};
+                        let blob = LinkDiscovery::reference(&manifest)?;
+                        ensure!(
+                            blob.size <= self.metadata_limit,
+                            "link discovery exceeds metadata limit"
+                        );
+                        let pin = self.admission_pin(
+                            &mut reservation,
+                            ticket,
+                            trace,
+                            &BTreeSet::from([
+                                crate::build_runtime::wire::LINK_DISCOVERY_OUTPUT.to_owned()
+                            ]),
+                            resumed,
+                            inputs,
+                        )?;
+                        let mut delivery = Delivery {
+                            pin,
+                            publication: None,
+                            plans: None,
+                        };
+                        let mut file = tempfile::tempfile()?;
+                        delivery.with_download(
+                            policy.renewal_interval,
+                            &BTreeMap::from([(blob.id, blob.size)]),
+                            |download| download(&mut [(blob, file.try_clone()?)]),
+                        )?;
+                        file.rewind()?;
+                        let mut bytes = Vec::new();
+                        file.read_to_end(&mut bytes)?;
+                        let discovery = LinkDiscovery::decode(&bytes, config.max_requests)?;
+                        drop(delivery);
+                        for (sequence, request) in discovery.requests.into_iter().enumerate() {
+                            let demand = LinkDemand {
+                                sequence: u32::try_from(sequence)?,
+                                request,
+                            };
+                            let resolution = inputs.resolve_link(&demand)?;
+                            resolution.validate(&demand, &spec.root)?;
+                            spec.root = resolution.root;
+                        }
+                        spec.late_link = None;
+                        input_trees = spec.input_trees();
+                        declared.clear();
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
+                        continue;
+                    }
                     let pin = self.admission_pin(
                         &mut reservation,
                         ticket,
@@ -935,7 +1033,7 @@ impl NativeCacheClient {
                         continue;
                     }
                     let effective = NativeBuildPolicy { mode, ..*policy };
-                    return self.run_admitted(pin, spec, inputs, &effective, start);
+                    return self.run_admitted(pin, &spec, inputs, &effective, start);
                 }
             }
         }
@@ -1193,6 +1291,7 @@ impl NativeCacheClient {
         policy: &NativeBuildPolicy,
         worker_finished: impl Fn() -> bool,
     ) -> Result<()> {
+        let mut input_trees = input_trees.clone();
         let mut idle = Duration::from_millis(10);
         while !worker_finished() {
             self.check_action()?;
@@ -1218,6 +1317,34 @@ impl NativeCacheClient {
                 InputPoll::Waiting => {
                     self.action_sleep(idle)?;
                     idle = (idle * 2).min(Duration::from_millis(200));
+                }
+                InputPoll::Link(demand) => {
+                    let resolution = inputs.resolve_link(&demand)?;
+                    let added = resolution
+                        .root
+                        .recipe
+                        .layers
+                        .iter()
+                        .map(|layer| layer.tree)
+                        .filter(|id| !input_trees.contains(id))
+                        .collect::<BTreeSet<_>>();
+                    let mut manifests = BTreeMap::new();
+                    for id in &added {
+                        let manifest = inputs.manifest(*id)?;
+                        ensure!(
+                            manifest.id()? == *id,
+                            "link input provider supplied wrong tree"
+                        );
+                        manifests.insert(*id, manifest);
+                    }
+                    let supply = crate::build_runtime::wire::LinkSupply {
+                        sequence: demand.sequence,
+                        resolution,
+                        manifests,
+                    };
+                    self.replay_control::<_, ()>("link_supply", &(ticket, supply))?;
+                    input_trees.extend(added);
+                    idle = Duration::from_millis(10);
                 }
                 InputPoll::Demand {
                     input: demand,
@@ -1669,7 +1796,7 @@ mod result_tests {
         spec: &ExecutionSpec,
         manifest: &ResultManifest,
         destinations: &BTreeMap<String, PathBuf>,
-        inputs: &LocalInputs<'_>,
+        inputs: &LocalInputs,
         max_result_bytes: u64,
         delivery_umask: Option<u32>,
         mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,
@@ -1712,6 +1839,7 @@ mod result_tests {
         }
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
+            late_link: None,
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

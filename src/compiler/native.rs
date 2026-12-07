@@ -903,6 +903,40 @@ impl NativeCompilerClient {
             }
         });
         let plan = self.prepare_worker_arguments(plan, pool).await?;
+        let resolved = Arc::new(std::sync::Mutex::new(None));
+        let link_resolver = plan.live_link_inputs.as_ref().map(|inputs| {
+            let inputs = Arc::clone(inputs);
+            let mut current = plan.clone();
+            let native = NativePreparation::new(Arc::clone(&self));
+            let resolved = Arc::clone(&resolved);
+            Box::new(move |demand: &crate::build_runtime::wire::LinkDemand| {
+                let capture = link_capture::CapturedInvocation::from_live(&demand.request);
+                let generated = current.generated_paths(&capture)?;
+                let prepared = inputs.prepare_captured(
+                    &capture,
+                    &generated,
+                    &native.client.toolchain_digests,
+                    Some(&native),
+                    link_inputs::ProjectionRequest::default(),
+                )?;
+                let command =
+                    inputs.live_command(&capture, &current.spec.command, &prepared.environment)?;
+                let count = current.inputs.len();
+                current.extend_inputs(prepared.trees)?;
+                let mut completed = current.clone();
+                completed.spec.late_link = None;
+                *resolved
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))? = Some(completed);
+                Ok((
+                    crate::build_runtime::wire::LinkResolution {
+                        root: current.spec.root.clone(),
+                        command,
+                    },
+                    current.inputs[count..].to_vec(),
+                ))
+            }) as crate::dist::native::OriginLinkResolver
+        });
         let fingerprint = plan.spec.action_request()?.action_fingerprint()?;
         let key = fingerprint.key()?;
         crate::server::activity::key_evidence(
@@ -924,14 +958,9 @@ impl NativeCompilerClient {
             fingerprint.components,
             plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
         );
-        let provenance = self.provenance_directory.as_ref().map(|directory| {
-            provenance_capture::Capture::new(
-                directory,
-                &plan,
-                self.policy.max_metadata_bytes,
-                frontend.unwrap_or_default(),
-            )
-        });
+        let provenance_directory = self.provenance_directory.clone();
+        let provenance_limit = self.policy.max_metadata_bytes;
+        let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
                 let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
@@ -957,6 +986,7 @@ impl NativeCompilerClient {
                                 unsafe { libc::geteuid() },
                             ),
                             retained,
+                            link_resolver,
                         )
                     }),
                 );
@@ -971,6 +1001,7 @@ impl NativeCompilerClient {
                     *chunk_bytes,
                     self.policy.clone(),
                     broker::ActionSubmission {
+                        link_resolver,
                         spec: plan.spec,
                         mode,
                         inputs: plan.inputs,
@@ -983,9 +1014,25 @@ impl NativeCompilerClient {
             }
         }
         .context(crate::errors::DistributedActionError)?;
-        let result = if let Some(provenance) = provenance
+        let resolved = resolved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
+            .take();
+        let key = resolved.as_ref().map_or(Ok(key), |plan| {
+            plan.spec.action_request()?.action_fingerprint()?.key()
+        })?;
+        let result = if let Some(directory) = provenance_directory
             && result.output.status.success()
         {
+            let plan = resolved
+                .or(provenance_plan)
+                .context("missing provenance plan")?;
+            let provenance = provenance_capture::Capture::new(
+                &directory,
+                &plan,
+                provenance_limit,
+                frontend.unwrap_or_default(),
+            );
             pool.spawn_blocking(move || provenance.record(result))
                 .await??
         } else {
@@ -1292,6 +1339,7 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
 
 #[derive(Clone)]
 struct CompilerPlan {
+    live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -1413,11 +1461,28 @@ impl CompilerPlan {
                 self.spec.command.arguments[offset..]
                     .iter()
                     .map(Vec::as_slice),
-            )
+            ) || self.spec.late_link.as_ref().is_some_and(|link| {
+                super::rust_response::needs_response_file(
+                    link.relay_arguments[offset..].iter().map(Vec::as_slice),
+                )
+            })
         })
     }
 
     fn compact_rust_arguments(&mut self) -> Result<()> {
+        // Keep both forms in the same immutable root. The alternate relay argv
+        // is not part of the final result's command fingerprint.
+        if self.spec.late_link.is_some() {
+            let mut link = self.spec.late_link.take().context("missing live linker")?;
+            std::mem::swap(&mut self.spec.command.arguments, &mut link.relay_arguments);
+            self.compact_rust_argument_region()?;
+            std::mem::swap(&mut self.spec.command.arguments, &mut link.relay_arguments);
+            self.spec.late_link = Some(link);
+        }
+        self.compact_rust_argument_region()
+    }
+
+    fn compact_rust_argument_region(&mut self) -> Result<()> {
         use crate::build_runtime::{MappedTree, PreparedComposition, TreeMetadata};
         use std::ffi::{OsStr, OsString};
         use std::os::unix::ffi::OsStringExt;
@@ -1844,6 +1909,7 @@ impl CompilerPlan {
         let compiler_result =
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
+            late_link: None,
             compiler_result,
             working_inputs: BTreeSet::new(),
             scratch,
@@ -1855,6 +1921,7 @@ impl CompilerPlan {
         };
         spec.validate()?;
         Ok(Self {
+            live_link_inputs: None,
             spec,
             inputs,
             destinations,
@@ -2470,15 +2537,34 @@ pub(super) async fn compile(
         None => (None, None),
     };
     let whole_link = whole.is_some();
-    let failure = if let Some(inputs) = whole {
+    if let Some(inputs) = whole {
         inputs.configure_link_alias(&mut plan.spec.command);
-        prepare_link_action(&invocation, &mut plan, inputs, mode, pool, &mut reports).await?
-    } else {
-        None
-    };
-    let mut result = if let Some(failure) = failure {
-        failure
-    } else if let Some(link) = split {
+        let native = invocation.clone();
+        let admission = client.acquire_preparation().await?;
+        plan = admission
+            .scope(super::preparation::blocking(pool, move || {
+                if let Some((basename, expected)) = inputs.relay()? {
+                    link_capture::configure_live(
+                        &mut plan,
+                        &basename,
+                        expected,
+                        &native.client.toolchain_digests,
+                    )?;
+                    plan.live_link_inputs = Some(inputs);
+                } else {
+                    plan.complete_link_inputs(
+                        &inputs,
+                        Vec::new(),
+                        &native.client.toolchain_digests,
+                        Some(&native),
+                    )?;
+                }
+                Ok::<_, anyhow::Error>(plan)
+            }))
+            .await??;
+        drop(admission);
+    }
+    let mut result = if let Some(link) = split {
         execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();

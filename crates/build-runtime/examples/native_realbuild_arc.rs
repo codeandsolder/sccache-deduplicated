@@ -184,6 +184,7 @@ mod linux {
         platform: ContentId,
     ) -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            late_link: None,
             compiler_result: None,
             working_inputs: BTreeSet::new(),
             scratch: BTreeSet::new(),

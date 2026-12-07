@@ -221,6 +221,7 @@ pub(super) struct ProjectionRequest {
 }
 
 pub(super) struct CapturedInputs {
+    pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
@@ -519,6 +520,44 @@ impl LinkInputs {
         )))
     }
 
+    pub(super) fn live_command(
+        &self,
+        capture: &super::link_capture::CapturedInvocation,
+        original: &crate::build_runtime::CommandSpec,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> Result<crate::build_runtime::CommandSpec> {
+        use std::os::unix::ffi::OsStrExt;
+        let (options, spec) = self.target_spec()?;
+        let (name, _) = selected_linker(&options, &spec)?;
+        let cwd = self.physical(&capture.cwd)?;
+        let env = driver::environment(self, capture)?;
+        let path = driver::locate(name, &cwd, &env, self)?;
+        let executable = self
+            .transformer
+            .logical_absolute_path(&path)
+            .context("linker has no logical path")?;
+        Ok(crate::build_runtime::CommandSpec {
+            executable: crate::build_runtime::BuildPath::new(executable.into_bytes())?,
+            arguments: capture
+                .arguments
+                .iter()
+                .map(|arg| arg.as_os_str().as_bytes().to_vec())
+                .collect(),
+            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
+            environment: environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_os_str().as_bytes().to_vec(),
+                        value.as_os_str().as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+            stdin: None,
+            umask: original.umask,
+        })
+    }
+
     pub(super) fn prepare_captured(
         &self,
         capture: &super::link_capture::CapturedInvocation,
@@ -533,6 +572,7 @@ impl LinkInputs {
             inputs,
             metadata_projection,
             archive_projection,
+            environment,
             ..
         } = self.prepare_mappings(driver, capture, generated_paths, true, false, projection)?;
         let inputs = if let Some(native) = native {
@@ -546,6 +586,7 @@ impl LinkInputs {
             tools.mapping.prepare_with_cache(cache, None)?
         };
         Ok(CapturedInputs {
+            environment,
             trees: vec![tools, inputs],
             metadata_projection,
             archive_projection,

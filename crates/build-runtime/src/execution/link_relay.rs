@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, mkfifoat, open, openat2};
-use serde::{Deserialize, Serialize};
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -24,16 +23,7 @@ const RESOLUTION: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS);
 
-/// Exact, byte-preserving observations made at the live compiler's linker
-/// boundary. Generated operands still exist in its private writable views.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkRequest {
-    pub arguments: Vec<Vec<u8>>,
-    pub cwd: crate::BuildPath,
-    pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
-    pub responses: BTreeMap<usize, Vec<u8>>,
-    pub existing_paths: BTreeMap<Vec<u8>, crate::BuildPath>,
-}
+pub use crate::wire::LinkRequest;
 
 /// Actual linker exit status and diagnostics, not a synthetic success.
 /// The compiler remains responsible for its own final status and output
