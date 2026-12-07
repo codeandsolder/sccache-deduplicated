@@ -2456,7 +2456,34 @@ mod tests {
         Ok(())
     }
 
+    // Keep immutable compiler inputs in one store across compatible planning
+    // cases. Every invocation still discovers and executes its own plan in a
+    // fresh source root, with no imported action-result index.
+    struct CompilerPlanFixture {
+        store: NativeStore,
+        digests: SourceDigestCache,
+        rt: tokio::runtime::Runtime,
+        config: Config,
+        creator: ProcessCommandCreator,
+        root: tempfile::TempDir,
+    }
+
+    impl CompilerPlanFixture {
+        fn new() -> Result<Self> {
+            let root = tempfile::tempdir()?;
+            Ok(Self {
+                store: NativeStore::open(&root.path().join("native-store"))?,
+                digests: SourceDigestCache::default(),
+                rt: tokio::runtime::Runtime::new()?,
+                config: config()?,
+                creator: ProcessCommandCreator::new(&Client::new_num(1)),
+                root,
+            })
+        }
+    }
+
     fn verify_compilation(
+        fixture: &CompilerPlanFixture,
         executable: &Path,
         args: &[&str],
         name: &str,
@@ -2464,27 +2491,25 @@ mod tests {
         split_link: bool,
         setup: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = tempfile::tempdir_in(fixture.root.path())?;
         let cwd = temp.path().canonicalize()?;
         prepare_compiler_fixture(&cwd, args, name, source)?;
         setup(&cwd)?;
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let rt = tokio::runtime::Runtime::new()?;
-        let config = config()?;
-        let creator = ProcessCommandCreator::new(&Client::new_num(1));
         let hashed = hash_test_invocation(
-            &rt,
-            &creator,
+            &fixture.rt,
+            &fixture.creator,
             executable,
             &cwd,
             &args,
             &environment,
-            &config,
+            &fixture.config,
         )?;
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
         verify_caller_dep_info(&cwd, &args, rust)?;
-        let (plan, replay) = plan_fixture_compilation(hashed, &cwd, &config, split_link)?;
+        let (plan, replay) =
+            plan_fixture_compilation(hashed, &cwd, &fixture.config, split_link, &fixture.digests)?;
         if split_link
             && args
                 .iter()
@@ -2495,15 +2520,14 @@ mod tests {
                 "missing compiler-selected metadata role"
             );
         }
-        let store = NativeStore::open(&cwd.join("native-store"))?;
-        let result = execute_fixture_plan(&plan, &store, &cwd)?;
+        let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
         let replayed = replay
             .as_ref()
             .map(|link| {
                 verify_fixture_link(
                     link,
                     &plan,
-                    &store,
+                    &fixture.store,
                     &result,
                     &cwd,
                     name,
@@ -2528,6 +2552,7 @@ mod tests {
         cwd: &Path,
         config: &Config,
         split_link: bool,
+        digests: &SourceDigestCache,
     ) -> Result<(CompilerPlan, Option<NativeLink>)> {
         let compilation = hashed.compilation;
         let mut transformer = dist::PathTransformer::new();
@@ -2571,7 +2596,7 @@ mod tests {
             layout,
             compilation.into_native_packaging(transformer)?,
             (platform, &hashed.key),
-            (&SourceDigestCache::default(), None),
+            (digests, None),
         )?;
         Ok((plan, replay))
     }
@@ -3060,6 +3085,7 @@ mod tests {
             "fixture object compilation failed"
         );
         std::fs::copy(first.join("lib/main.o"), second.join("lib/main.o"))?;
+        let digests = SourceDigestCache::default();
         let plan = |base: &Path, args: &[OsString]| -> Result<CompilerPlan> {
             let cwd = base.join("build");
             let env = vec![
@@ -3071,7 +3097,7 @@ mod tests {
                 ),
             ];
             let hash = hash_test_invocation(&rt, &creator, &compiler, &cwd, args, &env, &config)?;
-            Ok(plan_fixture_compilation(hash, &cwd, &config, false)?.0)
+            Ok(plan_fixture_compilation(hash, &cwd, &config, false, &digests)?.0)
         };
         let args = ["../lib/main.o", "-L../missing", "-o", "program"].map(OsString::from);
         let left = plan(&first, &args)?;
@@ -3140,6 +3166,7 @@ mod tests {
     #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
     fn native_gcc_compiler_plan() -> Result<()> {
         verify_compilation(
+            &CompilerPlanFixture::new()?,
             Path::new("/usr/bin/gcc"),
             &[
                 "-c",
@@ -3157,18 +3184,34 @@ mod tests {
         )
     }
 
-    #[test_case::test_case(false; "completed_rlib")]
-    #[test_case::test_case(true; "split_link_bin")]
-    #[ignore = "requires a nightly Rust toolchain, ldd and Linux Bubblewrap"]
-    fn native_rust_compiler_plan(split_link: bool) -> Result<()> {
+    #[test]
+    #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
+    fn native_rust_compiler_plans() -> Result<()> {
         let sysroot = process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()?;
         ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
-        let sysroot = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim());
-        let rustc = sysroot.join("bin/rustc");
+        let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+        let fixture = CompilerPlanFixture::new()?;
+        for (name, split_link) in [("completed rlib", false), ("split-linked bin", true)] {
+            let start = std::time::Instant::now();
+            verify_rust_compiler_plan(&fixture, &rustc, split_link).context(name)?;
+            eprintln!("compiler plan {name}: {:.2?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
+        verify_rust_compiler_plan_static_archive(&fixture, &rustc).context("static archive")?;
+        eprintln!("compiler plan static archive: {:.2?}", start.elapsed());
+        Ok(())
+    }
+
+    fn verify_rust_compiler_plan(
+        fixture: &CompilerPlanFixture,
+        rustc: &Path,
+        split_link: bool,
+    ) -> Result<()> {
         verify_compilation(
-            &rustc,
+            fixture,
+            rustc,
             &[
                 "--crate-name",
                 "input",
@@ -3193,7 +3236,7 @@ mod tests {
                 "pub fn square(x: i32) -> i32 { x*x + fixture_dep::value() }\n"
             },
             split_link,
-            |cwd| prepare_rust_metadata_fixture(&rustc, cwd),
+            |cwd| prepare_rust_metadata_fixture(rustc, cwd),
         )
     }
 
@@ -3223,16 +3266,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires nightly Rust, native archive tools and Bubblewrap"]
-    fn native_rust_compiler_plan_static_archive() -> Result<()> {
-        let sysroot = process::Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()?;
-        ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
-        let sysroot = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim());
+    fn verify_rust_compiler_plan_static_archive(
+        fixture: &CompilerPlanFixture,
+        rustc: &Path,
+    ) -> Result<()> {
         verify_compilation(
-            &sysroot.join("bin/rustc"),
+            fixture,
+            rustc,
             &[
                 "--crate-name",
                 "input",
