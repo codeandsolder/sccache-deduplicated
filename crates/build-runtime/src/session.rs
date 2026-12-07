@@ -256,6 +256,7 @@ impl PendingAction {
 }
 
 struct TreeDelivery {
+    incremental: Option<RemoteTree>,
     action: Ticket,
     origin: crate::PeerId,
     id: TreeId,
@@ -679,6 +680,7 @@ impl NativeSessions {
         limits.validate()?;
         let tree_offers = RemoteTreeOffers::new(
             results.owners().clone(),
+            results.catalog(),
             transport,
             limits.idle_timeout,
             limits.max_sessions,
@@ -1455,6 +1457,7 @@ impl NativeSessions {
             Kind::Tree,
             reader,
             Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                incremental: None,
                 action: action_ticket,
                 origin,
                 id,
@@ -1466,6 +1469,150 @@ impl NativeSessions {
             None,
         )?;
         Ok(TreeRead { ticket, manifest })
+    }
+
+    /// Observe peer head incarnations before a delegated compilation starts.
+    /// # Errors
+    /// Invalid assignment.
+    pub async fn incremental_predecessors(
+        &self,
+        ticket: Ticket,
+        reader: Publisher,
+    ) -> Result<Vec<crate::IncrementalPredecessor>> {
+        let Publisher::Worker { peer, .. } = reader else {
+            bail!("incremental observation requires a worker");
+        };
+        let action = self.get(ticket)?;
+        let identity = {
+            let mut state = Self::lock(&action)?;
+            self.authorize(&mut state, reader)?;
+            let Phase::Pending(pending) = &state.phase else {
+                bail!("native executor action no longer pending");
+            };
+            let identity = pending.request.incremental;
+            drop(state);
+            identity
+        };
+        let Some(identity) = identity else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .tree_offers
+            .incremental_predecessors(peer, identity.family, self.limits.peer_discovery_timeout)
+            .await)
+    }
+
+    /// Forward a causal notice from an authenticated producer. This does
+    /// not require the exact result ticket to outlive its client delivery.
+    /// # Errors
+    /// Invalid notice or successor verification failure.
+    pub async fn supersede_incremental(
+        &self,
+        producer: Publisher,
+        notice: crate::IncrementalSupersession,
+    ) -> Result<usize> {
+        let Publisher::Worker { peer, .. } = producer else {
+            bail!("incremental supersession requires a worker");
+        };
+        self.tree_offers
+            .supersede_incremental(
+                peer,
+                notice,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+    }
+
+    /// Reconcile unacknowledged advisory invalidations on a worker heartbeat.
+    /// # Errors
+    /// Durable journal lookup or acknowledgement failed.
+    pub async fn reconcile_incremental(
+        &self,
+        worker: crate::PeerId,
+        announced_pending: bool,
+    ) -> Result<()> {
+        self.tree_offers
+            .reconcile_incremental(
+                worker,
+                announced_pending,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+    }
+
+    /// Open an optional incremental snapshot for the assigned action.
+    /// The authenticated owner lease lasts for the delivery; only its exact
+    /// closure is authorized. Unavailable advisory state is a cold compile.
+    /// # Errors
+    /// Invalid assignment or manifest limits.
+    pub async fn open_incremental(
+        &self,
+        action_ticket: Ticket,
+        reader: Publisher,
+    ) -> Result<Option<TreeRead>> {
+        let Publisher::Worker { peer, .. } = reader else {
+            bail!("incremental delivery requires a worker");
+        };
+        let action = self.get(action_ticket)?;
+        let identity = {
+            let mut state = Self::lock(&action)?;
+            self.authorize(&mut state, reader)?;
+            let Phase::Pending(pending) = &state.phase else {
+                bail!("native executor action no longer pending");
+            };
+            ensure!(
+                pending.inputs_staged,
+                "incremental discovery before required input staging"
+            );
+            let identity = pending.request.incremental;
+            drop(state);
+            identity
+        };
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        let Some(seed) = self
+            .tree_offers
+            .incremental_seed(
+                peer,
+                identity,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let input = self.remember_input_manifest(seed.verified_manifest())?;
+        let id = seed.id();
+        let manifest = input.shared_manifest();
+        // Recheck the assignment after the asynchronous owner acquisition.
+        let mut state = Self::lock(&action)?;
+        self.authorize(&mut state, reader)?;
+        let Phase::Pending(pending) = &state.phase else {
+            bail!("native executor action no longer pending");
+        };
+        ensure!(
+            pending.inputs_staged,
+            "incremental discovery before required input staging"
+        );
+        drop(state);
+        let origin = seed.worker();
+        let ticket = self.register(
+            Kind::Tree,
+            reader,
+            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                incremental: Some(seed),
+                action: action_ticket,
+                origin,
+                id,
+                input,
+                packages: BTreeMap::new(),
+                package_offers: BTreeMap::new(),
+            }))),
+            None,
+            None,
+        )?;
+        Ok(Some(TreeRead { ticket, manifest }))
     }
 
     async fn collect_package_catalog(
@@ -1825,6 +1972,10 @@ impl NativeSessions {
                 let Publisher::Worker { peer, .. } = reader else {
                     bail!("input source requires a delegated worker");
                 };
+                if let Some(seed) = &delivery.incremental {
+                    ensure!(seed.valid(), NativeLeaseRejected::Expired);
+                    return Ok(vec![Some(seed.worker()); blobs.len()]);
+                }
                 let origin = delivery.origin;
                 drop(state);
                 self.retained.input_sources(origin, peer, blobs)
@@ -1861,6 +2012,10 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("input prefetch requires a tree delivery");
             };
+            ensure!(
+                delivery.incremental.is_none(),
+                "advisory snapshot has no client backfill"
+            );
             let result = (delivery.action, delivery.id, Arc::clone(&delivery.input));
             drop(state);
             result

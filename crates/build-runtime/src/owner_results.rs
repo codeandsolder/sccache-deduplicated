@@ -395,6 +395,10 @@ impl OwnerResults {
         &self.owners
     }
 
+    pub(crate) fn catalog(&self) -> Arc<ResultCatalog> {
+        Arc::clone(&self.catalog)
+    }
+
     /// Observe metadata allocation, independently of physical worker stores.
     /// # Errors
     /// Catalog metadata read failure.

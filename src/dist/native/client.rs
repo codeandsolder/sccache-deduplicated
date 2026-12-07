@@ -1947,6 +1947,7 @@ mod result_tests {
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
             late_link: None,
+            rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),

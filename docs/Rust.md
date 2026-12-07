@@ -7,7 +7,13 @@ artifact-producing compiler invocation runs on a worker.
 
 The native path supports Rust library and metadata outputs and, with unstable compiler
 options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
-static libraries and dynamic libraries. Incremental rustc is not supported.
+static libraries and dynamic libraries. The native worker supports an advisory
+rustc incremental session, independent of exact output caching. The native
+planner enables it for mutable development/test/check/Clippy packages and
+honors profile/configuration overrides; immutable package sources and
+bitcode/LTO-consuming actions use ordinary compilation. Stock Cargo selects
+its own incremental policy; the native compiler adapter consumes the
+incremental directory argument without materializing it on the caller.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
 
@@ -69,6 +75,11 @@ distinguish different compiler implementations and dependencies.
   Opaque linker and LLVM argument languages retain the exact physical
   namespace rather than having embedded strings guessed to be file operands.
   Compiler result identity follows this argument contract.
+- Expanded Rust arguments remain in the action declaration. The worker lowers
+  large command lines and literal at-sign operands to deterministic private
+  response files after verifying the declared root. Incremental identities,
+  archive normalization and early artifact delivery therefore observe logical
+  compiler arguments rather than response-file names.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
   preserved. Worker service environment variables are not inherited.
@@ -283,3 +294,90 @@ Internal artifact notifications are excluded from cached diagnostics.
 For comparison or troubleshooting, `--no-metadata-pipelining` selects complete
 library dependencies and omits the additional early metadata outputs. It does
 not disable distributed execution or the CAS.
+
+## Incremental sessions
+
+An exact action lookup always precedes execution. On an exact miss the worker
+derives two advisory identities:
+
+- The retention family describes the logical crate, target, phase, effective
+  compiler options, canonical source coordinate and stable environment.
+  Versioned dependency and generated-output paths, crate versions, compiler
+  revisions and rustc metadata disambiguators do not themselves create
+  additional retained families.
+- The compatibility identity includes the toolchain tree, rustc metadata
+  disambiguators and the native Clippy metadata operand. A changed
+  content-addressed lint projection replaces the old retention family head
+  without restoring its incompatible seed. An incompatible predecessor is
+  retired when a successful successor is published.
+
+All actual compiler inputs remain in the exact result identity. Native
+planning uses version-independent disambiguators for local workspace
+packages, including equivalent worktrees, and retains distinct identities
+for external package versions that can coexist in a dependency graph.
+Stock Cargo may change its disambiguator on a version change; this still
+supersedes the old advisory head without assuming warm reuse. Extern binding
+names and modifiers remain significant. A worker keeps one active session
+per family. Concurrent builds have private workspaces; a late completion
+cannot replace a head published by a more recently started build on that
+worker. Publication generation, not semantic version order or Git ancestry,
+determines supersession.
+
+A selected CAS tree is leased, materialized as a private writable directory,
+and bound to the reserved incremental path in the sandbox. The compiler
+validates its own query and work-product cache. Neither this tree nor its
+contents become part of the result manifest. Successful executions may
+retain a new immutable session tree in the same worker CAS after exact
+publication. The replacement and prior-tree invalidation are recorded
+atomically. Superseded roots are immediately evicted unless leased or
+still shared by another family or package; a durable retirement queue
+retries pinned roots on maintenance, including after restart. Normal CAS
+garbage collection reclaims unreferenced blobs without touching shared
+exact results. Ordinary tree eviction removes the corresponding advisory
+head. Reclaimable advisory sessions rank below exact results and ordinary
+input trees under cache pressure. Retention and seed restoration failures do
+not replace exact results.
+There is no shared mutable compiler session or separate payload cache.
+
+For recognized GNU Rust archives, the incremental output contract normalizes
+the random invocation suffix in Rust object member names and their structured
+rmeta-link references together, preserving member lengths, object contents
+and symbol offsets. Unrecognized layouts and explicit split-debuginfo or
+save-temps modes retain their original bytes.
+
+Real sandbox tests verify cross-version query-graph loading, byte-identical
+warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
+Stock Clippy also loads the previous query graph and produces identical
+warm/cold current-source diagnostics. Split-link qualification confirms
+identical CGU object content and final executable bytes, but rustc's
+invocation-specific filenames and opaque .rlink serialization still
+fragment exact intermediate identities ([#1098](https://github.com/codeandsolder/sccache-deduplicated/issues/1098)).
+Patched native Clippy integration, dependency-change workloads and workload
+speedup require further qualification.
+On a local compatible-head miss, the assigned worker can request a remote
+seed. The scheduler probes live workers for the compatible identity and
+leases the verified manifest and its closure; the receiver transfers only
+missing CAS blobs directly from the owner. Discovery and transfer have a
+separate advisory budget bounded by the estimated cold execution cost. A
+missing, incompatible or uneconomic seed does not prevent cold execution.
+Successful imports supersede the receiver’s older head using its local
+generation ordering. A compatible local head avoids remote payload discovery,
+but the worker observes remote predecessor stamps before compilation.
+Previously verified stamps are also retained in the scheduler's bounded
+metadata directory, so an offline worker need not respond to be superseded.
+The snapshot stamp includes the persistent CAS incarnation, tree ID and
+node-local generation; delayed/replayed invalidations and CAS resets cannot
+delete a different incarnation.
+
+Worker head publication and its outgoing notice are one durable transaction.
+The scheduler verifies the producer and durably journals observed
+predecessors before attempting compare-and-retire RPCs. Existing worker
+heartbeats advertise pending announcements and trigger bounded retries of
+unacknowledged retirement notices. The scheduler does not retire a still-
+current predecessor without a verifiable successor. An imported replica
+advertises its stamp but cannot retire another worker's head merely by being
+imported. Ordinary cache pressure may evict these advisory heads and their
+announcements. The scheduler directory has a bounded record count tied to
+the result-catalog budget; stamps not yet announced or forgotten under
+metadata pressure require a later live observation. Scheduler affinity
+remains separate work.

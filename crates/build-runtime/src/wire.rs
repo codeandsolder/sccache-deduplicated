@@ -228,6 +228,7 @@ pub enum Publisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub(crate) late_link: Option<LinkContinuation>,
+    pub incremental: Option<crate::IncrementalIdentity>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
@@ -619,6 +620,21 @@ pub struct RoutedTreeOffer {
 /// Scheduler-only control for direct, sender-bound worker tree ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressRequest {
+    /// Locate an advisory snapshot on this worker; no content is transferred.
+    IncrementalHead(crate::IncrementalIdentity),
+    /// Read the current incarnation even if its compiler is incompatible.
+    IncrementalStamp(crate::ContentId),
+    /// Pull one durable compiler publication which has not been acknowledged.
+    IncrementalAnnouncement,
+    IncrementalAnnounced {
+        family: crate::ContentId,
+        successor: crate::IncrementalHead,
+    },
+    /// Retire exactly the previously observed incarnation.
+    IncrementalRetire {
+        family: crate::ContentId,
+        expected: crate::IncrementalHead,
+    },
     Offer {
         ticket: Ticket,
         sender: crate::PeerId,
@@ -637,6 +653,11 @@ pub enum TreeIngressRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressReply {
+    IncrementalHead(Option<Arc<TreeManifest>>),
+    IncrementalStamp(Option<crate::IncrementalHead>),
+    IncrementalAnnouncement(Option<crate::IncrementalSupersession>),
+    IncrementalAnnounced,
+    IncrementalRetired(bool),
     Offered {
         offer: TreeOffer,
         lease: LeaseRenewal,

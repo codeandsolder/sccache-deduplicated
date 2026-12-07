@@ -2033,7 +2033,13 @@ impl LocalService {
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("non-UTF8 socket path"))?,
         )?;
-        let thread = thread::spawn(move || sccache::server::start_server(&config, &address));
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(std::cmp::max(20, 2 * sccache::util::num_cpus()))
+                .enable_all()
+                .build()?;
+            sccache::server::start_server(&config, &address, &runtime)
+        });
         let mut service = Self {
             socket,
             caller_config,
@@ -9788,6 +9794,7 @@ fn assembler_fixture_spec(
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         late_link: None,
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),

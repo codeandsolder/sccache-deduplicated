@@ -15,6 +15,10 @@ use std::{
 };
 
 mod elf;
+#[cfg(all(target_os = "linux", feature = "store"))]
+mod incremental;
+#[cfg(all(target_os = "linux", feature = "store"))]
+pub use incremental::normalized_reader;
 mod reader;
 pub use reader::ProjectionReader;
 

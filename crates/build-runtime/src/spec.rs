@@ -237,6 +237,7 @@ pub struct CompilerResultIdentity {
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
 /// #         late_link: None,
+/// #         rust_argument_offset: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
@@ -272,6 +273,8 @@ pub struct CompilerResultIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub late_link: Option<crate::wire::LinkContinuation>,
+    /// Offset of the logical Rust argv in the command (including wrapped compilers).
+    pub rust_argument_offset: Option<usize>,
     /// Required immutable file outputs eligible for verified early delivery.
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
@@ -288,12 +291,44 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
+    pub(crate) fn rust_response_offset(&self) -> Option<usize> {
+        self.rust_argument_offset.filter(|&offset| {
+            self.command
+                .arguments
+                .get(offset..)
+                .is_some_and(|arguments| {
+                    crate::rust_response::needs_response_file(arguments.iter().map(Vec::as_slice))
+                })
+        })
+    }
+
+    fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
+        let mut components = self.command.input_components()?;
+        components.insert("platform".into(), self.platform);
+        if let Some(offset) = self.rust_response_offset() {
+            components.insert(
+                "command/rust-argument-offset".into(),
+                ContentId::of(&u64::try_from(offset)?.to_le_bytes()),
+            );
+        }
+        Ok(components)
+    }
+
     /// Validate the complete declaration.
     ///
     /// # Errors
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
+        if let Some(offset) = self.rust_argument_offset {
+            ensure!(
+                offset <= self.command.arguments.len(),
+                "invalid Rust argument offset"
+            );
+            if offset != 0 {
+                BuildPath::new(self.command.arguments[offset - 1].clone())?;
+            }
+        }
         ensure!(
             self.early_outputs.iter().all(|name| self
                 .outputs
@@ -382,6 +417,7 @@ impl ExecutionSpec {
                     .all(|output| output.kind != OutputKind::GeneratedFiles),
             "generated file sets require exact action identity"
         );
+        self.rust_incremental_family()?;
         self.validate_working_inputs()
     }
 
@@ -490,14 +526,31 @@ impl ExecutionSpec {
         selected.map_or_else(|| result.blobs(), |names| result.validated_selection(names))
     }
 
+    fn generated_metadata_identity(&self) -> Option<ContentId> {
+        self.outputs
+            .values()
+            .any(|output| {
+                matches!(
+                    output.kind,
+                    OutputKind::GeneratedTree | OutputKind::GeneratedFiles
+                )
+            })
+            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"))
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
     /// Returns an error for an invalid or unencodable specification.
     pub fn action_request(&self) -> Result<ActionRequest> {
         self.validate()?;
-        let mut components = self.command.input_components()?;
-        components.insert("platform".into(), self.platform);
+        let mut components = self.action_input_components()?;
+        let incremental_mode = self
+            .rust_incremental_enabled()
+            .then(|| ContentId::of(b"rustc-incremental-v2"));
+        if let Some(mode) = incremental_mode {
+            components.insert("compiler/incremental-mode".into(), mode);
+        }
         if !self.scratch.is_empty() {
             components.insert(
                 "output/private-scratch".into(),
@@ -545,22 +598,16 @@ impl ExecutionSpec {
         // A generated stage now publishes deterministic metadata, unlike
         // earlier exact inode captures. Scope the changed contract to stages
         // that actually return generated trees; ordinary cached files survive.
-        let generated_metadata = self
-            .outputs
-            .values()
-            .any(|output| {
-                matches!(
-                    output.kind,
-                    OutputKind::GeneratedTree | OutputKind::GeneratedFiles
-                )
-            })
-            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"));
+        let generated_metadata = self.generated_metadata_identity();
         if let Some(metadata) = generated_metadata {
             components.insert("output/generated-metadata".into(), metadata);
         }
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if let Some(mode) = incremental_mode {
+                result_components.insert("compiler/incremental-mode".into(), mode);
+            }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
@@ -584,6 +631,7 @@ impl ExecutionSpec {
         });
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
+            incremental: self.rust_incremental_identity()?,
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
@@ -607,6 +655,7 @@ mod tests {
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
             late_link: None,
+            rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
@@ -643,6 +692,165 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn incremental_family_shares_seeds_not_exact_results() -> Result<()> {
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action.command.arguments = vec![b"--extern".to_vec(), b"dependency=/deps/a.rlib".to_vec()];
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"first"),
+        });
+        let cold = action.action_request()?.action_fingerprint()?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let family = action
+            .rust_incremental_family()?
+            .context("missing family")?;
+        let first = action.action_request()?.action_fingerprint()?;
+        assert_ne!(cold, first);
+        action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
+        action.root.id = TreeId([9; 32]);
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"second"),
+        });
+        assert_eq!(action.rust_incremental_family()?, Some(family));
+        assert_ne!(first, action.action_request()?.action_fingerprint()?);
+        action.command.arguments[2] = b"other=/deps/b.rlib".to_vec();
+        assert_ne!(action.rust_incremental_family()?, Some(family));
+        action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
+        let before_toolchain_update = action.rust_incremental_identity()?;
+        action.root.recipe.layers[0].tree = TreeId([8; 32]);
+        assert_eq!(action.rust_incremental_family()?, Some(family));
+        assert_ne!(action.rust_incremental_identity()?, before_toolchain_update);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_family_accepts_native_clippy_driver() -> Result<()> {
+        let mut action = spec()?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        action.command.executable = BuildPath::new(b"/rust/bin/clippy-driver".to_vec())?;
+        let stock = action
+            .rust_incremental_identity()?
+            .context("stock Clippy family")?;
+        action.command.executable = BuildPath::new(b"/rust/bin/sccache-clippy-driver".to_vec())?;
+        let native = action
+            .rust_incremental_identity()?
+            .context("native Clippy family")?;
+        assert_ne!(stock.family, native.family);
+        action.command.arguments.extend([
+            b"--sccache-clippy-metadata".to_vec(),
+            b"/build/clippy-inputs/first.json".to_vec(),
+        ]);
+        let previous = action
+            .rust_incremental_identity()?
+            .context("native Clippy input")?;
+        let previous_action = action.action_request()?.action_fingerprint()?;
+        *action
+            .command
+            .arguments
+            .last_mut()
+            .context("missing Clippy input")? = b"/build/clippy-inputs/second.json".to_vec();
+        let successor = action
+            .rust_incremental_identity()?
+            .context("updated Clippy input")?;
+        assert_eq!(previous.family, successor.family);
+        assert_ne!(previous.disambiguator, successor.disambiguator);
+        assert_ne!(
+            previous_action,
+            action.action_request()?.action_fingerprint()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_family_supersedes_versioned_crate_and_generated_artifacts() -> Result<()> {
+        let version = |version: &str, dir: &str, metadata: &str| -> Result<ExecutionSpec> {
+            let mut action = spec()?;
+            action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+            action.command.cwd = BuildPath::new(dir.as_bytes().to_vec())?;
+            action.command.arguments = vec![
+                crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec(),
+                b"--crate-name=widget".to_vec(),
+                b"--crate-type=rlib".to_vec(),
+                format!("-Cmetadata={metadata}").into_bytes(),
+                b"-C".to_vec(),
+                format!("extra-filename=-{metadata}").into_bytes(),
+                format!("{dir}/src/lib.rs").into_bytes(),
+                format!("--extern=dep=/target/libdep-{version}.rlib").into_bytes(),
+                format!("--emit=metadata=/target/libwidget-{metadata}.rmeta").into_bytes(),
+                format!("-Lnative=/target/build/native-{version}/out").into_bytes(),
+                format!("--remap-path-prefix={dir}=.").into_bytes(),
+            ];
+            action.command.environment = BTreeMap::from([
+                (b"CARGO_PKG_NAME".to_vec(), b"widget".to_vec()),
+                (b"CARGO_PKG_VERSION".to_vec(), version.as_bytes().to_vec()),
+                (b"CARGO_MANIFEST_DIR".to_vec(), dir.as_bytes().to_vec()),
+                (
+                    b"CARGO_MANIFEST_PATH".to_vec(),
+                    format!("{dir}/Cargo.toml").into_bytes(),
+                ),
+                (
+                    b"OUT_DIR".to_vec(),
+                    format!("/target/build/widget-{metadata}/out").into_bytes(),
+                ),
+                (
+                    b"DEP_NATIVE_ROOT".to_vec(),
+                    format!("/target/native-{version}").into_bytes(),
+                ),
+            ]);
+            Ok(action)
+        };
+        let local = version("1.0.0", "/build", "stable")?;
+        let bumped = version("1.1.0", "/build", "stable")?;
+        assert_eq!(
+            local.rust_incremental_identity()?,
+            bumped.rust_incremental_identity()?
+        );
+        assert_ne!(
+            local.action_request()?.action_fingerprint()?,
+            bumped.action_request()?.action_fingerprint()?
+        );
+        for (old, new) in [
+            (
+                "/cargo/registry/src/index/widget-1.0.0",
+                "/cargo/registry/src/index/widget-1.1.0",
+            ),
+            (
+                "/cargo/git/checkouts/widget-repo/abcdef1/member",
+                "/cargo/git/checkouts/widget-repo/abcdef2/member",
+            ),
+        ] {
+            let a = version("1.0.0", old, "first")?;
+            let b = version("1.1.0", new, "second")?;
+            let a_identity = a.rust_incremental_identity()?.context("missing family")?;
+            let b_identity = b.rust_incremental_identity()?.context("missing family")?;
+            assert_eq!(a_identity.family, b_identity.family);
+            assert_ne!(a_identity.disambiguator, b_identity.disambiguator);
+            assert_ne!(
+                a.action_request()?.action_fingerprint()?,
+                b.action_request()?.action_fingerprint()?
+            );
+        }
+        let other = version("1.0.0", "/build/sibling", "stable")?;
+        assert_ne!(
+            local.rust_incremental_family()?,
+            other.rust_incremental_family()?
+        );
+        let mut other = local.clone();
+        other.command.arguments[2] = b"--crate-type=bin".to_vec();
+        assert_ne!(
+            local.rust_incremental_family()?,
+            other.rust_incremental_family()?
+        );
+        Ok(())
     }
 
     const fn result_file(blob: BlobRef) -> Artifact {

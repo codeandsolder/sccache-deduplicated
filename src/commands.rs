@@ -910,7 +910,14 @@ unsafe fn start_internal_server(config: &Config) -> Result<()> {
         // SAFETY: startup has no runtime or owned nonstandard descriptors.
         unsafe { daemonize(&[]) }?;
     }
-    server::start_server(config, &get_addr())
+    #[cfg(any(feature = "dist-server", feature = "dist-client"))]
+    let runtime = crate::http_client::initialize_node_runtime(1024)?;
+    #[cfg(not(any(feature = "dist-server", feature = "dist-client")))]
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(std::cmp::max(20, 2 * crate::util::num_cpus()))
+        .enable_all()
+        .build()?;
+    server::start_server(config, &get_addr(), &runtime)
 }
 
 fn start_server_command(startup_timeout: Option<Duration>) -> Result<()> {
@@ -1049,20 +1056,6 @@ impl<'a> CompileSession<'a> {
             invocation.cmdline,
             crate::util::debug_display(&invocation.cwd)
         );
-
-        for incremental_var in ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"] {
-            if invocation
-                .env_vars
-                .iter()
-                .any(|(name, value)| name == incremental_var && value == "1")
-            {
-                writeln!(
-                    stderr,
-                    "sccache: incremental compilation is prohibited: Unset {incremental_var} to continue."
-                )?;
-                return Ok(1);
-            }
-        }
 
         let conn = if self.existing_only || self.config.client_side_mode {
             connect_to_server(&get_addr())

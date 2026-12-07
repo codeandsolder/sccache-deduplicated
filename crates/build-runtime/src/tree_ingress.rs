@@ -449,6 +449,19 @@ impl TreeIngress {
         self.remove(ticket, None)
     }
 
+    /// Heartbeat hint for outstanding incremental publication metadata.
+    #[must_use = "the heartbeat must convey pending incremental publications"]
+    pub fn has_incremental_announcements(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.store.has_incremental_announcements()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Execute a scheduler-authenticated control request.
     /// # Errors
     /// Invalid request, expiry or storage failure.
@@ -460,6 +473,55 @@ impl TreeIngress {
             request => {
                 let service = Arc::clone(self);
                 tokio::task::spawn_blocking(move || match request {
+                    TreeIngressRequest::IncrementalAnnouncement => {
+                        #[cfg(target_os = "linux")]
+                        let notice = service.store.incremental_announcement()?;
+                        #[cfg(not(target_os = "linux"))]
+                        let notice = None;
+                        Ok(TreeIngressReply::IncrementalAnnouncement(notice))
+                    }
+                    TreeIngressRequest::IncrementalAnnounced { family, successor } => {
+                        #[cfg(target_os = "linux")]
+                        service
+                            .store
+                            .ack_incremental_announcement(family, successor)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = (family, successor);
+                        Ok(TreeIngressReply::IncrementalAnnounced)
+                    }
+                    TreeIngressRequest::IncrementalStamp(family) => {
+                        #[cfg(target_os = "linux")]
+                        let stamp = service.store.incremental_head(family)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let stamp = {
+                            let _ = family;
+                            None
+                        };
+                        Ok(TreeIngressReply::IncrementalStamp(stamp))
+                    }
+                    TreeIngressRequest::IncrementalRetire { family, expected } => {
+                        #[cfg(target_os = "linux")]
+                        let retired = service.store.retire_incremental(family, expected)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let retired = {
+                            let _ = (family, expected);
+                            false
+                        };
+                        Ok(TreeIngressReply::IncrementalRetired(retired))
+                    }
+                    TreeIngressRequest::IncrementalHead(identity) => {
+                        #[cfg(target_os = "linux")]
+                        let manifest = service
+                            .store
+                            .incremental_seed(identity)?
+                            .map(|lease| Arc::new(lease.manifest().clone()));
+                        #[cfg(not(target_os = "linux"))]
+                        let manifest = {
+                            let _ = identity;
+                            None
+                        };
+                        Ok(TreeIngressReply::IncrementalHead(manifest))
+                    }
                     TreeIngressRequest::Offer {
                         ticket,
                         sender,

@@ -50,6 +50,11 @@ pub use plan::{
     ScriptCompletion, ScriptOutputs,
 };
 mod identity;
+mod incremental;
+pub use incremental::{
+    IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,
+    RUST_INCREMENTAL_ARGUMENT, RUST_INCREMENTAL_DIRECTORY,
+};
 mod installation;
 mod network;
 pub mod test_runtime;
@@ -74,6 +79,7 @@ mod residency;
 pub use residency::BlobResidency;
 mod space_policy;
 pub use space_policy::SpacePolicy;
+pub mod rust_response;
 mod spec;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use recipe::PreparedComposition;

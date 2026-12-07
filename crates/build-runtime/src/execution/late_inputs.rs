@@ -114,7 +114,15 @@ impl PreparedBuild {
         view: &MountedTree,
         check: &mut Checkpoint<'_>,
     ) -> Result<SandboxPlan> {
-        sandbox_plan_from_root(&self.views, &self.writable, Some(view), check)
+        let mut plan = sandbox_plan_from_root(&self.views, &self.writable, Some(view), check)?;
+        if let Some(workspace) = &self.incremental {
+            plan.bind(
+                workspace.tree.root(),
+                super::SandboxPath::new(Path::new(crate::RUST_INCREMENTAL_DIRECTORY))?,
+                super::MountAccess::Writable,
+            )?;
+        }
+        Ok(plan)
     }
 }
 

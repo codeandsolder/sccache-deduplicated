@@ -234,6 +234,7 @@ fn prepare(
     inputs.push(root);
     let spec = ExecutionSpec {
         late_link: None,
+        rust_argument_offset: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),

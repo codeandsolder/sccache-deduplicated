@@ -39,6 +39,7 @@ use crate::{
 mod cgroup;
 mod late_inputs;
 mod link_relay;
+mod response;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 mod early;
@@ -79,6 +80,7 @@ pub struct CapturedExecution {
     files: BTreeMap<ContentId, Arc<File>>,
     staged: BTreeMap<ContentId, CapturedStage>,
     encoding: BlobEncoding,
+    incremental: Option<IncrementalWorkspace>,
     // Keep early objects resident until normal publication acquires its pins.
     _early_leases: Vec<Arc<TreeLease>>,
 }
@@ -93,6 +95,54 @@ pub struct ExecutionTimings {
 }
 
 impl CapturedExecution {
+    /// Whether a previous incremental session was materialized before execution.
+    #[must_use = "the result identifies whether an incremental seed was materialized"]
+    pub fn incremental_seed_used(&self) -> bool {
+        self.incremental
+            .as_ref()
+            .is_some_and(|workspace| workspace.seeded)
+    }
+
+    /// Retain the successful compiler's advisory session in the ordinary CAS.
+    /// Call after committing the exact result; this is never part of its identity.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be retained within the budget.
+    pub async fn retain_incremental(
+        &mut self,
+        store: &NativeStore,
+        timeout: Duration,
+        predecessors: Vec<crate::IncrementalPredecessor>,
+    ) -> Result<Option<crate::IncrementalSupersession>> {
+        let Some(workspace) = self.incremental.take() else {
+            return Ok(None);
+        };
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now()
+                .checked_add(timeout)
+                .context("incremental retention deadline overflow")?;
+            let mut progress = || Ok(());
+            let mut control = ExecutionControl {
+                store: &store,
+                deadline,
+                last_space: None,
+                progress: &mut progress,
+            };
+            let lease =
+                store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
+            // The capture checked its deadline immediately before publishing.
+            // Always register a committed tree so it remains reclaimable.
+            store.publish_incremental(
+                workspace.identity,
+                workspace.generation,
+                lease,
+                predecessors,
+            )
+        })
+        .await?
+    }
+
     #[must_use = "the timings report execution phase durations"]
     pub const fn timings(&self) -> ExecutionTimings {
         self.timings
@@ -375,13 +425,86 @@ impl GeneratedBaseline {
     }
 }
 
+struct IncrementalWorkspace {
+    tree: crate::MaterializedTree,
+    _directory: tempfile::TempDir,
+    identity: crate::incremental::IncrementalIdentity,
+    generation: u64,
+    seeded: bool,
+}
+
+impl IncrementalWorkspace {
+    fn prepare(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        scratch: &Path,
+        root: &TreeLease,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Option<Self>> {
+        let Some(identity) = spec.rust_incremental_identity()? else {
+            return Ok(None);
+        };
+        ensure!(
+            !root
+                .manifest()
+                .entries
+                .contains_key(b"tmp/sccache-rust-incremental".as_slice()),
+            "incremental state would hide declared input"
+        );
+        let generation = store.begin_incremental()?;
+        let directory = tempfile::Builder::new()
+            .prefix("build-mutable-rust-incremental-")
+            .tempdir_in(scratch)?;
+        let seed = match store.incremental_seed(identity) {
+            Ok(seed) => seed,
+            Err(error) => {
+                log::warn!("incremental candidate lookup failed: {error:#}");
+                None
+            }
+        };
+        let restored = seed
+            .as_ref()
+            .map(|seed| seed.materialize(directory.path(), check))
+            .transpose();
+        let seeded = matches!(&restored, Ok(Some(_)));
+        let mut tree = match restored {
+            Ok(Some(tree)) => tree,
+            other => {
+                if let Err(error) = other {
+                    check()?;
+                    log::warn!("incremental candidate could not be restored: {error:#}");
+                }
+                crate::materialize_tree(
+                    &TreeManifest {
+                        root: crate::TreeMetadata::COMPILER_DIRECTORY,
+                        entries: BTreeMap::new(),
+                    },
+                    directory.path(),
+                    check,
+                    |_, _, _| anyhow::bail!("empty incremental tree contains a file"),
+                )?
+            }
+        };
+        tree.mark_writable(Path::new(""));
+        Ok(Some(Self {
+            tree,
+            _directory: directory,
+            identity,
+            generation,
+            seeded,
+        }))
+    }
+}
+
 struct PreparedBuild {
+    invocation: SandboxInvocation,
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
     views: BTreeMap<BuildPath, MountedTree>,
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
+    incremental: Option<IncrementalWorkspace>,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -768,6 +891,9 @@ impl PreparedBuild {
         ]) {
             require_directory(&root, host_path(&path[1..]))?;
         }
+        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
+        let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
+        leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
@@ -782,17 +908,26 @@ impl PreparedBuild {
                 .context("native input view missing")?
                 .mark_writable(&relative, check)?;
         }
-        let plan = sandbox_plan(&views, &root_point, &writable, check)?;
+        let mut plan = sandbox_plan(&views, &root_point, &writable, check)?;
+        if let Some(workspace) = &incremental {
+            plan.bind(
+                workspace.tree.root(),
+                SandboxPath::new(Path::new(crate::RUST_INCREMENTAL_DIRECTORY))?,
+                MountAccess::Writable,
+            )?;
+        }
         let immutable_root = immutable_input_root(spec, &inputs)?;
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref(), check)?;
         check()?;
         Ok(Self {
+            invocation,
             plan,
             stdin,
             outputs,
             views,
             root,
             writable,
+            incremental,
         })
     }
 }
@@ -1341,7 +1476,6 @@ fn execute_inner(
     let mut check = || control.check();
     check()?;
     let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
-    let invocation = SandboxInvocation::from_spec(&spec.command)?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -1364,7 +1498,7 @@ fn execute_inner(
             &build,
             store,
             stdin,
-            &invocation,
+            &build.invocation,
             policy,
             deadline,
             &mut check,
@@ -1374,7 +1508,7 @@ fn execute_inner(
         None => run_child(
             &build.plan,
             stdin,
-            &invocation,
+            &build.invocation,
             policy,
             deadline,
             &mut check,
@@ -1402,6 +1536,9 @@ fn execute_inner(
     store.check_execution_space()?;
     check()?;
     record_timings(&mut result, preparation, process, running.elapsed());
+    if result.status.success() {
+        result.incremental = build.incremental;
+    }
     Ok(result)
 }
 
@@ -1466,6 +1603,7 @@ fn capture_process_result(
         files: capture.files,
         staged: capture.staged,
         encoding: NativeStore::physical_encoding(),
+        incremental: None,
         _early_leases: early_leases,
     })
 }
@@ -1488,7 +1626,16 @@ impl Capture {
         }
     }
 
-    fn file(&mut self, mut file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
+    fn file(&mut self, file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
+        self.capture_file(file, false, check)
+    }
+
+    fn capture_file(
+        &mut self,
+        mut file: File,
+        normalize: bool,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<BlobRef> {
         check()?;
         let stat = rustix::fs::fstat(&file)?;
         ensure!(
@@ -1498,10 +1645,28 @@ impl Capture {
         let size = u64::try_from(stat.st_size)?;
         ensure!(size <= self.remaining, "native result byte limit exceeded");
         file.seek(SeekFrom::Start(0))?;
+        let reference = if normalize {
+            let mut reader = crate::archive::normalized_reader(&mut file, size)?;
+            self.capture_bytes(&mut reader, size, check)?
+        } else {
+            self.capture_bytes(&mut file, size, check)?
+        };
+        crate::source::unchanged(&stat, &rustix::fs::fstat(&file)?)?;
+        check()?;
+        self.remaining -= size;
+        Ok(reference)
+    }
+
+    fn capture_bytes(
+        &mut self,
+        reader: &mut (impl Read + Seek),
+        size: u64,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<BlobRef> {
         let stage = self
             .budget
             .as_mut()
-            .map(|budget| budget.try_stage_capture(size, CheckedReader::new(&mut file, check)))
+            .map(|budget| budget.try_stage_capture(size, CheckedReader::new(&mut *reader, check)))
             .transpose()?
             .flatten();
         let (reference, physical) = if let Some(stage) = stage {
@@ -1516,7 +1681,7 @@ impl Capture {
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
             let reference = crate::encode_native_blob(
-                CheckedReader::new(&mut file, check),
+                CheckedReader::new(&mut *reader, check),
                 &mut physical,
                 Some(size),
             )?;
@@ -1524,12 +1689,9 @@ impl Capture {
             (reference, Arc::new(physical))
         };
         ensure!(
-            reference.size == size && file.stream_position()? == size,
+            reference.size == size && reader.stream_position()? == size,
             "native output changed during compression and hashing"
         );
-        crate::source::unchanged(&stat, &rustix::fs::fstat(&file)?)?;
-        check()?;
-        self.remaining -= size;
         self.files.entry(reference.id).or_insert(physical);
         Ok(reference)
     }
@@ -1635,7 +1797,9 @@ impl Capture {
             let artifact = match output.kind {
                 OutputKind::File | OutputKind::AppendFile => {
                     let mode = Some(file.metadata()?.mode() & 0o777);
-                    let blob = self.file(file, check)?;
+                    let normalize =
+                        output.kind == OutputKind::File && spec.normalize_incremental_archives();
+                    let blob = self.capture_file(file, normalize, check)?;
                     if output.kind == OutputKind::AppendFile {
                         Artifact::AppendFile { blob, mode }
                     } else {

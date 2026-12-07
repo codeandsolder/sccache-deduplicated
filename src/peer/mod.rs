@@ -28,7 +28,7 @@ use placement::{Exploration, NativeTransferPlan, choose_worker, native_estimate}
 mod native;
 #[cfg(target_os = "linux")]
 mod native_dispatch;
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
+#[cfg(target_os = "linux")]
 mod node;
 #[cfg(target_os = "linux")]
 mod rustup;
@@ -101,19 +101,6 @@ pub unsafe fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
 pub unsafe fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
     init_logging(options.get_one::<String>("log-filter").map(String::as_str));
-
-    let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
-    for incr_str in incr_env_strs {
-        match env::var(incr_str) {
-            Ok(incr_val) if incr_val == "1" => {
-                println!(
-                    "sccache: incremental compilation is prohibited: Unset {incr_str} to continue."
-                );
-                std::process::exit(1);
-            }
-            _ => (),
-        }
-    }
 
     let command = match cmdline::parse_command(&options) {
         Ok(cmd) => cmd,
@@ -443,11 +430,17 @@ unsafe fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::Lis
 
 fn start_activated_worker(
     config: server_config::Config,
-    mut activation: dist::http::activation::ListenerActivation,
+    activation: dist::http::activation::ListenerActivation,
 ) -> Result<i32> {
-    let socket = activation.take_data(config.public_addr, config.bind_address);
-    activation.finish()?;
-    start_worker(config, socket)
+    #[cfg(target_os = "linux")]
+    {
+        node::start_worker(config, activation)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, activation);
+        bail!("native worker requires Linux")
+    }
 }
 
 fn cluster_id(directory: &Path) -> Result<i32> {
@@ -931,17 +924,6 @@ fn worker_bootstrap_token(
 }
 
 #[cfg(target_os = "linux")]
-fn start_worker(
-    config: server_config::Config,
-    socket: Option<std::net::TcpListener>,
-) -> Result<i32> {
-    sccache::config::configure_timeouts(config.timeouts.as_ref())?;
-    sccache::config::configure_cas_codec(config.cas_codec.as_deref())?;
-    sccache::latency_trace::configure(config.traces.as_ref())?;
-    match worker_server(config)?.start(socket)? {}
-}
-
-#[cfg(target_os = "linux")]
 fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
         timeouts: _,
@@ -980,14 +962,6 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         server,
     )
     .context("Failed to create sccache HTTP server instance")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn start_worker(
-    _config: server_config::Config,
-    _socket: Option<std::net::TcpListener>,
-) -> Result<i32> {
-    bail!("native worker requires Linux")
 }
 
 fn peer_log_builder(filter: Option<&str>) -> env_logger::Builder {
@@ -3528,6 +3502,7 @@ mod scheduler_tests {
             recompute: None,
             spec: ExecutionSpec {
                 late_link: None,
+                rust_argument_offset: None,
                 early_outputs: std::collections::BTreeSet::new(),
                 compiler_result: None,
                 working_inputs: std::collections::BTreeSet::new(),

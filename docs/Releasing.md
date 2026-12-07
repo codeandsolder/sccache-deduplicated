@@ -1,7 +1,12 @@
 # Native release process
 
-Ordinary main commits and pull requests run strict lint, host/Windows checks,
-duplicate-code checks and the uninstrumented routine Linux test gate. A small
+Ordinary main commits and pull requests run strict lint, duplicate-code checks
+and the uninstrumented routine Linux test gate. Pull requests also run the
+Windows library regression and selected host validation when relevant files
+change; unrelated changes and ordinary main pushes skip these jobs. Host
+validation independently selects dependency identities, managed scripts, and
+runtime-image discovery. Selection uses the complete PR merge diff (including
+deletions and both sides of renames); a selection error runs all checks. A small
 allowlist of real compiler, process-discovery, sandbox, FUSE and authenticated
 worker-execution contracts also runs from the same routine test binaries. Full distributed compiler, browser and
 expensive integration tests run during explicit release qualification. Neither
@@ -15,7 +20,11 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow verifies the required routine push gates for the selected
-immutable main revision. Three independent Ubuntu 24.04 jobs compile the optimized test archive,
+immutable main revision, then runs the full host and Windows validation
+against that exact source SHA without path filtering. Publication requires
+those jobs to pass, including when reusing release build artifacts. The
+selected source must contain the release validation scripts.
+Three independent Ubuntu 24.04 jobs compile the optimized test archive,
 link the native executable with final-target fat LTO, and compile the browser
 WASM, JS and CSS. All compiler jobs use mandatory managed sccache. The package
 job attaches the verified browser generation to a non-loadable ELF resource
@@ -46,7 +55,7 @@ gh workflow run publish-ci-client.yml \
 ```
 
 This mode still requires every routine push gate and main ancestry check for
-the exact source SHA. It retains the optimized test archive and verified
+the exact source SHA, and executes the full host and Windows validation. It retains the optimized test archive and verified
 build bundle as short-lived workflow artifacts, but skips release tag checks
 and the publication job. The Actions run records the actual qualified source
 and both build and integration execution times.

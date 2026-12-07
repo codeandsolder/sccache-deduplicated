@@ -419,6 +419,7 @@ mod tests {
         let path = BuildPath::new(root.join("lib.rmeta").as_os_str().as_bytes().to_vec())?;
         let spec = ExecutionSpec {
             late_link: None,
+            rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: BTreeSet::new(),
