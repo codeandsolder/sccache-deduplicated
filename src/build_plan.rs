@@ -3,13 +3,12 @@
 //! content-addressed artifacts. No compiler wrapper process is spawned per node.
 
 use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
     os::unix::{
-        ffi::{OsStrExt as _, OsStringExt as _},
+        ffi::OsStrExt as _,
         fs::{MetadataExt as _, OpenOptionsExt as _},
     },
     path::Path,
@@ -25,32 +24,6 @@ use sccache_build::{
 
 use crate::commands::{CompileInvocation, CompileSession};
 
-fn environment(command: &PlanCommand) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let mut env: BTreeMap<_, _> = if command.inherit_environment {
-        std::env::vars_os()
-            .map(|(name, value)| (name.into_vec(), value.into_vec()))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-    for change in &command.environment {
-        match &change.value {
-            Some(value) => {
-                env.insert(change.name.clone(), value.clone());
-            }
-            None => {
-                env.remove(&change.name);
-            }
-        }
-    }
-    // Never inherit a stale external Cargo/make jobserver. Local actions use
-    // the session's jobserver instead; remote jobs use worker admission.
-    for name in crate::script_supervisor::JOBSERVER_ENV {
-        env.remove(name.as_bytes());
-    }
-    env
-}
-
 fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
     CompileInvocation {
         exe: command.executable.as_path(),
@@ -60,9 +33,15 @@ fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
             .iter()
             .map(|arg| OsStr::from_bytes(arg).to_owned())
             .collect(),
-        env_vars: environment(command)
-            .into_iter()
-            .map(|(name, value)| (OsString::from_vec(name), OsString::from_vec(value)))
+        env_vars: command
+            .environment
+            .iter()
+            .map(|(name, value)| {
+                (
+                    OsStr::from_bytes(name).to_owned(),
+                    OsStr::from_bytes(value).to_owned(),
+                )
+            })
             .collect(),
     }
 }
@@ -132,7 +111,7 @@ fn script_command(command: &PlanCommand, timeout_secs: u64) -> Result<Command> {
         stdin: None,
         arguments: command.arguments.clone(),
         cwd: command.cwd.clone(),
-        environment: environment(command),
+        environment: command.environment.clone(),
     };
     crate::script_supervisor::command(&spec, timeout_secs)
 }
@@ -218,21 +197,10 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
     match &node.action {
         PlanAction::Noop => {}
         PlanAction::Compile { command } => {
-            let mut invocation = invocation(command);
-            // The site wrapper opts Cargo invocations into canonical path
-            // identity. Preserve that policy when it is no longer a subprocess.
-            let cargo = invocation
-                .env_vars
-                .iter()
-                .any(|(key, _)| key == "CARGO_MANIFEST_DIR");
-            if cargo {
-                invocation
-                    .env_vars
-                    .retain(|(key, _)| key != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST");
-                invocation
-                    .env_vars
-                    .push(("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()));
-            }
+            let invocation = invocation(command);
+            let cargo = command
+                .environment
+                .contains_key(b"CARGO_MANIFEST_DIR".as_slice());
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = session.execute(invocation, &mut stdout, &mut stderr)?;
@@ -346,11 +314,10 @@ mod tests {
             executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,
             cwd: sccache_build::BuildPath::new(root.as_os_str().as_encoded_bytes().to_vec())?,
             arguments: vec![b"-c".to_vec(), body.as_bytes().to_vec()],
-            inherit_environment: false,
-            environment: vec![sccache_build::EnvironmentChange {
-                name: b"OUT_DIR".to_vec(),
-                value: Some(outputs.tree.as_bytes().to_vec()),
-            }],
+            environment: std::collections::BTreeMap::from([(
+                b"OUT_DIR".to_vec(),
+                outputs.tree.as_bytes().to_vec(),
+            )]),
         };
         Ok((command, outputs))
     }

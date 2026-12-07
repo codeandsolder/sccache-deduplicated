@@ -46,7 +46,7 @@ mod graph;
 pub use graph::BuildGraph;
 mod plan;
 pub use plan::{
-    ArtifactPublication, EnvironmentChange, PlanAction, PlanCommand, PlanCompletion, PlanNode,
+    ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCommand, PlanCompletion, PlanNode,
     ScriptCompletion, ScriptOutputs,
 };
 mod identity;

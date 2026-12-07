@@ -33,9 +33,6 @@ use rustix::{
 
 const FLAG: &str = "--internal-supervise-build-script";
 
-// Jobserver descriptors and their resource-control environment are injected
-// by the owning CompileSession, not part of the declared script operands.
-pub(crate) const JOBSERVER_ENV: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 const COMMAND_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::GROW)
     .union(SealFlags::SHRINK)
@@ -78,7 +75,7 @@ fn validate_script_command(spec: &sccache_build::CommandSpec) -> Result<()> {
     spec.validate()?;
     ensure!(spec.stdin.is_none(), "build script must have empty stdin");
     ensure!(
-        JOBSERVER_ENV
+        sccache_build::PLAN_JOBSERVER_ENV
             .iter()
             .all(|name| !spec.environment.contains_key(name.as_bytes())),
         "script command must not declare jobserver resources"
@@ -278,7 +275,7 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
                 .map(|(name, value)| (OsStr::from_bytes(name), OsStr::from_bytes(value))),
         )
         .stdin(Stdio::null());
-    for name in JOBSERVER_ENV {
+    for name in sccache_build::PLAN_JOBSERVER_ENV {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

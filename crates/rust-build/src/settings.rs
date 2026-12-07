@@ -576,13 +576,10 @@ impl Settings {
         }
         apply_configured_environment(&result.document, &env_origins, &mut result.environment)?;
         // Never inherit another tool's jobserver or incremental policy.
-        for key in [
-            "CARGO_MAKEFLAGS",
-            "MAKEFLAGS",
-            "MFLAGS",
-            "CARGO_INCREMENTAL",
-            "CARGO_BUILD_INCREMENTAL",
-        ] {
+        for key in sccache_build::PLAN_JOBSERVER_ENV
+            .into_iter()
+            .chain(["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"])
+        {
             result.environment.remove(OsStr::new(key));
         }
         Ok(result)
