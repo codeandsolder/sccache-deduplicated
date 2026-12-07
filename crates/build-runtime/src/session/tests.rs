@@ -161,6 +161,23 @@ struct TestService {
     _directory: tempfile::TempDir,
 }
 
+impl TestService {
+    #[cfg(target_os = "linux")]
+    fn into_restart_transport(self) -> (Arc<TestWorker>, tempfile::TempDir) {
+        let Self {
+            sessions,
+            transport,
+            worker,
+            ingress,
+            _directory: worker_directory,
+        } = self;
+        drop(sessions);
+        drop(worker);
+        drop(ingress);
+        (transport, worker_directory)
+    }
+}
+
 impl std::ops::Deref for TestService {
     type Target = Arc<NativeSessions>;
     fn deref(&self) -> &Self::Target {
@@ -3563,16 +3580,7 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
     service.fail(ticket, producer_publisher)?;
     // Close the scheduler database and open it again with the same worker
     // transport. The original notification and its source proof must persist.
-    let TestService {
-        sessions,
-        transport,
-        worker,
-        ingress,
-        _directory: worker_directory,
-    } = service;
-    drop(sessions);
-    drop(worker);
-    drop(ingress);
+    let (transport, worker_directory) = service.into_restart_transport();
     let restarted = test_sessions(&directory.path().join("catalog"), &transport)?;
     {
         let mut routes = transport
