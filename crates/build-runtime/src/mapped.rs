@@ -18,6 +18,7 @@ use crate::source::{metadata, unchanged};
 mod digest_cache;
 mod installation;
 mod projection;
+mod script_result;
 use crate::{
     BlobRef, ContentId, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
 };
@@ -28,6 +29,7 @@ pub use digest_cache::{
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 pub use projection::ReferenceReplacement;
+pub use script_result::PreparedScriptResult;
 
 /// File metadata contract for a mapped build tree. Normalization is explicit
 /// and affects the actual materialized inode, not merely its cache key.
@@ -383,8 +385,7 @@ impl MappedTree {
         Ok(PreparedTree {
             id,
             manifest: Arc::new(manifest),
-            sources: Arc::new(sources),
-            references: Arc::new(references),
+            content: PreparedContent::new(sources, references),
         })
     }
 }
@@ -706,6 +707,11 @@ impl OpenedBlob {
 pub struct PreparedTree {
     id: TreeId,
     manifest: Arc<TreeManifest>,
+    content: PreparedContent,
+}
+
+#[derive(Clone)]
+struct PreparedContent {
     sources: Arc<BTreeMap<ContentId, PreparedSource>>,
     references: Arc<References>,
 }
@@ -725,48 +731,14 @@ impl PreparedTree {
     pub fn capture_directory(
         directory: &File,
         check: &mut crate::Checkpoint<'_>,
-        mut resolve: impl FnMut(
-            &PinnedInput,
-            &TreePath,
-        ) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
+        resolve: impl FnMut(&PinnedInput, &TreePath) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
     ) -> Result<Self> {
-        let root = Arc::new(directory.try_clone()?);
-        let mut sources = BTreeMap::new();
-        let mut references = BTreeMap::new();
-        let manifest =
-            crate::source::capture_tree(root.as_ref(), check, |path, file, stat, check| {
-                let input = PinnedInput::from_observation(file, *stat);
-                if let Some((blob, provider)) = resolve(&input, path)? {
-                    ensure!(blob.size == input.size()?, "referenced file length changed");
-                    input.verify()?;
-                    add_reference(&mut references, blob, provider)?;
-                    Ok(blob)
-                } else {
-                    let data = input.open_data()?;
-                    let blob = hash_source(
-                        &data,
-                        stat,
-                        crate::checkpoint::CheckedReader::new(&data, check),
-                    )?;
-                    add_file_source(
-                        &mut sources,
-                        blob,
-                        PreparedFile {
-                            path: PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
-                            root: Some(Arc::clone(&root)),
-                            stat: *stat,
-                            mature: input.mature,
-                        },
-                    );
-                    Ok(blob)
-                }
-            })?;
+        let (manifest, content) = PreparedContent::capture_directory(directory, check, resolve)?;
         let id = manifest.id()?;
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
-            sources: Arc::new(sources),
-            references: Arc::new(references),
+            content,
         })
     }
 
@@ -785,8 +757,7 @@ impl PreparedTree {
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
-            sources: Arc::new(BTreeMap::new()),
-            references: Arc::new(references),
+            content: PreparedContent::new(BTreeMap::new(), references),
         })
     }
 
@@ -804,10 +775,7 @@ impl PreparedTree {
     /// may also have an ordinary local source with identical bytes; this is
     /// candidate provenance, not an exclusive classification or producer ID.
     pub fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
-        self.references.iter().map(|(id, (size, _))| BlobRef {
-            id: *id,
-            size: *size,
-        })
+        self.content.referenced_blobs()
     }
 
     /// Candidate retained sessions for this exact content and length.
@@ -817,11 +785,7 @@ impl PreparedTree {
         &self,
         blob: BlobRef,
     ) -> impl Iterator<Item = crate::wire::Ticket> + '_ {
-        self.references
-            .get(&blob.id)
-            .into_iter()
-            .filter(move |(size, _)| *size == blob.size)
-            .flat_map(|(_, providers)| providers.iter().filter_map(|provider| provider.session))
+        self.content.retained_sessions(blob)
     }
 
     /// Select only the requested paths and their directory ancestors without
@@ -879,12 +843,14 @@ impl PreparedTree {
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
         let sources = self
+            .content
             .sources
             .iter()
             .filter(|(id, _)| blobs.contains_key(id))
             .map(|(id, source)| (*id, source.clone()))
             .collect();
         let mut references = self
+            .content
             .references
             .iter()
             .filter(|(id, _)| blobs.contains_key(id))
@@ -900,8 +866,7 @@ impl PreparedTree {
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
-            sources: Arc::new(sources),
-            references: Arc::new(references),
+            content: PreparedContent::new(sources, references),
         })
     }
 
@@ -918,6 +883,100 @@ impl PreparedTree {
     /// # Errors
     /// Returns an error if no prepared source can supply the blob.
     pub fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
+        self.content.open_blob_source(id)
+    }
+
+    /// Inspect already-local bytes only, without fetching retained content.
+    /// # Errors
+    /// Unknown, nonlocal or changed content.
+    pub fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
+        self.content.open_local_source(id)
+    }
+
+    /// Import the prepared mapping into an explicitly selected local store.
+    /// Existing blobs are negotiated and no redundant staging is performed.
+    /// # Errors
+    /// Returns an error for changed sources or storage failure.
+    #[cfg(feature = "store")]
+    pub fn import(&self, store: &crate::NativeStore) -> Result<crate::TreeLease> {
+        let reserved = store.reserve_tree_upload(&self.manifest)?;
+        let mut staged = Vec::new();
+        for blob in reserved.missing() {
+            staged.push(store.stage_expected(*blob, self.open_blob(blob.id)?)?);
+        }
+        store.publish_tree_pinned(&self.manifest, staged)
+    }
+}
+
+impl PreparedContent {
+    fn new(sources: BTreeMap<ContentId, PreparedSource>, references: References) -> Self {
+        Self {
+            sources: Arc::new(sources),
+            references: Arc::new(references),
+        }
+    }
+
+    fn capture_directory(
+        directory: &File,
+        check: &mut crate::Checkpoint<'_>,
+        mut resolve: impl FnMut(
+            &PinnedInput,
+            &TreePath,
+        ) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
+    ) -> Result<(TreeManifest, Self)> {
+        let root = Arc::new(directory.try_clone()?);
+        let mut sources = BTreeMap::new();
+        let mut references = BTreeMap::new();
+        let manifest =
+            crate::source::capture_tree(root.as_ref(), check, |path, file, stat, check| {
+                let input = PinnedInput::from_observation(file, *stat);
+                if let Some((blob, provider)) = resolve(&input, path)? {
+                    ensure!(blob.size == input.size()?, "referenced file length changed");
+                    input.verify()?;
+                    add_reference(&mut references, blob, provider)?;
+                    Ok(blob)
+                } else {
+                    let data = input.open_data()?;
+                    let blob = hash_source(
+                        &data,
+                        stat,
+                        crate::checkpoint::CheckedReader::new(&data, check),
+                    )?;
+                    add_file_source(
+                        &mut sources,
+                        blob,
+                        PreparedFile {
+                            path: PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
+                            root: Some(Arc::clone(&root)),
+                            stat: *stat,
+                            mature: input.mature,
+                        },
+                    );
+                    Ok(blob)
+                }
+            })?;
+        Ok((manifest, Self::new(sources, references)))
+    }
+
+    fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
+        self.references.iter().map(|(id, (size, _))| BlobRef {
+            id: *id,
+            size: *size,
+        })
+    }
+
+    /// Candidate retained sessions for this exact content and length.
+    /// No local bytes are opened and no remote authority is inferred from
+    /// ordinary providers. Multiple independent owners may supply a blob.
+    fn retained_sessions(&self, blob: BlobRef) -> impl Iterator<Item = crate::wire::Ticket> + '_ {
+        self.references
+            .get(&blob.id)
+            .into_iter()
+            .filter(move |(size, _)| *size == blob.size)
+            .flat_map(|(_, providers)| providers.iter().filter_map(|provider| provider.session))
+    }
+
+    fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
         let local = self.open_local_source(id);
         if local.is_ok() {
             return local;
@@ -941,7 +1000,7 @@ impl PreparedTree {
     /// must not pull a lazy input merely to test whether it could reuse it.
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
-    pub fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
+    fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
         match self.sources.get(&id).context("undeclared mapped content")? {
             PreparedSource::File {
                 primary,
@@ -962,20 +1021,6 @@ impl PreparedTree {
                 Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
             }
         }
-    }
-
-    /// Import the prepared mapping into an explicitly selected local store.
-    /// Existing blobs are negotiated and no redundant staging is performed.
-    /// # Errors
-    /// Returns an error for changed sources or storage failure.
-    #[cfg(feature = "store")]
-    pub fn import(&self, store: &crate::NativeStore) -> Result<crate::TreeLease> {
-        let reserved = store.reserve_tree_upload(&self.manifest)?;
-        let mut staged = Vec::new();
-        for blob in reserved.missing() {
-            staged.push(store.stage_expected(*blob, self.open_blob(blob.id)?)?);
-        }
-        store.publish_tree_pinned(&self.manifest, staged)
     }
 }
 
