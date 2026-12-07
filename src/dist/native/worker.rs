@@ -597,6 +597,7 @@ impl NativeCacheClient {
                     check,
                 )
                 .await?;
+            let warm_staging = warm.then(|| started.elapsed());
             // Advisory transfer has its own cost-derived budget after required
             // input staging. Exhausting it must never fail the compilation.
             if let Some(identity) = request.incremental {
@@ -632,7 +633,7 @@ impl NativeCacheClient {
                 request,
                 inputs,
                 grace: delivery.artifact_grace.clone(),
-                warm_staging: warm.then(|| started.elapsed()),
+                warm_staging,
             })
         }
         .await;

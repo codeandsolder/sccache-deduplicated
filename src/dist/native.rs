@@ -755,7 +755,10 @@ impl NativeCacheClient {
                     reserved,
                 )
                 .await?;
-            renewals.finish_async().await?;
+            // The verified local tree is independent of the remote lease now.
+            if let Err(error) = renewals.finish_async().await {
+                log::debug!("incremental source renewal ended after import: {error:#}");
+            }
             Ok(Some(tree))
         }
         .await;
@@ -766,7 +769,9 @@ impl NativeCacheClient {
                     ticket,
                     delivery: None,
                 },
-                self.timeout,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(self.timeout),
             )
             .await;
         result

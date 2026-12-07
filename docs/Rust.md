@@ -271,5 +271,13 @@ Real sandbox tests verify cross-version query-graph loading, byte-identical
 warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
 Split-linked generated artifacts, Clippy, dependency-change workloads and
 workload speedup require further qualification.
-The initial index is worker-local; scheduler affinity and cross-worker
-session acquisition and supersession remain separate work.
+On a local compatible-head miss, the assigned worker can request a remote
+seed. The scheduler probes live workers for the compatible identity and
+leases the verified manifest and its closure; the receiver transfers only
+missing CAS blobs directly from the owner. Discovery and transfer have a
+separate advisory budget bounded by the estimated cold execution cost. A
+missing, incompatible or uneconomic seed does not prevent cold execution.
+Successful imports supersede the receiver’s older head using its local
+generation ordering. Cross-worker supersession notifications and scheduler
+affinity remain separate work; a compatible local head is preferred without
+probing other nodes.
