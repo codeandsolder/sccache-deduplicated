@@ -583,6 +583,7 @@ fn verify_stale_heartbeat_delegation(
     assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
     assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
     assert!(states.try_recv().is_err());
+    verify_terminal_expiry(dispatcher, second, third)?;
     delegation_tx
         .remove(&third)
         .context("third authorization")?
@@ -597,52 +598,63 @@ fn verify_stale_heartbeat_delegation(
     );
     assert!(states.try_recv().is_err());
     assert_eq!(queue.active(), 0);
-    assert!(
-        matches!(dispatcher.poll(second, NativeRunRequest::Poll)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+    assert_eq!(
+        dispatcher.poll(second, NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
     );
-    dispatcher.poll(second, NativeRunRequest::Acknowledge)?;
     dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
     Ok(())
 }
 
-#[test]
-fn native_dispatcher_reaps_only_expired_terminal_reservations() {
-    let now = Instant::now();
-    let mut entries = HashMap::new();
-    for (id, state) in [
-        (
-            JobId(1),
-            State::Terminal {
-                result: Arc::new(Terminal::Stored),
-                completed_at: now.checked_sub(RESULT_RETENTION).unwrap(),
-            },
-        ),
-        (
-            JobId(2),
-            State::Terminal {
-                result: Arc::new(Terminal::InfrastructureFailure(
-                    "synthetic execution failure".into(),
-                )),
-                completed_at: now,
-            },
-        ),
-        (JobId(3), State::Active(NativeJobPhase::Ready)),
-    ] {
-        entries.insert(
-            id,
-            Reservation {
-                declaration: ContentId::of(&id.0.to_le_bytes()),
-                accepted_at: now,
-                phase_since: now,
-                remaining: RemainingInputs::default(),
-                cancelled: Arc::new(AtomicBool::new(false)),
-                state,
-                trace: None,
-            },
-        );
+// Age real reservations without sleeping through the five-minute retention
+// interval. The transport fixture still owns the active job's authorization.
+fn verify_terminal_expiry(
+    dispatcher: &NativeDispatcher,
+    completed: JobId,
+    active: JobId,
+) -> Result<()> {
+    let failure = terminal(dispatcher, completed)?;
+    assert!(
+        matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+    );
+    let old = Instant::now()
+        .checked_sub(RESULT_RETENTION + Duration::from_secs(1))
+        .context("retention timestamp")?;
+    {
+        let mut reservations = dispatcher.shared.reservations.lock().unwrap();
+        let finished = reservations
+            .get_mut(&completed)
+            .context("missing completed job")?;
+        let State::Terminal { completed_at, .. } = &mut finished.state else {
+            anyhow::bail!("completed job is not terminal");
+        };
+        *completed_at = old;
+        let running = reservations
+            .get_mut(&active)
+            .context("missing active job")?;
+        running.accepted_at = old;
+        running.phase_since = old;
     }
-    Shared::reap(&mut entries);
-    assert!(!entries.contains_key(&JobId(1)));
-    assert!(entries.contains_key(&JobId(2)));
-    assert!(entries.contains_key(&JobId(3)));
+    assert_eq!(
+        dispatcher.poll(completed, NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
+    );
+    assert!(matches!(
+        dispatcher.poll(active, NativeRunRequest::Poll)?,
+        NativeRunResult::Pending(_)
+    ));
+    assert!(
+        dispatcher
+            .poll(active, NativeRunRequest::Acknowledge)
+            .is_err()
+    );
+    assert_eq!(
+        dispatcher.poll(completed, NativeRunRequest::Acknowledge)?,
+        NativeRunResult::Acknowledged
+    );
+    assert_eq!(
+        dispatcher.poll(completed, NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
+    );
+    Ok(())
 }
