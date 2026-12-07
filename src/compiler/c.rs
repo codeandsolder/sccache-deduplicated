@@ -1821,6 +1821,14 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        if native_identity {
+            super::c_reproducibility::normalize_metadata_options(
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &mut parsed_args,
+                &env_vars,
+            );
+        }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
             && matches!(
@@ -2602,6 +2610,10 @@ where
         {
             common_and_arch_args.push(seed.clone());
             parsed_args.common_args.push(seed);
+        }
+
+        if let Some(identity) = super::c_reproducibility::split_dwarf_identity(&parsed_args) {
+            extra_hashes.push(identity);
         }
 
         let key = HashKeyParams::new(
