@@ -129,6 +129,23 @@ fn get_clap_command() -> ClapCommand {
                 listener_fd(),
             ]),
     );
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    let command = command
+        .subcommand(
+            ClapCommand::new("compose-node-config")
+                .about("Convert two role configurations into one node TOML on stdout")
+                .args(["submission", "socket", "worker"].map(|name| {
+                    flag_infer_long(name)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .required(true)
+                }))
+                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"])),
+        )
+        .subcommand(
+            ClapCommand::new("validate-node-config")
+                .about("Validate node configuration without starting either service")
+                .arg(config_with_help_message("Use the node config file at PATH").required(true)),
+        );
     native_package_commands(command)
         .subcommand(
             ClapCommand::new("scheduler")
@@ -385,18 +402,55 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             listener_fds(matches),
         ),
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        Some(("node", matches)) => Command::Node(
-            Box::new(load_service_config(
-                matches,
-                config::node::NodeConfig::from_path,
-            )?),
-            listener_fds(matches),
-        ),
+        Some((name @ ("node" | "compose-node-config" | "validate-node-config"), matches)) => {
+            Command::Node(parse_node_command(name, matches)?)
+        }
         Some(("server", matches)) => Command::Server(
             Box::new(load_service_config(matches, config::server::from_path)?),
             listener_fds(matches),
         ),
         _ => unreachable!("Subcommand is enforced by clap"),
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+fn parse_node_command(
+    name: &str,
+    matches: &clap::ArgMatches,
+) -> anyhow::Result<super::NodeCommand> {
+    use super::NodeCommand;
+    use config::node::{NodeConfig, TraceSource};
+    Ok(match name {
+        "node" => NodeCommand::Start(
+            Box::new(load_service_config(matches, NodeConfig::from_path)?),
+            listener_fds(matches),
+        ),
+        "compose-node-config" => {
+            let path = |name| {
+                matches
+                    .get_one::<PathBuf>(name)
+                    .cloned()
+                    .context("missing path")
+            };
+            let trace_source = matches.get_one::<String>("traces-from").map(|source| {
+                if source == "worker" {
+                    TraceSource::Worker
+                } else {
+                    TraceSource::Submission
+                }
+            });
+            NodeCommand::Compose {
+                submission: path("submission")?,
+                socket: path("socket")?,
+                worker: path("worker")?,
+                trace_source,
+            }
+        }
+        "validate-node-config" => {
+            load_service_config(matches, NodeConfig::from_path)?;
+            NodeCommand::Validate
+        }
+        _ => unreachable!("node command name is enforced by clap"),
     })
 }
 

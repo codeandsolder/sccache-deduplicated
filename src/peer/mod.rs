@@ -403,7 +403,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         },
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         // SAFETY: fresh executable startup transfers the inherited descriptors.
-        Command::Node(config, fds) => unsafe { node::start(*config, inherited_listeners(&fds)?) },
+        Command::Node(command) => unsafe { node::run(command) },
     }
 }
 

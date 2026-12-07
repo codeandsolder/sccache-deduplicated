@@ -1,24 +1,61 @@
 //! Foreground node supervision. The central scheduler is still a separate service.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sccache::{
-    config::node::NodeConfig,
+    config::node::{NodeConfig, Submission},
     dist::http::{WorkerService, activation::ListenerActivation},
     server::{SocketAddr, SubmissionService},
 };
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use super::{NativeDispatcher, worker_server};
 
 type Worker = WorkerService<NativeDispatcher>;
 
-pub(super) fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
+pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
+    use super::cmdline::NodeCommand;
+    match command {
+        // SAFETY: executable startup transfers exclusive ownership of listener FDs.
+        NodeCommand::Start(config, fds) => {
+            start(*config, unsafe { super::inherited_listeners(&fds)? })
+        }
+        NodeCommand::Compose {
+            submission,
+            socket,
+            worker,
+            trace_source,
+        } => compose_config(&submission, socket, &worker, trace_source),
+        NodeCommand::Validate => Ok(0),
+    }
+}
+
+fn compose_config(
+    submission: &Path,
+    socket: PathBuf,
+    worker: &Path,
+    trace_source: Option<sccache::config::node::TraceSource>,
+) -> Result<i32> {
+    use sccache::config::{server, try_read_config_file};
+    let config = NodeConfig::compose(
+        Submission {
+            socket,
+            config: try_read_config_file(submission)?.context("missing submission config")?,
+        },
+        server::from_path(worker)?.context("missing worker config")?,
+        trace_source,
+    )?;
+    println!("{}", toml::to_string_pretty(&config)?);
+    Ok(0)
+}
+
+fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
         submission,
         worker,
         cas_codec,
         traces,
     } = config;
-    let submission = submission.map(|config| config.into_config()).transpose()?;
+    let submission = submission.map(Submission::into_config).transpose()?;
     let worker_socket = worker
         .as_ref()
         .and_then(|config| activation.take_data(config.public_addr, config.bind_address));

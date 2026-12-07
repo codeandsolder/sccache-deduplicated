@@ -542,6 +542,8 @@ impl DistSystem {
     }
 
     /// Start a single process exposing both submission and worker services.
+    /// # Panics
+    /// Panics if startup fails or the submission socket belongs to a different process.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub fn add_node(&mut self, config: sccache::config::FileConfig) -> ServerHandle {
         let socket = self.tmpdir.join("client.sock");
@@ -585,6 +587,8 @@ impl DistSystem {
     }
 
     /// Verify that stopping submission also terminates the worker process.
+    /// # Panics
+    /// Panics if the process cannot be reaped or fails to exit successfully in time.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub fn wait_node_exit(&mut self, handle: &ServerHandle) {
         let child = &mut self.servers[handle.index].child;
