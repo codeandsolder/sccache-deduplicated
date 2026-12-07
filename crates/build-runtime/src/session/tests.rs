@@ -2846,7 +2846,7 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
 fn retain_projection_fixture(
     service: &TestService,
     group: Ticket,
-    owner: PeerId,
+    owner: crate::PeerId,
     bytes: &[u8],
 ) -> Result<BlobRef> {
     let worker = Publisher::Worker {
