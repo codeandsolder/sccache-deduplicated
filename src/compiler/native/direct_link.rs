@@ -155,15 +155,18 @@ impl LinkCompilation {
             responses: BTreeMap::new(),
             existing_paths: BTreeMap::new(),
         };
-        let DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            links,
-            relative_root,
-            environment,
-            ..
-        } = inputs.prepare_direct(&capture, stdin.as_deref())?;
+        let (
+            DirectDriverPlan {
+                tools,
+                inputs,
+                outputs,
+                links,
+                relative_root,
+                environment,
+                ..
+            },
+            arguments,
+        ) = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let append_files = outputs
             .files
             .iter()

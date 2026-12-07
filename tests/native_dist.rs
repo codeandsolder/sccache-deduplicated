@@ -7001,46 +7001,123 @@ fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Pat
             fs::copy(fixture.cwd.join(file), root.join(file))?;
         }
     }
-    let link = |root: &Path, refresh: bool| {
-        fixture.run_configured(
-            cc,
-            &[
-                "-Wl,-t,-Map,report.map",
-                "report-main.o",
-                "report-value.o",
-                "-o",
-                "program",
-            ],
-            None,
-            |command| {
-                command.current_dir(root);
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            },
-        )
+    for forwarded in [false, true] {
+        verify_linker_path_spelling(fixture, cc, &roots, forwarded)?;
+    }
+    verify_linker_literal_runtime_path(fixture, cc, &roots)?;
+    Ok(())
+}
+
+fn verify_linker_path_spelling(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    roots: &[PathBuf; 2],
+    forwarded: bool,
+) -> Result<()> {
+    // Use a real local archive selected through -L/-l, not just an unused
+    // path argument. Forwarded map destinations exercise both token forms.
+    for root in roots {
+        assert!(
+            Command::new("/usr/bin/ar")
+                .current_dir(root)
+                .args(["rcs", "libreport.a", "report-value.o"])
+                .status()?
+                .success()
+        );
+    }
+    let link = |root: &Path, absolute: bool, refresh: bool| {
+        let path = |name: &str| {
+            if absolute {
+                root.join(name).display().to_string()
+            } else {
+                name.to_owned()
+            }
+        };
+        let map = path("report.map");
+        let mut args = if forwarded {
+            vec![
+                "-Xlinker".to_owned(),
+                "-t".into(),
+                "-Xlinker".into(),
+                "-Map".into(),
+                "-Xlinker".into(),
+                map,
+            ]
+        } else {
+            vec![format!("-Wl,-t,-Map,{map}")]
+        };
+        args.extend([
+            path("report-main.o"),
+            format!("-L{}", path(".")),
+            "-lreport".into(),
+            "-o".into(),
+            path("program"),
+        ]);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        fixture.run_configured(cc, &args, None, |command| {
+            command.current_dir(root);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
     };
-    let first = link(&roots[0], false)?;
+    let first = link(&roots[0], true, false)?;
     let (key, origin) = action_report(&first)?;
     assert_eq!(origin, "worker");
     assert!(String::from_utf8_lossy(&first.stdout).contains("report-main.o"));
-    let second = link(&roots[1], false)?;
-    assert_eq!(action_report(&second)?, (key.clone(), "hit".into()));
-    assert_eq!(second.stdout, first.stdout);
     let report = fs::read(roots[0].join("report.map"))?;
     let program = fs::read(roots[0].join("program"))?;
-    assert!(String::from_utf8_lossy(&report).contains("report-main.o"));
-    for refresh in [false, true] {
-        if refresh {
-            assert_eq!(
-                action_report(&link(&roots[1], true)?)?,
-                (key.clone(), "worker".into())
-            );
-        }
+    assert!(String::from_utf8_lossy(&report).contains("libreport.a"));
+    for (absolute, refresh) in [(true, false), (false, false), (true, true)] {
+        let result = link(&roots[1], absolute, refresh)?;
+        assert_eq!(
+            action_report(&result)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(result.stdout, first.stdout);
         assert_eq!(fs::read(roots[1].join("report.map"))?, report);
         assert_eq!(fs::read(roots[1].join("program"))?, program);
         assert!(Command::new(roots[1].join("program")).status()?.success());
     }
+    Ok(())
+}
+
+fn verify_linker_literal_runtime_path(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    roots: &[PathBuf; 2],
+) -> Result<()> {
+    let mut keys = Vec::new();
+    for root in roots {
+        let rpath = format!("-Wl,-rpath,{}", root.display());
+        let input = root.join("report-main.o");
+        let input = input.to_str().context("UTF-8 input")?;
+        let value = root.join("report-value.o");
+        let value = value.to_str().context("UTF-8 input")?;
+        let result = fixture.run_configured(
+            cc,
+            &[&rpath, input, value, "-o", "runtime-program"],
+            None,
+            |command| {
+                command.current_dir(root);
+            },
+        )?;
+        let (key, origin) = action_report(&result)?;
+        assert_eq!(origin, "worker");
+        keys.push(key);
+        let program = fs::read(root.join("runtime-program"))?;
+        assert!(
+            program
+                .windows(root.as_os_str().as_encoded_bytes().len())
+                .any(|bytes| bytes == root.as_os_str().as_encoded_bytes())
+        );
+        assert!(
+            Command::new(root.join("runtime-program"))
+                .status()?
+                .success()
+        );
+    }
+    assert_ne!(keys[0], keys[1]);
     Ok(())
 }
 

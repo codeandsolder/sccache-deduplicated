@@ -1,6 +1,6 @@
 //! Relocate a pure ELF link's relative namespace, not just its hash fields.
-//! All command tokens remain unchanged. Literal absolute path observations
-//! keep their original namespace. Compiler/LTO stages and opaque scripts
+//! Typed absolute operands are lowered to equivalent relative coordinates.
+//! Literal absolute path observations retain their original namespace. Compiler/LTO stages and opaque scripts
 //! retain the exact physical execution layout. Search variables are considered
 //! only after the actual loader and linker selections have been verified.
 use object::{FileKind, Object, ObjectKind, ObjectSection, ReadRef, read::ReadCache};
@@ -8,18 +8,121 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::File,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
 };
 
 use super::{closure::LinkClosure, driver::DriverPlan};
 use crate::compiler::{
-    args::ArgsIter,
+    args::{ArgsIter, Argument},
     clang,
     gcc::{self, ArgData},
     native::link_capture::CapturedInvocation,
 };
 
 pub(in crate::compiler::native) const LOGICAL_ROOT: &str = "/__sccache/link-root";
+
+/// An absolute operand in the actual working directory has the same lookup
+/// geometry when written relatively. Leave external paths and literal data
+/// alone; the eventual relocation proof checks embedded references too.
+pub(super) fn relative_operand(cwd: &Path, operand: &OsStr) -> OsString {
+    let path = Path::new(operand);
+    let Ok(suffix) = path.strip_prefix(cwd) else {
+        return operand.to_owned();
+    };
+    if suffix.as_os_str().is_empty() {
+        return ".".into();
+    }
+    if suffix.as_os_str().as_bytes().starts_with(b"-")
+        || suffix.as_os_str().as_bytes().starts_with(b"@")
+    {
+        return Path::new(".").join(suffix).into_os_string();
+    }
+    suffix.as_os_str().to_owned()
+}
+
+/// Preserve driver syntax and forward ordering. Linker operands use the
+/// same typed grammar as dependency discovery, including joined -Wl values.
+pub(super) fn relative_driver_arguments(
+    arguments: &[OsString],
+    cwd: &Path,
+) -> anyhow::Result<Vec<OsString>> {
+    let mut parsed = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut forwarded = Vec::new();
+    let mut spans = Vec::new();
+    for (index, arg) in parsed.iter_mut().enumerate() {
+        match arg {
+            Argument::Raw(path) => *path = relative_operand(cwd, path),
+            Argument::WithValue(_, ArgData::Output(path), _) => {
+                *path = relative_operand(cwd, path.as_os_str()).into()
+            }
+            Argument::WithValue("-L" | "-T", ArgData::PassThrough(path), _) => {
+                *path = relative_operand(cwd, path)
+            }
+            Argument::WithValue(flag @ ("-Wl" | "-Xlinker"), ArgData::PassThrough(value), _) => {
+                let begin = forwarded.len();
+                if *flag == "-Wl" {
+                    forwarded.extend(
+                        value
+                            .as_bytes()
+                            .split(|byte| *byte == b',')
+                            .map(|word| OsString::from_vec(word.to_vec())),
+                    );
+                } else {
+                    forwarded.push(value.clone());
+                }
+                spans.push((index, begin..forwarded.len()));
+            }
+            _ => {}
+        }
+    }
+    let forwarded = super::closure::relative_arguments(forwarded, cwd)?;
+    for (index, span) in spans {
+        if let Argument::WithValue(flag, ArgData::PassThrough(value), _) = &mut parsed[index] {
+            *value = if *flag == "-Wl" {
+                let words = &forwarded[span];
+                let mut bytes = Vec::new();
+                for (index, word) in words.iter().enumerate() {
+                    if index != 0 {
+                        bytes.push(b',');
+                    }
+                    bytes.extend(word.as_bytes());
+                }
+                OsString::from_vec(bytes)
+            } else {
+                forwarded[span.start].clone()
+            };
+        }
+    }
+    Ok(parsed.iter().flat_map(Argument::iter_os_strings).collect())
+}
+
+/// Verify the actual linker command as well as its resolved inputs. GCC's
+/// private LTO resolution filename is allocated randomly by the dry run;
+/// ordinary ELF eligibility later proves that this plugin is inactive.
+pub(super) fn equivalent_driver_arguments(
+    original: &DriverPlan,
+    candidate: &DriverPlan,
+    cwd: &Path,
+) -> anyhow::Result<bool> {
+    let original_args = super::closure::relative_arguments(original.arguments.clone(), cwd)?;
+    let normalize = |args: Vec<OsString>| {
+        args.into_iter()
+            .map(|arg| {
+                if arg.as_bytes().starts_with(b"-plugin-opt=-fresolution=") {
+                    "-plugin-opt=-fresolution=<scratch>".into()
+                } else {
+                    arg
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(original.linker == candidate.linker
+        && original.tools == candidate.tools
+        && normalize(original_args) == normalize(candidate.arguments.clone()))
+}
 
 /// Resolve lexical parents for choosing an anchor, not for opening files.
 /// The package builder still records the actual symlink topology.
