@@ -84,6 +84,11 @@ impl Link {
         self.stop.is_cancelled()
     }
 
+    /// Wait until this exact connection is no longer usable.
+    pub async fn disconnected(&self) {
+        self.stop.cancelled().await;
+    }
+
     pub(super) fn close(&self) {
         self.stop.cancel();
     }
@@ -119,13 +124,14 @@ impl Link {
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("mesh RPC identifier exhausted"))?;
+        let permit = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.out.reserve() => result.map_err(|_| disconnected())? };
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, sender);
         let _pending = Pending { link: self, id };
-        tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.out.send(Frame::Call { id, method, body }) => result.map_err(|_| disconnected())? }
+        permit.send(Frame::Call { id, method, body });
         let reply = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = receiver => result.map_err(|_| disconnected())? };
         match reply {
             Ok(bytes) => Ok(bytes),

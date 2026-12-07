@@ -1784,7 +1784,11 @@ impl NativeSessions {
                     {
                         return Ok(PublicationState::Negotiated);
                     }
-                    Phase::Pending(_) | Phase::Publishing(_) => state.changes.subscribe(),
+                    Phase::Pending(_) | Phase::Publishing(_) => {
+                        let changes = state.changes.subscribe();
+                        drop(state);
+                        changes
+                    }
                     _ => bail!("native ticket has no action result"),
                 }
             };

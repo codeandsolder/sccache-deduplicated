@@ -1343,7 +1343,7 @@ mod server {
                 let handler = handler.clone();
                 let authorizer = Arc::clone(&authorizer);
                 async move {
-                    ensure!(
+                    anyhow::ensure!(
                         peer.role == Role::Client,
                         "job observation requires client identity"
                     );

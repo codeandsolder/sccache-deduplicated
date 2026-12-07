@@ -129,7 +129,12 @@ impl Mesh {
         if Arc::ptr_eq(&active, &candidate) {
             let mesh = Arc::downgrade(self);
             let policy = self.policy;
+            let registration = Registration {
+                mesh: mesh.clone(),
+                link: Arc::clone(&candidate),
+            };
             tokio::spawn(async move {
+                let _registration = registration;
                 let _ = run(mesh, candidate, socket, queues, policy, authorized).await;
             });
         }

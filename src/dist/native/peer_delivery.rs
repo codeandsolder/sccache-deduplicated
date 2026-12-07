@@ -706,7 +706,7 @@ impl NativeCacheClient {
         use crate::build_runtime::wire::{NativeStatus, PublicationState};
         let deadline =
             super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline));
-        ensure!(
+        anyhow::ensure!(
             self.watch_publication(ticket, false, deadline).await? == PublicationState::Ready,
             "native result publication failed"
         );
