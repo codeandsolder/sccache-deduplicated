@@ -330,6 +330,10 @@ fn verify_retained_directory_capture(mount: &Path, content: &Content) -> Result<
             )))
         })?;
     assert_eq!(directory.referenced_blobs().count(), 2);
+    assert_eq!(
+        directory.manifest().entries[b"dangling-alias".as_slice()],
+        crate::TreeEntry::Hardlink(crate::TreePath::new(b"dangling".to_vec())?)
+    );
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     Ok(())
 }

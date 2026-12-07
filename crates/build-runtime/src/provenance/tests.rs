@@ -274,6 +274,17 @@ fn actual_mount_and_hardlink_topology_controls_observations() -> Result<()> {
     mount
         .entries
         .insert(path(b"alias")?, TreeEntry::Hardlink(path(b"file")?));
+    mount.entries.insert(
+        path(b"symlink")?,
+        TreeEntry::Symlink {
+            target: b"missing".to_vec(),
+            modified: TreeMetadata::COMPILER_DIRECTORY.modified,
+        },
+    );
+    mount.entries.insert(
+        path(b"symlink-alias")?,
+        TreeEntry::Hardlink(path(b"symlink")?),
+    );
     let mut spec = spec(&root, b"mount test")?;
     spec.mounts
         .insert(BuildPath::new(b"/mounted".to_vec())?, mount.id()?);
@@ -302,6 +313,9 @@ fn actual_mount_and_hardlink_topology_controls_observations() -> Result<()> {
             observations.get(&mounted(name)?),
             Some(&Some(blob(b"mounted bytes")?))
         );
+    }
+    for name in [b"symlink".as_slice(), b"symlink-alias".as_slice()] {
+        assert_eq!(observations.get(&mounted(name)?), Some(&None));
     }
     assert!(observations.contains_key(&InputLocation::RootDirectory));
     assert!(

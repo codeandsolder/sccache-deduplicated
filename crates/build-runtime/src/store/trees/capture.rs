@@ -67,6 +67,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn symlink_hardlinks_roundtrip_through_cas_and_materialization() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("input");
+        fs::create_dir(&source)?;
+        symlink("absent", source.join("a"))?;
+        fs::hard_link(source.join("a"), source.join("b"))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&source)?;
+        assert!(lease.manifest().blobs()?.is_empty());
+        assert_eq!(
+            lease.manifest().entries[b"b".as_slice()],
+            TreeEntry::Hardlink(crate::TreePath::new(b"a".to_vec())?)
+        );
+        let materialized = lease.materialize(temp.path(), &mut || Ok(()))?;
+        let a = materialized.root().join("a");
+        let b = materialized.root().join("b");
+        assert_eq!(fs::read_link(&a)?, Path::new("absent"));
+        assert_eq!(fs::read_link(&b)?, Path::new("absent"));
+        assert_eq!(
+            fs::symlink_metadata(&a)?.ino(),
+            fs::symlink_metadata(&b)?.ino()
+        );
+        assert_eq!(fs::symlink_metadata(&b)?.nlink(), 2);
+        assert_eq!(store.capture_tree(materialized.root())?.id(), lease.id());
+        Ok(())
+    }
+
+    #[test]
     fn captures_nonutf8_links_and_modes_without_following_symlinks() -> Result<()> {
         // These tests require a byte-preserving filesystem; UTF-8-only ZFS
         // datasets reject the fixture name before the code under test runs.

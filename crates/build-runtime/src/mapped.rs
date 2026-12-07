@@ -826,8 +826,8 @@ impl PreparedTree {
 
     /// Select only the requested paths and their directory ancestors without
     /// reopening any content. Selected hardlinks retain their inode topology;
-    /// a hardlink whose original file is not selected becomes a regular file
-    /// backed by the same blob. No unselected content is exposed by the result.
+    /// a hardlink whose original inode is not selected becomes its original
+    /// regular-file or symlink entry. No unselected content is exposed by the result.
     ///
     /// # Errors
     /// Returns an error for an undeclared path or invalid projected topology.
@@ -997,6 +997,7 @@ mod tests {
         fs::write(root.join("nested/file"), b"original")?;
         fs::hard_link(root.join("nested/file"), root.join("nested/link"))?;
         symlink("missing", root.join("dangling"))?;
+        fs::hard_link(root.join("dangling"), root.join("dangling-alias"))?;
         fs::set_permissions(root.join("nested"), fs::Permissions::from_mode(0o750))?;
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345);
         File::open(root.join("nested/file"))?
@@ -1016,6 +1017,15 @@ mod tests {
         );
         assert!(
             matches!(manifest.entries[b"nested".as_slice()], TreeEntry::Directory(metadata) if metadata.mode == 0o750)
+        );
+        assert_eq!(
+            manifest.entries[b"dangling-alias".as_slice()],
+            TreeEntry::Hardlink(TreePath::new(b"dangling".to_vec())?)
+        );
+        let projected = prepared.select_paths([TreePath::new(b"dangling-alias".to_vec())?])?;
+        assert_eq!(
+            projected.manifest().entries[b"dangling-alias".as_slice()],
+            manifest.entries[b"dangling".as_slice()]
         );
         let store = NativeStore::open(&temp.path().join("store"))?;
         let captured = store.capture_tree(&root)?;

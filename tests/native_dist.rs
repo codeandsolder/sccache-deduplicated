@@ -9327,6 +9327,7 @@ if test -e optional; then exit 7; fi
 printf '%s%s' "$PREFIX" "$value" > out/generated.rs
 /usr/bin/ln out/generated.rs out/alias.rs
 /usr/bin/ln -s generated.rs out/link.rs
+/usr/bin/ln -P out/link.rs out/symlink-alias.rs
 /usr/bin/touch -d @12345 out/generated.rs
 /usr/bin/touch -h -d @12345 out/link.rs
 /usr/bin/touch -d @12345 out
@@ -9397,8 +9398,7 @@ fn exact_script_oracle(
     let output = command.output()?;
     ensure!(
         output.status.success(),
-        "local script fixture failed: {:?}",
-        output
+        "local script fixture failed: {output:?}"
     );
     Ok((capture_exact_directory(&root.join("out"))?, output))
 }

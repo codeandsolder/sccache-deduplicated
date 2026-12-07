@@ -154,11 +154,9 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
                     unchanged(&stat, &fstat(&child)?)?;
                     TreeEntry::Directory(metadata(&stat)?)
                 }
-                FileType::RegularFile => self.regular(dir, name, &relative, &stat, check)?,
-                FileType::Symlink => TreeEntry::Symlink {
-                    target: readlinkat(dir, name, Vec::new())?.into_bytes(),
-                    modified: timestamp(&stat)?,
-                },
+                FileType::RegularFile | FileType::Symlink => {
+                    self.inode_entry(dir, name, &relative, &stat, check)?
+                }
                 _ => anyhow::bail!("unsupported entry in native snapshot"),
             };
             unchanged(&stat, &statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)?;
@@ -167,7 +165,7 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
         Ok(())
     }
 
-    fn regular(
+    fn inode_entry(
         &mut self,
         dir: &impl AsFd,
         name: &OsStr,
@@ -190,15 +188,26 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
             Mode::empty(),
         )?);
         unchanged(stat, &fstat(&file)?)?;
-        let reference = (self.file_sink)(path, file, stat, check)?;
+        let entry = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => TreeEntry::File {
+                blob: (self.file_sink)(path, file, stat, check)?,
+                metadata: metadata(stat)?,
+            },
+            FileType::Symlink => {
+                let target = readlinkat(&file, "", Vec::new())?.into_bytes();
+                unchanged(stat, &fstat(&file)?)?;
+                TreeEntry::Symlink {
+                    target,
+                    modified: timestamp(stat)?,
+                }
+            }
+            _ => anyhow::bail!("unsupported linked inode in native snapshot"),
+        };
         if stat.st_nlink > 1 {
             self.links
                 .insert(identity, (path.clone(), FileVersion::from(stat)));
         }
-        Ok(TreeEntry::File {
-            blob: reference,
-            metadata: metadata(stat)?,
-        })
+        Ok(entry)
     }
 }
 
@@ -257,12 +266,12 @@ mod tests {
         };
         let first = statat(&dir, "a", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(matches!(
-            capture.regular(&dir, OsStr::new("a"), &a, &first, &mut || Ok(()))?,
+            capture.inode_entry(&dir, OsStr::new("a"), &a, &first, &mut || Ok(()))?,
             TreeEntry::File { .. }
         ));
         let alias = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert_eq!(
-            capture.regular(&dir, OsStr::new("b"), &b, &alias, &mut || Ok(()))?,
+            capture.inode_entry(&dir, OsStr::new("b"), &b, &alias, &mut || Ok(()))?,
             TreeEntry::Hardlink(a)
         );
         // Change the shared inode between observations. Different size
@@ -271,7 +280,7 @@ mod tests {
         let changed = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(
             capture
-                .regular(&dir, OsStr::new("b"), &b, &changed, &mut || Ok(()))
+                .inode_entry(&dir, OsStr::new("b"), &b, &changed, &mut || Ok(()))
                 .is_err()
         );
         Ok(())

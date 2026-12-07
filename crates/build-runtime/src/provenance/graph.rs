@@ -351,12 +351,11 @@ fn observation(
 ) -> Result<ObservedInput> {
     let blob = match entry {
         TreeEntry::File { blob, .. } => Some(*blob),
-        TreeEntry::Hardlink(target) => {
-            let Some(TreeEntry::File { blob, .. }) = tree.entries.get(target) else {
-                anyhow::bail!("invalid observed hardlink");
-            };
-            Some(*blob)
-        }
+        TreeEntry::Hardlink(target) => match tree.entries.get(target) {
+            Some(TreeEntry::File { blob, .. }) => Some(*blob),
+            Some(TreeEntry::Symlink { .. }) => None,
+            _ => anyhow::bail!("invalid observed hardlink"),
+        },
         _ => None,
     };
     Ok(ObservedInput {
