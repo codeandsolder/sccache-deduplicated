@@ -1,6 +1,7 @@
 //! Shared Linux inode identity and metadata reuse race window.
 use rustix::fs::Stat;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "mapping", feature = "normalized-discovery"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Linux stat layouts differ by architecture. Normalize all fields without
@@ -83,6 +84,7 @@ impl FileVersion {
 /// reusing it when time passes: it might already be stale from an intervening
 /// same-tick write. The window covers coarse second- and two-second-resolution
 /// filesystems and Linux wall-clock rounding.
+#[cfg(any(feature = "mapping", feature = "normalized-discovery"))]
 pub fn version_is_mature(stat: &Stat) -> bool {
     const RACY_WINDOW: Duration = Duration::from_secs(3);
     let Some(cutoff) = SystemTime::now()

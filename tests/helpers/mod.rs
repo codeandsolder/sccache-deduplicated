@@ -12,7 +12,6 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 pub static CRATE_DIR: LazyLock<PathBuf> = LazyLock::new(|| PathBuf::from("tests/test-crate"));
-pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO").unwrap());
 
 /// Use the test-owned server endpoint, not an inherited CI compiler-cache daemon.
 ///
@@ -22,13 +21,6 @@ pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO"
 #[must_use = "the returned command must be executed to invoke the test client"]
 pub fn test_sccache_command() -> Command {
     harness::sccache_command()
-}
-
-/// Test Cargo invocations compile through the test-built sccache binary,
-/// not an inherited CI compiler-cache endpoint.
-#[must_use = "the returned command must be executed to invoke Cargo"]
-pub fn test_cargo_command() -> Command {
-    harness::fixture_cargo_command(Command::new(CARGO.as_os_str()))
 }
 
 /// Ensures the logger is only initialized once. Panics if initialization fails.
@@ -142,7 +134,7 @@ pub fn stop_sccache() -> Result<()> {
 /// # Errors
 /// Returns an error if Cargo exits unsuccessfully.
 pub fn cargo_clean(test_info: &SccacheTest) -> Result<()> {
-    test_cargo_command()
+    harness::cargo_command()
         .args(["clean"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())

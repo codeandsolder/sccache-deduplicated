@@ -24,7 +24,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 /// Options for running the server in tests.
@@ -86,8 +86,20 @@ where
         tx.send((addr, creator)).unwrap();
         runtime.block_on(srv.run(shutdown_rx)).unwrap();
     });
-    let (addr, creator) = rx.recv().unwrap();
+    let (addr, creator) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("server failed to start");
     (addr, shutdown_tx, creator, handle)
+}
+
+// A broken shutdown must fail the test, not strand the entire test runner.
+fn join_server(child: thread::JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !child.is_finished() {
+        assert!(Instant::now() < deadline, "server failed to shut down");
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.join().unwrap();
 }
 
 #[test]
@@ -99,7 +111,7 @@ fn test_server_shutdown() {
     // Ask it to shut down
     request_shutdown(conn).unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 // A submission listener must coexist with other services on a single runtime.
@@ -170,7 +182,7 @@ fn submission_services_share_runtime_and_shutdown_independently() {
 #[test]
 fn test_server_shutdown_no_idle() {
     let f = TestFixture::new();
-    // Set a ridiculously low idle timeout.
+    // Zero disables automatic idle shutdown.
     let (addr, _sender, _storage, child) = run_server_thread(
         f.tempdir.path(),
         ServerOptions {
@@ -180,7 +192,7 @@ fn test_server_shutdown_no_idle() {
 
     let conn = connect_to_server(&addr).unwrap();
     request_shutdown(conn).unwrap();
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -195,9 +207,7 @@ fn test_server_idle_timeout() {
     );
     // Don't connect to it.
     // Ensure that it shuts down.
-    // It would be nice to have an explicit timeout here so we don't hang
-    // if something breaks...
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -214,7 +224,7 @@ fn test_server_stats() {
     // Now signal it to shut down.
     sender.send(ServerMessage::Shutdown).ok().unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -267,7 +277,7 @@ fn test_server_unsupported_compiler() {
     // Shut down the server.
     sender.send(ServerMessage::Shutdown).ok().unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -306,5 +316,5 @@ fn test_server_rejects_compilation_without_native_scheduler() {
     assert!(!matches!(result, Ok(0)));
     assert!(!fixture.tempdir.path().join("file.o").exists());
     sender.send(ServerMessage::Shutdown).unwrap();
-    child.join().unwrap();
+    join_server(child);
 }

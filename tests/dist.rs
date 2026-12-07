@@ -1247,8 +1247,14 @@ fn rust_windows_gnu_dlltool(fixture: &mut WarmDistFixture) -> Result<()> {
     std::fs::create_dir(&tools)?;
     let dlltool = tools.join("x86_64-w64-mingw32-dlltool");
     let assembler = tools.join("x86_64-w64-mingw32-as");
-    std::fs::copy(which::which("x86_64-w64-mingw32-dlltool")?, &dlltool)?;
-    std::fs::copy(which::which("x86_64-w64-mingw32-as")?, &assembler)?;
+    std::fs::copy(
+        which::which("x86_64-w64-mingw32-dlltool").context("MinGW dlltool test prerequisite")?,
+        &dlltool,
+    )?;
+    std::fs::copy(
+        which::which("x86_64-w64-mingw32-as").context("MinGW assembler test prerequisite")?,
+        &assembler,
+    )?;
     write_source(
         root,
         "raw.rs",

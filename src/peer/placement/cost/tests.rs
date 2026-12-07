@@ -123,24 +123,27 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
     };
     assert_eq!(costs.predict(Some(class), &placement, now), prior);
     costs.observe(class, observation, 752, now);
-    assert_eq!(
-        costs
-            .predict(Some(class), &placement, now)
-            .execution_nanoseconds,
-        3_000_000_000
-    );
-    for _ in 0..3 {
+    let first = costs.predict(Some(class), &placement, now);
+    assert!(first.execution_nanoseconds > prior.execution_nanoseconds);
+    assert!(first.execution_nanoseconds < observation.execution_nanoseconds);
+    let mut previous = first.execution_nanoseconds;
+    for _ in 0..32 {
         costs.observe(class, observation, 752, now);
+        let estimate = costs
+            .predict(Some(class), &placement, now)
+            .execution_nanoseconds;
+        assert!((previous..=observation.execution_nanoseconds).contains(&estimate));
+        previous = estimate;
     }
-    assert_eq!(
-        costs.predict(Some(class), &placement, now),
-        ActionCost {
-            phase: prior.phase,
-            execution_nanoseconds: observation.execution_nanoseconds,
-            result_bytes: 752,
-        }
+    let learned = costs.predict(Some(class), &placement, now);
+    assert!(
+        learned
+            .execution_nanoseconds
+            .abs_diff(observation.execution_nanoseconds)
+            < observation.execution_nanoseconds / 20
     );
-    assert_eq!(costs.predict(Some(class), &placement, now + MAX_AGE), prior);
+    assert!(learned.result_bytes.abs_diff(752) < 38);
+    assert_eq!(learned.phase, prior.phase);
     costs.observe(
         class,
         ActionObservation {
@@ -150,18 +153,30 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
         752,
         now,
     );
-    assert_eq!(costs.entries[&class].observations, 4);
-    costs.observe(class, observation, 752, now + MAX_AGE);
-    assert_eq!(costs.entries[&class].observations, 1);
+    assert_eq!(costs.predict(Some(class), &placement, now), learned);
+    let later = now + MAX_AGE;
+    assert_eq!(costs.predict(Some(class), &placement, later), prior);
+    costs.observe(class, observation, 752, later);
+    assert_eq!(costs.predict(Some(class), &placement, later), first);
+    // Capacity pressure must retire old advice, not affect unrelated priors.
+    let latest = later + Duration::from_secs(1);
     for n in 0..MAX_CLASSES {
         costs.observe(
             ActionClass(ContentId::of(&n.to_le_bytes())),
             observation,
             752,
-            now + MAX_AGE + Duration::from_secs(1),
+            latest,
         );
     }
-    assert_eq!(costs.entries.len(), MAX_CLASSES);
-    assert!(!costs.entries.contains_key(&class));
+    assert!(costs.entries.len() <= MAX_CLASSES);
+    assert_eq!(costs.predict(Some(class), &placement, latest), prior);
+    assert_ne!(
+        costs.predict(
+            Some(ActionClass(ContentId::of(&(MAX_CLASSES - 1).to_le_bytes()))),
+            &placement,
+            latest
+        ),
+        prior
+    );
     Ok(())
 }

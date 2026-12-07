@@ -15,7 +15,7 @@ case "$tier" in
   routine)
     # Real external toolchain, large payload, and storage stress tests belong
     # to the release suite even when implemented as library tests.
-    filter='not test(/native_rust_archive_projection_preserves_real_link_outputs|worker_owned_publication_and_verified_client_hit_over_http|async_control_rejects_oversized_response_without_content_length_claim|executable_discovery_is_distinct_from_file_capture|staging_many_blobs_does_not_hold_file_descriptors|compiler_probe_reuse_across_executor_connections|concurrent_probe_reuse_and_negative_lookup_invalidation|reselected_working_directory_invalidates_probe|_benchmark$|(^|::)benchmark_/)'
+    filter='not test(/native_rust_archive_projection_preserves_real_link_outputs|worker_owned_publication_and_verified_client_hit_over_http|async_control_rejects_oversized_response_without_content_length_claim|executable_discovery_is_distinct_from_file_capture|staging_many_blobs_does_not_hold_file_descriptors|mature_compiler_probe_contracts|_benchmark$|(^|::)benchmark_/)'
     ignored=default
     ;;
   archive)

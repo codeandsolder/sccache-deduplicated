@@ -22,11 +22,12 @@ use tokio_util::io::StreamReader;
 use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
-        ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
-        NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeStore,
-        NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity,
-        PackageImportLimits, PackagePreparation, PackageSource, Peer, RecomputePreparation,
-        SchedulePreparation, ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
+        ActionMode, AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction,
+        ExecutionSpec, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+        NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog,
+        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
+        RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
+        VerifiedPackage,
         wire::{
             BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
@@ -1130,6 +1131,45 @@ async fn package_pin_response(
     native_response("package_pin", result)
 }
 
+fn trace_admission_owner(
+    span: &mut crate::latency_trace::SpanGuard,
+    owner: AdmissionOwnerEvidence,
+) {
+    use crate::build_runtime::ContentId;
+    match owner {
+        AdmissionOwnerEvidence::Hit {
+            result,
+            worker,
+            logical_bytes,
+            blobs,
+        } => {
+            span.attribute("sccache.result_id", ContentId(result.0).to_hex());
+            span.attribute("sccache.owner_worker", worker.to_string());
+            span.attribute("sccache.result_logical_bytes", logical_bytes.to_string());
+            span.attribute("sccache.result_blobs", blobs.to_string());
+        }
+        AdmissionOwnerEvidence::Unavailable { previous, evidence } => {
+            span.attribute("sccache.previous_result_id", ContentId(previous.0).to_hex());
+            if let Some(worker) = evidence.preferred_worker {
+                span.attribute("sccache.owner_preferred_worker", worker.to_string());
+            }
+            for (name, count) in [
+                ("sccache.owner_live_workers", evidence.live_workers),
+                ("sccache.owner_missing_content", evidence.missing_content),
+                ("sccache.owner_capacity", evidence.capacity),
+                ("sccache.owner_expired", evidence.expired),
+                ("sccache.owner_probe_errors", evidence.probe_errors),
+                ("sccache.owner_task_errors", evidence.task_errors),
+            ] {
+                span.attribute(name, count.to_string());
+            }
+            if let Some(live) = evidence.preferred_live {
+                span.attribute("sccache.owner_preferred_live", live.to_string());
+            }
+        }
+    }
+}
+
 async fn admit_response(
     mut request: Request,
     sessions: Arc<NativeSessions>,
@@ -1184,27 +1224,8 @@ async fn admit_response(
                             .to_string(),
                     );
                     span.attribute("sccache.admission_reason", decision.reason().name().into());
-                    if let Some((result, evidence)) = decision.owner_miss() {
-                        span.attribute(
-                            "sccache.previous_result_id",
-                            crate::build_runtime::ContentId(result.0).to_hex(),
-                        );
-                        if let Some(worker) = evidence.preferred_worker {
-                            span.attribute("sccache.owner_preferred_worker", worker.to_string());
-                        }
-                        for (name, count) in [
-                            ("sccache.owner_live_workers", evidence.live_workers),
-                            ("sccache.owner_missing_content", evidence.missing_content),
-                            ("sccache.owner_capacity", evidence.capacity),
-                            ("sccache.owner_expired", evidence.expired),
-                            ("sccache.owner_probe_errors", evidence.probe_errors),
-                            ("sccache.owner_task_errors", evidence.task_errors),
-                        ] {
-                            span.attribute(name, count.to_string());
-                        }
-                        if let Some(live) = evidence.preferred_live {
-                            span.attribute("sccache.owner_preferred_live", live.to_string());
-                        }
+                    if let Some(owner) = decision.owner() {
+                        trace_admission_owner(span, owner);
                     }
                     span.succeed();
                 }

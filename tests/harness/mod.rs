@@ -207,11 +207,6 @@ pub fn sccache_command() -> Command {
     prune_command(Command::new(sccache_path()))
 }
 
-#[must_use = "the returned command must be executed to invoke Cargo"]
-pub fn cargo_command() -> Command {
-    fixture_cargo_command(Command::new("cargo"))
-}
-
 #[must_use = "the returned configuration must be used to configure the test client"]
 pub fn sccache_client_cfg() -> sccache::config::FileConfig {
     sccache::config::FileConfig {
@@ -974,11 +969,15 @@ pub fn run_warm_regressions(cases: &[WarmRegression]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fixture compilations test the compiler cache, not the outer test harness's
-/// instrumentation or build directory.
+/// Invoke the Cargo executable selected by the outer test runner, not a
+/// PATH-resolved managed launcher. Fixture compilations use their own test
+/// cache wrapper, socket and target directory.
+/// # Panics
+/// Panics if Cargo did not supply its executable to the test process.
 #[must_use = "the returned command must be executed to invoke Cargo"]
-pub fn fixture_cargo_command(command: Command) -> Command {
-    let mut command = prune_command(command);
+pub fn cargo_command() -> Command {
+    let cargo = env::var_os("CARGO").expect("Cargo test runner executable");
+    let mut command = prune_command(Command::new(cargo));
     for name in [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",

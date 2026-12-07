@@ -286,7 +286,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"26";
+const CACHE_VERSION: &[u8] = b"27";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -4615,6 +4615,24 @@ where
             canonical_paths = None;
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_literal_input_paths(
+                source_files
+                    .iter()
+                    .chain(&observed_dirs)
+                    .chain(&abs_externs)
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .map(PathBuf::as_path),
+            )
+        {
+            canonical_paths = None;
+        }
+
         // Directory-only observations (stat/opendir) can traverse an alias
         // into a relocated toolchain without opening any file through it.
         // Keep the entire action in the exact native namespace in that case.
@@ -4699,6 +4717,17 @@ where
             debug!(
                 "Rust source observes a relocated environment value; using the physical input layout"
             );
+            canonical_paths = None;
+        }
+
+        // Literal input placements may overlap the output lease, but
+        // the compiler's actual writable output directory must remain in
+        // the independently relocated namespace.
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            let mapped = paths.to_canonical(canonical_output_dir.as_deref().unwrap_or(&output_dir));
+            !(mapped.starts_with("/target")
+                || paths.intermediate_root.is_some() && mapped.starts_with("/intermediate"))
+        }) {
             canonical_paths = None;
         }
 

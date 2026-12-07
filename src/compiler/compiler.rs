@@ -1711,7 +1711,7 @@ mod test {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
-    fn native_toolchain_digest_matches_legacy_encoding() -> Result<()> {
+    fn toolchain_content_digests_follow_file_changes_and_symlink_targets() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let library = dir.path().join("library.so");
         fs::write(&library, b"library contents")?;
@@ -1724,15 +1724,34 @@ mod test {
             native_digests: Some(Arc::new(crate::build_runtime::SourceDigestCache::default())),
             ..CompilerDiscovery::default()
         };
+        let other = dir.path().join("other.so");
+        fs::write(&other, b"other library")?;
         for contents in [
             b"library contents".as_slice(),
             b"changed contents".as_slice(),
         ] {
             fs::write(&library, contents)?;
-            let original = runtime.block_on(crate::util::hash_all(&files, pool))?;
-            let native = runtime.block_on(discovery.hash_toolchain_files(&files, pool))?;
-            assert_eq!(native, original);
+            let expected = [ContentId::of(contents); 2];
+            assert_eq!(
+                runtime.block_on(discovery.hash_toolchain_files(&files, pool))?,
+                expected
+            );
         }
+        fs::remove_file(&files[1])?;
+        std::os::unix::fs::symlink(&other, &files[1])?;
+        assert_eq!(
+            runtime.block_on(discovery.hash_toolchain_files(&files, pool))?,
+            [
+                ContentId::of(b"changed contents"),
+                ContentId::of(b"other library")
+            ]
+        );
+        fs::remove_file(other)?;
+        assert!(
+            runtime
+                .block_on(discovery.hash_toolchain_files(&files, pool))
+                .is_err()
+        );
         Ok(())
     }
 

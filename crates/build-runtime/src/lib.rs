@@ -150,8 +150,8 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionDecision, AdmissionReason, AdmissionStats, DeliveryReceipt, ManifestStatus,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
+    ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
     NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
     ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
@@ -189,10 +189,7 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "mapping", feature = "normalized-discovery")
-))]
+#[cfg(target_os = "linux")]
 mod file_version;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;
@@ -202,8 +199,8 @@ mod source;
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
     InstallationReport, InvocationDigests, MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree,
-    OpenedBlob, PinnedInput, PreparedTree, ReferenceBlobProvider, ReferenceReplacement,
-    ReferenceResolver, SourceDigestCache, hash_descriptor,
+    OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree, ReferenceBlobProvider,
+    ReferenceReplacement, ReferenceResolver, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
