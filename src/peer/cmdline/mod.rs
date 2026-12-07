@@ -134,5 +134,9 @@ pub enum NodeCommand {
         worker: std::path::PathBuf,
         trace_source: Option<config::node::TraceSource>,
     },
-    Validate,
+    Validate {
+        submission: bool,
+        worker: bool,
+    },
+    Status(Box<config::DistConfig>),
 }

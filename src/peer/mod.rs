@@ -323,15 +323,13 @@ unsafe fn run(command: Command) -> Result<i32> {
             archive,
             source,
             manifest_output,
-        } => {
-            provision_rust_package(
-                &client_config,
-                archive.as_deref(),
-                source,
-                manifest_output.as_deref(),
-            )?;
-            Ok(0)
-        }
+        } => provision_rust_package(
+            &client_config,
+            archive.as_deref(),
+            source,
+            manifest_output.as_deref(),
+        )
+        .map(|()| 0),
         Command::NativeImportRust {
             store,
             archive,
@@ -368,10 +366,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             recipe_output,
             full,
             jobs,
-        } => {
-            rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs)?;
-            Ok(0)
-        }
+        } => rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs).map(|()| 0),
         #[cfg(target_os = "linux")]
         Command::NativeAttestInstallation {
             root,
@@ -726,17 +721,21 @@ fn audit_index(
 }
 
 fn cluster_status(client_config: &Path) -> Result<i32> {
-    use sccache::config::{DistAuth, FileConfig, try_read_config_file};
-    use sccache_cluster_identity::Role;
+    use sccache::config::{FileConfig, try_read_config_file};
     let config: FileConfig =
         try_read_config_file(client_config)?.context("client configuration unavailable")?;
-    let DistAuth::Token { token } = config.dist.auth else {
+    cluster_status_with_config(config.dist)
+}
+
+fn cluster_status_with_config(config: sccache::config::DistConfig) -> Result<i32> {
+    use sccache::config::DistAuth;
+    use sccache_cluster_identity::Role;
+    let DistAuth::Token { token } = config.auth else {
         bail!("cluster status requires token authentication")
     };
     let peer = dist::cluster::open_peer(
-        config.dist.cluster.context("cluster trust required")?,
+        config.cluster.context("cluster trust required")?,
         &config
-            .dist
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),

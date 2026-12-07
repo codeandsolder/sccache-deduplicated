@@ -15,9 +15,10 @@ type Worker = WorkerService<NativeDispatcher>;
 pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     use super::cmdline::NodeCommand;
     match command {
-        // SAFETY: executable startup transfers exclusive ownership of listener FDs.
         NodeCommand::Start(config, fds) => {
-            start(*config, unsafe { super::inherited_listeners(&fds)? })
+            // SAFETY: executable startup transfers exclusive ownership of listener FDs.
+            let activation = unsafe { super::inherited_listeners(&fds)? };
+            start(*config, activation)
         }
         NodeCommand::Compose {
             submission,
@@ -25,7 +26,11 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             worker,
             trace_source,
         } => compose_config(&submission, socket, &worker, trace_source),
-        NodeCommand::Validate => Ok(0),
+        NodeCommand::Validate { submission, worker } => {
+            println!("submission={submission} worker={worker}");
+            Ok(0)
+        }
+        NodeCommand::Status(config) => super::cluster_status_with_config(*config),
     }
 }
 

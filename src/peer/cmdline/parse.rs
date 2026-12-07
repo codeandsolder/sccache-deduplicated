@@ -121,31 +121,7 @@ fn get_clap_command() -> ClapCommand {
             .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf))),
     );
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    let command = command.subcommand(
-        ClapCommand::new("node")
-            .about("Run local submission and worker capabilities in one foreground daemon")
-            .args(&[
-                config_with_help_message("Use the node config file at PATH").required(true),
-                listener_fd(),
-            ]),
-    );
-    #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    let command = command
-        .subcommand(
-            ClapCommand::new("compose-node-config")
-                .about("Convert two role configurations into one node TOML on stdout")
-                .args(["submission", "socket", "worker"].map(|name| {
-                    flag_infer_long(name)
-                        .value_parser(clap::value_parser!(PathBuf))
-                        .required(true)
-                }))
-                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"])),
-        )
-        .subcommand(
-            ClapCommand::new("validate-node-config")
-                .about("Validate node configuration without starting either service")
-                .arg(config_with_help_message("Use the node config file at PATH").required(true)),
-        );
+    let command = node_commands(command, &config_with_help_message);
     native_package_commands(command)
         .subcommand(
             ClapCommand::new("scheduler")
@@ -165,6 +141,42 @@ fn get_clap_command() -> ClapCommand {
                     config_with_help_message("Use the server config file at PATH").required(true),
                     listener_fd(),
                 ]),
+        )
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+fn node_commands(
+    command: ClapCommand,
+    config_with_help_message: &impl Fn(&'static str) -> Arg,
+) -> ClapCommand {
+    let command = command.subcommand(
+        ClapCommand::new("node")
+            .about("Run local submission and worker capabilities in one foreground daemon")
+            .args(&[
+                config_with_help_message("Use the node config file at PATH").required(true),
+                listener_fd(),
+            ]),
+    );
+    command
+        .subcommand(
+            ClapCommand::new("compose-node-config")
+                .about("Convert two role configurations into one node TOML on stdout")
+                .args(["submission", "socket", "worker"].map(|name| {
+                    flag_infer_long(name)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .required(true)
+                }))
+                .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"])),
+        )
+        .subcommand(
+            ClapCommand::new("validate-node-config")
+                .about("Validate node configuration and print enabled capabilities without starting either service")
+                .arg(config_with_help_message("Use the node config file at PATH").required(true)),
+        )
+        .subcommand(
+            ClapCommand::new("node-status")
+                .about("Read scheduler status using the node submission identity")
+                .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
 }
 
@@ -402,9 +414,10 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             listener_fds(matches),
         ),
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        Some((name @ ("node" | "compose-node-config" | "validate-node-config"), matches)) => {
-            Command::Node(parse_node_command(name, matches)?)
-        }
+        Some((
+            name @ ("node" | "compose-node-config" | "validate-node-config" | "node-status"),
+            matches,
+        )) => Command::Node(parse_node_command(name, matches)?),
         Some(("server", matches)) => Command::Server(
             Box::new(load_service_config(matches, config::server::from_path)?),
             listener_fds(matches),
@@ -447,8 +460,18 @@ fn parse_node_command(
             }
         }
         "validate-node-config" => {
-            load_service_config(matches, NodeConfig::from_path)?;
-            NodeCommand::Validate
+            let node = load_service_config(matches, NodeConfig::from_path)?;
+            NodeCommand::Validate {
+                submission: node.submission.is_some(),
+                worker: node.worker.is_some(),
+            }
+        }
+        "node-status" => {
+            let node = load_service_config(matches, NodeConfig::from_path)?;
+            let submission = node
+                .submission
+                .context("node status requires submission capability")?;
+            NodeCommand::Status(Box::new(submission.config.dist))
         }
         _ => unreachable!("node command name is enforced by clap"),
     })
