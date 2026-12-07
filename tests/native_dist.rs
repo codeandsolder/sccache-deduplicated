@@ -1459,6 +1459,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1772,6 +1773,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -11012,6 +11014,7 @@ fn native_declared_command_cli(
             .arg(&path)
             .output()?)
     };
+    verify_failed_command_preparation(root, collector, &manifest, run)?;
     let cold = run(&manifest)?;
     ensure!(
         cold.status.success(),
@@ -11065,6 +11068,45 @@ fn native_declared_command_cli(
     Ok(())
 }
 
+fn verify_failed_command_preparation(
+    root: &Path,
+    collector: &TraceCollector,
+    manifest: &serde_json::Value,
+    run: impl Fn(&serde_json::Value) -> Result<std::process::Output>,
+) -> Result<()> {
+    let mut invalid = manifest.clone();
+    invalid["mounts"]["/src"]["source"] = "missing-command-input".into();
+    let failed = run(&invalid)?;
+    assert!(!failed.status.success());
+    assert!(!root.join("first").exists());
+    assert!(!root.join("first.json").exists());
+    let failed_root = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+            && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+            && trace_attribute(span, "sccache.abort_reason").is_some()
+    };
+    let spans = collector.collect(|spans| {
+        spans.iter().any(|root| {
+            failed_root(root)
+                && spans.iter().any(|span| {
+                    span.name == "mapped_input_capture" && span.trace_id == root.trace_id
+                })
+        })
+    })?;
+    let failed = spans
+        .iter()
+        .find(|span| failed_root(span))
+        .context("missing failed preparation trace")?;
+    assert!(
+        !spans
+            .iter()
+            .any(|span| span.name == "worker_job" && span.trace_id == failed.trace_id)
+    );
+    Ok(())
+}
+
 fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
     collector.collect(|spans| {
         spans.iter().any(|span| {
@@ -11097,6 +11139,9 @@ fn verify_declared_command_traces(
                         root.name == "compile"
                             && root.parent_span_id.is_empty()
                             && root.trace_id == span.trace_id
+                    })
+                    && spans.iter().any(|capture| {
+                        capture.name == "mapped_input_capture" && capture.trace_id == span.trace_id
                     })
                     && (*outcome == "hit"
                         || spans
@@ -11618,6 +11663,7 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
+        relocate_split_dwarf: false,
     }
 }
 
