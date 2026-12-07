@@ -74,6 +74,12 @@ fn inherit_payload(command: &mut Command, file: File) {
     }
 }
 
+fn inherit_coverage(command: &mut Command) {
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+}
+
 fn launch(timeout: u64, file: File) -> Command {
     let mut command = Command::new(executable::sccache());
     command
@@ -85,6 +91,7 @@ fn launch(timeout: u64, file: File) -> Command {
         ])
         .env_clear()
         .stdin(Stdio::null());
+    inherit_coverage(&mut command);
     inherit_payload(&mut command, file);
     command
 }
@@ -282,6 +289,7 @@ fn launcher_death_reaps_detached_children() -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    inherit_coverage(&mut launcher);
     inherit_payload(&mut launcher, file);
     let mut launcher = launcher.spawn()?;
     let descendant = wait_for_child_pid(root.path(), &mut launcher)?;
@@ -339,6 +347,12 @@ fn nested_discovery_remains_available_under_supervisor() -> Result<()> {
     .into_iter()
     .map(|arg| arg.as_bytes().to_vec())
     .collect();
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        script.environment.insert(
+            b"LLVM_PROFILE_FILE".to_vec(),
+            profile.as_os_str().as_bytes().to_vec(),
+        );
+    }
     let output = launch(10, payload(&script, true, false)?).output()?;
     ensure!(
         output.status.success(),

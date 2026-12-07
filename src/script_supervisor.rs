@@ -58,6 +58,11 @@ pub fn command(spec: &sccache_build::CommandSpec, timeout_secs: u64) -> Result<C
         .arg(payload.as_raw_fd().to_string())
         .env_clear()
         .stdin(Stdio::null());
+    // The helper is an instance of this instrumented executable. Preserve
+    // the parent's coverage destination, never the script's environment.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     // SAFETY: the command owns the live descriptor through spawn. Only the
     // child changes its descriptor flags, using an async-signal-safe syscall.
     unsafe {
@@ -319,7 +324,15 @@ mod tests {
         };
         let helper = command(&spec, 10)?;
         assert_eq!(helper.get_program(), "/proc/self/exe");
-        assert_eq!(helper.get_envs().count(), 0);
+        let profile = std::env::var_os("LLVM_PROFILE_FILE");
+        assert_eq!(
+            helper.get_envs().collect::<Vec<_>>(),
+            profile
+                .as_deref()
+                .map(|value| (std::ffi::OsStr::new("LLVM_PROFILE_FILE"), Some(value)))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
         let fd: i32 = helper
             .get_args()
             .nth(3)
