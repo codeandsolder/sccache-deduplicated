@@ -97,4 +97,43 @@ sleep .1
 generation ready update3
 wait "$pid"; pid=
 [[ -e "$root/new-build" ]]
-echo 'Interrupted build tree restarts, completed outputs survive, direct compile retries, new work waits, ordinary failures propagate'
+# Independent scheduler failure is not a planned generation change.
+scheduler=$root/scheduler-state
+printf 'ready daemon-one\n' > "$scheduler"
+rm -f "$root/attempts" "$root/completed" "$root/resumed" "$root/running" "$root/descendant"
+"$here/sccache-resume" interrupt "$state" --scheduler-state "$scheduler" -- "$root/build" "$root" >"$root/scheduler-log" 2>&1 &
+pid=$!
+await "$root/running"
+printf 'unavailable daemon-one\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+sleep .1
+[[ $(wc -l < "$root/attempts") == 1 && ! -e "$root/resumed" ]]
+printf 'ready daemon-two\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+wait "$pid"; pid=
+[[ $(wc -l < "$root/attempts") == 2 && -e "$root/resumed" && $(<"$state") == 'ready update3' ]]
+# A failed direct compile during an outage waits until the scheduler
+# identity is confirmed. Same incarnation means return the genuine error.
+rm -f "$root/compiles" "$root/compiling" "$root/disconnect" "$root/object"
+"$here/sccache-resume" retry "$state" --scheduler-state "$scheduler" -- "$root/compile" "$root" >"$root/scheduler-compile.log" 2>&1 &
+pid=$!
+await "$root/compiling"
+printf 'unavailable daemon-two\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+touch "$root/disconnect"
+sleep .1
+kill -0 "$pid"
+printf 'ready daemon-two\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+rc=0
+wait "$pid" || rc=$?
+pid=
+[[ $rc == 1 && $(wc -l < "$root/compiles") == 1 && ! -e "$root/object" ]]
+# A confirmed new incarnation replays the failed direct compile.
+rm -f "$root/compiles" "$root/compiling" "$root/disconnect"
+"$here/sccache-resume" retry "$state" --scheduler-state "$scheduler" -- "$root/compile" "$root" >"$root/scheduler-compile.log" 2>&1 &
+pid=$!
+await "$root/compiling"
+printf 'unavailable daemon-two\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+touch "$root/disconnect"
+sleep .1
+printf 'ready daemon-three\n' > "$scheduler.new"; mv -Tf "$scheduler.new" "$scheduler"
+wait "$pid"; pid=
+[[ $(wc -l < "$root/compiles") == 2 && $(<"$root/object") == 'object bytes' ]]
+echo 'Planned and independent scheduler generation replay, transient outage and genuine failure semantics passed'

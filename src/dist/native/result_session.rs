@@ -4,6 +4,38 @@ use crate::build_runtime::{BlobRef, ContentId, ResultManifest, wire::Ticket};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, fs::File, sync::Mutex, time::Duration};
 
+pub(super) fn early_groups(
+    names: BTreeMap<String, Ticket>,
+    retained: &BTreeMap<Ticket, std::sync::Arc<NativeResultSession>>,
+) -> Result<super::client::EarlyGroups> {
+    names
+        .into_iter()
+        .map(|(name, token)| {
+            Ok((
+                name,
+                std::sync::Arc::clone(
+                    retained
+                        .get(&token)
+                        .context("missing early retention group")?,
+                ),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn resolve_groups(
+    tokens: std::collections::BTreeSet<Ticket>,
+    registry: Option<(&Registry, u32)>,
+) -> Result<BTreeMap<Ticket, std::sync::Arc<NativeResultSession>>> {
+    tokens
+        .into_iter()
+        .map(|token| {
+            let (registry, uid) = registry.context("retention registry unavailable")?;
+            Ok((token, registry.get(uid, token)?))
+        })
+        .collect()
+}
+
 pub struct NativeResultSession {
     client: NativeCacheClient,
     group: Ticket,
@@ -43,6 +75,27 @@ impl NativeResultSession {
         let blobs = manifest.blobs()?;
         client.retain_result(self.group, action, manifest.id()?)?;
         self.record_blobs(blobs)
+    }
+
+    pub(super) async fn retain_early(
+        &self,
+        client: &NativeCacheClient,
+        action: Ticket,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+        self.check()?;
+        let receipt = client
+            .retain_early_artifact(self.group, action, name, timeout)
+            .await?;
+        if let Some(receipt) = &receipt {
+            ensure!(
+                receipt.name == name && receipt.mode <= 0o777,
+                "incorrect early artifact receipt"
+            );
+            self.record_blobs(BTreeMap::from([(receipt.blob.id, receipt.blob.size)]))?;
+        }
+        Ok(receipt)
     }
 
     fn record_blobs(&self, blobs: BTreeMap<ContentId, u64>) -> Result<()> {

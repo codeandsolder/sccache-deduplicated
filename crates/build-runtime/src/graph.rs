@@ -1,18 +1,50 @@
 //! Dependency readiness is separate from worker admission and cache identity.
 //!
-//! The graph uses compact, plan-local indices. A node becomes eligible only
-//! after all its predecessors have completed successfully; the caller owns
-//! execution, artifact delivery and cancellation.
+//! Verified immutable artifacts may unblock speculative consumers. Terminal
+//! success is transitive: a consumer that finishes before its producer is
+//! not complete until every upstream producer has also succeeded.
 
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap, VecDeque},
+};
 
+use crate::BuildPath;
 use anyhow::{Context, Result, ensure};
+
+/// A plan-local predecessor and the event that permits execution.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildDependency {
+    Complete(usize),
+    Artifact { producer: usize, path: BuildPath },
+}
+
+impl From<usize> for BuildDependency {
+    fn from(producer: usize) -> Self {
+        Self::Complete(producer)
+    }
+}
+
+impl BuildDependency {
+    const fn producer(&self) -> usize {
+        match self {
+            Self::Complete(producer) | Self::Artifact { producer, .. } => *producer,
+        }
+    }
+}
+
+struct Edge {
+    consumer: usize,
+    artifact: Option<BuildPath>,
+    released: bool,
+}
 
 /// Static graph structure, independent of the action payload.
 pub struct BuildGraph {
-    successors: Vec<Vec<usize>>,
+    successors: Vec<Vec<Edge>>,
     reverse_order: Box<[usize]>,
     remaining: Vec<usize>,
+    terminal: Vec<usize>,
     priority: Vec<u64>,
     state: Vec<State>,
     ready: BinaryHeap<(u64, Reverse<usize>)>,
@@ -24,6 +56,7 @@ enum State {
     Pending,
     Ready,
     Running,
+    Executed,
     Complete,
 }
 
@@ -34,9 +67,8 @@ impl BuildGraph {
     /// longest downstream weighted path takes precedence; ties use plan order.
     ///
     /// # Errors
-    /// Returns an error for invalid indices, duplicate edges, cycles or
-    /// mismatched costs.
-    pub fn new(dependencies: &[Vec<usize>], costs: &[u64]) -> Result<Self> {
+    /// Invalid indices, duplicate edges, cycles or mismatched costs.
+    pub fn new(dependencies: &[Vec<BuildDependency>], costs: &[u64]) -> Result<Self> {
         Self::new_reachable(dependencies, costs, 0..dependencies.len())
     }
 
@@ -46,7 +78,7 @@ impl BuildGraph {
     /// # Errors
     /// Invalid requested roots, reachable edges, cycles or mismatched costs.
     pub fn new_reachable(
-        dependencies: &[Vec<usize>],
+        dependencies: &[Vec<BuildDependency>],
         costs: &[u64],
         roots: impl IntoIterator<Item = usize>,
     ) -> Result<Self> {
@@ -57,24 +89,31 @@ impl BuildGraph {
         while let Some(node) = pending.pop() {
             ensure!(node < count, "unknown requested build node {node}");
             if !std::mem::replace(&mut active[node], true) {
-                pending.extend(dependencies[node].iter().copied());
+                pending.extend(dependencies[node].iter().map(BuildDependency::producer));
             }
         }
         let active_count = active.iter().filter(|&&value| value).count();
-        let mut successors = vec![Vec::new(); count];
+        let mut successors = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut remaining = Vec::with_capacity(count);
-        let mut seen = vec![usize::MAX; count];
         for (index, deps) in dependencies.iter().enumerate() {
             if !active[index] {
                 remaining.push(0);
                 continue;
             }
             remaining.push(deps.len());
-            for &dep in deps {
+            let mut seen = BTreeSet::new();
+            for dependency in deps {
+                let dep = dependency.producer();
                 ensure!(dep < count, "node {index} depends on unknown node {dep}");
-                ensure!(seen[dep] != index, "duplicate edge {dep} -> {index}");
-                seen[dep] = index;
-                successors[dep].push(index);
+                ensure!(seen.insert(dependency), "duplicate edge {dep} -> {index}");
+                successors[dep].push(Edge {
+                    consumer: index,
+                    artifact: match dependency {
+                        BuildDependency::Complete(_) => None,
+                        BuildDependency::Artifact { path, .. } => Some(path.clone()),
+                    },
+                    released: false,
+                });
             }
         }
 
@@ -90,7 +129,7 @@ impl BuildGraph {
         let mut reverse_order = Vec::with_capacity(active_count);
         while let Some(node) = leaves.pop() {
             reverse_order.push(node);
-            for &dep in &dependencies[node] {
+            for dep in dependencies[node].iter().map(BuildDependency::producer) {
                 priority[dep] = priority[dep].max(costs[dep].saturating_add(priority[node]));
                 outgoing[dep] -= 1;
                 if outgoing[dep] == 0 {
@@ -103,6 +142,7 @@ impl BuildGraph {
         let mut graph = Self {
             successors,
             reverse_order: reverse_order.into_boxed_slice(),
+            terminal: remaining.clone(),
             remaining,
             priority,
             state: active
@@ -147,20 +187,70 @@ impl BuildGraph {
         Some(index)
     }
 
-    /// Release dependent nodes after all required artifacts are available.
+    fn release(&mut self, producer: usize, offset: usize) {
+        let edge = &mut self.successors[producer][offset];
+        if !edge.released {
+            edge.released = true;
+            let consumer = edge.consumer;
+            self.remaining[consumer] -= 1;
+            if self.remaining[consumer] == 0 {
+                self.make_ready(consumer);
+            }
+        }
+    }
+
+    /// A named artifact has been verified and retained for its consumers.
+    /// Repeated notifications are harmless. A process diagnostic alone is
+    /// not evidence of availability; the caller must verify and pin the bytes.
     ///
     /// # Errors
-    /// Returns an error if the node is not currently running.
+    /// The producer is not running or the artifact was not requested.
+    pub fn artifact_ready(&mut self, producer: usize, path: &BuildPath) -> Result<()> {
+        ensure!(
+            self.state.get(producer) == Some(&State::Running),
+            "artifact producer is not running"
+        );
+        let mut found = false;
+        for offset in 0..self.successors[producer].len() {
+            if self.successors[producer][offset].artifact.as_ref() == Some(path) {
+                found = true;
+                self.release(producer, offset);
+            }
+        }
+        ensure!(found, "unrequested build artifact");
+        Ok(())
+    }
+
+    /// Record successful execution and verified delivery of every declared
+    /// output. A cache hit needs no intermediate notification. Full completion
+    /// still waits for the terminal success of every predecessor, preventing
+    /// speculative consumers from publishing a build after an upstream failure.
+    ///
+    /// # Errors
+    /// The node is not currently running.
     pub fn complete(&mut self, index: usize) -> Result<()> {
         let state = self.state.get_mut(index).context("unknown build node")?;
         ensure!(*state == State::Running, "build node is not running");
-        *state = State::Complete;
-        self.completed += 1;
+        *state = State::Executed;
         for offset in 0..self.successors[index].len() {
-            let successor = self.successors[index][offset];
-            self.remaining[successor] -= 1;
-            if self.remaining[successor] == 0 {
-                self.make_ready(successor);
+            if self.successors[index][offset].artifact.is_some() {
+                self.release(index, offset);
+            }
+        }
+        let mut finished = VecDeque::new();
+        if self.terminal[index] == 0 {
+            finished.push_back(index);
+        }
+        while let Some(node) = finished.pop_front() {
+            self.state[node] = State::Complete;
+            self.completed += 1;
+            for offset in 0..self.successors[node].len() {
+                let consumer = self.successors[node][offset].consumer;
+                self.release(node, offset);
+                self.terminal[consumer] -= 1;
+                if self.terminal[consumer] == 0 && self.state[consumer] == State::Executed {
+                    finished.push_back(consumer);
+                }
             }
         }
         Ok(())
@@ -177,9 +267,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn early_artifact_releases_execution_but_not_transitive_publication() -> Result<()> {
+        let metadata = BuildPath::new(b"/out/libproducer.rmeta".to_vec())?;
+        let mut graph = BuildGraph::new(
+            &[
+                vec![],
+                vec![BuildDependency::Artifact {
+                    producer: 0,
+                    path: metadata.clone(),
+                }],
+                vec![BuildDependency::Complete(1)],
+            ],
+            &[10, 5, 1],
+        )?;
+        assert_eq!(graph.take_ready(), Some(0));
+        assert_eq!(graph.take_ready(), None);
+        graph.artifact_ready(0, &metadata)?;
+        graph.artifact_ready(0, &metadata)?;
+        assert_eq!(graph.take_ready(), Some(1));
+        graph.complete(1)?;
+        assert_eq!(graph.take_ready(), None);
+        assert!(!graph.is_complete());
+        graph.complete(0)?;
+        assert_eq!(graph.take_ready(), Some(2));
+        graph.complete(2)?;
+        assert!(graph.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hit_releases_exact_artifacts_without_notifications() -> Result<()> {
+        let metadata = BuildPath::new(b"/out/libproducer.rmeta".to_vec())?;
+        let mut graph = BuildGraph::new(
+            &[
+                vec![],
+                vec![BuildDependency::Artifact {
+                    producer: 0,
+                    path: metadata.clone(),
+                }],
+                vec![0.into()],
+            ],
+            &[10, 5, 1],
+        )?;
+        assert!(graph.artifact_ready(0, &metadata).is_err());
+        assert_eq!(graph.take_ready(), Some(0));
+        assert!(
+            graph
+                .artifact_ready(0, &BuildPath::new(b"/out/wrong.rmeta".to_vec())?)
+                .is_err()
+        );
+        assert_eq!(graph.take_ready(), None);
+        graph.complete(0)?;
+        assert_eq!(graph.take_ready(), Some(1));
+        assert_eq!(graph.take_ready(), Some(2));
+        graph.complete(1)?;
+        graph.complete(2)?;
+        assert!(graph.is_complete());
+        Ok(())
+    }
+
+    #[test]
     fn weighted_diamond_releases_join_only_after_both_branches() -> Result<()> {
         let mut graph = BuildGraph::new(
-            &[vec![], vec![0], vec![0], vec![1, 2], vec![]],
+            &[
+                vec![],
+                vec![0.into()],
+                vec![0.into()],
+                vec![1.into(), 2.into()],
+                vec![],
+            ],
             &[1, 2, 8, 3, 5],
         )?;
         let reverse = graph.reverse_topological().collect::<Vec<_>>();
@@ -208,16 +364,22 @@ mod tests {
 
     #[test]
     fn invalid_graphs_are_rejected_before_dispatch() {
-        assert!(BuildGraph::new(&[vec![1], vec![0]], &[1, 1]).is_err());
-        assert!(BuildGraph::new(&[vec![0]], &[1]).is_err());
-        assert!(BuildGraph::new(&[vec![1]], &[1]).is_err());
-        assert!(BuildGraph::new(&[vec![], vec![0, 0]], &[1, 1]).is_err());
+        assert!(BuildGraph::new(&[vec![1.into()], vec![0.into()]], &[1, 1]).is_err());
+        assert!(BuildGraph::new(&[vec![0.into()]], &[1]).is_err());
+        assert!(BuildGraph::new(&[vec![1.into()]], &[1]).is_err());
+        assert!(BuildGraph::new(&[vec![], vec![0.into(), 0.into()]], &[1, 1]).is_err());
         assert!(BuildGraph::new(&[vec![]], &[]).is_err());
     }
 
     #[test]
     fn selected_closure_excludes_unrelated_actions() -> Result<()> {
-        let deps = [vec![], vec![0], vec![0], vec![1], vec![4]];
+        let deps = [
+            vec![],
+            vec![0.into()],
+            vec![0.into()],
+            vec![1.into()],
+            vec![4.into()],
+        ];
         let mut graph = BuildGraph::new_reachable(&deps, &[1; 5], [3])?;
         assert_eq!(graph.reverse_topological().collect::<Vec<_>>(), [3, 1, 0]);
         for node in [0, 1, 3] {
@@ -235,7 +397,7 @@ mod tests {
     fn deep_graph_is_iterative() -> Result<()> {
         let n = 20_000;
         let mut deps = vec![Vec::new()];
-        deps.extend((1..n).map(|i| vec![i - 1]));
+        deps.extend((1..n).map(|i| vec![(i - 1).into()]));
         let mut graph = BuildGraph::new(&deps, &vec![1; n])?;
         for i in 0..n {
             assert_eq!(graph.take_ready(), Some(i));

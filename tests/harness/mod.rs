@@ -806,6 +806,7 @@ impl DistSystem {
             request_timeout_secs: 60,
             build_timeout_secs: 300,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: None,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 512 * 1024 * 1024,
         });

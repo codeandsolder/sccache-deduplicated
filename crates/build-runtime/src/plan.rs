@@ -18,6 +18,8 @@ pub struct PlanNode {
     pub estimated_cost: u64,
     pub directories: Vec<BuildPath>,
     pub required_outputs: Vec<BuildPath>,
+    /// Required leased file outputs that may release metadata consumers.
+    pub early_outputs: Vec<BuildPath>,
     pub action: PlanAction,
 }
 
@@ -237,6 +239,15 @@ impl PlanNode {
                 "duplicate declared output: {output:?}"
             );
         }
+        let mut early = BTreeSet::new();
+        for path in &self.early_outputs {
+            ensure!(
+                matches!(self.action, PlanAction::Compile { .. })
+                    && outputs.contains(path)
+                    && early.insert(path),
+                "invalid early compiler output"
+            );
+        }
         match &self.action {
             PlanAction::CreateDirectory { path } => {
                 ensure!(
@@ -342,6 +353,7 @@ mod tests {
     fn directory_action_requires_one_fresh_output() -> Result<()> {
         let directory = path(b"/lease/out")?;
         let mut node = PlanNode {
+            early_outputs: Vec::new(),
             label: "configured script output".into(),
             dependencies: vec![],
             estimated_cost: 1,
@@ -371,6 +383,7 @@ mod tests {
             destination: path(b"/final/second")?,
         };
         let mut node = PlanNode {
+            early_outputs: Vec::new(),
             label: "publish".into(),
             dependencies: vec![0],
             estimated_cost: 1,
@@ -414,6 +427,7 @@ mod tests {
             environment: BTreeMap::from([(b"OUT_DIR".to_vec(), outputs.tree.as_bytes().to_vec())]),
         };
         Ok(PlanNode {
+            early_outputs: Vec::new(),
             label: "build script".into(),
             dependencies: vec![0],
             estimated_cost: 1,
@@ -471,6 +485,7 @@ mod tests {
     #[test]
     fn validates_exact_in_process_action() -> Result<()> {
         let mut node = PlanNode {
+            early_outputs: Vec::new(),
             label: "compile".into(),
             dependencies: vec![],
             estimated_cost: 1,

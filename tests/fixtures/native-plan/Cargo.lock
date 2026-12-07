@@ -7,8 +7,15 @@ name = "fixture-derive"
 version = "0.1.0"
 
 [[package]]
+name = "fixture-leaf"
+version = "0.1.0"
+
+[[package]]
 name = "native-lib"
 version = "0.1.0"
+dependencies = [
+ "fixture-leaf",
+]
 
 [[package]]
 name = "native-plan-fixture"
