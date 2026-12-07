@@ -168,6 +168,10 @@ fi
 cp -a -- "$updater" "$stage/old-updater"
 sha256sum "$submission_config" "$worker_config" > "$stage/originals.sha256"
 printf '%s\n' "$sha" > "$stage/source-sha"
+# Keep the original service state in the recovery directory even if the
+# transaction is interrupted without running its exit handler.
+printf 'client_active=1\nworker_active=1\nworker_enabled=%s\nwatchdog_load=%s\nwatchdog_active=%s\nwatchdog_enabled=%s\n' \
+    "$worker_enabled" "$watchdog_loaded" "$watchdog_active" "$watchdog_enabled" > "$stage/original-services"
 # A persistent guard, unlike the stale-time-limited drain, survives rollback failure.
 (set -o noclobber; : > "$guard") || fail 'maintenance guard acquired by another process'
 owned_guard=1

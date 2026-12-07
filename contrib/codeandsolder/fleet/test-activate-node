@@ -201,6 +201,9 @@ reset_fixture
 cmp "$updater" "$repo/contrib/codeandsolder/sccache-release-update"
 [[ $(cat /etc/sccache/client-shared.toml) == 'original submission' ]]
 [[ $(cat /etc/sccache-dist/server.conf) == 'original worker' ]]
-[[ $(find /var/lib/sccache-managed-rollout -name qualified-binary-sha256 | wc -l) == 1 ]]
+receipt=$(find /var/lib/sccache-managed-rollout -name qualified-binary-sha256)
+[[ -f "$receipt" ]]
+rg -Fxq 'worker_enabled=enabled' "$(dirname "$receipt")/original-services"
+rg -Fxq 'watchdog_active=1' "$(dirname "$receipt")/original-services"
 echo 'Node activation transaction verified'
 INNER
