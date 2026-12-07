@@ -368,7 +368,12 @@ pre-existing transactions before rebuilding the ledger. ZFS requires enabled
 transaction history and access to /proc/spl/kstat/zfs/<pool>/txgs. Neither
 per-blob nor maintenance pool sync is forced. sync=disabled still deliberately
 weakens durability. Provisional charges can temporarily overestimate small
-files until reconciliation.
+files until reconciliation. Provisional admission refusal does not record
+eviction demand until the staged allocation is confirmed. Group transfers
+retain sealed files and retry after transaction completion; standalone
+staging waits on the pressure path only. Resident-only eviction on ZFS
+uses confirmed resident allocation and excludes unpublished reservations;
+physical free-space reclamation remains independent.
 Verified staging occupies filesystem blocks already, so it is not subtracted
 from free space a second time. Complete publication groups reserve their measured or provisional
 allocation against resident capacity; incomplete transfers do not hold

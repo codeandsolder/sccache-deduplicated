@@ -270,8 +270,11 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
     let metadata = file.as_file().metadata()?;
-    let reservation = space::StageBudget::new(&store).finish(allocation::bytes(&metadata)?)?;
+    let allocation = store.inner.allocation_policy.stage(&metadata)?;
+    let reservation = space::StageBudget::new(&store).finish_verified(allocation.bytes())?;
+    reservation.admit(&store, 0, true)?;
     let staged = StagedBlob {
+        allocation,
         path: file.into_temp_path(),
         metadata,
         reference,

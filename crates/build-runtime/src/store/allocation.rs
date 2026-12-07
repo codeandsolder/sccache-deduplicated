@@ -74,6 +74,58 @@ impl Forecast {
     }
 }
 
+/// The charge is immutable until an explicit, confirmed settlement updates
+/// the staging ledger and this member together.
+#[derive(Clone, Copy)]
+pub(super) struct StageAllocation {
+    bytes: u64,
+    state: AllocationState,
+}
+
+#[derive(Clone, Copy)]
+enum AllocationState {
+    Settled,
+    Unobserved,
+    Pending(u64),
+}
+
+impl StageAllocation {
+    pub const fn settled(bytes: u64) -> Self {
+        Self {
+            bytes,
+            state: AllocationState::Settled,
+        }
+    }
+
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+    pub const fn provisional(self) -> bool {
+        !matches!(self.state, AllocationState::Settled)
+    }
+
+    pub const fn set_barrier(&mut self, target: u64) {
+        self.state = AllocationState::Pending(target);
+    }
+
+    pub fn ready(&mut self, snapshot: TxgSnapshot) -> Result<bool> {
+        match self.state {
+            AllocationState::Settled => Ok(false),
+            AllocationState::Pending(target) => Ok(snapshot.committed >= target),
+            AllocationState::Unobserved => {
+                self.set_barrier(snapshot.barrier()?);
+                Ok(false)
+            }
+        }
+    }
+}
+
+pub(super) fn is_pressure<T>(result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error.is::<crate::StageSpaceExhausted>() || error.is::<crate::StageSpaceTooLarge>()
+    })
+}
+
 /// ZFS can report only the dnode allocation while data writes are still in
 /// an open transaction group, even after fsync (sync=disabled). Ordinary
 /// stores retain their immediate measured allocation behavior.
@@ -119,6 +171,18 @@ impl AllocationPolicy {
         Ok(measured.max(provisional))
     }
 
+    pub fn stage(&self, metadata: &fs::Metadata) -> Result<StageAllocation> {
+        let bytes = self.charge(metadata)?;
+        Ok(if self.deferred() {
+            StageAllocation {
+                bytes,
+                state: AllocationState::Unobserved,
+            }
+        } else {
+            StageAllocation::settled(bytes)
+        })
+    }
+
     pub fn snapshot(&self) -> Result<Option<TxgSnapshot>> {
         self.clock.as_deref().map(TxgSnapshot::read).transpose()
     }
@@ -130,18 +194,27 @@ impl AllocationPolicy {
     // At restart no local writes or publications can race recovery. Wait
     // once for pre-existing dirty inodes, never once per inode or publication.
     pub fn settle_recovery(&self) -> Result<()> {
-        let Some(clock) = self.clock.as_deref() else {
-            return Ok(());
-        };
+        if self.deferred() {
+            self.wait_for_completion()?;
+        }
+        Ok(())
+    }
+
+    pub fn wait_for_completion(&self) -> Result<TxgSnapshot> {
+        let clock = self
+            .clock
+            .as_deref()
+            .context("missing ZFS allocation clock")?;
         let target = TxgSnapshot::read(clock)?.barrier()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            if TxgSnapshot::read(clock)?.committed >= target {
-                return Ok(());
+            let snapshot = TxgSnapshot::read(clock)?;
+            if snapshot.committed >= target {
+                return Ok(snapshot);
             }
             ensure!(
                 std::time::Instant::now() < deadline,
-                "ZFS allocation recovery timed out waiting for transaction group {target}"
+                "ZFS allocation settlement timed out waiting for transaction group {target}"
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -187,7 +260,7 @@ fn zfs_clock(path: &Path, mountinfo: &[u8]) -> Result<PathBuf> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TxgSnapshot {
     latest: u64,
-    committed: u64,
+    pub(super) committed: u64,
 }
 
 impl TxgSnapshot {
@@ -242,7 +315,8 @@ impl TxgSnapshot {
 /// in-memory queue is rebuilt by the startup completion barrier.
 #[derive(Default)]
 pub(super) struct Deferred {
-    by_id: BTreeMap<ContentId, u64>,
+    by_id: BTreeMap<ContentId, (u64, u64)>,
+    charged: u128,
     batches: BTreeMap<u64, Batch>,
     sequence: u64,
 }
@@ -254,9 +328,10 @@ struct Batch {
 }
 
 impl Deferred {
-    pub fn mark(&mut self, id: ContentId) {
+    pub fn mark(&mut self, id: ContentId, charge: u64) {
         self.remove(id);
-        self.by_id.insert(id, self.sequence);
+        self.by_id.insert(id, (self.sequence, charge));
+        self.charged += u128::from(charge);
         self.batches
             .entry(self.sequence)
             .or_default()
@@ -265,9 +340,11 @@ impl Deferred {
     }
 
     pub fn remove(&mut self, id: ContentId) {
-        if let Some(sequence) = self.by_id.remove(&id)
-            && let Some(batch) = self.batches.get_mut(&sequence)
-        {
+        if let Some((sequence, charge)) = self.by_id.remove(&id) {
+            self.charged -= u128::from(charge);
+            let Some(batch) = self.batches.get_mut(&sequence) else {
+                return;
+            };
             batch.ids.remove(&id);
             if batch.ids.is_empty() {
                 self.batches.remove(&sequence);
@@ -306,18 +383,31 @@ impl Deferred {
 }
 
 impl super::Inner {
-    pub(super) fn allocation_charge(&self, metadata: &fs::Metadata) -> Result<u64> {
-        self.allocation_policy.charge(metadata)
+    pub(super) fn has_unsettled(&self, ids: impl IntoIterator<Item = ContentId>) -> Result<bool> {
+        if !self.allocation_policy.deferred() {
+            return Ok(false);
+        }
+        let deferred = self
+            .deferred_allocations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deferred allocation lock poisoned"))?;
+        let unsettled = ids.into_iter().any(|id| deferred.by_id.contains_key(&id));
+        drop(deferred);
+        Ok(unsettled)
     }
 
-    pub(super) fn mark_allocations(&self, ids: &[ContentId]) {
+    pub(super) fn mark_allocations(&self, ids: &[(ContentId, Option<u64>)]) {
         if self.allocation_policy.deferred() {
             let mut deferred = self
                 .deferred_allocations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &id in ids {
-                deferred.mark(id);
+            for &(id, provisional) in ids {
+                if let Some(charge) = provisional {
+                    deferred.mark(id, charge);
+                } else {
+                    deferred.remove(id);
+                }
             }
         }
     }
@@ -336,6 +426,28 @@ impl super::Inner {
 }
 
 impl super::NativeStore {
+    pub(super) fn confirmed_resident(&self, measured: u64) -> Result<u64> {
+        if !self.inner.allocation_policy.deferred() {
+            return Ok(measured);
+        }
+        let _mutation = match self.inner.mutations.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                anyhow::bail!("native mutation lock poisoned")
+            }
+        };
+        let resident = self.resident_bytes()?;
+        let deferred = self
+            .inner
+            .deferred_allocations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deferred allocation lock poisoned"))?;
+        let confirmed = u128::from(resident).saturating_sub(deferred.charged);
+        drop(deferred);
+        Ok(u64::try_from(confirmed)?)
+    }
+
     pub(super) fn reconcile_allocations(&self, limit: usize) -> Result<()> {
         if !self.inner.allocation_policy.deferred() {
             return Ok(());
@@ -389,6 +501,7 @@ impl super::NativeStore {
         for id in ready {
             deferred.remove(id);
         }
+        drop(deferred);
         Ok(())
     }
 }
@@ -523,7 +636,7 @@ mod tests {
         let mut queue = Deferred::default();
         let ids = (0..20).map(|id| ContentId([id; 32])).collect::<Vec<_>>();
         for &id in &ids {
-            queue.mark(id);
+            queue.mark(id, 100);
         }
         assert!(
             queue
@@ -536,7 +649,7 @@ mod tests {
                 )?
                 .is_empty()
         );
-        queue.mark(ids[0]); // repaired inode; old batch may no longer measure it
+        queue.mark(ids[0], 200); // repaired inode; old batch may no longer measure it
         queue.remove(ids[1]); // evicted and unlinked
         let first = queue.observe(
             TxgSnapshot {
@@ -572,6 +685,7 @@ mod tests {
         );
         queue.remove(ids[0]);
         assert!(queue.is_empty());
+        assert_eq!(queue.charged, 0);
         Ok(())
     }
 
@@ -651,6 +765,158 @@ mod tests {
         assert_eq!(
             store.stats()?.allocated_bytes,
             measure(&store.inner.blob_path(id))?
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn simulated_store(
+        root: &Path,
+        clock: &Path,
+        policy: crate::SpacePolicy,
+    ) -> Result<super::super::NativeStore> {
+        let mut store = super::super::NativeStore::open_managed(1, root, root, policy)?;
+        fs::write(clock, "txg birth state\n99 1 C\n100 2 O\n")?;
+        std::sync::Arc::get_mut(&mut store.inner)
+            .context("unique store")?
+            .allocation_policy
+            .clock = Some(clock.to_owned());
+        Ok(store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_provisional_transfer_retries_without_reupload_or_eviction() -> Result<()> {
+        use crate::{BlobEncoding, BlobRef, NativeServiceBusy, transfer::Transfer};
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let root = dir.path().join("store");
+        let clock = dir.path().join("txgs");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(8192);
+        limits.target_resident_bytes = Some(8192);
+        let store = simulated_store(&root, &clock, limits)?;
+        let payloads = [b"a".as_slice(), b"b".as_slice()];
+        let candidates = payloads
+            .iter()
+            .map(|bytes| (ContentId::of(bytes), bytes.len() as u64))
+            .collect();
+        let mut transfer = Transfer::new(&store, store.reserve_blobs(&candidates)?)?;
+        for bytes in payloads {
+            let blob = BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            };
+            transfer.start(blob, 2)?;
+            let mut stage =
+                store.prepare_physical_reserved(blob, BlobEncoding::Raw, transfer.budget())?;
+            stage.read_from(bytes)?;
+            transfer.attach(&store, stage.finish()?)?;
+        }
+        let status = store.space_status()?;
+        assert_eq!(status.forecast_bytes, Some(0));
+        assert_eq!(status.staged_bytes, Some(16384));
+        assert!(
+            transfer
+                .admit(&store)
+                .unwrap_err()
+                .is::<NativeServiceBusy>()
+        );
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+        assert!(transfer.complete());
+        fs::write(&clock, "txg birth state\n101 1 C\n102 2 O\n")?;
+        transfer.admit(&store)?;
+        let status = store.space_status()?;
+        assert_eq!(status.staged_bytes, Some(8192));
+        assert_eq!(status.reserved_bytes, Some(8192));
+        drop(transfer);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provisional_resident_excess_does_not_evict_until_confirmed() -> Result<()> {
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let root = dir.path().join("store");
+        let clock = dir.path().join("txgs");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(16384);
+        limits.target_resident_bytes = Some(4096);
+        let store = simulated_store(&root, &clock, limits)?;
+        let (first, _) = publish_payload(&store, b"first")?;
+        let before = store.maintain_space()?.context("maintenance report")?;
+        assert_eq!(before.resident_bytes, 8192);
+        assert_eq!(before.evicted_roots, 0);
+        assert!(!before.target_satisfied);
+        assert!(store.lookup(first)?.is_some());
+        fs::write(&clock, "txg birth state\n101 1 C\n102 2 O\n")?;
+        let after = store.maintain_space()?.context("maintenance report")?;
+        assert_eq!(after.resident_bytes, 4096);
+        assert_eq!(after.evicted_roots, 0);
+        assert!(after.target_satisfied);
+        let (_, _) = publish_payload(&store, b"second")?;
+        assert_eq!(
+            store
+                .maintain_space()?
+                .context("maintenance report")?
+                .evicted_roots,
+            0
+        );
+        fs::write(&clock, "txg birth state\n103 1 C\n104 2 O\n")?;
+        let settled = store.maintain_space()?.context("maintenance report")?;
+        assert_eq!(settled.evicted_roots, 1);
+        assert_eq!(settled.resident_bytes, 4096);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpublished_provisional_reservation_does_not_evict_resident_content() -> Result<()> {
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let root = dir.path().join("store");
+        let clock = dir.path().join("txgs");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(16384);
+        limits.target_resident_bytes = Some(4096);
+        let store = simulated_store(&root, &clock, limits)?;
+        let (first, _) = publish_payload(&store, b"existing")?;
+        store.maintain_space()?;
+        fs::write(&clock, "txg birth state\n101 1 C\n102 2 O\n")?;
+        store.maintain_space()?;
+        let stage = store.stage(b"unpublished".as_slice())?;
+        assert_eq!(store.space_status()?.reserved_bytes, Some(8192));
+        let report = store.maintain_space()?.context("maintenance report")?;
+        assert_eq!(report.evicted_roots, 0);
+        assert!(store.lookup(first)?.is_some());
+        drop(stage);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires actual writable Linux ZFS and natural transaction group completion"]
+    fn real_zfs_standalone_pressure_settles_before_rejection() -> Result<()> {
+        let current = std::env::current_dir()?;
+        ensure!(
+            super::super::is_native_zfs(&current)?,
+            "test must run on ZFS"
+        );
+        let dir = tempfile::tempdir_in(current)?;
+        let root = dir.path().join("store");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(65536);
+        limits.target_resident_bytes = Some(65536);
+        let store = super::super::NativeStore::open_managed(1, &root, &root, limits)?;
+        let started = std::time::Instant::now();
+        let (action, id) = publish_payload(&store, b"small enough after settlement")?;
+        let measured = measure(&store.inner.blob_path(id))?;
+        assert_eq!(store.stats()?.allocated_bytes, measured);
+        assert!(store.lookup(action)?.is_some());
+        assert!(!store.inner.has_unsettled([id])?);
+        println!(
+            "ZFS pressure settlement: confirmed={measured} elapsed={:?}",
+            started.elapsed()
         );
         Ok(())
     }

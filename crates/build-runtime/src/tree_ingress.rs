@@ -652,7 +652,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let probe_dir = tempfile::tempdir_in(dir.path())?;
         let probe = NativeStore::open(probe_dir.path())?;
-        let footprint = probe.stage(&b"object"[..])?.allocated_bytes()?;
+        let footprint = probe.stage(&b"object"[..])?.allocated_bytes();
         drop(probe);
         probe_dir.close()?;
         let store = NativeStore::open_managed(

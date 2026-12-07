@@ -1215,7 +1215,7 @@ fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() ->
         size: u64::try_from(payload.len())?,
     };
     let staged = store.stage_expected(expected, payload.as_slice())?;
-    assert_eq!(staged.allocated_bytes()?, actual);
+    assert_eq!(staged.allocated_bytes(), actual);
     let status = store.space_status()?;
     assert_eq!(status.forecast_bytes, Some(0));
     assert_eq!(status.staged_bytes, Some(actual));
@@ -1270,7 +1270,7 @@ fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
         stage.read_from(input.as_slice())?;
         assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
         let staged = stage.finish()?;
-        assert!(staged.allocated_bytes()? <= forecast);
+        assert!(staged.allocated_bytes() <= forecast);
         assert_eq!(store.space_status()?.forecast_bytes, Some(0));
         drop(staged);
         assert_eq!(store.space_status()?.staged_bytes, Some(0));

@@ -747,25 +747,27 @@ impl ArchiveStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
-        let reservation = self
-            .budget
-            .finish(self.store.inner.allocation_charge(&metadata)?)?;
+        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
+        let reservation = self.budget.finish_verified(allocation.bytes())?;
+        let mut staged = StagedBlob {
+            path: self.path,
+            metadata,
+            allocation,
+            reference: BlobRef {
+                id: ContentId(*self.blake.finalize().as_bytes()),
+                size: self.size,
+            },
+            encoding: crate::BlobEncoding::Raw,
+            owner: Arc::clone(&self.store.inner),
+            reservation,
+        };
+        staged.admit_standalone(&self.store)?;
         Ok((
             PackageSource {
                 identity: self.identity,
                 size: self.size,
             },
-            StagedBlob {
-                path: self.path,
-                metadata,
-                reference: BlobRef {
-                    id: ContentId(*self.blake.finalize().as_bytes()),
-                    size: self.size,
-                },
-                encoding: crate::BlobEncoding::Raw,
-                owner: Arc::clone(&self.store.inner),
-                reservation,
-            },
+            staged,
         ))
     }
 }
