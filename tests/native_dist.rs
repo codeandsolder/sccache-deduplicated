@@ -10380,7 +10380,7 @@ fn native_action_result_contracts() -> Result<()> {
     Ok(())
 }
 
-fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient) -> Result<()> {
+fn declared_command_toolchain(root: &Path) -> Result<BTreeMap<String, serde_json::Value>> {
     // Capture only the actual interpreter, tool and their dynamic dependencies.
     // Each first-level directory is a separate immutable mount.
     let toolchain = root.join("toolchain");
@@ -10411,6 +10411,11 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
             serde_json::json!({"source":toolchain.join(top)}),
         );
     }
+    Ok(mounts)
+}
+
+fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient) -> Result<()> {
+    let mut mounts = declared_command_toolchain(root)?;
     let source = root.join("source");
     fs::create_dir(&source)?;
     fs::write(source.join("input"), b"fixture\n")?;
