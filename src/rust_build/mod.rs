@@ -934,9 +934,9 @@ fn execute_plan(
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        build_plan::execute_node(&session, &node, &node.action)
-            .with_context(|| node.label.clone())?;
-        planner.complete(index)
+        let completion =
+            build_plan::execute_node(&session, &node).with_context(|| node.label.clone())?;
+        planner.complete(index, completion)
     })?;
     Ok(0)
 }

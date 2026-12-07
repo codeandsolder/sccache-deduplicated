@@ -1,9 +1,9 @@
 //! In-process frontend-to-executor contract. Plans describe logical actions,
 //! not cache keys: compiler inputs can change after prerequisite actions run.
 
-use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::path::Path;
+use std::{collections::BTreeSet, fs::File};
 
 use anyhow::{Result, ensure};
 
@@ -28,16 +28,91 @@ pub enum PlanAction {
     Noop,
     /// Use the normal sccache compiler frontend and admission path.
     Compile { command: PlanCommand },
+    /// A build script owns a fresh generated tree and two captured streams.
+    /// This declaration describes outputs, not permission to reuse a result.
+    BuildScript {
+        command: PlanCommand,
+        outputs: ScriptOutputs,
+    },
     /// A process with effects not covered by a compiler cache key. Execute
-    /// locally; no result cache entry is inferred from this declaration.
+    /// locally with inherited output streams.
     Process {
         command: PlanCommand,
-        stdout: Option<BuildPath>,
-        stderr: Option<BuildPath>,
         inherit_stdin: bool,
     },
     /// Materialize the final outputs of one completed predecessor.
     Publish { artifacts: Vec<ArtifactPublication> },
+}
+
+/// Completion of a validated in-process action. A script transports its
+/// actual output descriptors rather than forcing the frontend to reopen paths.
+#[derive(Debug)]
+pub enum PlanCompletion {
+    Finished,
+    BuildScript(ScriptCompletion),
+}
+
+/// Successful local script execution. These descriptors identify its outputs;
+/// they are not yet immutable CAS objects or proof that the script is cacheable.
+#[derive(Debug)]
+pub struct ScriptCompletion {
+    pub tree: File,
+    pub stdout: File,
+    pub stderr: File,
+}
+
+/// Complete generated-output contract of a native build script.
+#[derive(Debug, Clone)]
+pub struct ScriptOutputs {
+    pub tree: BuildPath,
+    pub stdout: BuildPath,
+    pub stderr: BuildPath,
+}
+
+impl ScriptOutputs {
+    fn validate(&self, command: &PlanCommand, node: &PlanNode) -> Result<()> {
+        let paths = [&self.tree, &self.stdout, &self.stderr];
+        for (index, output) in paths.iter().enumerate() {
+            for other in &paths[index + 1..] {
+                ensure!(
+                    !output.within(other.as_bytes()) && !other.within(output.as_bytes()),
+                    "build script outputs overlap"
+                );
+            }
+            ensure!(
+                !command.executable.within(output.as_bytes())
+                    && !command.cwd.within(output.as_bytes()),
+                "build script command depends on an uninitialized output"
+            );
+            ensure!(
+                node.required_outputs.contains(output),
+                "build script output is not declared"
+            );
+            ensure!(
+                node.directories
+                    .iter()
+                    .all(|directory| !directory.within(output.as_bytes())),
+                "build script output must not be precreated"
+            );
+        }
+        ensure!(
+            node.required_outputs.len() == paths.len(),
+            "build script must declare exactly its generated tree and captured streams"
+        );
+        ensure!(
+            !command.inherit_environment,
+            "build script requires an explicit environment"
+        );
+        let out_dir = command
+            .environment
+            .iter()
+            .find(|change| change.name == b"OUT_DIR");
+        ensure!(
+            out_dir.and_then(|change| change.value.as_deref()) == Some(self.tree.as_bytes()),
+            "build script OUT_DIR differs from its declared generated tree"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +187,7 @@ impl PlanNode {
     ///
     /// # Errors
     /// Returns an error for an invalid command or undeclared output.
-    pub fn validate_action(&self, action: &PlanAction) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(!self.label.is_empty(), "empty action label");
         for path in &self.directories {
             path.validate()?;
@@ -126,22 +201,14 @@ impl PlanNode {
                 "duplicate declared output: {output:?}"
             );
         }
-        match action {
+        match &self.action {
             PlanAction::Noop => {}
-            PlanAction::Compile { command } => command.validate()?,
-            PlanAction::Process {
-                command,
-                stdout,
-                stderr,
-                ..
-            } => {
+            PlanAction::Compile { command } | PlanAction::Process { command, .. } => {
                 command.validate()?;
-                for path in stdout.iter().chain(stderr) {
-                    ensure!(
-                        self.required_outputs.contains(path),
-                        "captured stream must be a declared output"
-                    );
-                }
+            }
+            PlanAction::BuildScript { command, outputs } => {
+                command.validate()?;
+                outputs.validate(command, self)?;
             }
             PlanAction::Publish { artifacts } => {
                 ensure!(!artifacts.is_empty(), "empty artifact publication");
@@ -195,7 +262,7 @@ mod tests {
                 artifacts: vec![first.clone(), second.clone()],
             },
         };
-        node.validate_action(&node.action)?;
+        node.validate()?;
         for artifacts in [
             vec![],
             vec![first.clone()],
@@ -209,8 +276,75 @@ mod tests {
             ],
         ] {
             node.action = PlanAction::Publish { artifacts };
-            assert!(node.validate_action(&node.action).is_err());
+            assert!(node.validate().is_err());
         }
+        Ok(())
+    }
+
+    fn script_node() -> Result<PlanNode> {
+        let outputs = ScriptOutputs {
+            tree: path(b"/lease/script/out")?,
+            stdout: path(b"/lease/script/stdout")?,
+            stderr: path(b"/lease/script/stderr")?,
+        };
+        let command = PlanCommand {
+            executable: path(b"/lease/build-script")?,
+            cwd: path(b"/source")?,
+            arguments: Vec::new(),
+            inherit_environment: false,
+            environment: vec![EnvironmentChange {
+                name: b"OUT_DIR".to_vec(),
+                value: Some(outputs.tree.as_bytes().to_vec()),
+            }],
+        };
+        Ok(PlanNode {
+            label: "build script".into(),
+            dependencies: vec![0],
+            estimated_cost: 1,
+            directories: vec![path(b"/lease/script")?],
+            required_outputs: vec![
+                outputs.tree.clone(),
+                outputs.stdout.clone(),
+                outputs.stderr.clone(),
+            ],
+            action: PlanAction::BuildScript { command, outputs },
+        })
+    }
+
+    #[test]
+    fn build_script_contract_binds_exact_output_set_and_environment() -> Result<()> {
+        let node = script_node()?;
+        node.validate()?;
+        let mut missing = node.clone();
+        missing.required_outputs.pop();
+        assert!(missing.validate().is_err());
+        let mut extra = node.clone();
+        extra.required_outputs.push(path(b"/lease/unrelated")?);
+        assert!(extra.validate().is_err());
+        let mut precreated = node.clone();
+        precreated
+            .directories
+            .push(path(b"/lease/script/out/nested")?);
+        assert!(precreated.validate().is_err());
+        let mut wrong = node.clone();
+        let PlanAction::BuildScript { command, .. } = &mut wrong.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.environment[0].value = Some(b"/other".to_vec());
+        assert!(wrong.validate().is_err());
+        let mut inherited = node.clone();
+        let PlanAction::BuildScript { command, .. } = &mut inherited.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.inherit_environment = true;
+        assert!(inherited.validate().is_err());
+        let mut nested = node;
+        let PlanAction::BuildScript { outputs, .. } = &mut nested.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        outputs.stdout = path(b"/lease/script/out/stdout")?;
+        nested.required_outputs[1] = outputs.stdout.clone();
+        assert!(nested.validate().is_err());
         Ok(())
     }
 
@@ -235,9 +369,9 @@ mod tests {
                 },
             },
         };
-        node.validate_action(&node.action)?;
+        node.validate()?;
         node.required_outputs.push(path(b"/output")?);
-        assert!(node.validate_action(&node.action).is_err());
+        assert!(node.validate().is_err());
         Ok(())
     }
 }

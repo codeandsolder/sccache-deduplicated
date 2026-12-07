@@ -45,7 +45,10 @@ pub mod archive;
 mod graph;
 pub use graph::BuildGraph;
 mod plan;
-pub use plan::{ArtifactPublication, EnvironmentChange, PlanAction, PlanCommand, PlanNode};
+pub use plan::{
+    ArtifactPublication, EnvironmentChange, PlanAction, PlanCommand, PlanCompletion, PlanNode,
+    ScriptCompletion, ScriptOutputs,
+};
 mod identity;
 mod installation;
 mod network;
