@@ -22,6 +22,7 @@ use crate::build_runtime::{
 use crate::dist::JobId;
 
 pub(crate) mod action;
+pub(in crate::dist) mod admission;
 mod batch;
 #[cfg(any(
     feature = "dist-server",
@@ -286,21 +287,6 @@ impl NativeCacheClient {
         }
     }
 
-    // An admission that creates a new ticket must not lose the identity of
-    // an already accepted mutation when cancellation races its response.
-    // Once submitted, receive the receipt within the original action budget.
-    // The caller constructs the ticket guard before checking cancellation.
-    fn control_receipt<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-        timeout: Duration,
-    ) -> Result<R> {
-        let timeout = self.action_timeout(timeout)?;
-        self.unscoped()
-            .control_with_timeout(operation, value, timeout)
-    }
-
     fn cleanup_control<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         operation: &str,
@@ -354,7 +340,12 @@ impl NativeCacheClient {
         mode: ActionMode,
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        self.control_receipt("admit", &(trace, spec, mode, declared), self.timeout)
+        let mut reservation = admission::Reservation::open(self, self.timeout)?;
+        let reply = reservation.admit(trace, spec, mode, declared)?;
+        if let NativeAdmission::Hit { ticket, .. } | NativeAdmission::Compile { ticket } = &reply {
+            reservation.transfer(*ticket)?;
+        }
+        Ok(reply)
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -406,17 +397,6 @@ impl NativeCacheClient {
         request: &crate::build_runtime::wire::RecomputeQuoteRequest,
     ) -> Result<crate::build_runtime::wire::RecomputeQuoteReply> {
         self.control("quote_recompute", request)
-    }
-
-    /// Accept a specific comparison, subject to receipt and worker
-    /// revalidation. The original hit remains available to the caller.
-    /// # Errors
-    /// Invalid comparison or transport failure.
-    pub fn reserve_recompute(
-        &self,
-        request: &crate::build_runtime::wire::RecomputeReserveRequest,
-    ) -> Result<crate::build_runtime::wire::RecomputeReserveReply> {
-        self.control("reserve_recompute", request)
     }
 
     /// Allocate a compatible worker, replaying the same reservation on retry.

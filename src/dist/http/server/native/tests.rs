@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::*;
+use crate::dist::native::admission::Reservation;
 use crate::{
     build_runtime::{
         Artifact, BlobRef, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
@@ -84,7 +85,8 @@ struct TestEndpoint {
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
-    pause_schedule: Arc<SchedulePause>,
+    pause_schedule: Arc<FixturePause>,
+    pause_owner: Arc<OwnerPause>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -159,6 +161,7 @@ struct TestOwnerTransport {
     leases: crate::build_runtime::OwnerLeases,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     scheduler: Arc<TlsCredentials>,
+    pause_owner: Arc<OwnerPause>,
 }
 
 impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
@@ -171,8 +174,33 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
         Box::pin(async move {
+            use crate::build_runtime::wire::OwnerLeaseRequest;
             ensure!(worker == self.worker, "unknown test worker");
-            self.leases.handle(request)
+            let acquisition = match &request {
+                OwnerLeaseRequest::Acquire { group, .. } => Some(*group),
+                _ => None,
+            };
+            let release = match &request {
+                OwnerLeaseRequest::Release { group } => Some(*group),
+                _ => None,
+            };
+            let reply = self.leases.handle(request)?;
+            if let Some(group) = acquisition
+                && self
+                    .pause_owner
+                    .gate
+                    .enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                *self.pause_owner.group.lock().unwrap() = Some(group);
+                self.pause_owner.gate.wait().await?;
+            }
+            if release.is_some() && release == *self.pause_owner.group.lock().unwrap() {
+                self.pause_owner
+                    .released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(reply)
         })
     }
 }
@@ -307,13 +335,13 @@ fn fixture_identity(directory: &std::path::Path) -> Result<FixtureIdentity> {
 }
 
 #[derive(Default)]
-struct SchedulePause {
+struct FixturePause {
     enabled: std::sync::atomic::AtomicBool,
     entered: std::sync::atomic::AtomicBool,
     release: tokio::sync::Notify,
 }
 
-impl SchedulePause {
+impl FixturePause {
     async fn wait(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
         if self.enabled.load(Ordering::Acquire) {
@@ -324,6 +352,13 @@ impl SchedulePause {
     }
 }
 
+#[derive(Default)]
+struct OwnerPause {
+    gate: FixturePause,
+    group: Mutex<Option<Ticket>>,
+    released: std::sync::atomic::AtomicBool,
+}
+
 struct FixtureWorkerState {
     id: ServerId,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
@@ -331,7 +366,8 @@ struct FixtureWorkerState {
     ingress: Arc<crate::build_runtime::TreeIngress>,
     authorizer: Arc<super::super::JWTJobAuthorizer>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
-    pause_schedule: Arc<SchedulePause>,
+    pause_schedule: Arc<FixturePause>,
+    pause_owner: Arc<OwnerPause>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -406,10 +442,12 @@ fn fixture_worker_state(
             uploads_per_tree: 2,
         },
     )?);
+    let pause_owner = Arc::<OwnerPause>::default();
     let transport = Arc::new(TestOwnerTransport {
         worker,
         route: Arc::clone(&worker_route),
         scheduler: Arc::clone(credential),
+        pause_owner: Arc::clone(&pause_owner),
         leases: crate::build_runtime::OwnerLeases::new(
             worker_store.clone(),
             Duration::from_secs(60),
@@ -439,6 +477,7 @@ fn fixture_worker_state(
             authorizer,
             reject_schedule: Arc::default(),
             pause_schedule: Arc::default(),
+            pause_owner,
         },
         sessions,
     ))
@@ -521,6 +560,7 @@ fn with_native_service(
             ingress: worker_state.ingress,
             reject_schedule: worker_state.reject_schedule,
             pause_schedule: worker_state.pause_schedule,
+            pause_owner: worker_state.pause_owner,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         let _ = stop_peer.send(());
@@ -1159,6 +1199,45 @@ fn cancelled_action(
     })
 }
 
+// Measure the extra authenticated round trip separately from admission work.
+#[test]
+#[ignore = "manual timing on an isolated authenticated listener"]
+fn admission_reservation_rpc_latency() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let mut samples = Vec::new();
+        for index in 0..68 {
+            let start = std::time::Instant::now();
+            let reservation = Reservation::open(&client, Duration::from_secs(2))?;
+            let elapsed = start.elapsed();
+            let status = sessions.telemetry()?.tickets.context("ticket snapshot")?;
+            assert_eq!(status.admitting, 1);
+            drop(reservation);
+            assert_eq!(
+                sessions
+                    .telemetry()?
+                    .tickets
+                    .context("ticket snapshot")?
+                    .registered,
+                0
+            );
+            if index >= 4 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "authenticated admission-open: n={}, median={:?}, p95={:?}, min={:?}, max={:?}",
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[60],
+            samples[0],
+            samples[63],
+        );
+        Ok(())
+    })
+}
+
 #[cfg(feature = "dist-client")]
 #[test]
 fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()> {
@@ -1235,6 +1314,81 @@ fn cancellation_closes_ticket_during_stalled_allocation() -> Result<()> {
             anyhow::bail!("cancelled allocation retained producer");
         };
         client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let bytes = b"admission result";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &[(blob, bytes)])?;
+        fixture
+            .worker_client
+            .commit(ticket, Duration::from_secs(300), None)?;
+        let pause = &endpoint.pause_owner;
+        pause.gate.enabled.store(true, Ordering::Release);
+        cancelled_action(
+            &fixture.client,
+            &spec,
+            || pause.gate.entered.load(Ordering::Acquire),
+            || {
+                pause.gate.enabled.store(false, Ordering::Release);
+                pause.gate.release.notify_one();
+            },
+        )?;
+        wait_for_cancellation_fixture(|| pause.released.load(Ordering::Acquire))?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        let NativeAdmission::Hit {
+            ticket: hit,
+            manifest,
+        } = fixture
+            .client
+            .admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
+        else {
+            anyhow::bail!("cancelled owner discovery blocked a subsequent hit");
+        };
+        assert_eq!(manifest, output);
+        fixture.client.close(hit)?;
+        fixture.client.close(ticket)?;
+        drop(fixture);
         Ok(())
     })
 }
@@ -1826,31 +1980,42 @@ impl DirectUploadFixture<'_> {
             max_cost: quote.cost,
             trace: None,
         };
+        let timeout = Duration::from_secs(5);
+        let mut slot = Reservation::open(client, timeout)?;
         assert_eq!(
-            client.reserve_recompute(&reservation)?,
+            slot.reserve_recompute(&reservation, timeout)?,
             RecomputeReserveReply::Unavailable
         );
         reservation.max_cost += Duration::from_secs(1);
-        let RecomputeReserveReply::Reserved(recompute) = client.reserve_recompute(&reservation)?
+        let RecomputeReserveReply::Reserved(recompute) =
+            slot.reserve_recompute(&reservation, timeout)?
         else {
             anyhow::bail!("expected an exclusive adaptive reservation");
         };
         assert_eq!(
-            client.reserve_recompute(&reservation)?,
+            slot.reserve_recompute(&reservation, timeout)?,
             RecomputeReserveReply::Reserved(recompute),
         );
         let mut competing = reservation.clone();
         competing.max_cost += Duration::from_secs(1);
+        assert!(slot.reserve_recompute(&competing, timeout).is_err());
+        let competitor = Reservation::open(client, timeout)?;
         assert_eq!(
-            client.reserve_recompute(&competing)?,
+            competitor.reserve_recompute(&competing, timeout)?,
             RecomputeReserveReply::Unavailable
         );
+        drop(competitor);
         assert_eq!(client.status(hit)?, NativeStatus::Ready(manifest.clone()));
+        slot.transfer(recompute)?;
         client.close(recompute)?;
-        let RecomputeReserveReply::Reserved(retry) = client.reserve_recompute(&reservation)? else {
+        let mut slot = Reservation::open(client, timeout)?;
+        let RecomputeReserveReply::Reserved(retry) =
+            slot.reserve_recompute(&reservation, timeout)?
+        else {
             anyhow::bail!("closing the unused ticket must release the compile flight");
         };
         assert_ne!(retry, recompute);
+        slot.transfer(retry)?;
         client.close(retry)?;
         Ok(())
     }

@@ -32,17 +32,19 @@ also produces different identities for different write chunk boundaries.
 Do not shrink or replace the stored hash without an explicit format
 revision and measured end-to-end benefit.
 
-## Release epoch and cache lifetime
+## Persistent cache epoch and rollout lifetime
 
-The scheduler metadata catalog and independent peer CAS stores use the rollout
-epoch compiled from the release manifest. The same epoch preserves scheduler
+The scheduler metadata catalog and independent peer CAS stores use the cache
+epoch compiled from the release manifest. This is independent of the rollout
+epoch, which gates coordinated upgrades of wire-incompatible releases. A
+wire-only upgrade does not invalidate stored content. The same cache epoch preserves scheduler
 action receipts and statistics, and peer blobs and tree/package indexes.
 Any different epoch (including a downgrade), or an existing unmarked store,
 invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
 Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
-than cleared. Epoch transitions require a coordinated fleet restart.
+than cleared. Cache epoch transitions require a coordinated fleet restart.
 
 ## Action and storage contract
 

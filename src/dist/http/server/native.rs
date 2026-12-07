@@ -30,7 +30,7 @@ use crate::{
         wire::{
             BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
-            ScheduleReply, UploadHeader,
+            ScheduleReply, Ticket, UploadHeader,
         },
     },
     config::scheduler::NativeCacheConfig,
@@ -483,12 +483,11 @@ where
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" | "input_received" => AdmissionClass::Control,
-        "admit" | "status" | "poll_input" | "verify" | "input_prefetch" | "retain_open"
-        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
-            AdmissionClass::Metadata
-        }
+        | "input_unavailable" | "input_received" | "admission_cancel" => AdmissionClass::Control,
+        "admission_open" | "admit" | "status" | "poll_input" | "verify" | "input_prefetch"
+        | "retain_open" | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer"
+        | "tree_open" | "package_discover" | "package_pin" | "package_workers" | "trace_live"
+        | "begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -1094,12 +1093,14 @@ async fn admit_response(
     if let Err(response) = request_publisher(&request, "client") {
         return *response;
     }
+    let owner = request.id();
     let result = async {
         let data = request
             .read_bounded(limit)
             .await
             .context("native admission body")?;
-        let (trace, input, mode, declared): (
+        let (ticket, trace, input, mode, declared): (
+            Ticket,
             Option<crate::latency_trace::TraceContext>,
             ExecutionSpec,
             ActionMode,
@@ -1120,9 +1121,10 @@ async fn admit_response(
             });
         let decision = sessions
             .admit(
+                ticket,
+                owner,
                 trace,
                 input.action_request()?,
-                Publisher::Client,
                 mode,
                 declared,
             )
@@ -1237,9 +1239,12 @@ async fn reserve_recompute_response(
             .read_bounded(limit)
             .await
             .context("native recompute reservation body")?;
-        let reservation: RecomputeReserveRequest = decode_metadata(&data, limit)?;
+        let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
+            decode_metadata(&data, limit)?;
         encode(
-            &sessions.reserve_recompute(reservation, requester).await?,
+            &sessions
+                .reserve_recompute(ticket, reservation, requester)
+                .await?,
             limit,
         )
     }
@@ -1533,6 +1538,14 @@ fn dispatch(
         source_plan,
     } = services;
     match operation {
+        "admission_open" if publisher == Publisher::Client => {
+            let (): () = metadata(request, limit)?;
+            encode(&sessions.open_admission(request.id())?, limit)
+        }
+        "admission_cancel" if publisher == Publisher::Client => {
+            sessions.cancel_admission(metadata(request, limit)?, request.id())?;
+            encode(&(), limit)
+        }
         "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;

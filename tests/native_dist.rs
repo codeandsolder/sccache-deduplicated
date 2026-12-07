@@ -1284,7 +1284,7 @@ fn assembler_package_fixtures(
 ) -> Result<[sccache::build_runtime::PackageReceipt; 2]> {
     let peer_store_path = peer_root.join("worker-store");
     let peer_store = NativeStore::open_managed(
-        sccache::RELEASE_EPOCH,
+        sccache::CACHE_EPOCH,
         &peer_store_path,
         &peer_store_path,
         space(),
@@ -8804,7 +8804,7 @@ fn seed_worker_only_inputs(
     {
         let directory = root.join("worker-store");
         let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
         root_tree.import(&store)?;
         let retention = NativeStore::blob_retention_manifest(present)?;
         store.publish_tree(&retention, vec![store.stage_expected(present, include)?])?;
@@ -8815,7 +8815,7 @@ fn seed_worker_only_inputs(
         fs::create_dir(&peer_root)?;
         let directory = peer_root.join("worker-store");
         let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
         let retention = NativeStore::blob_retention_manifest(missing)?;
         store.publish_tree(&retention, vec![store.stage_expected(missing, assembly)?])?;
         // The only accessible copy is on the non-compiling peer. Any attempt
@@ -8829,7 +8829,7 @@ fn open_scheduler_catalog(directory: &Path) -> Result<sccache::build_runtime::Re
     let files = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].file_name(), "result-catalog.redb");
-    sccache::build_runtime::ResultCatalog::open(directory, sccache::RELEASE_EPOCH, 64 * 1024 * 1024)
+    sccache::build_runtime::ResultCatalog::open(directory, sccache::CACHE_EPOCH, 64 * 1024 * 1024)
 }
 
 fn verify_worker_only_restart(

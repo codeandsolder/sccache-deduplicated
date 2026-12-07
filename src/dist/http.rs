@@ -1497,7 +1497,7 @@ mod server {
                 let results = crate::build_runtime::OwnerResults::new(
                     crate::build_runtime::ResultCatalog::open(
                         &config.index_directory,
-                        crate::RELEASE_EPOCH,
+                        crate::CACHE_EPOCH,
                         config.result_catalog_bytes,
                     )?,
                     result_transport,

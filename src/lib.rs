@@ -90,8 +90,8 @@ pub const BUILD_REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/source-
 /// Human-readable package version and embedded source revision.
 pub const BUILD_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/build-version"));
 
-/// Release-wide cache lifetime, embedded from the canonical release manifest.
-pub const RELEASE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/release-epoch.rs"));
+/// Persistent cache identity epoch, independent of coordinated wire upgrades.
+pub const CACHE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/cache-epoch.rs"));
 
 /// Used to denote the environment variable that controls
 /// logging for the client and peer services.

@@ -88,7 +88,7 @@ impl NativeWorker {
         config.validate_execution()?;
 
         let store = NativeStore::open_managed(
-            sccache::RELEASE_EPOCH,
+            sccache::CACHE_EPOCH,
             &config.directory,
             &config.index_directory,
             config.space,

@@ -199,6 +199,7 @@ pub struct TicketCounts {
     pub registered: usize,
     pub action: usize,
     pub tree: usize,
+    pub admitting: usize,
     pub pending: usize,
     pub publishing: usize,
     pub ready: usize,

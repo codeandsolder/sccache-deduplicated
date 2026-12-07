@@ -115,6 +115,7 @@ protocol="$(dirname -- "$updater")/release-protocol.env"
 # Validate the contract rather than freezing one historical version.
 rg -xq 'dist_protocol=[1-9][0-9]*' "$protocol"
 rg -xq 'rollout_epoch=[1-9][0-9]*' "$protocol"
+rg -xq 'cache_epoch=[1-9][0-9]*' "$protocol"
 rg -Fxq 'glibc_abi_max=2.39' "$protocol"
 for literal in 'source contrib/codeandsolder/release-protocol.env' 'direct-metrics' \
     'tls_backend=boringssl-static' 'Reject unsupported fleet native shared library ABIs' \

@@ -199,7 +199,7 @@ await_js 'return workerRow===document.querySelector("#workers tbody tr") && work
 select_tab Jobs
 await_js 'return document.querySelectorAll("#jobs tbody tr").length===2 && !document.querySelector("#jobs").innerText.includes("fixture-crate-0")'
 select_tab CAS
-await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
+await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 256") && document.querySelector("#cas").innerText.includes("Admission reservations / limit") && document.querySelector("#cas").innerText.includes("1/128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
 js 'document.querySelector("#cas button").click(); return true' >/dev/null
 await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage")'
 select_tab Network
