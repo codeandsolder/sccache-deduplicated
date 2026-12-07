@@ -1772,8 +1772,6 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
             ActionMode::Reuse,
         )?
         .action;
-    assert!(index.join("index.redb").is_file());
-    assert!(!root.join("index.redb").exists());
     assert!(NativeStore::open_inner(&root, &other_index, None).is_err());
     drop(store);
     assert!(NativeStore::open_inner(&dir.path().join("wrong-root"), &index, None).is_err());

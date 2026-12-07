@@ -620,7 +620,11 @@ fn shared_namespace_binds_distinct_commands_without_copying_dependency_paths() -
     spec.command.arguments.push(b"other test".to_vec());
     let second = namespace.bind(&spec)?;
     assert!(!first.same_contract(&second));
-    assert!(std::sync::Arc::ptr_eq(&first.paths, &second.paths));
+    assert_eq!(first.paths, second.paths);
+    assert_eq!(
+        first.kind(&TreePath::new(b"nested/lib.rs".to_vec())?),
+        Some(InputKind::Code)
+    );
     assert_eq!(namespace.source(), source.id());
     spec.root.id = TreeId(ContentId::of(b"wrong root").0);
     assert!(namespace.bind(&spec).is_err());

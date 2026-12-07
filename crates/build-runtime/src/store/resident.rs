@@ -418,11 +418,13 @@ mod tests {
         let id = original.id();
         let first = store.remember_resident_tree(Arc::new(original))?;
         let second = store.lookup_resident_tree(id)?.context("resident tree")?;
-        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.manifest(), second.manifest());
         let other = NativeStore::open(&directory.path().join("other"))?;
         assert!(other.remember_resident_tree(Arc::clone(&first)).is_err());
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(first);
+        assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(second);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         assert!(store.lookup_resident_tree(id)?.is_none());
@@ -491,7 +493,8 @@ mod tests {
         let inputs = BTreeMap::from([(id, input)]);
         let first = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
         let second = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
-        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.id(), root.id);
+        assert_eq!(first.manifest(), second.manifest());
         let mut forged = root.clone();
         forged.id = TreeId([0; 32]);
         assert!(

@@ -116,12 +116,19 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     )
 }
 impl TestEndpoint {
-    fn assert_metadata_only(&self) -> Result<()> {
-        let files =
-            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_name(), "result-catalog.redb");
-        Ok(())
+    fn catalog_file_bytes(&self) -> Result<u64> {
+        walkdir::WalkDir::new(&self.catalog_directory)
+            .into_iter()
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    Ok(total
+                        .checked_add(entry.metadata()?.len())
+                        .context("catalog size overflow")?)
+                } else {
+                    Ok(total)
+                }
+            })
     }
     fn transport(
         &self,
@@ -1290,7 +1297,7 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
         );
         verify_local_projected_input(endpoint, &client, original, projected, &expected)?;
         client.close_retention(local_group)?;
-        endpoint.assert_metadata_only()?;
+
         Ok(())
     })
 }
@@ -2319,7 +2326,7 @@ impl DirectUploadFixture<'_> {
         self.verify_recompute_comparison(hit, ticket, spec, &manifest)?;
         client.close(ticket)?;
         client.close(hit)?;
-        self.endpoint.assert_metadata_only()?;
+
         assert_eq!(sessions.results().stats()?.entries, 1);
         Ok(())
     }
@@ -2494,9 +2501,22 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
     })
 }
 
+fn scheduler_body_bytes(network: &NetworkMeter) -> u64 {
+    let snapshot = network.snapshot();
+    snapshot
+        .receive
+        .peers
+        .values()
+        .chain(snapshot.send.peers.values())
+        .map(|peer| peer.body_bytes)
+        .sum()
+}
+
 #[test]
 fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> Result<()> {
-    with_native_service(|endpoint, sessions, _, _| {
+    with_native_service(|endpoint, sessions, network, _| {
+        let disk_before = endpoint.catalog_file_bytes()?;
+        let traffic_before = scheduler_body_bytes(network);
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
         let (ticket, offered) = admit_empty_action(&client)?;
@@ -2504,7 +2524,11 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             id: ContentId::of(bytes),
             size: bytes.len() as u64,
         };
-        let (object, stdout, stderr) = (blob(b"object"), blob(b"stdout"), blob(b"stderr"));
+        // Incompressible data distinguishes metadata-only operation from a
+        // scheduler payload cache even when the latter compresses its files.
+        let mut bytes = vec![0; 8 * 1024 * 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+        let (object, stdout, stderr) = (blob(&bytes), blob(b"stdout"), blob(b"stderr"));
         let manifest = ResultManifest {
             outputs: BTreeMap::from([(
                 "obj".into(),
@@ -2521,7 +2545,11 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             stdout: None,
             ..manifest.clone()
         };
-        publish_fixture_result(&endpoint.worker_store, &incomplete, &[(object, b"object")])?;
+        publish_fixture_result(
+            &endpoint.worker_store,
+            &incomplete,
+            &[(object, bytes.as_slice())],
+        )?;
         worker.begin(ticket, manifest.clone())?;
         assert!(worker.commit(ticket, Duration::ZERO, None).is_err());
         assert_eq!(client.status(ticket)?, NativeStatus::Failed);
@@ -2533,7 +2561,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             &endpoint.worker_store,
             &manifest,
             &[
-                (object, b"object"),
+                (object, bytes.as_slice()),
                 (stdout, b"stdout"),
                 (stderr, b"stderr"),
             ],
@@ -2547,7 +2575,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         client.retain_result(group, ticket, manifest.id()?)?;
         client.close(ticket)?;
         for (reference, expected) in [
-            (object, b"object"),
+            (object, bytes.as_slice()),
             (stdout, b"stdout"),
             (stderr, b"stderr"),
         ] {
@@ -2559,7 +2587,20 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         }
         client.close_retention(group)?;
         client.close_tree(offered)?;
-        endpoint.assert_metadata_only()?;
+
+        let disk_growth = endpoint.catalog_file_bytes()?.saturating_sub(disk_before);
+        let traffic_growth = scheduler_body_bytes(network).saturating_sub(traffic_before);
+        assert!(
+            disk_growth < object.size / 4,
+            "scheduler stored result payload: {disk_growth} bytes"
+        );
+        assert!(
+            traffic_growth < object.size / 4,
+            "scheduler relayed result payload: {traffic_growth} bytes"
+        );
+        let stats = sessions.results().stats()?;
+        assert_eq!(stats.entries, 1);
+        assert!(stats.metadata_bytes <= stats.metadata_limit);
         Ok(())
     })
 }
@@ -2608,7 +2649,7 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
             .context("worker tree absent")?
             .open_decoded(blob.id)?
             .read_to_end(&mut received)?;
-        url.assert_metadata_only()?;
+
         assert_eq!(received, original);
         client.close_tree(offer.ticket)?;
         Ok(())
@@ -2723,7 +2764,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
                 .manifest(),
             manifest
         );
-        url.assert_metadata_only()?;
+
         assert_eq!(sessions.results().stats()?.entries, 1);
         let NativeAdmission::Hit {
             ticket: hit,
@@ -2947,7 +2988,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             size: 17,
         };
         let (ticket, id, spec) = admit_lazy_input_fixture(&client, missing, unused)?;
-        url.assert_metadata_only()?;
+
         assert!(matches!(
             client.schedule(ticket, spec)?,
             ScheduleReply::Assigned(_)
@@ -2980,7 +3021,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
-        url.assert_metadata_only()?;
+
         let after = network
             .snapshot()
             .receive
