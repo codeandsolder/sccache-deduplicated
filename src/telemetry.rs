@@ -435,12 +435,11 @@ mod tests {
         use lurkmoar::ClientBuilder;
         use std::{collections::HashMap, time::Duration};
 
-        let client = ClientBuilder::new("http://127.0.0.1:9")
-            .timeout(Duration::from_millis(50))
-            .build()
-            .map_err(|error| error.to_string())?;
         let mut publisher = Publisher {
-            client,
+            client: ClientBuilder::new("http://127.0.0.1:9")
+                .timeout(Duration::from_millis(50))
+                .build()
+                .map_err(|error| error.to_string())?,
             gauges: HashMap::new(),
             force_heartbeat: false,
         };
@@ -467,16 +466,16 @@ mod tests {
                 name: "sccache_dist_status",
                 labels: vec![("kind".into(), kind.into())],
             };
-            let gauge = publisher
+            // Gauge::set returns false when the value is already admitted.
+            let changed = publisher
                 .gauges
                 .get(&key)
-                .ok_or_else(|| format!("missing status gauge {kind}"))?;
-            // Gauge::set returns false when the value is already admitted.
-            assert!(
-                !gauge.set(0.0).map_err(|error| error.to_string())?,
-                "{kind} retained stale capacity"
-            );
+                .ok_or_else(|| format!("missing status gauge {kind}"))?
+                .set(0.0)
+                .map_err(|error| error.to_string())?;
+            assert!(!changed, "{kind} retained stale capacity");
         }
+        drop(publisher);
         Ok(())
     }
 
