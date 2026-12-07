@@ -264,7 +264,7 @@ impl Shared {
                 reservations.remove(&job);
                 drop(reservations);
                 if let Some(trace) = trace {
-                    trace.finish(failed);
+                    trace.finish(failed, outcome);
                 }
                 return;
             }
@@ -294,7 +294,10 @@ impl Shared {
             .get(&job.id)
             .is_some_and(|entry| entry.orphaned);
         if orphaned {
-            self.terminal(job.id, Terminal::from_result(job.id, result));
+            self.terminal(
+                job.id,
+                Terminal::from_result(job.id, result, job.cancelled.load(Ordering::Acquire)),
+            );
             return;
         }
         // A lost completion acknowledgement must not discard successfully

@@ -1497,6 +1497,10 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, GNU assembler and isolated scheduler/worker processes"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live fleet exercises restart, lease revocation and durable result reuse together"
+)]
 fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_results() -> Result<()>
 {
     let temp = tempfile::tempdir()?;
@@ -1599,9 +1603,9 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
         Ok((status.in_progress == 0 && status.available_jobs == status.max_jobs).then_some(()))
     })
     .with_context(|| format!("worker capacity not recovered: {:?}", fleet.status()))?;
-    let status = active.child.wait()?;
+    let attempt_exit = active.child.wait()?;
     ensure!(
-        status.success(),
+        attempt_exit.success(),
         "managed attempt did not resume: {}",
         fs::read_to_string(&active.log)?
     );
