@@ -231,6 +231,9 @@ pub(super) fn link_environment(
     if opaque_executable || opaque_driver_extension(arguments) {
         return environment.into_iter().collect();
     }
+    // AS, LD, AR, NM and RANLIB select commands in build systems, not
+    // in the ordinary GCC/Clang driver. Its actual selected tools and
+    // search inputs are discovered independently. Retain MAKE for GCC LTO.
     let result = environment
         .into_iter()
         .filter(|(name, _)| {
@@ -267,11 +270,6 @@ pub(super) fn link_environment(
                         | "SUNPRO_DEPENDENCIES"
                         | "GNUTARGET"
                         | "LDEMULATION"
-                        | "AS"
-                        | "LD"
-                        | "AR"
-                        | "NM"
-                        | "RANLIB"
                         | "MAKE"
                         | "COMPILER_RT_PATH"
                         | "STAGING_DIR"

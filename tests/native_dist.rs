@@ -4471,6 +4471,10 @@ fn native_staged_source_provenance() -> Result<()> {
             "GCC fallthrough diagnostics",
             native_gcc_fallthrough_source_contract,
         ),
+        (
+            "Build-system tool selectors",
+            native_c_driver_ignores_build_tool_selectors,
+        ),
     ])
 }
 
@@ -6376,30 +6380,38 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
     let driver = cwd.join("script-gcc");
     fs::write(
         &driver,
-        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"-DASSEMBLER_SELECTED=$AS\" \"$@\"\n",
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
-    fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
-    let compile = |value: &str| {
+    fs::write(
+        cwd.join("script.c"),
+        b"int value = WRAPPER_SELECTED + ASSEMBLER_SELECTED;\n",
+    )?;
+    let compile = |value: &str, assembler: &str| {
         fixture.run_configured(
             &driver,
             &["-c", "script.c", "-o", "script.o"],
             None,
             |command| {
-                command.env("WRAPPER_VALUE", value);
+                command.env("WRAPPER_VALUE", value).env("AS", assembler);
             },
         )
     };
-    let (first, _) = action_report(&compile("17")?)?;
+    let (first, _) = action_report(&compile("17", "3")?)?;
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
     assert_eq!(
-        action_report(&compile("17")?)?,
+        action_report(&compile("17", "3")?)?,
         (first.clone(), "hit".into())
     );
-    let (changed, _) = action_report(&compile("29")?)?;
+    let (changed, _) = action_report(&compile("29", "3")?)?;
     assert_ne!(changed, first);
     assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
+    let previous = fs::read(cwd.join("script.o"))?;
+    let (other, origin) = action_report(&compile("29", "5")?)?;
+    assert_ne!(other, changed);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(cwd.join("script.o"))?, previous);
     Ok(())
 }
 
@@ -6803,6 +6815,50 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    Ok(())
+}
+
+/// Build-system selectors do not alter the actual compiler-selected tools.
+/// Qualify both cache reuse and an independently executed result.
+fn native_c_driver_ignores_build_tool_selectors(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    fs::write(
+        fixture.cwd.join("tool-env.c"),
+        "int main(void) { return 0; }\n",
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let cc = Path::new(compiler);
+        for (flags, output) in [(&["-c"][..], "tool-env.o"), (&[][..], "tool-env")] {
+            let run = |poisoned: bool, refresh: bool| {
+                let mut args = vec!["tool-env.c", "-o", output];
+                args.extend_from_slice(flags);
+                fixture.run_configured(cc, &args, None, |command| {
+                    for name in ["AS", "LD", "AR", "NM", "RANLIB"] {
+                        if poisoned {
+                            command.env(name, format!("/nonexistent/{name}"));
+                        } else {
+                            command.env_remove(name);
+                        }
+                    }
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })
+            };
+            let first = action_report(&run(false, false)?)?;
+            assert_eq!(first.1, "worker");
+            let bytes = fs::read(fixture.cwd.join(output))?;
+            assert_eq!(
+                action_report(&run(true, false)?)?,
+                (first.0.clone(), "hit".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+            assert_eq!(
+                action_report(&run(true, true)?)?,
+                (first.0, "worker".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+        }
+    }
     Ok(())
 }
 
