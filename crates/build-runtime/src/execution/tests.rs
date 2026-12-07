@@ -1414,7 +1414,7 @@ printf '%s\n' "$source" > "$state/previous"
     let mut a = run("a")?;
     assert!(!a.incremental_seed_used());
     assert!(a.diagnostics().0.is_none());
-    a.retain_incremental(&store, Duration::from_secs(20))
+    a.retain_incremental(&store, Duration::from_secs(20), Vec::new())
         .await?
         .context("missing retained incremental successor")?;
     let mut b = run("b")?;
@@ -1430,10 +1430,10 @@ printf '%s\n' "$source" > "$state/previous"
             ContentId::of(b"a")
         );
     }
-    b.retain_incremental(&store, Duration::from_secs(20))
+    b.retain_incremental(&store, Duration::from_secs(20), Vec::new())
         .await?
         .context("missing retained incremental successor")?;
-    c.retain_incremental(&store, Duration::from_secs(20))
+    c.retain_incremental(&store, Duration::from_secs(20), Vec::new())
         .await?
         .context("missing retained incremental successor")?;
     let again = run("a")?;
@@ -1721,7 +1721,7 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     let mut first = run(42)?;
     assert!(!first.incremental_seed_used());
     first
-        .retain_incremental(&store, Duration::from_secs(60))
+        .retain_incremental(&store, Duration::from_secs(60), Vec::new())
         .await?
         .context("missing retained incremental successor")?;
     let warm = run(43)?;
@@ -1782,7 +1782,7 @@ async fn incremental_rustc_loads_previous_version_across_source_trees() -> Resul
     let cold = run("second", "1.1.0", false)?;
     let mut first = run("first", "1.0.0", false)?;
     first
-        .retain_incremental(&store, Duration::from_secs(60))
+        .retain_incremental(&store, Duration::from_secs(60), Vec::new())
         .await?
         .context("missing retained incremental successor")?;
     let warm = run("second", "1.1.0", true)?;
@@ -1830,7 +1830,7 @@ async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
     let cold = run("43", false)?;
     let mut first = run("return 42;", false)?;
     first
-        .retain_incremental(&store, Duration::from_secs(60))
+        .retain_incremental(&store, Duration::from_secs(60), Vec::new())
         .await?
         .context("missing retained Clippy successor")?;
     let warm = run("43", true)?;

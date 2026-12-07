@@ -23,7 +23,7 @@ use crate::{
 };
 
 mod incremental;
-pub(crate) use incremental::Retirement;
+pub use incremental::Retirement;
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");

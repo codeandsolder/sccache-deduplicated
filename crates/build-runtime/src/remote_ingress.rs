@@ -225,6 +225,7 @@ pub struct RemoteTreeOffers {
     transport: Arc<dyn TreeIngressTransport>,
     catalog: Arc<crate::ResultCatalog>,
     retirement_slots: Semaphore,
+    retirement_cursors: Mutex<BTreeMap<PeerId, crate::ContentId>>,
     lifetime: Duration,
     sessions: Arc<Semaphore>,
     metadata: Arc<Semaphore>,
@@ -232,7 +233,7 @@ pub struct RemoteTreeOffers {
     entries: Mutex<BTreeMap<Ticket, Arc<Entry>>>,
 }
 
-fn retirement_request(retirement: &crate::store::Retirement) -> TreeIngressRequest {
+const fn retirement_request(retirement: &crate::store::Retirement) -> TreeIngressRequest {
     TreeIngressRequest::IncrementalRetire {
         family: retirement.family,
         expected: retirement.target.head,
@@ -262,6 +263,7 @@ impl RemoteTreeOffers {
             transport,
             catalog,
             retirement_slots: Semaphore::new(4),
+            retirement_cursors: Mutex::default(),
             lifetime,
             sessions: Arc::new(Semaphore::new(max_sessions)),
             metadata: Arc::new(Semaphore::new(max_metadata_bytes)),
@@ -461,14 +463,13 @@ impl RemoteTreeOffers {
             .await;
         let mut retired = 0;
         for (worker, reply) in replies {
-            if let TreeIngressReply::IncrementalRetired(removed) = reply {
-                if let Some(retirement) = retirements
+            if let TreeIngressReply::IncrementalRetired(removed) = reply
+                && let Some(retirement) = retirements
                     .iter()
                     .find(|notice| notice.target.worker == worker)
-                {
-                    self.ack_retirement(*retirement).await?;
-                    retired += usize::from(removed);
-                }
+            {
+                self.ack_retirement(*retirement).await?;
+                retired += usize::from(removed);
             }
         }
         Ok(retired)
@@ -479,21 +480,104 @@ impl RemoteTreeOffers {
         tokio::task::spawn_blocking(move || catalog.incremental_ack(retirement)).await?
     }
 
-    /// Heartbeat-triggered, bounded retry. No worker queries are performed
-    /// for a peer without a pending notice.
-    pub(crate) async fn retry_incremental_retirements(
+    /// Heartbeat-triggered reconciliation. No worker queries are performed
+    /// for a peer without a pending announcement or retirement notice.
+    pub(crate) async fn reconcile_incremental(
         &self,
         worker: PeerId,
+        announced_pending: bool,
         budget: Duration,
     ) -> Result<()> {
         let Ok(_slot) = self.retirement_slots.try_acquire() else {
             return Ok(());
         };
-        let catalog = Arc::clone(&self.catalog);
-        let pending =
-            tokio::task::spawn_blocking(move || catalog.incremental_pending(worker, 32)).await??;
         let deadline = tokio::time::Instant::now() + budget;
+        if announced_pending {
+            // Reserve half the budget for retiring predecessors even when
+            // this worker also has a large backlog of publications.
+            let publication_deadline = tokio::time::Instant::now() + budget / 2;
+            if let Err(error) = self
+                .pull_incremental_announcements(worker, publication_deadline)
+                .await
+            {
+                log::debug!("incremental publication reconciliation unavailable: {error:#}");
+            }
+        }
+        self.retry_incremental_retirements(worker, deadline).await
+    }
+
+    async fn pull_incremental_announcements(
+        &self,
+        worker: PeerId,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        loop {
+            let reply = tokio::time::timeout_at(
+                deadline,
+                self.transport
+                    .ingress(worker, TreeIngressRequest::IncrementalAnnouncement),
+            )
+            .await??;
+            let TreeIngressReply::IncrementalAnnouncement(notice) = reply else {
+                anyhow::bail!("unexpected incremental announcement reply");
+            };
+            let Some(notice) = notice else { return Ok(()) };
+            let family = notice.identity.family;
+            let successor = notice.successor;
+            // Do not acknowledge until the scheduler has durably processed
+            // the notice. If the source has already changed, its compare-
+            // and-ack will preserve the newer notice.
+            self.supersede_incremental(
+                worker,
+                notice,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await?;
+            let reply = tokio::time::timeout_at(
+                deadline,
+                self.transport.ingress(
+                    worker,
+                    TreeIngressRequest::IncrementalAnnounced { family, successor },
+                ),
+            )
+            .await??;
+            ensure!(
+                reply == TreeIngressReply::IncrementalAnnounced,
+                "unexpected incremental acknowledgement reply"
+            );
+        }
+    }
+
+    async fn retry_incremental_retirements(
+        &self,
+        worker: PeerId,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let catalog = Arc::clone(&self.catalog);
+        let cursor = self
+            .retirement_cursors
+            .lock()
+            .map_err(|_| anyhow!("incremental retirement cursor poisoned"))?
+            .get(&worker)
+            .copied();
+        let pending =
+            tokio::task::spawn_blocking(move || catalog.incremental_pending(worker, cursor, 32))
+                .await??;
+        if pending.is_empty() {
+            self.retirement_cursors
+                .lock()
+                .map_err(|_| anyhow!("incremental retirement cursor poisoned"))?
+                .remove(&worker);
+            return Ok(());
+        }
         for retirement in pending {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            self.retirement_cursors
+                .lock()
+                .map_err(|_| anyhow!("incremental retirement cursor poisoned"))?
+                .insert(worker, retirement.family);
             let result = tokio::time::timeout_at(deadline, async {
                 // A different current head (or an already retired one) can
                 // acknowledge this notice without needing a live successor.

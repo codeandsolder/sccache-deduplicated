@@ -17,6 +17,14 @@ pub struct IncrementalIdentity {
     pub(crate) disambiguator: ContentId,
 }
 
+impl IncrementalIdentity {
+    /// Logical retention family shared by compatible and incompatible revisions.
+    #[must_use]
+    pub const fn family(self) -> ContentId {
+        self.family
+    }
+}
+
 /// Exact, node-local incarnation of an incremental head. The generation
 /// prevents a delayed retirement from deleting an identical republished tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

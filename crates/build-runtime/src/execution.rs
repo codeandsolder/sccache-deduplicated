@@ -103,7 +103,8 @@ impl CapturedExecution {
         &mut self,
         store: &NativeStore,
         timeout: Duration,
-    ) -> Result<Option<crate::IncrementalHead>> {
+        predecessors: Vec<crate::IncrementalPredecessor>,
+    ) -> Result<Option<crate::IncrementalSupersession>> {
         let Some(workspace) = self.incremental.take() else {
             return Ok(None);
         };
@@ -123,11 +124,12 @@ impl CapturedExecution {
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
             // Always register a committed tree so it remains reclaimable.
-            let tree = lease.id();
-            store.remember_incremental(workspace.identity, workspace.generation, lease)?;
-            Ok(store
-                .incremental_head(workspace.identity.family)?
-                .filter(|head| head.tree == tree && head.generation == workspace.generation))
+            store.publish_incremental(
+                workspace.identity,
+                workspace.generation,
+                lease,
+                predecessors,
+            )
         })
         .await?
     }

@@ -1028,8 +1028,9 @@ mod server {
                         warn!("Could not register display name for {server_id:?}: {error:#}");
                     }
                     let sessions = Arc::clone(&state.incremental_sessions);
+                    let announced_pending = request.header("X-Sccache-Incremental-Pending") == Some("1");
                     tokio::spawn(async move {
-                        if let Err(error) = sessions.retry_incremental_retirements(server_id).await {
+                        if let Err(error) = sessions.reconcile_incremental(server_id, announced_pending).await {
                             log::debug!("incremental heartbeat reconciliation failed: {error:#}");
                         }
                     });
@@ -2394,6 +2395,13 @@ mod server {
                                 "X-Sccache-Native-Platform",
                                 BASE64_URL_SAFE_ENGINE.encode(platform.0),
                             );
+                        }
+                        if heartbeat_handler
+                            .tree_ingress()
+                            .has_incremental_announcements()
+                        {
+                            heartbeat_request =
+                                heartbeat_request.header("X-Sccache-Incremental-Pending", "1");
                         }
                         send_control(heartbeat_request.bincode(&heartbeat_req)?).await
                     }

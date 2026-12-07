@@ -287,10 +287,21 @@ missing, incompatible or uneconomic seed does not prevent cold execution.
 Successful imports supersede the receiver’s older head using its local
 generation ordering. A compatible local head avoids remote payload discovery,
 but the worker observes remote predecessor stamps before compilation.
-After a newly compiled successor is committed, the scheduler verifies its
-current incarnation and forwards exact predecessor retirement notices.
-The pair (tree ID, node-local generation) makes delayed and replayed
-notifications harmless; a durable per-family watermark prevents an older
-in-flight execution from resurrecting an evicted head. Only observed peers
-are retired; disconnected peers and failed notifications require later
-reconciliation. Scheduler affinity remains separate work.
+Previously verified stamps are also retained in the scheduler's bounded
+metadata directory, so an offline worker need not respond to be superseded.
+The snapshot stamp includes the persistent CAS incarnation, tree ID and
+node-local generation; delayed/replayed invalidations and CAS resets cannot
+delete a different incarnation.
+
+Worker head publication and its outgoing notice are one durable transaction.
+The scheduler verifies the producer and durably journals observed
+predecessors before attempting compare-and-retire RPCs. Existing worker
+heartbeats advertise pending announcements and trigger bounded retries of
+unacknowledged retirement notices. The scheduler does not retire a still-
+current predecessor without a verifiable successor. An imported replica
+advertises its stamp but cannot retire another worker's head merely by being
+imported. Ordinary cache pressure may evict these advisory heads and their
+announcements. The scheduler directory has a bounded record count tied to
+the result-catalog budget; stamps not yet announced or forgotten under
+metadata pressure require a later live observation. Scheduler affinity
+remains separate work.

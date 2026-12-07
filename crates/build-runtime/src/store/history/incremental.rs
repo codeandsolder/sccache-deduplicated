@@ -24,7 +24,7 @@ const SEQUENCE: TableDefinition<'static, u8, u64> =
     TableDefinition::new("incremental_directory_sequence_v1");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Retirement {
+pub struct Retirement {
     pub family: ContentId,
     pub target: IncrementalPredecessor,
     pub producer: PeerId,
@@ -221,7 +221,7 @@ impl ResultCatalog {
         }
         // Reserve only a small fraction of the existing catalog budget.
         // Each record is fixed-size; allow room for all three indexes and redb pages.
-        trim(&write, self.limit / 1024)?;
+        trim(&write, self.limit / 4096)?;
         write.commit()?;
         Ok(())
     }
@@ -229,22 +229,35 @@ impl ResultCatalog {
     pub(crate) fn incremental_pending(
         &self,
         worker: PeerId,
+        after: Option<ContentId>,
         limit: usize,
     ) -> Result<Vec<Retirement>> {
         let read = self.db.begin_read()?;
         let pending = read.open_multimap_table(PENDING)?;
         let heads = read.open_table(HEADS)?;
         let peer = digest(worker)?;
-        pending
-            .get(&peer)?
-            .take(limit)
-            .map(|family| {
+        let mut batch = Vec::new();
+        // Advance through families even if the first producer is offline.
+        // On reaching the end wrap once, without retrying an entry twice.
+        for wrap in [false, true] {
+            for family in pending.get(&peer)? {
                 let family = *family?.value();
-                read_record(&heads, &key(peer, family))?
+                if after.is_some_and(|cursor| family <= cursor.0) != wrap {
+                    continue;
+                }
+                let record = read_record(&heads, &key(peer, family))?
                     .and_then(|record| record.retirement)
-                    .context("missing indexed incremental retirement")
-            })
-            .collect()
+                    .context("missing indexed incremental retirement")?;
+                batch.push(record);
+                if batch.len() >= limit {
+                    return Ok(batch);
+                }
+            }
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(batch)
     }
 
     /// Both retired and no-longer-current acknowledgements discharge a

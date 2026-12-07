@@ -1149,7 +1149,6 @@ impl CompletedWorker {
             mut prepared,
             spec,
         } = self.worker;
-        let identity = prepared.request.incremental;
         let predecessors = std::mem::take(&mut prepared.incremental_predecessors);
         let context = ExecutionContext {
             ticket: lease.ticket,
@@ -1170,25 +1169,44 @@ impl CompletedWorker {
         };
         match result {
             Ok(mut captured) => {
-                let client = lease.client.clone();
+                let client = lease.client.unscoped();
                 lease.finish().await;
-                match captured.retain_incremental(store, policy.timeout).await {
-                    Ok(Some(successor)) => {
-                        if let Some(identity) = identity {
-                            let notice = crate::build_runtime::IncrementalSupersession {
-                                identity,
-                                successor,
-                                predecessors,
-                            };
-                            if let Err(error) = client
-                                .control_with_timeout_async::<_, usize>(
-                                    "incremental_supersede",
-                                    &notice,
-                                    client.timeout.min(policy.timeout),
-                                )
+                match captured
+                    .retain_incremental(store, policy.timeout, predecessors)
+                    .await
+                {
+                    Ok(Some(notice)) => {
+                        match client
+                            .control_with_timeout_async::<_, usize>(
+                                "incremental_supersede",
+                                &notice,
+                                client.timeout.min(policy.timeout),
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                let store = store.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    store.ack_incremental_announcement(
+                                        notice.identity.family(),
+                                        notice.successor,
+                                    )
+                                })
                                 .await
-                            {
-                                log::debug!("incremental supersession unavailable: {error:#}");
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => log::debug!(
+                                        "incremental announcement acknowledgement failed: {error:#}"
+                                    ),
+                                    Err(error) => log::debug!(
+                                        "incremental announcement acknowledgement task failed: {error:#}"
+                                    ),
+                                }
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "incremental supersession deferred to heartbeat: {error:#}"
+                                );
                             }
                         }
                     }

@@ -178,6 +178,8 @@ impl TreeIngressTransport for Transport {
                 TreeIngressRequest::Renew { .. }
                 | TreeIngressRequest::IncrementalHead(_)
                 | TreeIngressRequest::IncrementalStamp(_)
+                | TreeIngressRequest::IncrementalAnnouncement
+                | TreeIngressRequest::IncrementalAnnounced { .. }
                 | TreeIngressRequest::IncrementalRetire { .. } => {
                     bail!("unexpected ingress request")
                 }

@@ -562,6 +562,12 @@ pub enum TreeIngressRequest {
     IncrementalHead(crate::IncrementalIdentity),
     /// Read the current incarnation even if its compiler is incompatible.
     IncrementalStamp(crate::ContentId),
+    /// Pull one durable compiler publication which has not been acknowledged.
+    IncrementalAnnouncement,
+    IncrementalAnnounced {
+        family: crate::ContentId,
+        successor: crate::IncrementalHead,
+    },
     /// Retire exactly the previously observed incarnation.
     IncrementalRetire {
         family: crate::ContentId,
@@ -587,6 +593,8 @@ pub enum TreeIngressRequest {
 pub enum TreeIngressReply {
     IncrementalHead(Option<Arc<TreeManifest>>),
     IncrementalStamp(Option<crate::IncrementalHead>),
+    IncrementalAnnouncement(Option<crate::IncrementalSupersession>),
+    IncrementalAnnounced,
     IncrementalRetired(bool),
     Offered {
         offer: TreeOffer,

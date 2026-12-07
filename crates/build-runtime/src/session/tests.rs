@@ -3262,6 +3262,12 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     let staged = receiver.stage_expected(blob, source)?;
     let imported = receiver.publish_tree_pinned(&read.manifest, vec![staged])?;
     receiver.remember_incremental(identity, receiver.begin_incremental()?, imported)?;
+    let replica = receiver
+        .incremental_announcement()?
+        .context("missing replica announcement")?;
+    assert_eq!(replica.successor.tree, id);
+    assert!(replica.predecessors.is_empty());
+
     assert_eq!(
         receiver
             .incremental_seed(identity)?
@@ -3404,7 +3410,7 @@ fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<
 #[cfg(target_os = "linux")]
 #[test]
 fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Result<()> {
-    use crate::{IncrementalIdentity, IncrementalSupersession};
+    use crate::IncrementalIdentity;
     let directory = tempfile::tempdir()?;
     let service = service(directory.path())?;
     let target = test_peer(2);
@@ -3429,31 +3435,20 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
     let root = directory.path().join("session");
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("query-cache"), b"previous")?;
-    predecessor_store.remember_incremental(
-        identity,
-        predecessor_store.begin_incremental()?,
-        predecessor_store.capture_tree(&root)?,
-    )?;
     let previous = predecessor_store
-        .incremental_head(identity.family)?
-        .context("missing predecessor")?;
-    let target_publisher = Publisher::Worker {
-        peer: target,
-        job: 41,
-    };
-    // A first publication with no predecessor must still establish residency
-    // evidence, so a later compile can remember an offline worker's stamp.
-    assert_eq!(
-        run(service.supersede_incremental(
-            target_publisher,
-            IncrementalSupersession {
-                identity,
-                successor: previous,
-                predecessors: Vec::new(),
-            }
-        ))?,
-        0
-    );
+        .publish_incremental(
+            identity,
+            predecessor_store.begin_incremental()?,
+            predecessor_store.capture_tree(&root)?,
+            Vec::new(),
+        )?
+        .context("missing predecessor announcement")?
+        .successor;
+    // The first worker reconnects before any successor exists. The scheduler
+    // must learn the head even when the announcement has no predecessors.
+    assert!(predecessor_store.has_incremental_announcements());
+    run(service.reconcile_incremental(target, true))?;
+    assert!(!predecessor_store.has_incremental_announcements());
     service
         .transport
         .other_workers
@@ -3485,25 +3480,34 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
         }]
     );
     std::fs::write(root.join("query-cache"), b"replacement")?;
-    successor_store.remember_incremental(
-        identity,
-        successor_store.begin_incremental()?,
-        successor_store.capture_tree(&root)?,
-    )?;
     let successor = successor_store
-        .incremental_head(identity.family)?
-        .context("missing successor")?;
-    assert_eq!(
-        run(service.supersede_incremental(
-            producer_publisher,
-            IncrementalSupersession {
-                identity,
-                successor,
-                predecessors,
-            }
-        ))?,
-        0
-    );
+        .publish_incremental(
+            identity,
+            successor_store.begin_incremental()?,
+            successor_store.capture_tree(&root)?,
+            predecessors,
+        )?
+        .context("missing successor announcement")?
+        .successor;
+    // No push reaches the scheduler: the worker disconnects immediately
+    // after its durable CAS transaction. The heartbeat must pull its outbox.
+    let disconnected = service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .remove(&producer)
+        .context("missing producer route")?;
+    run(service.reconcile_incremental(producer, true))?;
+    assert!(successor_store.has_incremental_announcements());
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(producer, disconnected);
+    run(service.reconcile_incremental(producer, true))?;
+    assert!(!successor_store.has_incremental_announcements());
     assert_eq!(
         predecessor_store.incremental_head(identity.family)?,
         Some(previous)
@@ -3527,7 +3531,7 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
         routes.remove(&producer);
         routes.insert(target, predecessor_ingress);
     }
-    run(restarted.retry_incremental_retirements(target))?;
+    run(restarted.reconcile_incremental(target, false))?;
     assert_eq!(
         predecessor_store.incremental_head(identity.family)?,
         Some(previous),
@@ -3538,7 +3542,7 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
         .lock()
         .map_err(|_| anyhow!("test routes poisoned"))?
         .insert(producer, successor_ingress);
-    run(restarted.retry_incremental_retirements(target))?;
+    run(restarted.reconcile_incremental(target, false))?;
     assert!(
         predecessor_store
             .incremental_head(identity.family)?
@@ -3549,7 +3553,7 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
         Some(successor)
     );
     // The retirement was discharged; reconnecting repeatedly is harmless.
-    run(restarted.retry_incremental_retirements(target))?;
+    run(restarted.reconcile_incremental(target, false))?;
     assert_eq!(
         successor_store.incremental_head(identity.family)?,
         Some(successor)

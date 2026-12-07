@@ -1506,10 +1506,15 @@ impl NativeSessions {
     /// Reconcile unacknowledged advisory invalidations on a worker heartbeat.
     /// # Errors
     /// Durable journal lookup or acknowledgement failed.
-    pub async fn retry_incremental_retirements(&self, worker: crate::PeerId) -> Result<()> {
+    pub async fn reconcile_incremental(
+        &self,
+        worker: crate::PeerId,
+        announced_pending: bool,
+    ) -> Result<()> {
         self.tree_offers
-            .retry_incremental_retirements(
+            .reconcile_incremental(
                 worker,
+                announced_pending,
                 self.limits.idle_timeout.min(Duration::from_secs(2)),
             )
             .await

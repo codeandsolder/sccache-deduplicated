@@ -7,10 +7,13 @@ use redb::{
     TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use super::{NativeStore, TREE_PACKAGES, encoding};
-use crate::{ContentId, IncrementalHead, TreeId, TreeLease, incremental::IncrementalIdentity};
+use crate::{
+    ContentId, IncrementalHead, IncrementalPredecessor, IncrementalSupersession, TreeId, TreeLease,
+    incremental::IncrementalIdentity,
+};
 
 const FAMILIES: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("rust_incremental_heads");
@@ -21,6 +24,8 @@ const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
 // Keep a compact generation watermark even if the physical head is evicted.
 const WATERMARKS: TableDefinition<'static, &[u8; 32], u64> =
     TableDefinition::new("rust_incremental_watermarks");
+const OUTBOX: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("rust_incremental_announcements");
 const INCARNATION: TableDefinition<'static, u8, &[u8; 16]> =
     TableDefinition::new("rust_incremental_incarnation");
 const GENERATION: TableDefinition<'static, u8, u64> =
@@ -48,6 +53,7 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_multimap_table(TREE_FAMILIES)?;
     write.open_table(RETIRED)?;
     write.open_table(WATERMARKS)?;
+    write.open_table(OUTBOX)?;
     let mut incarnations = write.open_table(INCARNATION)?;
     if incarnations.get(0)?.is_none() {
         let incarnation: [u8; 16] = rand::random();
@@ -58,6 +64,58 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
         generations.insert(0, 0)?;
     }
     Ok(())
+}
+
+pub(super) fn has_announcements(db: &Database) -> Result<bool> {
+    let read = db.begin_read()?;
+    Ok(read
+        .open_table(OUTBOX)?
+        .iter()?
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+fn replace_announcement(
+    write: &WriteTransaction,
+    identity: IncrementalIdentity,
+    successor: IncrementalHead,
+    predecessors: Option<Vec<IncrementalPredecessor>>,
+) -> Result<IncrementalSupersession> {
+    let mut outbox = write.open_table(OUTBOX)?;
+    // A replica is advertised for future retirement but does not itself
+    // supersede a remote head. A new compilation inherits undelivered
+    // observations, with its own observations taking precedence.
+    let mut merged = BTreeMap::new();
+    if let Some(predecessors) = predecessors {
+        if let Some(record) = outbox.get(&identity.family.0)? {
+            let previous: IncrementalSupersession = encoding().deserialize(record.value())?;
+            merged.extend(
+                previous
+                    .predecessors
+                    .into_iter()
+                    .map(|previous| (previous.worker, previous.head)),
+            );
+        }
+        merged.extend(
+            predecessors
+                .into_iter()
+                .map(|previous| (previous.worker, previous.head)),
+        );
+    }
+    let notice = IncrementalSupersession {
+        identity,
+        successor,
+        predecessors: merged
+            .into_iter()
+            .map(|(worker, head)| IncrementalPredecessor { worker, head })
+            .collect(),
+    };
+    outbox.insert(
+        &identity.family.0,
+        encoding().serialize(&notice)?.as_slice(),
+    )?;
+    Ok(notice)
 }
 
 pub(super) fn incarnation(db: &Database) -> Result<[u8; 16]> {
@@ -104,6 +162,7 @@ pub(super) fn forget_tree(write: &WriteTransaction, tree: TreeId) -> Result<()> 
         let mut watermarks = write.open_table(WATERMARKS)?;
         watermarks.insert(&family, head.generation)?;
         families.remove(&family)?;
+        write.open_table(OUTBOX)?.remove(&family)?;
     }
     write.open_table(RETIRED)?.remove(&tree.0)?;
     Ok(())
@@ -166,7 +225,8 @@ impl NativeStore {
         self.lookup_tree_in(head.tree, &read, pins)
     }
 
-    /// Commit a verified replacement session and retire obsolete roots.
+    /// Retain a verified imported session and advertise its replica stamp.
+    /// Import alone never authorizes retiring the source's remote head.
     /// # Errors
     /// The tree is not a verified indexed local tree or storage failed.
     pub fn remember_incremental(
@@ -175,6 +235,32 @@ impl NativeStore {
         generation: u64,
         tree: TreeLease,
     ) -> Result<()> {
+        let _ = self.register_incremental(identity, generation, tree, None)?;
+        Ok(())
+    }
+
+    /// Retain a completed compiler session and its retryable publication
+    /// notice in the same transaction. Importing a seed advertises residency
+    /// but does not supersede remote heads.
+    /// # Errors
+    /// The tree is not a verified indexed local tree or storage failed.
+    pub fn publish_incremental(
+        &self,
+        identity: IncrementalIdentity,
+        generation: u64,
+        tree: TreeLease,
+        predecessors: Vec<IncrementalPredecessor>,
+    ) -> Result<Option<IncrementalSupersession>> {
+        self.register_incremental(identity, generation, tree, Some(predecessors))
+    }
+
+    fn register_incremental(
+        &self,
+        identity: IncrementalIdentity,
+        generation: u64,
+        tree: TreeLease,
+        predecessors: Option<Vec<IncrementalPredecessor>>,
+    ) -> Result<Option<IncrementalSupersession>> {
         ensure!(
             tree.belongs_to(self) && tree.is_indexed(),
             "incremental head requires an indexed local tree"
@@ -185,6 +271,7 @@ impl NativeStore {
         let write = self.inner.db.begin_write()?;
         // A single transaction updates the head and the invalidation list.
         // The reverse relation permits identical snapshots in several families.
+        let mut announcement = None;
         let superseded = {
             let mut families = write.open_table(FAMILIES)?;
             let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
@@ -220,6 +307,16 @@ impl NativeStore {
                         })?
                         .as_slice(),
                 )?;
+                announcement = Some(replace_announcement(
+                    &write,
+                    identity,
+                    IncrementalHead {
+                        incarnation: self.inner.incremental_incarnation,
+                        tree: id,
+                        generation,
+                    },
+                    predecessors,
+                )?);
                 reverse.insert(&id.0, &family.0)?;
                 retired.remove(&id.0)?;
                 previous.unwrap_or(id)
@@ -242,9 +339,77 @@ impl NativeStore {
             }
         }
         write.commit()?;
+        if announcement.is_some() {
+            self.inner
+                .incremental_announcements_pending
+                .store(true, Ordering::Release);
+        }
         drop(mutation);
         drop(tree);
-        self.finish_incremental_retirement(superseded)
+        self.finish_incremental_retirement(superseded)?;
+        Ok(announcement)
+    }
+
+    /// Cheap heartbeat hint; the durable outbox remains authoritative.
+    #[must_use]
+    pub fn has_incremental_announcements(&self) -> bool {
+        self.inner
+            .incremental_announcements_pending
+            .load(Ordering::Acquire)
+    }
+
+    /// Return one outstanding announcement, without discarding it.
+    /// # Errors
+    /// Local outbox read failed.
+    pub fn incremental_announcement(&self) -> Result<Option<IncrementalSupersession>> {
+        let mutation = self.inner.lock_mutations()?;
+        let read = self.inner.db.begin_read()?;
+        let outbox = read.open_table(OUTBOX)?;
+        let result = outbox
+            .iter()?
+            .next()
+            .transpose()?
+            .map(|(_, record)| encoding().deserialize(record.value()))
+            .transpose()?;
+        if result.is_none() {
+            self.inner
+                .incremental_announcements_pending
+                .store(false, Ordering::Release);
+        }
+        drop(outbox);
+        drop(read);
+        drop(mutation);
+        Ok(result)
+    }
+
+    /// Discharge only the acknowledged incarnation. A delayed ACK must
+    /// never remove a newer local compiler's publication notice.
+    /// # Errors
+    /// Local outbox write failed.
+    pub fn ack_incremental_announcement(
+        &self,
+        family: ContentId,
+        successor: IncrementalHead,
+    ) -> Result<()> {
+        let mutation = self.inner.lock_mutations()?;
+        let write = self.inner.db.begin_write()?;
+        let pending = {
+            let mut outbox = write.open_table(OUTBOX)?;
+            let current: Option<IncrementalSupersession> = outbox
+                .get(&family.0)?
+                .map(|record| encoding().deserialize(record.value()))
+                .transpose()?;
+            if current.is_some_and(|notice| notice.successor == successor) {
+                outbox.remove(&family.0)?;
+            }
+            outbox.iter()?.next().transpose()?.is_some()
+        };
+        write.commit()?;
+        self.inner
+            .incremental_announcements_pending
+            .store(pending, Ordering::Release);
+        drop(mutation);
+        Ok(())
     }
 
     /// Read only the current head incarnation, including incompatible revisions.
@@ -279,6 +444,7 @@ impl NativeStore {
                 return Ok(false);
             }
             families.remove(&family.0)?;
+            write.open_table(OUTBOX)?.remove(&family.0)?;
             let mut watermarks = write.open_table(WATERMARKS)?;
             watermarks.insert(&family.0, expected.generation)?;
             let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
@@ -504,6 +670,81 @@ mod tests {
         assert_eq!(store.incremental_head(identity.family)?, Some(current));
         assert!(store.retire_incremental(identity.family, current)?);
         assert!(store.incremental_head(identity.family)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_outbox_survives_restart_and_merges_undelivered_predecessors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        let identity = IncrementalIdentity {
+            family: ContentId::of(b"crate"),
+            disambiguator: ContentId::of(b"compiler"),
+        };
+        let location = temp.path().join("cas");
+        let store = NativeStore::open(&location)?;
+        let remote = NativeStore::open(&temp.path().join("remote"))?;
+        fs::write(root.join("query-cache"), b"remote first")?;
+        remote.remember_incremental(
+            identity,
+            remote.begin_incremental()?,
+            remote.capture_tree(&root)?,
+        )?;
+        let prior = IncrementalPredecessor {
+            worker: crate::PeerId::from_digest([2; 32]),
+            head: remote
+                .incremental_head(identity.family)?
+                .context("missing remote head")?,
+        };
+        fs::write(root.join("query-cache"), b"first")?;
+        let first = store
+            .publish_incremental(
+                identity,
+                store.begin_incremental()?,
+                store.capture_tree(&root)?,
+                vec![prior],
+            )?
+            .context("missing first notice")?;
+        fs::write(root.join("query-cache"), b"remote second")?;
+        remote.remember_incremental(
+            identity,
+            remote.begin_incremental()?,
+            remote.capture_tree(&root)?,
+        )?;
+        let other = IncrementalPredecessor {
+            worker: crate::PeerId::from_digest([3; 32]),
+            head: remote
+                .incremental_head(identity.family)?
+                .context("missing second remote head")?,
+        };
+        fs::write(root.join("query-cache"), b"second")?;
+        let second = store
+            .publish_incremental(
+                identity,
+                store.begin_incremental()?,
+                store.capture_tree(&root)?,
+                vec![other],
+            )?
+            .context("missing second notice")?;
+        assert!(store.has_incremental_announcements());
+        store.ack_incremental_announcement(identity.family, first.successor)?;
+        assert_eq!(store.incremental_announcement()?, Some(second.clone()));
+        drop(store);
+        let reopened = NativeStore::open(&location)?;
+        assert!(reopened.has_incremental_announcements());
+        let outstanding = reopened
+            .incremental_announcement()?
+            .context("outbox lost on restart")?;
+        assert_eq!(outstanding.successor, second.successor);
+        assert_eq!(outstanding.predecessors, vec![prior, other]);
+        reopened.ack_incremental_announcement(identity.family, second.successor)?;
+        assert!(!reopened.has_incremental_announcements());
+        assert!(reopened.incremental_announcement()?.is_none());
+        assert_eq!(
+            reopened.incremental_head(identity.family)?,
+            Some(second.successor)
+        );
         Ok(())
     }
 

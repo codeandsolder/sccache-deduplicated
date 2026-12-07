@@ -3489,7 +3489,11 @@ mod tests {
         let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
         fixture
             .rt
-            .block_on(baseline.retain_incremental(&fixture.store, Duration::from_secs(60)))?
+            .block_on(baseline.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
             .context("missing retained incremental successor")?;
         let (second, warm_link) = plan(43)?;
         assert_ne!(
