@@ -45,7 +45,7 @@ chmod +x "$root/bin/docker"
 reject_engine() {
     local expected=$1 status=0
     : > "$root/docker-calls"
-    "$here/run" --image "$digest" --update-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
+    "$here/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/log" >&2; exit 1; }
     [[ $(<"$root/docker-calls") == info ]]
     [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
@@ -75,7 +75,7 @@ MOCK
 chmod +x "$root/runner/sccache-runtime-profile"
 printf 'blocked\n' > "$root/engine-mode"
 status=0
-timeout 10 "$root/runner/run" --image "$digest" --update-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
+timeout 10 "$root/runner/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
 [[ $status == 43 ]] || { cat "$root/log" >&2; exit 1; }
 if kill -0 "$(<"$root/probe-pid")" 2>/dev/null; then exit 1; fi
 [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]

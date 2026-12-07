@@ -601,6 +601,17 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<R> {
         let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
+        self.control_until(operation, value, deadline).await
+    }
+
+    /// The caller sets the deadline for a passive, cancellable observation.
+    /// Ordinary control requests continue to use their short request budget.
+    pub(super) async fn control_until<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+        deadline: RequestDeadline,
+    ) -> Result<R> {
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;
@@ -615,16 +626,38 @@ impl NativeCacheClient {
         data: bytes::Bytes,
         deadline: RequestDeadline,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
-        Box::pin(self.action_wait(deadline.run(async move {
-            let (response, _) = self
-                .send_to_cache_async(operation, data, deadline, None)
-                .await?;
-            crate::http_client::read_bounded_bytes_async(
-                response.error_for_status()?,
-                usize::try_from(self.metadata_limit)?,
-            )
-            .await
-        })))
+        Box::pin(async move {
+            let result = self
+                .action_wait(deadline.run(async move {
+                    let (response, _) = self
+                        .send_to_cache_async(operation, data, deadline, None)
+                        .await?;
+                    crate::http_client::read_bounded_bytes_async(
+                        response.error_for_status()?,
+                        usize::try_from(self.metadata_limit)?,
+                    )
+                    .await
+                }))
+                .await;
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            if let Some(recovery) = &self.recovery
+                && result.as_ref().is_err_and(|error| {
+                    retryable_transport_error(error)
+                        || error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status)
+                            .is_some_and(|status| {
+                                matches!(
+                                    status,
+                                    http::StatusCode::GONE | http::StatusCode::CONFLICT
+                                )
+                            })
+                })
+            {
+                recovery.confirm(self).await;
+            }
+            result
+        })
     }
 
     // Only call for operations whose server-side mutation is replayable

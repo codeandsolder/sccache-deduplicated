@@ -226,6 +226,7 @@ struct PendingAction {
     unavailable: BTreeSet<(TreeId, ContentId)>,
     origin: Arc<()>,
     result: Option<ResultManifest>,
+    early: early::EarlyPublications,
 }
 
 impl PendingAction {
@@ -1388,6 +1389,7 @@ impl NativeSessions {
             Phase::Pending(pending) => {
                 let action = &mut **pending;
                 action.request.validate_output_contract(&manifest)?;
+                action.early.validate_result(&manifest)?;
                 if let Some(previous) = &action.result {
                     ensure!(
                         previous == &manifest,
@@ -1395,6 +1397,7 @@ impl NativeSessions {
                     );
                 } else {
                     action.result = Some(manifest);
+                    action.early.changed();
                     state.changes.send_replace(());
                 }
             }
@@ -2594,6 +2597,7 @@ impl NativeSessions {
 }
 
 mod admission;
+mod early;
 mod live;
 mod retention;
 mod telemetry;

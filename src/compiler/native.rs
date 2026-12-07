@@ -45,11 +45,11 @@ use super::{Compilation, CompileResult, NativePackaging};
 mod provenance_capture;
 
 struct DirectEndpoint {
-    #[cfg(feature = "dist-server")]
     config: NativeClientConfig,
     scheduler: Option<HTTPUrl>,
     client: Option<NativeCacheClient>,
     intermediates: crate::dist::native::result_session::Registry,
+    recovery: std::sync::OnceLock<Arc<crate::dist::native::recovery::Recovery>>,
 }
 
 enum Endpoint {
@@ -333,11 +333,11 @@ impl NativeCompilerClient {
         };
         Self {
             endpoint: Endpoint::Direct(Box::new(DirectEndpoint {
-                #[cfg(feature = "dist-server")]
                 config,
                 scheduler,
                 client: None,
                 intermediates: crate::dist::native::result_session::Registry::default(),
+                recovery: std::sync::OnceLock::new(),
             })),
             policy,
             toolchain_digests: installed_digest_cache(catalogs, None),
@@ -791,6 +791,41 @@ impl NativeCompilerClient {
         transport.report_live_traces(report).await
     }
 
+    pub(crate) fn prepare_recovery(&self) -> Result<()> {
+        let Endpoint::Direct(endpoint) = &self.endpoint else {
+            return Ok(());
+        };
+        if let Some(path) = &endpoint.config.scheduler_recovery_state {
+            let recovery = Arc::new(crate::dist::native::recovery::Recovery::new(path.clone())?);
+            anyhow::ensure!(
+                endpoint.recovery.set(recovery).is_ok(),
+                "scheduler recovery already initialized"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn watch_scheduler(self: Arc<Self>) {
+        let Endpoint::Direct(endpoint) = &self.endpoint else {
+            return;
+        };
+        let Some(recovery) = endpoint.recovery.get().cloned() else {
+            return;
+        };
+        loop {
+            let client = Arc::clone(&self);
+            match tokio::task::spawn_blocking(move || client.connect_http()).await {
+                Ok(Ok(client)) => {
+                    recovery.watch(&client).await;
+                    return;
+                }
+                Ok(Err(error)) => debug!("Initial scheduler recovery connection: {error:#}"),
+                Err(error) => warn!("Scheduler recovery connection task: {error:#}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     fn connect_http(&self) -> Result<NativeCacheClient> {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
@@ -800,7 +835,7 @@ impl NativeCompilerClient {
             .clone()
             .context("native submission requires a managed node")?;
         client.refresh_credentials();
-        Ok(client)
+        Ok(client.with_recovery(endpoint.recovery.get().cloned()))
     }
 
     async fn stage_lease(self: &Arc<Self>, pool: &tokio::runtime::Handle) -> Result<StageLease> {
@@ -1377,7 +1412,150 @@ fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> 
     Ok(())
 }
 
+/// Preserve the existing JSON diagnostic flags, adding only artifact events.
+/// Pretty JSON and human diagnostics do not provide the line protocol.
+fn enable_rust_artifact_messages(arguments: &mut Vec<Vec<u8>>) -> bool {
+    let mut format = None;
+    let mut json = None;
+    let mut iter = arguments.iter().enumerate();
+    while let Some((index, argument)) = iter.next() {
+        match argument.as_slice() {
+            b"--error-format" => format = iter.next().map(|(_, value)| value.as_slice()),
+            b"--json" => json = iter.next().map(|(index, _)| (index, false)),
+            value if value.starts_with(b"--error-format=") => {
+                format = value.strip_prefix(b"--error-format=");
+            }
+            value if value.starts_with(b"--json=") => json = Some((index, true)),
+            _ => {}
+        }
+    }
+    if format != Some(b"json") {
+        return false;
+    }
+    if let Some((index, glued)) = json {
+        let value = &mut arguments[index];
+        let flags = if glued {
+            &value[b"--json=".len()..]
+        } else {
+            value.as_slice()
+        };
+        if !flags
+            .split(|&byte| byte == b',')
+            .any(|flag| flag == b"artifacts")
+        {
+            if !flags.is_empty() {
+                value.push(b',');
+            }
+            value.extend_from_slice(b"artifacts");
+        }
+    } else {
+        arguments.push(b"--json=artifacts".to_vec());
+    }
+    true
+}
+
+#[test]
+fn internal_rust_artifact_messages_preserve_diagnostic_format() {
+    for (before, after) in [
+        (
+            vec!["--error-format=json", "--json=diagnostic-rendered-ansi"],
+            vec![
+                "--error-format=json",
+                "--json=diagnostic-rendered-ansi,artifacts",
+            ],
+        ),
+        (
+            vec!["--error-format", "json", "--json", "diagnostic-short"],
+            vec![
+                "--error-format",
+                "json",
+                "--json",
+                "diagnostic-short,artifacts",
+            ],
+        ),
+        (
+            vec!["--error-format=json"],
+            vec!["--error-format=json", "--json=artifacts"],
+        ),
+    ] {
+        let mut args = before.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+        assert!(enable_rust_artifact_messages(&mut args));
+        assert_eq!(
+            args,
+            after
+                .iter()
+                .map(|arg| arg.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        );
+        assert!(enable_rust_artifact_messages(&mut args));
+        assert_eq!(
+            args,
+            after
+                .iter()
+                .map(|arg| arg.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut args = vec![b"--error-format=pretty-json".to_vec()];
+    assert!(!enable_rust_artifact_messages(&mut args));
+    assert_eq!(args, vec![b"--error-format=pretty-json".to_vec()]);
+}
+
 impl CompilerPlan {
+    // Only normalized Rust invocations have delivery-only artifact messages.
+    // Keep early eligibility outside the semantic result key, and do not
+    // change user-visible diagnostics or exact-output compiler actions.
+    fn enable_early_metadata(&mut self) -> Result<()> {
+        if self.rust_argument_offset.is_none()
+            || !self.spec.outputs.values().any(|output| {
+                output.required
+                    && output.kind == OutputKind::File
+                    && output
+                        .path
+                        .as_path()
+                        .extension()
+                        .is_some_and(|ext| ext == "rlib")
+            })
+        {
+            return Ok(());
+        }
+        let mut names = BTreeSet::new();
+        for (name, output) in &self.spec.outputs {
+            if !output.required
+                || output.kind != OutputKind::File
+                || output
+                    .path
+                    .as_path()
+                    .extension()
+                    .is_none_or(|ext| ext != "rmeta")
+            {
+                continue;
+            }
+            let Some(parent) = self.destinations.get(name).and_then(|path| path.parent()) else {
+                continue;
+            };
+            if parent.is_dir()
+                && crate::build_runtime::intermediate_fs::intermediate_session(parent)?.is_some()
+            {
+                names.insert(name.clone());
+            }
+        }
+        if !names.is_empty() && enable_rust_artifact_messages(&mut self.spec.command.arguments) {
+            self.spec.early_outputs = names;
+        }
+        Ok(())
+    }
+
+    fn configure_delivery(&mut self, stdin: Option<&[u8]>, early_metadata: bool) -> Result<()> {
+        if let Some(stdin) = stdin {
+            self.attach_stdin(stdin)?;
+        }
+        if early_metadata {
+            self.enable_early_metadata()?;
+        }
+        Ok(())
+    }
+
     fn rust_response_required(&self) -> bool {
         self.rust_argument_offset.is_some_and(|offset| {
             super::rust_response::needs_response_file(
@@ -1815,6 +1993,7 @@ impl CompilerPlan {
         let compiler_result =
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
             scratch,
@@ -2363,6 +2542,7 @@ pub(super) async fn compile(
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
+    let internal_artifacts = !delivery.1.is_empty();
     let (requested_mode, key) = identity;
     let key = *key;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
@@ -2397,9 +2577,7 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
-            if let Some(stdin) = stdin {
-                plan.attach_stdin(&stdin)?;
-            }
+            plan.configure_delivery(stdin.as_deref(), internal_artifacts && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
         .await??;
@@ -2477,6 +2655,7 @@ mod tests {
             request_timeout_secs: 1,
             build_timeout_secs: 60,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: None,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
         });
@@ -2589,7 +2768,10 @@ mod tests {
             &leases,
             None,
             || Ok(()),
-            |_| {},
+            crate::build_runtime::ExecutionObserver {
+                phase: |_| {},
+                early: None,
+            },
         )?;
         if !result.status().success() {
             let mut stderr = Vec::new();

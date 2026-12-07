@@ -43,7 +43,7 @@ pub mod analytics;
 #[cfg(feature = "archive")]
 pub mod archive;
 mod graph;
-pub use graph::BuildGraph;
+pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
     ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
@@ -180,8 +180,8 @@ mod execution;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
-    CapturedExecution, CompilerCgroup, ExecutionPhase, ExecutionPolicy, ExecutionTimings,
-    acquire_execution_inputs, execute,
+    CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
+    ExecutionPhase, ExecutionPolicy, ExecutionTimings, acquire_execution_inputs, execute,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]

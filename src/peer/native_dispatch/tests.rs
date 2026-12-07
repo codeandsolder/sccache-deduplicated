@@ -55,6 +55,7 @@ fn worker(
 
 fn assignment(marker: u8) -> Result<NativeAssignment> {
     Ok(NativeAssignment {
+        scheduler_incarnation: 41,
         trace: None,
         estimated_result_bytes: None,
         receiver: None,
@@ -64,6 +65,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_blobs: BTreeMap::new(),
         input_closure: sccache::dist::NativeInputClosure::default(),
         spec: ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),
@@ -240,7 +242,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         assert!(dispatcher.native_metadata_limit() > 0);
         assert_eq!(dispatcher.tree_ingress().active_uploads(), 0);
         assert_eq!(
-            dispatcher.handle_reconcile_assignments(&[], Instant::now())?,
+            dispatcher.handle_reconcile_assignments(41, &[], Instant::now())?,
             0
         );
         assert!(!directory.path().join("scratch").exists());
@@ -358,6 +360,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
             &queue,
             &release,
         )?;
+        verify_scheduler_replacement(&dispatcher, &requester, &verification_rx, &states)?;
         Ok(())
     })();
     let _ = stop.send(());
@@ -552,7 +555,7 @@ fn verify_cancelled_delegation(
     // Cancellation must unwind an outstanding authorization without waiting
     // for the scheduler's blocked assignment transaction to respond.
     assert_eq!(
-        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
         1
     );
     assert_eq!(
@@ -560,7 +563,7 @@ fn verify_cancelled_delegation(
         (second, JobState::Complete)
     );
     assert_eq!(
-        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
         0
     );
     // The late result cannot start the cancelled compiler.
@@ -597,7 +600,7 @@ fn verify_cancelled_delegation(
     // original assignment is still idempotent while its receipt is retained.
     let cutoff = Instant::now();
     dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
-    assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
+    assert_eq!(dispatcher.reconcile(41, &HashSet::new(), cutoff), 0);
     dispatcher.assign(first, assignment(1)?, Arc::clone(requester))?;
     assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
     assert!(verification_rx.try_recv().is_err());
@@ -654,6 +657,30 @@ fn verify_stale_heartbeat_delegation(
         NativeRunResult::JobNotFound
     );
     dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
+    Ok(())
+}
+
+fn verify_scheduler_replacement(
+    dispatcher: &NativeDispatcher,
+    requester: &Arc<dyn ServerOutgoing>,
+    verification_rx: &mpsc::Receiver<JobId>,
+    states: &mpsc::Receiver<(JobId, JobState)>,
+) -> Result<()> {
+    let active = JobId(4);
+    dispatcher.assign(active, assignment(4)?, Arc::clone(requester))?;
+    assert_eq!(
+        verification_rx.recv_timeout(Duration::from_secs(5))?,
+        active
+    );
+    let cutoff = Instant::now();
+    assert!(dispatcher.reconcile(42, &HashSet::new(), cutoff) > 0);
+    assert_eq!(terminal(dispatcher, active)?, NativeRunResult::JobNotFound);
+    assert_eq!(
+        dispatcher.poll(JobId(3), NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
+    );
+    assert!(states.try_recv().is_err());
+    assert_eq!(dispatcher.reconcile(42, &HashSet::new(), Instant::now()), 0);
     Ok(())
 }
 

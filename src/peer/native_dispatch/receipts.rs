@@ -15,6 +15,7 @@ const METADATA_CHARGE: u64 = 512;
 const MAX_ENTRIES: usize = NativeQueueSnapshot::MAX_CAPACITY as usize;
 
 pub(super) struct Receipt {
+    pub scheduler_incarnation: u64,
     pub declaration: ContentId,
     pub ticket: Ticket,
     pub owner: Arc<dyn ServerOutgoing>,
@@ -82,6 +83,19 @@ impl Reservations {
         self.remove_reconciled(id);
     }
 
+    pub fn retire_incarnations(&mut self, current: u64, cutoff: Instant) -> usize {
+        let before = self.receipts.len();
+        self.receipts.retain(|_, entry| {
+            if entry.scheduler_incarnation != current && entry.completed_at < cutoff {
+                self.bytes = self.bytes.saturating_sub(entry.charge);
+                false
+            } else {
+                true
+            }
+        });
+        before - self.receipts.len()
+    }
+
     pub fn reconcile_reporters(&mut self, known: &HashSet<JobId>, cutoff: Instant) -> bool {
         let completed: Vec<_> = self
             .receipts
@@ -119,6 +133,9 @@ impl Reservations {
         reporter: Arc<dyn ServerOutgoing>,
     ) -> Option<Reservation> {
         let entry = self.active.remove(&id)?;
+        if entry.orphaned {
+            return Some(entry);
+        }
         let charge = result.charge().saturating_add(METADATA_CHARGE);
         debug_assert!(charge <= self.max_charge);
         self.bytes = self.bytes.saturating_add(charge);
@@ -126,6 +143,7 @@ impl Reservations {
         self.receipts.insert(
             id,
             Receipt {
+                scheduler_incarnation: entry.scheduler_incarnation,
                 declaration: entry.declaration,
                 ticket: entry.ticket,
                 owner: Arc::clone(&reporter),

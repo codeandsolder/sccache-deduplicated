@@ -810,6 +810,7 @@ impl ServerIncoming for FailingServer {
     }
     fn handle_reconcile_assignments(
         &self,
+        _scheduler_incarnation: u64,
         _assigned_job_ids: &[JobId],
         _heartbeat_started_at: std::time::Instant,
     ) -> Result<usize> {

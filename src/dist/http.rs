@@ -47,6 +47,9 @@ pub mod paths {
     use crate::dist::JobId;
 
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
+    pub const SCHEDULER_INCARNATION: &str = "/api/v1/scheduler/incarnation";
+    /// Maximum quiet interval for an authenticated incarnation watch.
+    pub const INCARNATION_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
     pub const SCHEDULER_MAINTENANCE_STATUS: &str = "/api/v1/scheduler/maintenance_status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
@@ -753,6 +756,38 @@ mod server {
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
+            .route(
+                paths::SCHEDULER_INCARNATION,
+                async_route(
+                    MethodFilter::GET,
+                    AdmissionClass::Watch,
+                    |state: Arc<SchedulerHttp<S>>, request| async move {
+                        if let Some(response) = role_error(&request, Role::Node) {
+                            return response;
+                        }
+                        let incarnation = state.handler.incarnation();
+                        if request
+                            .header("X-Sccache-Incarnation")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            == Some(incarnation)
+                        {
+                            // There is no transition inside this process. A replacement
+                            // closes the transport, waking the observer immediately.
+                            tokio::time::sleep(paths::INCARNATION_WATCH_INTERVAL).await;
+                        }
+                        logged(&state.request_count, &request, |req_id| {
+                            let status = try_or_500_log!(req_id, state.handler.handle_status());
+                            prepare_response(
+                                &request,
+                                &dist::SchedulerIncarnation {
+                                    epoch: incarnation,
+                                    compute_registered: status.max_jobs > 0,
+                                },
+                            )
+                        })
+                    },
+                ),
+            )
             .route(
                 paths::SCHEDULER_STATUS,
                 route(

@@ -91,7 +91,10 @@ impl<S: SchedulerIncoming> Receiver<S> {
             .as_ref()
             .is_some_and(|baseline| baseline.nonce == nonce && revision <= baseline.revision)
         {
-            return Ok(Reply { result: None });
+            return Ok(Reply {
+                scheduler_incarnation: handler.incarnation(),
+                result: None,
+            });
         }
         let reply =
             match payload {
@@ -120,6 +123,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
                         queue,
                     });
                     Reply {
+                        scheduler_incarnation: handler.incarnation(),
                         result: Some(result),
                     }
                 }
@@ -127,7 +131,10 @@ impl<S: SchedulerIncoming> Receiver<S> {
                     let Some(baseline) = state.baseline.as_mut().filter(|baseline| {
                         baseline.nonce == nonce && baseline.revision == patch.base
                     }) else {
-                        return Ok(Reply { result: None });
+                        return Ok(Reply {
+                            scheduler_incarnation: handler.incarnation(),
+                            result: None,
+                        });
                     };
                     let queue = patch.apply(&baseline.queue)?;
                     let result = handler.handle_worker_queue(id, &nonce, queue.clone())?;
@@ -135,7 +142,10 @@ impl<S: SchedulerIncoming> Receiver<S> {
                         baseline.queue = queue;
                         baseline.revision = revision;
                     }
-                    Reply { result }
+                    Reply {
+                        scheduler_incarnation: handler.incarnation(),
+                        result,
+                    }
                 }
             };
         drop(state);

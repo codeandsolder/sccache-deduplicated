@@ -27,11 +27,15 @@ impl Submission {
             !self.config.client_side_mode,
             "node submission cannot use caller-owned compilation"
         );
-        let config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
-        anyhow::ensure!(
-            config.dist.native.is_some(),
-            "node submission requires native CAS"
-        );
+        let mut config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
+        let native = config
+            .dist
+            .native
+            .as_mut()
+            .context("node submission requires native CAS")?;
+        native
+            .scheduler_recovery_state
+            .get_or_insert_with(|| self.socket.with_file_name("scheduler-state"));
         Ok((self.socket, config))
     }
 }
@@ -239,6 +243,38 @@ max_result_bytes = 1073741824
         assert!(current.submission.config.dist.cluster.is_none());
         assert_eq!(current.traces, legacy.traces);
         assert!(NodeConfig::migrate(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn node_submission_publishes_recovery_state_beside_socket() -> Result<()> {
+        let (mut client, _) = roles()?;
+        let (_, config) = client.clone().into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(PathBuf::from("/run/sccache/scheduler-state"))
+        );
+        let custom = PathBuf::from("/run/custom/recovery");
+        client
+            .config
+            .dist
+            .native
+            .as_mut()
+            .context("missing native config")?
+            .scheduler_recovery_state = Some(custom.clone());
+        let (_, config) = client.into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(custom)
+        );
         Ok(())
     }
 

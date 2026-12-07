@@ -111,6 +111,8 @@ impl Terminal {
 
 struct Reservation {
     ticket: sccache::build_runtime::wire::Ticket,
+    scheduler_incarnation: u64,
+    orphaned: bool,
     declaration: ContentId,
     accepted_at: Instant,
     phase_since: Instant,
@@ -622,11 +624,12 @@ impl ServerIncoming for NativeDispatcher {
 
     fn handle_reconcile_assignments(
         &self,
+        scheduler_incarnation: u64,
         assigned_job_ids: &[JobId],
         heartbeat_started_at: Instant,
     ) -> Result<usize> {
         let known = assigned_job_ids.iter().copied().collect();
-        Ok(self.reconcile(&known, heartbeat_started_at))
+        Ok(self.reconcile(scheduler_incarnation, &known, heartbeat_started_at))
     }
 
     fn capabilities(&self) -> WorkerCapabilities {
@@ -834,6 +837,8 @@ impl NativeDispatcher {
         }
         entry.insert(Reservation {
             ticket: spec.ticket,
+            scheduler_incarnation: spec.scheduler_incarnation,
+            orphaned: false,
             declaration,
             accepted_at: now,
             phase_since: now,
@@ -895,28 +900,43 @@ impl NativeDispatcher {
         self.shared.worker.placement(self.snapshot())
     }
 
-    pub(super) fn reconcile(&self, known: &HashSet<JobId>, cutoff: Instant) -> usize {
+    pub(super) fn reconcile(
+        &self,
+        scheduler_incarnation: u64,
+        known: &HashSet<JobId>,
+        cutoff: Instant,
+    ) -> usize {
         let mut reservations = self
             .shared
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Retain active reservations until their owning stage drains. A
-        // terminal result is independent of the scheduler job's lifetime.
         let mut removed = 0;
-        for (id, entry) in &reservations.active {
-            if entry.accepted_at < cutoff && !known.contains(id) && !entry.cancelled.is_cancelled()
-            {
+        for (id, entry) in &mut reservations.active {
+            if entry.accepted_at >= cutoff {
+                continue;
+            }
+            if entry.scheduler_incarnation != scheduler_incarnation && !entry.orphaned {
+                entry.orphaned = true;
+                entry.cancelled.cancel();
+                removed += 1;
+            } else if !known.contains(id) && !entry.cancelled.is_cancelled() {
                 entry.cancelled.cancel();
                 removed += 1;
             }
         }
+        let retired = reservations.retire_incarnations(scheduler_incarnation, cutoff);
         let reconciled = reservations.reconcile_reporters(known, cutoff);
         drop(reservations);
-        if reconciled {
+        if retired != 0 {
+            for changed in &self.shared.receipt_changes {
+                changed.send_replace(());
+            }
+        }
+        if reconciled || retired != 0 {
             self.shared.queue_changed.send_replace(());
         }
-        removed
+        removed + retired
     }
 
     async fn watch(&self, id: JobId, after: Option<NativeJobPhase>) -> Option<NativeJobPhase> {

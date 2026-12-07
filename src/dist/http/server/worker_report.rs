@@ -55,6 +55,7 @@ struct Update {
 
 #[derive(Serialize, Deserialize)]
 struct Reply {
+    scheduler_incarnation: u64,
     result: Option<HeartbeatServerResult>,
 }
 
@@ -167,7 +168,10 @@ impl<S: ServerIncoming> Publisher<S> {
             drop(update);
             let reply =
                 tokio::time::timeout(super::HEARTBEAT_TIMEOUT, link.call(REPORT, bytes)).await??;
-            let Reply { result } = sccache_cluster_identity::mesh::decode(&reply)?;
+            let Reply {
+                scheduler_incarnation,
+                result,
+            } = sccache_cluster_identity::mesh::decode(&reply)?;
             let Some(result) = result else {
                 baseline = None;
                 samples.reset_immediately();
@@ -178,8 +182,11 @@ impl<S: ServerIncoming> Publisher<S> {
                 *ready = true;
                 became_ready
             });
-            self.handler
-                .handle_reconcile_assignments(&result.assigned_job_ids, captured)?;
+            self.handler.handle_reconcile_assignments(
+                scheduler_incarnation,
+                &result.assigned_job_ids,
+                captured,
+            )?;
             baseline = Some(Baseline {
                 revision: *revision,
                 captured,
