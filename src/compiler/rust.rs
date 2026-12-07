@@ -60,6 +60,7 @@ mod command;
 mod crate_types;
 mod input_evidence;
 mod input_roles;
+mod operands;
 use input_roles::{
     RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
     split_link_coordinate_identity,
@@ -285,7 +286,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"25";
+const CACHE_VERSION: &[u8] = b"26";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -1419,19 +1420,19 @@ impl RustPathRemapping {
         canonical: Option<&CanonicalRustPaths>,
         automatic: bool,
     ) -> Self {
-        let normalize = |value: &OsStr| {
-            canonical.map_or_else(|| value.to_owned(), |paths| paths.normalize_os_value(value))
-        };
         let mut prefixes = Vec::new();
         if automatic {
             prefixes.push((cwd.to_owned(), PathBuf::from(NATIVE_REMAPPED_CWD)));
         }
         for arg in arguments {
-            if let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg {
-                let value = normalize(value);
-                if let Some((from, to)) = value.to_str().and_then(|value| value.rsplit_once('=')) {
-                    prefixes.push((PathBuf::from(from), PathBuf::from(to)));
-                }
+            if let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg
+                && let Some((from, to)) = operands::remap_prefix(value)
+            {
+                let from = canonical.map_or_else(
+                    || PathBuf::from(from),
+                    |paths| PathBuf::from(paths.os_to_canonical(from)),
+                );
+                prefixes.push((from, PathBuf::from(to)));
             }
         }
         if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
@@ -1440,7 +1441,7 @@ impl RustPathRemapping {
             }
             _ => None,
         }) {
-            prefixes.push((cwd.to_owned(), PathBuf::from(normalize(OsStr::new(prefix)))));
+            prefixes.push((cwd.to_owned(), PathBuf::from(prefix)));
         }
         Self { prefixes }
     }
@@ -2585,20 +2586,10 @@ impl IntoArg for ArgCodegen {
             make_os_string!(opt)
         }
     }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let Self { opt, value } = self;
-        Ok(match value {
-            Some(value)
-                if option_is(&opt, "profile-use") || option_is(&opt, "profile-sample-use") =>
-            {
-                format!(
-                    "{opt}={}",
-                    PathBuf::from(value).into_arg_string(transformer)?
-                )
-            }
-            Some(value) => format!("{opt}={value}"),
-            None => opt,
-        })
+    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
+        self.into_arg_os_string()
+            .into_string()
+            .map_err(super::args::ArgToStringError::InvalidUnicode)
     }
 }
 
@@ -3204,91 +3195,6 @@ fn parse_arguments(
         has_json,
         target_json,
     })
-}
-
-/// Resolve typed path operands in the physical namespace. The same arguments
-/// feed hashing, the local sandbox and the worker; in particular, a relative
-/// output directory can otherwise land under /build instead of /target.
-fn relocate_rust_operands(
-    arguments: &mut [Argument<ArgData>],
-    canonical: &CanonicalRustPaths,
-    cwd: &Path,
-) -> Option<()> {
-    use super::canonical_paths::physical_operand;
-
-    let relocate_path = |path: &mut PathBuf| {
-        if path.is_absolute()
-            && !path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Some(());
-        }
-        let physical = physical_operand(cwd, path)?;
-        if !canonical.root_is_known(&physical) {
-            return None;
-        }
-        // Preserve the existing absolute spelling unless normalization is
-        // necessary. Relative operands must be mapped independently of cwd.
-        *path = physical;
-        Some(())
-    };
-
-    for argument in arguments {
-        let path = match argument {
-            Argument::WithValue(
-                _,
-                OutDir(path)
-                | Extern(ArgExtern {
-                    path: Some(path), ..
-                })
-                | LinkPath(ArgLinkPath { path, .. })
-                | Target(ArgTarget::Path(path))
-                | ClippyMetadata(path),
-                _,
-            ) => path,
-            Argument::WithValue(
-                _,
-                CodeGen(ArgCodegen {
-                    opt,
-                    value: Some(value),
-                }),
-                _,
-            ) if option_is(opt, "profile-use") || option_is(opt, "profile-sample-use") => {
-                let mut path = PathBuf::from(&*value);
-                relocate_path(&mut path)?;
-                *value = path.into_os_string().into_string().ok()?;
-                continue;
-            }
-            // Source spelling is observable through file!(). Keep a relative
-            // source operand only if it still reaches the mapped input.
-            Argument::Raw(input) => {
-                let path = Path::new(input);
-                if path.is_relative() {
-                    let physical = physical_operand(cwd, path)?;
-                    let mapped = canonical.to_canonical(&physical);
-                    let virtual_path = canonical.canonical_cwd(cwd).join(path);
-                    let mut normalized = PathBuf::new();
-                    for component in virtual_path.components() {
-                        match component {
-                            std::path::Component::ParentDir => {
-                                normalized.pop();
-                            }
-                            std::path::Component::CurDir => {}
-                            other => normalized.push(other),
-                        }
-                    }
-                    if normalized != mapped {
-                        return None;
-                    }
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        relocate_path(path)?;
-    }
-    Some(())
 }
 
 fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
@@ -3914,7 +3820,10 @@ where
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
-                !needs_literal_argfile && !explicit_alias && !self.parsed_args.exact_outputs
+                !needs_literal_argfile
+                    && !explicit_alias
+                    && !self.parsed_args.exact_outputs
+                    && !operands::requires_physical_layout(&effective_arguments)
             })
             .and_then(|output_dir| {
                 CanonicalRustPaths::from_env_with_output_dir(
@@ -4795,7 +4704,7 @@ where
 
         if let Some(canonical) = canonical_paths.as_ref() {
             let mut relocated = effective_arguments.clone();
-            if relocate_rust_operands(&mut relocated, canonical, &cwd).is_some() {
+            if operands::prepare(&mut relocated, canonical, &cwd).is_some() {
                 if !native_discovery {
                     remove_dep_info_emit(&mut relocated);
                 }
@@ -4818,39 +4727,26 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
-        // TODO: this doesn't produce correct arguments if they should be concatenated - should use iter_os_strings
-        let os_string_arguments: Vec<(OsString, Option<OsString>)> = effective_arguments
+        let hash_os_string_arguments = effective_arguments
             .iter()
-            .map(|arg| {
-                (
-                    arg.flag_or_raw().to_owned(),
-                    match arg {
-                        Argument::WithValue(_, value, _) => {
-                            Some(value.clone().into_arg_os_string())
-                        }
+            .filter(|argument| !self.parsed_args.split_link || !native_link_only_argument(argument))
+            .map(|argument| {
+                let mut argument = argument.clone();
+                if let Some(paths) = &canonical_paths {
+                    operands::map_paths(&mut argument, |_, path| {
+                        Some(PathBuf::from(paths.os_to_canonical(path.as_os_str())))
+                    })
+                    .context("invalid canonical Rust operand")?;
+                }
+                Ok((
+                    argument.flag_or_raw().to_owned(),
+                    match argument {
+                        Argument::WithValue(_, value, _) => Some(value.into_arg_os_string()),
                         _ => None,
                     },
-                )
+                ))
             })
-            .collect();
-        let hash_os_string_arguments = os_string_arguments
-            .iter()
-            .zip(&effective_arguments)
-            .filter(|(_, argument)| {
-                !self.parsed_args.split_link || !native_link_only_argument(argument)
-            })
-            .map(|((arg, val), _)| {
-                canonical_paths.as_ref().map_or_else(
-                    || (arg.clone(), val.clone()),
-                    |canonical| {
-                        (
-                            canonical.normalize_os_value(arg),
-                            val.as_ref().map(|val| canonical.normalize_os_value(val)),
-                        )
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         let extern_operands = extern_operands(
             &self.parsed_args.arguments,
@@ -9569,21 +9465,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
-    fn test_profile_use_path_transforms_for_worker() {
-        let arg = ArgCodegen {
-            opt: "profile-use".into(),
-            value: Some("/profiles/merged.profdata".into()),
-        };
-        let transformed = arg
-            .into_arg_string(&mut |path| {
-                assert_eq!(path, Path::new("/profiles/merged.profdata"));
-                Some("/worker/profiles/merged.profdata".into())
-            })
-            .unwrap();
-        assert_eq!(transformed, "profile-use=/worker/profiles/merged.profdata");
-    }
-
-    #[test]
     fn test_generate_hash_key_profile_use() {
         // The profile is an input: rustc lists it in its dep-info, which is how its
         // contents reach the key. As an output it was rewritten on every cache hit, and
@@ -9646,7 +9527,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     fn hash_key<F>(
         f: &TestFixture,
-        args: &[&'static str],
+        args: &[&str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
     ) -> ContentId
@@ -9658,7 +9539,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     fn hash_key_for_compiler<F>(
         f: &TestFixture,
-        args: &[&'static str],
+        args: &[&str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
         executable: &str,
@@ -10217,6 +10098,88 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     .any(|(key, actual)| key == name && OsStr::new(actual) == value)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn relocated_rust_arguments_preserve_literal_cfg_and_remap_destinations() -> Result<()> {
+        let rustc = std::env::var_os("RUSTC")
+            .or_else(|| option_env!("RUSTC").map(OsString::from))
+            .map(PathBuf::from)
+            .or_else(|| which::which("rustc").ok())
+            .context("rustc not found")?;
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        let root = compilation.cwd.join("source");
+        let worker = temp.path().join("worker");
+        let destination = root.join("literal");
+        let expected = destination.join("lib.rs");
+        for directory in [&root, &worker] {
+            fs::create_dir_all(directory.join("out"))?;
+            fs::write(
+                directory.join("lib.rs"),
+                format!(
+                    r#"#[cfg(not(flavor={literal:?}))] compile_error!("literal cfg was changed");
+const _: () = {{
+    let actual = file!().as_bytes();
+    let expected = {expected:?}.as_bytes();
+    assert!(actual.len() == expected.len());
+    let mut i = 0;
+    while i < expected.len() {{
+        assert!(actual[i] == expected[i]);
+        i += 1;
+    }}
+}};
+"#,
+                    literal = root.to_str().context("source root")?,
+                    expected = expected.to_str().context("expected source path")?,
+                ),
+            )?;
+        }
+        let args = [
+            root.join("lib.rs").into_os_string(),
+            "--crate-name=typed_operands".into(),
+            "--crate-type=lib".into(),
+            "--emit=metadata".into(),
+            "--out-dir".into(),
+            root.join("out").into_os_string(),
+            format!("--cfg=flavor={:?}", root.to_str().context("source root")?).into(),
+            format!(
+                "--remap-path-prefix={}={}",
+                root.display(),
+                destination.display()
+            )
+            .into(),
+        ];
+        let parsed = match parse_arguments(&args, &root, NativeLinkPolicy::Unsupported) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => bail!("unexpected Rust argument result: {other:?}"),
+        };
+        compilation.arguments = parsed.arguments;
+        compilation.exact_outputs = true;
+        let mut transformer = dist::PathTransformer::new();
+        transformer.add_root_mapping(root.clone(), worker.to_str().context("worker root")?);
+        let relocated = compilation.native_arguments(&mut transformer)?;
+        let baseline = process::Command::new(&rustc)
+            .current_dir(&root)
+            .args(&args)
+            .output()?;
+        anyhow::ensure!(
+            baseline.status.success(),
+            "baseline rustc failed: {}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        let result = process::Command::new(rustc)
+            .current_dir(&worker)
+            .args(&relocated)
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "relocated rustc failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(worker.join("out/libtyped_operands.rmeta").is_file());
         Ok(())
     }
 
@@ -10987,7 +10950,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
-    fn test_canonical_hash_equal_across_physical_roots() {
+    fn test_canonical_hash_equal_across_physical_roots() -> Result<()> {
         fn mk_manifest(tempdir: &Path) -> Result<()> {
             create_file(tempdir, "Cargo.toml", |mut f| {
                 f.write_all(b"[package]\nname='foo'\nversion='0.0.0'\n")
@@ -11045,6 +11008,26 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             hash_key(&a, &args, &env_a, mk_manifest),
             hash_key(&b, &args, &env_b, mk_manifest)
         );
+        let literal_a = format!(
+            "flavor={:?}",
+            a.tempdir.path().to_str().context("test root")?
+        );
+        let literal_b = format!(
+            "flavor={:?}",
+            b.tempdir.path().to_str().context("test root")?
+        );
+        let key = |fixture: &TestFixture, env: &[(OsString, OsString)], literal: &str| {
+            let args = args
+                .iter()
+                .copied()
+                .chain(["--cfg", literal])
+                .collect::<Vec<_>>();
+            hash_key(fixture, &args, env, mk_manifest)
+        };
+        let original = key(&a, &env_a, &literal_a);
+        assert_eq!(original, key(&b, &env_b, &literal_a));
+        assert_ne!(original, key(&b, &env_b, &literal_b));
+        Ok(())
     }
 
     #[test]

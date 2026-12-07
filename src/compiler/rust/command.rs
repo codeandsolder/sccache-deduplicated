@@ -42,28 +42,30 @@ impl RustCompilation {
             native_cwd_remap(&cwd)
         });
         let mut arguments = Vec::with_capacity(self.arguments.len() + 2);
-        for (index, argument) in remap.iter().chain(&self.arguments).enumerate() {
-            if let Argument::Raw(input) = argument {
-                // Positional input was not represented as a typed path.
-                arguments.push(transformer.as_dist(Path::new(input)).with_context(|| {
-                    format!("native Rust positional argument {index} has no worker mapping")
-                })?);
-            } else {
-                for value in argument.iter_strings(|path| transformer.as_dist(path)) {
-                    arguments.push(
-                        value.with_context(|| {
-                            format!("cannot lower native Rust argument {index}")
-                        })?,
-                    );
-                }
-            }
-        }
-        if let Some(canonical) = &self.canonical_paths {
-            for argument in &mut arguments {
-                *argument = canonical
-                    .normalize_os_value(OsStr::new(argument))
-                    .into_string()
-                    .map_err(|_| anyhow!("normalized Rust argument is not Unicode"))?;
+        // The automatically generated remap is already in worker coordinates.
+        arguments.extend(
+            remap
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow!("Rust cwd remap is not Unicode"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+        for (index, argument) in self.arguments.iter().enumerate() {
+            let mut argument = argument.clone();
+            super::operands::map_paths(&mut argument, |_, path| {
+                transformer.as_dist(path).map(std::path::PathBuf::from)
+            })
+            .with_context(|| format!("cannot lower native Rust path operand {index}"))?;
+            for value in argument.iter_os_strings() {
+                arguments.push(
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow!("native Rust argument {index} is not Unicode"))?,
+                );
             }
         }
         Ok(arguments)

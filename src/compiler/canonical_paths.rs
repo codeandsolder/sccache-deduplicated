@@ -740,6 +740,25 @@ impl CanonicalRustPaths {
         self.roots.normalize(value)
     }
 
+    /// A user remap is a single prefix substitution. It can only be moved
+    /// into a relocated namespace if it has exactly the same scope and
+    /// suffixes in every independent root (including physical aliases).
+    pub(super) fn remap_prefix_is_relocatable(&self, prefix: &Path) -> bool {
+        let logical = self.to_canonical(prefix);
+        self.roots.iter().all(|root| {
+            root.aliases.iter().all(|alias| {
+                let destination = self.to_canonical(alias);
+                if let Ok(suffix) = alias.strip_prefix(prefix) {
+                    destination == logical.join(suffix)
+                } else if prefix.starts_with(alias) {
+                    true
+                } else {
+                    !destination.starts_with(&logical) && !logical.starts_with(destination)
+                }
+            })
+        })
+    }
+
     pub(crate) fn canonical_cwd(&self, cwd: &Path) -> PathBuf {
         self.to_canonical(cwd)
     }

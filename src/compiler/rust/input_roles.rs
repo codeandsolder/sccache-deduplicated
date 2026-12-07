@@ -144,7 +144,7 @@ pub(super) fn split_link_coordinate_identity(
     if let Some(path) = out_dir {
         digest.update(&[1]);
         let operand =
-            canonical.map_or_else(|| path.to_owned(), |paths| paths.normalize_os_value(path));
+            canonical.map_or_else(|| path.to_owned(), |paths| paths.os_to_canonical(path));
         super::super::c::hash_length_prefixed(&mut digest, operand.as_encoded_bytes());
     } else {
         digest.update(&[0]);

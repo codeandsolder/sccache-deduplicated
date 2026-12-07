@@ -48,6 +48,16 @@ requests; the active graph resolves those requests after source acquisition.
   Other explicitly observed variables, including temporary paths,
   retain the original value, using a physical input layout where necessary. Without canonical
   execution, the original paths are retained.
+- Rust argument relocation is operand-aware: source paths, externs, search
+  directories, explicit targets and profile inputs use the same path mapping
+  for identity and execution. Literal cfg predicates, crate metadata, runtime
+  profile destinations and user remap destinations retain their exact bytes.
+  Only the source side of an absolute remap prefix is relocated. A prefix
+  crossing independently relocated roots or indistinguishable aliases retains
+  the physical namespace unless the substitution commutes with the layout.
+  Opaque linker and LLVM argument languages retain the exact physical
+  namespace rather than having embedded strings guessed to be file operands.
+  Compiler result identity follows this argument contract.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
   preserved. Worker service environment variables are not inherited.
