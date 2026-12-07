@@ -2100,16 +2100,20 @@ fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow:
     let compiler = which("gcc")?;
     let cwd = case.root.path();
     fs::write(cwd.join("native.c"), "int main(void) { return 0; }\n")?;
-    let compile = |refresh| {
+    let compile = |refresh, frame_pointer: &str, seed: Option<&str>| {
         let mut command = sccache_command();
         command.arg(&compiler).current_dir(cwd).args([
             "--coverage",
-            "-g",
+            "-O2",
+            frame_pointer,
             "-c",
             "native.c",
             "-o",
             "native.o",
         ]);
+        if let Some(seed) = seed {
+            command.arg(seed);
+        }
         if refresh {
             command.env("SCCACHE_RECACHE", "1");
         }
@@ -2119,9 +2123,10 @@ fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow:
             fs::read(cwd.join("native.gcno"))?,
         ))
     };
-    let first = compile(false)?;
+    let first = compile(false, "-fomit-frame-pointer", None)?;
     std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(first, compile(true)?);
+    assert_eq!(first, compile(true, "-fomit-frame-pointer", None)?);
+    assert_eq!(first, compile(true, "-fno-omit-frame-pointer", None)?);
     sccache_command()
         .arg(&compiler)
         .current_dir(cwd)
@@ -2138,6 +2143,21 @@ fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow:
         .arg("native.c")
         .assert()
         .success();
+    // Explicit user seeds remain compiler-observable in DWARF.
+    for seed in ["-frandom-seed=0x1234", "-frandom-seed=0x5678"] {
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args(["-g", "-c", "native.c", "-o", "explicit.o", seed])
+            .assert()
+            .success();
+        let object = fs::read(cwd.join("explicit.o"))?;
+        assert!(
+            object
+                .windows(seed.len())
+                .any(|bytes| bytes == seed.as_bytes())
+        );
+    }
     Ok(())
 }
 

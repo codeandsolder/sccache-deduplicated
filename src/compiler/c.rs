@@ -2486,7 +2486,6 @@ where
                     cwd: &cwd,
                     paths: canonical_native.as_ref(),
                     compiler: compiler_digest,
-                    semantic_args: &common_and_arch_args,
                     preprocessed: &key_input,
                 })
         {

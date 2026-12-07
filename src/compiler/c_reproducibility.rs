@@ -1,7 +1,7 @@
 //! Compiler-realized reproducibility options. Never discard an option from
 //! the result key without applying the same lowering to the worker command.
 use super::Language;
-use super::c::{CCompilerKind, ParsedArguments, hash_arguments, hash_length_prefixed};
+use super::c::{CCompilerKind, ParsedArguments, hash_length_prefixed};
 use super::canonical_native::NativeSourcePaths;
 use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
@@ -24,7 +24,6 @@ pub(super) struct SeedInput<'a> {
     pub cwd: &'a Path,
     pub paths: Option<&'a NativeSourcePaths>,
     pub compiler: ContentId,
-    pub semantic_args: &'a [OsString],
     pub preprocessed: &'a [u8],
 }
 
@@ -35,7 +34,6 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
         cwd,
         paths,
         compiler,
-        semantic_args,
         preprocessed,
     } = input;
     if kind != CCompilerKind::Gcc
@@ -61,7 +59,7 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
         return None;
     }
     let mut digest = CompilerKeyHasher::new();
-    digest.delimiter(b"native-gcc-translation-unit-seed-v1");
+    digest.delimiter(b"native-gcc-translation-unit-seed-v2");
     digest.update(compiler.as_bytes());
     digest.delimiter(args.language.as_str().as_bytes());
     let source = cwd.join(&args.input);
@@ -71,7 +69,9 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
         |paths| paths.map_bytes(bytes),
     );
     hash_length_prefixed(&mut digest, &logical);
-    hash_arguments(&mut digest, semantic_args, &[]);
+    // Distinguish same-named independent units with different frontend
+    // input, but do not include backend switches: equivalent options must
+    // not acquire different generated names, stamps or DWARF producers.
     digest.update(preprocessed);
     // GCC accepts a numeric seed directly. Set the high bit so a zero seed
     // can never request its implicit random fallback.
