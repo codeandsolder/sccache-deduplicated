@@ -716,7 +716,7 @@ impl EvictionScan<'_> {
             let (id, value) = entry?;
             let result = ResultId(*id.value());
             let aliases = result_actions.get(&result.0)?;
-            ensure!(aliases.len() != 0, "missing native result alias");
+            ensure!(!aliases.is_empty(), "missing native result alias");
             let disappearing = if aliases.len() == 1 {
                 BTreeSet::from([result.0])
             } else {
