@@ -68,8 +68,8 @@ impl Roster {
         let watch = mesh.register(ROSTER_WATCH, move |_, body| {
             let roster = Arc::clone(&roster);
             async move {
-                let query: Query = bincode::deserialize(&body)?;
-                Ok(bincode::serialize(&roster.page(query).await?)?)
+                let query: Query = sccache_cluster_identity::mesh::decode(&body)?;
+                sccache_cluster_identity::mesh::encode(&roster.page(query).await?)
             }
         })?;
         let roster = Arc::clone(self);
@@ -80,7 +80,7 @@ impl Roster {
                     peer.role == Role::Worker,
                     "only serving members may advertise endpoints"
                 );
-                let routes: RouteSet = bincode::deserialize(&body)?;
+                let routes: RouteSet = sccache_cluster_identity::mesh::decode(&body)?;
                 let _lease = roster.advertise(Advertisement {
                     peer: peer.id,
                     role: peer.role,

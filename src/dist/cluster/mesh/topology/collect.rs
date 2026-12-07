@@ -220,8 +220,11 @@ impl ReportOwner {
         };
         let mut links = Vec::new();
         loop {
-            let reply = self.link.call(WATCH, bincode::serialize(&query)?).await?;
-            let page: Report = bincode::deserialize(&reply)?;
+            let reply = self
+                .link
+                .call(WATCH, sccache_cluster_identity::mesh::encode(&query)?)
+                .await?;
+            let page: Report = sccache_cluster_identity::mesh::decode(&reply)?;
             if query.revision != Some(page.revision) {
                 links.clear();
             }

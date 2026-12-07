@@ -23,13 +23,13 @@ pub(super) fn register(
                 peer.role == Role::Worker,
                 "revocation subscription requires worker identity"
             );
-            let after = bincode::deserialize(&request)?;
+            let after = sccache_cluster_identity::mesh::decode(&request)?;
             let snapshot = enrollment
                 .authority()
                 .registry()
                 .watch_revocations(after)
                 .await?;
-            Ok(bincode::serialize(&snapshot)?)
+            sccache_cluster_identity::mesh::encode(&snapshot)
         }
     })
 }
@@ -69,8 +69,10 @@ async fn receive(
     let _guard = lifetime.clone().drop_guard();
     let mut revision = None;
     loop {
-        let bytes = link.call(WATCH, bincode::serialize(&revision)?).await?;
-        let (next, revoked): (u64, Vec<_>) = bincode::deserialize(&bytes)?;
+        let bytes = link
+            .call(WATCH, sccache_cluster_identity::mesh::encode(&revision)?)
+            .await?;
+        let (next, revoked): (u64, Vec<_>) = sccache_cluster_identity::mesh::decode(&bytes)?;
         revocations.update(&lifetime, revoked);
         mesh.recheck_authorization();
         revision = Some(next);

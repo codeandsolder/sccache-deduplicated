@@ -259,74 +259,6 @@ mod server {
         validation
     });
 
-    #[derive(Debug)]
-    pub enum BincodeInputError {
-        BodyAlreadyExtracted,
-        WrongContentType,
-        BodyTooLarge,
-        BodyReadError(std::io::Error),
-        ParseError(bincode::Error),
-    }
-    impl From<bincode::Error> for BincodeInputError {
-        fn from(err: bincode::Error) -> Self {
-            Self::ParseError(err)
-        }
-    }
-    impl std::error::Error for BincodeInputError {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            match *self {
-                Self::ParseError(ref e) => Some(e),
-                Self::BodyReadError(ref e) => Some(e),
-                _ => None,
-            }
-        }
-    }
-    impl std::fmt::Display for BincodeInputError {
-        fn fmt(
-            &self,
-            fmt: &mut std::fmt::Formatter<'_>,
-        ) -> std::result::Result<(), std::fmt::Error> {
-            write!(
-                fmt,
-                "{}",
-                match *self {
-                    Self::BodyAlreadyExtracted => {
-                        "the body of the request was already extracted"
-                    }
-                    Self::WrongContentType => {
-                        "the request didn't have a binary content type"
-                    }
-                    Self::BodyTooLarge => "control-plane request body exceeds limit",
-                    Self::BodyReadError(_) => "error reading control-plane request body",
-                    Self::ParseError(_) => "error while parsing the bincode body",
-                }
-            )
-        }
-    }
-    fn bincode_input<O>(request: &Request) -> std::result::Result<O, BincodeInputError>
-    where
-        O: serde::de::DeserializeOwned,
-    {
-        if let Some(header) = request.header("Content-Type") {
-            if !header.starts_with("application/octet-stream") {
-                return Err(BincodeInputError::WrongContentType);
-            }
-        } else {
-            return Err(BincodeInputError::WrongContentType);
-        }
-
-        let bytes = request
-            .read_buffered(transport::CONTROL_REQUEST_LIMIT)
-            .map_err(|error| match error {
-                transport::BoundedReadError::TooLarge => BincodeInputError::BodyTooLarge,
-                transport::BoundedReadError::AlreadyExtracted => {
-                    BincodeInputError::BodyAlreadyExtracted
-                }
-                transport::BoundedReadError::Io(error) => BincodeInputError::BodyReadError(error),
-            })?;
-        transport::decode_bincode(&bytes).map_err(From::from)
-    }
-
     #[derive(Serialize)]
     pub struct ErrJson {
         description: String,
@@ -376,33 +308,6 @@ mod server {
             try_or_err_and_log!($reqid, StatusCode::BAD_REQUEST, $result)
         };
     }
-    macro_rules! try_bincode_result {
-        ($reqid:expr, $result:expr) => {{
-            match $result {
-                Ok(value) => value,
-                Err(error) => {
-                    let status = match &error {
-                        BincodeInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                        BincodeInputError::BodyReadError(source)
-                            if source.kind() == std::io::ErrorKind::TimedOut =>
-                        {
-                            StatusCode::REQUEST_TIMEOUT
-                        }
-                        _ => StatusCode::BAD_REQUEST,
-                    };
-                    warn!("Res {} error: {}", $reqid, error);
-                    return (status, Json(ErrJson::from_err(&error))).into_response();
-                }
-            }
-        }};
-    }
-
-    macro_rules! try_bincode_input {
-        ($reqid:expr, $request:expr) => {
-            try_bincode_result!($reqid, bincode_input($request))
-        };
-    }
-
     macro_rules! try_or_500_log {
         ($reqid:expr, $result:expr) => {
             try_or_err_and_log!($reqid, StatusCode::INTERNAL_SERVER_ERROR, $result)
@@ -834,13 +739,14 @@ mod server {
                     peer.role == Role::Worker,
                     "job transition requires worker identity"
                 );
-                let (job, state): (JobId, JobState) = bincode::deserialize(&body)?;
+                let (job, state): (JobId, JobState) =
+                    sccache_cluster_identity::mesh::decode(&body)?;
                 let handler = handler.upgrade().context("scheduler is shutting down")?;
                 let result = tokio::task::spawn_blocking(move || {
                     handler.handle_update_job_state(job, peer.id, state)
                 })
                 .await??;
-                Ok(bincode::serialize(&result)?)
+                sccache_cluster_identity::mesh::encode(&result)
             }
         })
     }
@@ -2199,32 +2105,13 @@ mod server {
             let revocation_mesh = Arc::clone(tls.mesh());
             let revocation_state = Arc::clone(&revocations);
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-            let local_content = {
-                let worker = Arc::downgrade(&handler);
-                let authorizer = Arc::clone(&job_authorizer);
-                let revocations = Arc::clone(&revocations);
-                let worker_identity = Arc::clone(&peer);
-                crate::dist::native::LocalContent::new(
-                    credentials.id()?,
-                    move |blob, recipient, token| {
-                        use crate::build_runtime::wire::BlobRecipient;
-                        let BlobRecipient::Client(client) = recipient else {
-                            return Ok(None);
-                        };
-                        if worker_identity.current()?.renewal_due(Duration::ZERO)
-                            || !revocations.permits(client)
-                            || authorizer
-                                .verify_blob_token(blob, recipient, token)
-                                .is_err()
-                        {
-                            return Ok(None);
-                        }
-                        worker
-                            .upgrade()
-                            .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
-                    },
-                )
-            };
+            let local_content = local_content(
+                &handler,
+                &job_authorizer,
+                &revocations,
+                &peer,
+                credentials.id()?,
+            );
             let (registered, registration) = tokio::sync::watch::channel(false);
             let reporter = worker_report::Publisher {
                 handler: Arc::clone(&handler),
@@ -2279,6 +2166,37 @@ mod server {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    fn local_content<S: dist::ServerIncoming + 'static>(
+        handler: &Arc<S>,
+        authorizer: &Arc<JWTJobAuthorizer>,
+        revocations: &Arc<cluster_http::Revocations>,
+        peer: &Arc<PeerCredentials>,
+        id: ServerId,
+    ) -> crate::dist::native::LocalContent {
+        let worker = Arc::downgrade(handler);
+        let authorizer = Arc::clone(authorizer);
+        let revocations = Arc::clone(revocations);
+        let worker_identity = Arc::clone(peer);
+        crate::dist::native::LocalContent::new(id, move |blob, recipient, token| {
+            use crate::build_runtime::wire::BlobRecipient;
+            let BlobRecipient::Client(client) = recipient else {
+                return Ok(None);
+            };
+            if worker_identity.current()?.renewal_due(Duration::ZERO)
+                || !revocations.permits(client)
+                || authorizer
+                    .verify_blob_token(blob, recipient, token)
+                    .is_err()
+            {
+                return Ok(None);
+            }
+            worker
+                .upgrade()
+                .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+        })
+    }
+
     struct ServerRequester {
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
@@ -2292,7 +2210,7 @@ mod server {
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
             let deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
-            let body = bincode::serialize(&(job_id, state))?;
+            let body = sccache_cluster_identity::mesh::encode(&(job_id, state))?;
             let scheduler = self.peer.scheduler_id();
             let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
             let mut last = None;
@@ -2303,7 +2221,7 @@ mod server {
                         .mesh_link(scheduler, Role::Scheduler, &routes)
                         .await?;
                     let reply = link.call(MESH_JOB_STATE, body.clone()).await?;
-                    Ok::<UpdateJobStateResult, anyhow::Error>(bincode::deserialize(&reply)?)
+                    sccache_cluster_identity::mesh::decode::<UpdateJobStateResult>(&reply)
                 })
                 .await;
                 match attempt {
@@ -2344,34 +2262,6 @@ mod server {
             assert_eq!(accept_quality("application/json;q=0.123", "json"), 123);
             assert_eq!(accept_quality("application/json+other", "json"), 0);
             assert_eq!(accept_quality("application/json;q=1.001", "json"), 0);
-        }
-
-        #[test]
-        fn inbound_control_bincode_is_bounded() {
-            let headers = vec![(
-                "Content-Type".to_owned(),
-                "application/octet-stream".to_owned(),
-            )];
-            let good = Request::fake_http_from(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
-                "POST",
-                "/api/test",
-                headers.clone(),
-                bincode::serialize(&123_u64).expect("serialize control value"),
-            );
-            assert_eq!(bincode_input::<u64>(&good).expect("decode valid body"), 123);
-
-            let oversized = Request::fake_http_from(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345)),
-                "POST",
-                "/api/test",
-                headers,
-                vec![0; transport::CONTROL_REQUEST_LIMIT + 1],
-            );
-            assert!(matches!(
-                bincode_input::<u64>(&oversized),
-                Err(BincodeInputError::BodyTooLarge)
-            ));
         }
 
         #[test]

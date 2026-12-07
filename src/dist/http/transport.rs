@@ -74,9 +74,6 @@ impl std::error::Error for BoundedReadError {
     }
 }
 
-#[cfg(feature = "dist-server")]
-pub(super) const CONTROL_REQUEST_LIMIT: usize = CONTROL_RESPONSE_LIMIT;
-
 #[cfg(feature = "dist-client")]
 pub async fn send_async<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
     send(req.timeout(Duration::from_secs(90))).await

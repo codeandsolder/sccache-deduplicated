@@ -49,11 +49,11 @@ pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
                 peer.role == Role::Worker,
                 "worker report requires worker identity"
             );
-            let update: Update = bincode::deserialize(&body)?;
+            let update: Update = sccache_cluster_identity::mesh::decode(&body)?;
             drop(body);
             let reply =
                 tokio::task::spawn_blocking(move || receiver.receive(peer.id, update)).await??;
-            Ok(bincode::serialize(&reply)?)
+            sccache_cluster_identity::mesh::encode(&reply)
         }
     })
 }

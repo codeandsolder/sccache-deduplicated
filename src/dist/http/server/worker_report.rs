@@ -163,20 +163,20 @@ impl<S: ServerIncoming> Publisher<S> {
                 revision: *revision,
                 payload,
             };
-            let bytes = bincode::serialize(&update)?;
+            let bytes = sccache_cluster_identity::mesh::encode(&update)?;
             drop(update);
             let reply =
                 tokio::time::timeout(super::HEARTBEAT_TIMEOUT, link.call(REPORT, bytes)).await??;
-            let Reply { result } = bincode::deserialize(&reply)?;
+            let Reply { result } = sccache_cluster_identity::mesh::decode(&reply)?;
             let Some(result) = result else {
                 baseline = None;
                 samples.reset_immediately();
                 continue;
             };
             self.registered.send_if_modified(|ready| {
-                let changed = !*ready;
+                let became_ready = !*ready;
                 *ready = true;
-                changed
+                became_ready
             });
             self.handler
                 .handle_reconcile_assignments(&result.assigned_job_ids, captured)?;

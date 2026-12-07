@@ -220,8 +220,13 @@ async fn read_roster(
             let mut query = Query { since, after: None };
             let mut entries = Vec::new();
             loop {
-                let bytes = link.call(ROSTER_WATCH, bincode::serialize(&query)?).await?;
-                let page: Page = bincode::deserialize(&bytes)?;
+                let bytes = link
+                    .call(
+                        ROSTER_WATCH,
+                        sccache_cluster_identity::mesh::encode(&query)?,
+                    )
+                    .await?;
+                let page: Page = sccache_cluster_identity::mesh::decode(&bytes)?;
                 anyhow::ensure!(
                     page.entries.len() <= PAGE_SIZE,
                     "oversized mesh roster page"
@@ -356,7 +361,10 @@ async fn publish(
                 .mesh_link(peer.scheduler_id(), Role::Scheduler, &bootstrap)
                 .await?;
             let published = advertise();
-            let advertisement = link.call(ADVERTISE, bincode::serialize(&published)?);
+            let advertisement = link.call(
+                ADVERTISE,
+                sccache_cluster_identity::mesh::encode(&published)?,
+            );
             tokio::pin!(advertisement);
             let mut refresh = tokio::time::interval(LOCAL_INTERFACE_REFRESH);
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

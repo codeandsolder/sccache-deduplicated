@@ -13,7 +13,7 @@ pub(super) struct QueuePatch {
     removed: Vec<JobId>,
 }
 
-fn header(queue: &NativeQueueSnapshot) -> NativeQueueSnapshot {
+const fn header(queue: &NativeQueueSnapshot) -> NativeQueueSnapshot {
     NativeQueueSnapshot {
         capacity: queue.capacity,
         compiler_slots: queue.compiler_slots,
@@ -120,7 +120,7 @@ mod tests {
         next.receipt_credits = 5;
         let patch = QueuePatch::between(1, &previous, &next, Duration::from_nanos(1000));
         assert_eq!(patch.apply(&previous)?, next);
-        assert!(next.has_capacity([JobId(2)].into_iter()));
+        assert!(next.has_capacity(std::iter::once(JobId(2))));
         Ok(())
     }
 }

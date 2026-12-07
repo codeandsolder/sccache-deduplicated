@@ -74,6 +74,45 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 
+/// Encode a bounded application message before fragmenting it.
+/// # Errors
+/// Serialization failed or the message exceeds the mesh budget.
+pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_MESSAGE as u64)
+        .serialize(value)?)
+}
+
+/// Decode exactly one application message within its actual received budget.
+/// # Errors
+/// Invalid, oversized, truncated or trailing data.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    ensure!(bytes.len() <= MAX_MESSAGE, "mesh message exceeds limit");
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_decode_rejects_trailing_or_truncated_payloads() -> Result<()> {
+        let mut bytes = encode(&vec![1_u32, 2, 3])?;
+        assert_eq!(decode::<Vec<u32>>(&bytes)?, [1, 2, 3]);
+        bytes.push(0);
+        assert!(decode::<Vec<u32>>(&bytes).is_err());
+        bytes.truncate(bytes.len() - 2);
+        assert!(decode::<Vec<u32>>(&bytes).is_err());
+        assert!(decode::<Vec<u8>>(&u64::MAX.to_le_bytes()).is_err());
+        Ok(())
+    }
+}
+
 pub trait WireMessage {
     fn binary(bytes: Bytes) -> Self;
     fn into_binary(self) -> Result<Option<Bytes>>;

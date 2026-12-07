@@ -36,9 +36,9 @@ pub(super) fn register(mesh: &Arc<Mesh>) -> Result<ServiceRegistration> {
                 peer.role == Role::Scheduler,
                 "topology observation requires scheduler identity"
             );
-            let query = bincode::deserialize(&request)?;
+            let query = sccache_cluster_identity::mesh::decode(&request)?;
             let report = page(&owner, query).await?;
-            Ok(bincode::serialize(&report)?)
+            sccache_cluster_identity::mesh::encode(&report)
         }
     })
 }

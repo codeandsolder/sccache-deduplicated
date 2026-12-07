@@ -19,8 +19,8 @@ mod link;
 mod session;
 mod wire;
 pub use link::Link;
-pub use wire::MAX_MESSAGE;
 pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
+pub use wire::{MAX_MESSAGE, decode, encode};
 
 /// The two authenticated interfaces, excluding ephemeral TCP ports and
 /// allowing the two socket views to differ across a NAT.
