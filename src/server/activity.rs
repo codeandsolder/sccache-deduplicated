@@ -1437,16 +1437,10 @@ mod tests {
             digest.update(b"one");
             digest.audit_field("second");
             digest.update(b"two");
-            digest.finish_key()
+            digest.finish()
         })
         .await;
-        assert_eq!(
-            key,
-            crate::util::CompilerKeyDigest::from_content(crate::build_runtime::ContentId::of(
-                b"onetwo"
-            ))
-            .key_text()
-        );
+        assert_eq!(key, crate::build_runtime::ContentId::of(b"onetwo"));
         parent.observe_executor(child.snapshot())?;
         let history = parent.snapshot().trace;
         let evidence = &history.key_evidence[0];

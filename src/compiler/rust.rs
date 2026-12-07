@@ -14,6 +14,7 @@
 
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
+use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
@@ -137,7 +138,7 @@ pub struct Rust {
     sysroot: PathBuf,
     /// Compiler inventory for discovery without a native digest memo. Native
     /// identity resolves loaded compiler files at invocation time.
-    compiler_shlibs_digests: Vec<String>,
+    compiler_shlibs_digests: Vec<ContentId>,
 }
 
 /// A struct on which to hang a `CompilerHasher` impl.
@@ -153,7 +154,7 @@ pub struct RustHasher {
     sysroot: PathBuf,
     /// Compiler inventory for discovery without a native digest memo. Native
     /// identity resolves loaded compiler files at invocation time.
-    compiler_shlibs_digests: Vec<String>,
+    compiler_shlibs_digests: Vec<ContentId>,
     /// Parsed arguments from the rustc invocation
     parsed_args: ParsedArguments,
     stdin: Option<Arc<[u8]>>,
@@ -284,7 +285,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"24";
+const CACHE_VERSION: &[u8] = b"25";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -1015,10 +1016,10 @@ impl ParsedArguments {
 
 fn canonical_source_key_records(
     paths: &[PathBuf],
-    hashes: Vec<String>,
+    hashes: Vec<ContentId>,
     canonical: Option<&CanonicalRustPaths>,
     explicit_sources: Option<&[bool]>,
-) -> Vec<(PathBuf, String)> {
+) -> Vec<(PathBuf, ContentId)> {
     let mut pairs = paths
         .iter()
         .zip(hashes)
@@ -1485,7 +1486,7 @@ fn native_cwd_identity(
 /// relative locations that an explicit remap happens to map to one name.
 fn hash_observable_source_records(
     digest: &mut CompilerKeyHasher,
-    records: &[(PathBuf, String)],
+    records: &[(PathBuf, ContentId)],
     cwd: &Path,
     remapping: Option<&RustPathRemapping>,
 ) {
@@ -1503,7 +1504,7 @@ fn hash_observable_source_records(
         .collect::<Vec<_>>();
     identities.sort_unstable();
     identities.dedup();
-    digest.delimiter(b"rust-observable-source-bindings-v1");
+    digest.delimiter(b"rust-observable-source-bindings-v2");
     digest.update(&(identities.len() as u128).to_le_bytes());
     for (relative, path, mapped, hash) in identities {
         digest.update(&[u8::from(relative)]);
@@ -1579,7 +1580,7 @@ fn hash_rust_argument_pairs<'a>(
 fn hash_rust_input_group<'a>(
     digest: &mut CompilerKeyHasher,
     domain: &[u8],
-    hashes: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
+    hashes: impl IntoIterator<Item = &'a ContentId, IntoIter: ExactSizeIterator>,
 ) {
     let hashes = hashes.into_iter();
     digest.delimiter(domain);
@@ -3574,7 +3575,7 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [String]> = if let Some(native) = &native {
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(native) = &native {
             let executable = self.executable.clone();
             let sysroot = self.sysroot.clone();
             let directory = cwd.clone();
@@ -4375,15 +4376,32 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let extern_hashes = async {
             if binary_dependencies {
-                Ok(Vec::new())
+                Ok::<_, anyhow::Error>(Vec::new())
             } else if let Some(native) = &native {
-                native.hash_files(&abs_externs, pool).await
+                Ok(native
+                    .hash_files(&abs_externs, pool)
+                    .await?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>())
             } else {
-                hash_all(&abs_externs, pool).await
+                Ok(hash_all(&abs_externs, pool)
+                    .await?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>())
             }
         };
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let extern_hashes = hash_all(&abs_externs, pool);
+        let extern_hashes = async {
+            Ok::<_, anyhow::Error>(
+                hash_all(&abs_externs, pool)
+                    .await?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>(),
+            )
+        };
         // The selected target specification is a real compiler input;
         // rustc binary dep-info does not report it.
         let target_json_files = if explicit_alias {
@@ -4869,9 +4887,10 @@ where
                 if path.is_some() {
                     archive_digests
                         .next()
+                        .map(Some)
                         .context("missing selected archive digest")
                 } else {
-                    Ok(String::new())
+                    Ok(None)
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -4955,7 +4974,7 @@ where
             // These result contracts already bind execution coordinates.
             hash_rust_input_group(
                 &mut m,
-                b"rust-sources-v1",
+                b"rust-sources-v2",
                 source_records.iter().map(|(_, hash)| hash),
             );
         } else {
@@ -5007,7 +5026,7 @@ where
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         if let Some(coordinates) = split_link_coordinates {
             m.audit_field("sccache.key.link_coordinates");
-            m.delimiter(b"rust-split-link-coordinates-v2");
+            m.delimiter(b"rust-split-link-coordinates-v3");
             m.delimiter(coordinates.as_bytes());
         }
         m.audit_field("sccache.key.static_libraries");
@@ -5023,9 +5042,18 @@ where
                     .then_some(digest)
             })
             .collect::<Vec<_>>();
-        hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", codegen_archives);
+        m.delimiter(b"rust-selected-staticlibs-v3");
+        m.update(&(codegen_archives.len() as u128).to_le_bytes());
+        for archive in codegen_archives {
+            if let Some(id) = archive {
+                m.update(&[1]);
+                m.update(id.as_bytes());
+            } else {
+                m.update(&[0]);
+            }
+        }
         m.audit_field("sccache.key.target_json");
-        hash_rust_input_group(&mut m, b"rust-target-json-v1", &target_json_hash);
+        hash_rust_input_group(&mut m, b"rust-target-json-v2", &target_json_hash);
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
         //    since those are not listed in dep-info but affect cacheability.
@@ -5276,16 +5304,16 @@ where
             .cloned()
             .collect();
 
-        let digest = m.finish_digest();
+        let digest = m.finish();
         input_evidence::record(digest, &source_records, &extern_bindings, &env_deps);
-        let key = digest.key_text();
+        let key = digest;
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_link = self.parsed_args.split_link.then(|| {
             let mut retained = abs_externs
                 .iter()
                 .zip(&extern_hashes)
-                .filter_map(|(path, digest)| (!digest.is_empty()).then_some(path))
+                .filter_map(|(path, digest)| digest.is_some().then_some(path))
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>();
             retained.extend(
@@ -8474,7 +8502,7 @@ bar.rs:
             deps.sort();
             deps.dedup();
             hash_observed_environment(&mut digest, &deps);
-            digest.finish_key()
+            digest.finish()
         };
         assert_ne!(key("# env-dep:X"), key("# env-dep:X="));
         assert_ne!(key("# env-dep:X="), key("# env-dep:X=1"));
@@ -9345,7 +9373,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         write_archive(0)?;
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
-        let key = |compiler_digest: &str, env_vars: &[(&str, &str)]| -> Result<String> {
+        let key = |compiler_digest: &str, env_vars: &[(&str, &str)]| -> Result<ContentId> {
             let mut hasher = hash_key_fixture(&f, compiler_digest);
             let creator = new_creator();
             mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
@@ -9421,7 +9449,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             host: "x86-64-unknown-unknown-unknown".to_owned(),
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
-            compiler_shlibs_digests: vec![compiler_digest.to_owned()],
+            compiler_shlibs_digests: vec![ContentId::of(compiler_digest.as_bytes())],
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
@@ -9499,7 +9527,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let framed_hash = |args: &[(OsString, Option<OsString>)]| {
             let mut digest = CompilerKeyHasher::new();
             hash_rust_argument_pairs(&mut digest, args.len(), args.iter());
-            digest.finish_key()
+            digest.finish()
         };
         assert_ne!(framed_hash(&single), framed_hash(&split));
         assert_ne!(
@@ -9514,8 +9542,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     fn rust_cache_input_hash_preserves_roles_and_group_lengths() {
-        let identical = "0123456789abcdef".repeat(4);
-        let source = [identical.clone()];
+        let identical = ContentId::of(b"identical");
+        let source = [identical];
         let external = [identical];
 
         // Both old layouts produced the same flat stream of digest bytes.
@@ -9523,15 +9551,21 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         legacy_source.update(source[0].as_bytes());
         let mut legacy_external = CompilerKeyHasher::new();
         legacy_external.update(external[0].as_bytes());
-        assert_eq!(legacy_source.finish_key(), legacy_external.finish_key());
+        assert_eq!(legacy_source.finish(), legacy_external.finish());
 
         let mut by_source = CompilerKeyHasher::new();
-        hash_rust_input_group(&mut by_source, b"rust-sources-v1", &source);
+        hash_rust_input_group(&mut by_source, b"rust-sources-v2", &source);
         hash_rust_extern_bindings(&mut by_source, &[]);
         let mut by_extern = CompilerKeyHasher::new();
-        hash_rust_input_group(&mut by_extern, b"rust-sources-v1", &[]);
-        hash_rust_extern_bindings(&mut by_extern, &[("external".into(), external[0].clone())]);
-        assert_ne!(by_source.finish_key(), by_extern.finish_key());
+        hash_rust_input_group(&mut by_extern, b"rust-sources-v2", &[]);
+        hash_rust_extern_bindings(
+            &mut by_extern,
+            &[(
+                "external".into(),
+                input_roles::ExternIdentity::Selected(external[0]),
+            )],
+        );
+        assert_ne!(by_source.finish(), by_extern.finish());
     }
 
     #[test]
@@ -9615,7 +9649,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         args: &[&'static str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
-    ) -> String
+    ) -> ContentId
     where
         F: Fn(&Path) -> Result<()>,
     {
@@ -9628,7 +9662,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         env_vars: &[(OsString, OsString)],
         pre_func: F,
         executable: &str,
-    ) -> String
+    ) -> ContentId
     where
         F: Fn(&Path) -> Result<()>,
     {
@@ -10659,7 +10693,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     fn test_canonical_env_dep_preserves_physical_value_and_key() {
-        fn run(f: &TestFixture) -> (String, OsString) {
+        fn run(f: &TestFixture) -> (ContentId, OsString) {
             let mut hasher = canonical_manifest_hasher(f);
 
             let manifest = f.tempdir.path().to_owned();
@@ -11202,7 +11236,11 @@ version='2.0.0'
     fn split_link_coordinates_bind_observed_paths_and_extern_names() -> Result<()> {
         let cwd = Path::new("/work");
         let paths = ["liba.rlib", "libb.rlib", "unused.rlib"].map(|name| cwd.join(name));
-        let hashes = ["same", "same", ""].map(String::from);
+        let hashes = [
+            Some(ContentId::of(b"same")),
+            Some(ContentId::of(b"same")),
+            None,
+        ];
         let args = |names: [&str; 3]| {
             names
                 .into_iter()
@@ -11220,7 +11258,7 @@ version='2.0.0'
                 .collect::<Vec<_>>()
         };
         let observed = [cwd.join("transitive.rlib")];
-        let observed_hashes = ["transitive".into()];
+        let observed_hashes = [ContentId::of(b"transitive")];
         let key = |observed: &[PathBuf], paths: &[PathBuf], args: &[Argument<ArgData>]| {
             split_link_coordinate_identity(
                 (observed, &observed_hashes),
@@ -11270,7 +11308,7 @@ version='2.0.0'
     #[test]
     fn split_link_coordinates_reuse_canonical_worktree_roots() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let key = |checkout: &str| -> Result<String> {
+        let key = |checkout: &str| -> Result<ContentId> {
             let root = temp.path().join(checkout);
             let target = root.join("target");
             fs::create_dir_all(target.join("debug/deps"))?;
@@ -11295,9 +11333,9 @@ version='2.0.0'
                 ArgDisposition::Separated,
             )];
             let externs = [dependency.clone()];
-            let hashes = ["dependency".into()];
+            let hashes = [Some(ContentId::of(b"dependency"))];
             let observed = [root.join("src/main.rs"), dependency];
-            let observed_hashes = ["source".into(), "dependency".into()];
+            let observed_hashes = [ContentId::of(b"source"), ContentId::of(b"dependency")];
             split_link_coordinate_identity(
                 (&observed, &observed_hashes),
                 &extern_operands(&args, &root, &externs, &hashes)?,
@@ -11327,7 +11365,10 @@ version='2.0.0'
         )];
         assert_eq!(
             extern_bindings(&extern_operands(&args, Path::new("/work"), &[], &[])?),
-            vec![("proc_macro".to_owned(), String::new())]
+            vec![(
+                "proc_macro".to_owned(),
+                input_roles::ExternIdentity::Pathless
+            )]
         );
         Ok(())
     }
@@ -11351,19 +11392,19 @@ version='2.0.0'
                 ArgDisposition::Separated,
             )
         });
-        let discovered = ["metadata".into()];
+        let discovered = [ContentId::of(b"metadata")];
         let roles = RustInputRoles::new(&paths[1..2], &discovered, &paths, &[])?;
         let hashes = roles.selected_extern_hashes(&discovered);
-        assert_eq!(hashes, ["", "metadata", ""]);
+        assert_eq!(hashes, [None, Some(ContentId::of(b"metadata")), None]);
         let bindings = extern_bindings(&extern_operands(&args, root, &paths, &hashes)?);
         assert_eq!(
             bindings,
             [
-                ("dep".to_owned(), "metadata".to_owned()),
                 (
-                    "unused".to_owned(),
-                    input_roles::UNSELECTED_EXTERN.to_owned()
-                )
+                    "dep".to_owned(),
+                    input_roles::ExternIdentity::Selected(ContentId::of(b"metadata"))
+                ),
+                ("unused".to_owned(), input_roles::ExternIdentity::Unselected)
             ]
         );
         let without_sibling = extern_bindings(&extern_operands(
@@ -11385,7 +11426,7 @@ version='2.0.0'
             bindings[1..],
             extern_bindings(&extern_operands(&pathless, root, &[], &[])?)
         );
-        let changed = roles.selected_extern_hashes(&["new-metadata".into()]);
+        let changed = roles.selected_extern_hashes(&[ContentId::of(b"new-metadata")]);
         assert_ne!(
             bindings,
             extern_bindings(&extern_operands(&args, root, &paths, &changed)?)
@@ -11395,10 +11436,10 @@ version='2.0.0'
 
     fn source_key_hashes<'a>(
         paths: &[PathBuf],
-        hashes: Vec<String>,
+        hashes: Vec<ContentId>,
         explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
         canonical: Option<&CanonicalRustPaths>,
-    ) -> Vec<String> {
+    ) -> Vec<ContentId> {
         let explicit = explicit_inputs.into_iter().cloned().collect::<Vec<_>>();
         let roles =
             RustInputRoles::new(paths, &hashes, &explicit, &[]).expect("valid test input roles");
@@ -11410,9 +11451,9 @@ version='2.0.0'
 
     fn source_hashes_in_order(
         paths: &[PathBuf],
-        hashes: Vec<String>,
+        hashes: Vec<ContentId>,
         canonical: Option<&CanonicalRustPaths>,
-    ) -> Vec<String> {
+    ) -> Vec<ContentId> {
         canonical_source_key_records(paths, hashes, canonical, None)
             .into_iter()
             .map(|(_, hash)| hash)
@@ -11422,14 +11463,14 @@ version='2.0.0'
     #[test]
     fn rust_selected_sources_do_not_repeat_explicit_extern_bindings() {
         let paths = [PathBuf::from("src.rs"), PathBuf::from("liba.rlib")];
-        let hashes = vec!["source".into(), "extern".into()];
+        let hashes = vec![ContentId::of(b"source"), ContentId::of(b"extern")];
         assert_eq!(
             source_key_hashes(&paths, hashes.clone(), &paths[1..], None),
-            vec!["source".to_owned()]
+            vec![ContentId::of(b"source")]
         );
         assert_eq!(
             source_key_hashes(&paths, hashes, &[], None),
-            vec!["extern".to_owned(), "source".to_owned()]
+            vec![ContentId::of(b"extern"), ContentId::of(b"source")]
         );
     }
 
@@ -11445,15 +11486,15 @@ version='2.0.0'
         std::os::unix::fs::symlink(&actual, &alias_a)?;
         std::os::unix::fs::symlink(&actual, &alias_b)?;
         let sources = vec![alias_a, root.join("source.rs")];
-        let hashes = vec!["metadata".into(), "source".into()];
+        let hashes = vec![ContentId::of(b"metadata"), ContentId::of(b"source")];
         let externs = vec![alias_b];
         assert_eq!(
             RustInputRoles::new(&sources, &hashes, &externs, &[])?.selected_extern_hashes(&hashes),
-            ["metadata"]
+            [Some(ContentId::of(b"metadata"))]
         );
         assert_eq!(
             source_key_hashes(&sources, hashes, &externs, None),
-            ["source"]
+            [ContentId::of(b"source")]
         );
         Ok(())
     }
@@ -11465,22 +11506,30 @@ version='2.0.0'
         assert_eq!(
             source_hashes_in_order(
                 &[path.clone(), path.clone()],
-                vec!["a".into(), "a".into()],
+                vec![ContentId::of(b"a"), ContentId::of(b"a")],
                 None
             ),
-            ["a"]
+            [ContentId::of(b"a")]
         );
         assert_eq!(
             source_hashes_in_order(
                 &[path.clone(), distinct],
-                vec!["a".into(), "a".into()],
+                vec![ContentId::of(b"a"), ContentId::of(b"a")],
                 None
             ),
-            ["a", "a"]
+            [ContentId::of(b"a"), ContentId::of(b"a")]
         );
         assert_eq!(
-            source_hashes_in_order(&[path.clone(), path], vec!["a".into(), "b".into()], None),
-            ["a", "b"]
+            source_hashes_in_order(
+                &[path.clone(), path],
+                vec![ContentId::of(b"a"), ContentId::of(b"b")],
+                None
+            ),
+            {
+                let mut ids = [ContentId::of(b"a"), ContentId::of(b"b")];
+                ids.sort();
+                ids
+            }
         );
     }
 
@@ -11652,7 +11701,7 @@ version='2.0.0'
             let execution = compiler_execution_environment(&env, &observed, "consumer", false);
             let mut digest = CompilerKeyHasher::new();
             hash_observed_environment(&mut digest, &dependencies);
-            (execution, digest.finish_key())
+            (execution, digest.finish())
         };
         let first = identity(Some("drivers/net/first"), "1");
         assert!(
@@ -12053,14 +12102,14 @@ version='2.0.0'
         let identity = |root: &str, module: &str, args: &[Argument<ArgData>], remap: bool| {
             let cwd = Path::new(root);
             let records = [
-                (cwd.join("lib.rs"), "root".into()),
-                (cwd.join(module), "child".into()),
-                (PathBuf::from("/rust/core.rmeta"), "core".into()),
+                (cwd.join("lib.rs"), ContentId::of(b"root")),
+                (cwd.join(module), ContentId::of(b"child")),
+                (PathBuf::from("/rust/core.rmeta"), ContentId::of(b"core")),
             ];
             let remapping = remap.then(|| RustPathRemapping::new(cwd, args, None, true));
             let mut digest = CompilerKeyHasher::new();
             hash_observable_source_records(&mut digest, &records, cwd, remapping.as_ref());
-            digest.finish_key()
+            digest.finish()
         };
         assert_eq!(
             identity("/a", "foo.rs", &[], true),

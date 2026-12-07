@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::build_runtime::ContentId;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
     NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
@@ -41,7 +42,7 @@ use crate::errors::{Result, anyhow};
 pub struct Gcc {
     pub gplusplus: bool,
     pub version: Option<String>,
-    pub assembler_digest: Option<String>,
+    pub assembler_digest: Option<ContentId>,
 }
 
 pub(super) enum ForwardedDependencyOption {
@@ -81,8 +82,8 @@ impl CCompilerImpl for Gcc {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn assembler_digest(&self) -> Option<String> {
-        self.assembler_digest.clone()
+    fn assembler_digest(&self) -> Option<ContentId> {
+        self.assembler_digest
     }
     fn parse_arguments(
         &self,

@@ -137,14 +137,12 @@ impl DeferredToolchain {
         matches!(self, Self::Rust(..))
     }
 
-    pub(super) fn compiler_result(&self, key: &str) -> Option<CompilerResultIdentity> {
+    pub(super) fn compiler_result(&self, key: &ContentId) -> Option<CompilerResultIdentity> {
         matches!(
             self,
             Self::C(..) | Self::Rust(_, RustResultPolicy::Semantic)
         )
-        .then(|| CompilerResultIdentity {
-            semantic: ContentId::of(key.as_bytes()),
-        })
+        .then(|| CompilerResultIdentity { semantic: *key })
     }
 
     pub(super) fn discover(
@@ -212,7 +210,11 @@ mod tests {
             );
             assert_eq!(packaging.is_direct_link(), stage == DirectDriverStage::Link);
             let (_, toolchain) = packaging.discover_inputs()?;
-            assert!(toolchain.compiler_result("irrelevant").is_none());
+            assert!(
+                toolchain
+                    .compiler_result(&ContentId::of(b"irrelevant"))
+                    .is_none()
+            );
             assert!(toolchain.preserves_environment());
             assert!(!toolchain.uses_opaque_scope());
             assert!(!toolchain.is_rust());

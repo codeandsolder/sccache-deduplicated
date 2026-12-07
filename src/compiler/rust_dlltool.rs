@@ -1,6 +1,7 @@
 //! The Windows GNU import-library generator is a Rust codegen dependency,
 //! even when the requested artifact is an rlib rather than a linked binary.
 
+use crate::build_runtime::ContentId;
 use crate::errors::{Context, Result};
 use std::{
     ffi::OsString,
@@ -12,7 +13,7 @@ pub(super) struct DlltoolPlan {
     pub files: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
     pub search_dirs: Vec<PathBuf>,
-    pub identity: String,
+    pub identity: ContentId,
 }
 
 impl DlltoolPlan {
@@ -270,7 +271,7 @@ mod linux {
             #[cfg(feature = "dist-client")]
             search_dirs,
             files: files.into_iter().collect(),
-            identity: identity.finish_key(),
+            identity: identity.finish(),
         })
     }
 

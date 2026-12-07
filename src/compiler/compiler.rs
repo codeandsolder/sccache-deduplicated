@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::build_runtime::ContentId;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, FromArg, IntoArg, NormalizedDisposition,
     PathTransformerFn,
@@ -638,7 +639,7 @@ pub struct FileObjectSource {
 /// Result of generating a hash from a compiler command.
 pub struct HashResult {
     /// The hash key of the inputs.
-    pub key: String,
+    pub key: ContentId,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation + 'static>,
 }
@@ -906,7 +907,7 @@ impl CompilerDiscovery {
         &self,
         path: &Path,
         pool: &tokio::runtime::Handle,
-    ) -> Result<String> {
+    ) -> Result<ContentId> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(cache) = &self.native_digests {
             let path = path.to_owned();
@@ -914,7 +915,7 @@ impl CompilerDiscovery {
             return pool
                 .spawn_blocking(move || {
                     let blob = cache.file_digest(&path)?;
-                    Ok(crate::util::CompilerKeyDigest::from_content(blob.id).key_text())
+                    Ok(blob.id)
                 })
                 .await?;
         }
@@ -925,7 +926,7 @@ impl CompilerDiscovery {
         &self,
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ContentId>> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(cache) = &self.native_digests {
             let files = files.to_vec();
@@ -935,9 +936,7 @@ impl CompilerDiscovery {
                     Ok(cache
                         .file_digests(&files, None)?
                         .into_iter()
-                        .map(|blob| {
-                            crate::util::CompilerKeyDigest::from_content(blob.id).key_text()
-                        })
+                        .map(|blob| blob.id)
                         .collect())
                 })
                 .await?;
@@ -1364,7 +1363,7 @@ async fn detect_assembler<T>(
     env: &[(OsString, OsString)],
     pool: &tokio::runtime::Handle,
     discovery: &CompilerDiscovery,
-) -> Option<String>
+) -> Option<ContentId>
 where
     T: CommandCreatorSync,
 {
@@ -1385,8 +1384,13 @@ where
 
     let mut m = CompilerKeyHasher::new();
     m.update(version.unwrap_or_default().as_bytes());
-    m.update(contents.unwrap_or_default().as_bytes());
-    Some(m.finish_key())
+    if let Some(contents) = contents {
+        m.update(&[1]);
+        m.update(contents.as_bytes());
+    } else {
+        m.update(&[0]);
+    }
+    Some(m.finish())
 }
 
 #[expect(
@@ -2421,7 +2425,7 @@ LLVM version: 6.0",
         .0;
         let arguments = ovec!["-c", "foo.S", "-o", "foo.o"];
 
-        let key_for = |payload: &[u8]| -> Result<String> {
+        let key_for = |payload: &[u8]| -> Result<ContentId> {
             std::fs::write(cwd.join("blob.bin"), payload)?;
             next_command(
                 &creator,

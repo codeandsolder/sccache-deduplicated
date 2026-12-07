@@ -1,8 +1,6 @@
 //! Bounded compiler-input trace evidence, independent of cache identity.
-use crate::{
-    server::activity,
-    util::{CompilerKeyDigest, CompilerKeyHasher},
-};
+use crate::build_runtime::ContentId;
+use crate::{server::activity, util::CompilerKeyHasher};
 use std::{collections::BTreeMap, ffi::OsStr};
 
 // Keep independent identities for each role even for large input sets.
@@ -13,7 +11,10 @@ pub(super) fn label(role: &str, name: &OsStr) -> String {
     format!("{role}/{}", blake3::hash(name.as_encoded_bytes()).to_hex())
 }
 
-pub(super) fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec<(String, String)> {
+pub(super) fn bounded_role(
+    role: &str,
+    records: BTreeMap<String, ContentId>,
+) -> Vec<(String, ContentId)> {
     if records.len() <= MAX_PER_ROLE {
         return records.into_iter().collect();
     }
@@ -28,19 +29,14 @@ pub(super) fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec
     }
     buckets
         .into_iter()
-        .map(|(bucket, digest)| {
-            (
-                format!("{role}-bucket/{bucket:02x}"),
-                digest.finish_evidence(),
-            )
-        })
+        .map(|(bucket, digest)| (format!("{role}-bucket/{bucket:02x}"), digest.finish()))
         .collect()
 }
 
 pub(super) fn indexed_fields(
     role: &str,
-    values: impl Iterator<Item = String>,
-) -> Vec<(String, String)> {
+    values: impl Iterator<Item = ContentId>,
+) -> Vec<(String, ContentId)> {
     bounded_role(
         role,
         values
@@ -50,8 +46,15 @@ pub(super) fn indexed_fields(
     )
 }
 
-pub(super) fn emit(kind: &str, digest: CompilerKeyDigest, fields: Vec<(String, String)>) {
-    activity::key_evidence(kind, &digest.canonical_hex(), fields);
+pub(super) fn emit(kind: &str, digest: ContentId, fields: Vec<(String, ContentId)>) {
+    activity::key_evidence(
+        kind,
+        &digest.to_hex(),
+        fields
+            .into_iter()
+            .map(|(name, id)| (name, id.to_hex()))
+            .collect(),
+    );
 }
 
 #[cfg(test)]
@@ -64,9 +67,7 @@ mod tests {
             indexed_fields(
                 "arguments",
                 (0..1000).map(|index| {
-                    blake3::hash(&(index + usize::from(index == changed)).to_le_bytes())
-                        .to_hex()
-                        .to_string()
+                    ContentId::of(&(index + usize::from(index == changed)).to_le_bytes())
                 }),
             )
         };
