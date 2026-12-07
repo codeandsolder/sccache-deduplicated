@@ -4,7 +4,7 @@ pub mod helpers;
 
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
-use helpers::{CRATE_DIR, SccacheTest, cargo_clean, test_cargo_command};
+use helpers::{CRATE_DIR, SccacheTest, cargo_clean};
 use predicates::{boolean::PredicateBooleanExt, str::PredicateStrExt};
 use serial_test::serial;
 
@@ -14,9 +14,10 @@ use serial_test::serial;
 #[test]
 #[serial]
 fn test_cache_hit_rate() -> Result<()> {
-    let test_info = SccacheTest::new(None)?;
+    let mut fleet = harness::WarmDistFixture::new(&[])?;
+    let test_info = SccacheTest::new(&mut fleet)?;
     let run = |subcommand: &str, color: &str| {
-        let mut command = test_cargo_command();
+        let mut command = harness::cargo_command();
         command
             .args([subcommand, color, "-vv"])
             .envs(test_info.env.iter().cloned())

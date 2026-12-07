@@ -17,7 +17,7 @@ use crate::{
     },
     dist::{
         cluster::AsyncResponseReader,
-        cluster_routes::{DeliveryRoute, MeasuredReader, Transfer},
+        cluster_routes::{DeliveryRoute, MeasuredReader, Route, Transfer},
     },
 };
 
@@ -26,6 +26,14 @@ use crate::{
 #[derive(Default)]
 pub(super) struct PeerDownloadStats {
     attempts: u64,
+    passes: u64,
+    empty_passes: u64,
+    cooldown_skips: u64,
+    header_errors: u64,
+    unavailable: u64,
+    body_errors: u64,
+    #[cfg(feature = "dist-client")]
+    last_header_failure: Option<crate::dist::cluster_routes::Route>,
     headers: Duration,
     body: Duration,
     #[cfg(feature = "dist-client")]
@@ -38,14 +46,36 @@ pub(super) struct PeerDownloadStats {
 }
 
 impl PeerDownloadStats {
-    fn header(&mut self, elapsed: Duration) {
+    fn pass(&mut self, empty: bool) {
+        self.passes = self.passes.saturating_add(1);
+        self.empty_passes = self.empty_passes.saturating_add(u64::from(empty));
+    }
+
+    fn header<T>(
+        &mut self,
+        elapsed: Duration,
+        #[cfg(feature = "dist-client")] route: Route,
+        received: &Result<Option<T>>,
+    ) {
         self.attempts = self.attempts.saturating_add(1);
         self.headers += elapsed;
+        match received {
+            Ok(Some(_)) => {}
+            Ok(None) => self.unavailable = self.unavailable.saturating_add(1),
+            Err(_) => {
+                self.header_errors = self.header_errors.saturating_add(1);
+                #[cfg(feature = "dist-client")]
+                {
+                    self.last_header_failure = Some(route);
+                }
+            }
+        }
     }
 
     fn body(
         &mut self,
         elapsed: Duration,
+        succeeded: bool,
         #[cfg(feature = "dist-client")] verified: Option<(
             crate::build_runtime::PeerId,
             crate::dist::cluster_routes::Route,
@@ -53,6 +83,7 @@ impl PeerDownloadStats {
         )>,
     ) {
         self.body += elapsed;
+        self.body_errors = self.body_errors.saturating_add(u64::from(!succeeded));
         #[cfg(feature = "dist-client")]
         if let Some((peer, route, bytes)) = verified {
             self.route = Some((peer, route));
@@ -75,6 +106,7 @@ pub(super) struct BlobDeliveryStats {
     #[cfg(feature = "dist-client")]
     slot_wait: Duration,
     owner_lookup: Duration,
+    retry_sleep: Duration,
     #[cfg(feature = "dist-client")]
     publication_wait: Duration,
     decode: DecodeTiming,
@@ -105,6 +137,31 @@ impl BlobDeliveryStats {
                 "sccache.result.route_attempts",
                 self.peer.attempts.to_string(),
             ),
+            ("sccache.result.route_passes", self.peer.passes.to_string()),
+            (
+                "sccache.result.empty_route_passes",
+                self.peer.empty_passes.to_string(),
+            ),
+            (
+                "sccache.result.cooldown_skips",
+                self.peer.cooldown_skips.to_string(),
+            ),
+            (
+                "sccache.result.header_errors",
+                self.peer.header_errors.to_string(),
+            ),
+            (
+                "sccache.result.unavailable_replies",
+                self.peer.unavailable.to_string(),
+            ),
+            (
+                "sccache.result.body_errors",
+                self.peer.body_errors.to_string(),
+            ),
+            (
+                "sccache.result.retry_sleep_ns",
+                nanos(self.retry_sleep).to_string(),
+            ),
             (
                 "sccache.result.headers_ns",
                 nanos(self.peer.headers).to_string(),
@@ -131,6 +188,16 @@ impl BlobDeliveryStats {
                 self.decode.cpu_ns.to_string(),
             ),
         ];
+        if let Some(route) = self.peer.last_header_failure {
+            span.attributes.push((
+                "sccache.result.last_failed_route",
+                route.address.to_string(),
+            ));
+            if let Some(source) = route.source {
+                span.attributes
+                    .push(("sccache.result.last_failed_source", source.to_string()));
+            }
+        }
         if let Some((peer, route)) = self.peer.route {
             span.attributes
                 .push(("sccache.result.peer", peer.to_string()));
@@ -223,6 +290,9 @@ impl NativeCacheClient {
     ) -> BTreeMap<ContentId, BlobSourcePlan> {
         let mut plans = BTreeMap::new();
         for batch in blobs.chunks(MAX_SOURCE_BATCH) {
+            if self.check_action().is_err() {
+                break;
+            }
             let timeout = deadline.map_or(self.timeout, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -356,6 +426,23 @@ impl NativeCacheClient {
             ))
     }
 
+    fn prime_sources(&self, plan: &BlobSourcePlan) {
+        for source in &plan.sources {
+            self.routes.prime(source.peer, Role::Worker, &source.routes);
+        }
+    }
+
+    fn note_delivery_failure(&self, source: &BlobSource, address: Route, error: &anyhow::Error) {
+        // HTTP admission/status errors do not invalidate a reachable path.
+        if error.is::<tokio::time::error::Elapsed>()
+            || error
+                .downcast_ref::<wreq::Error>()
+                .is_some_and(super::interrupted_http)
+        {
+            self.routes.failed(source.peer, Role::Worker, address);
+        }
+    }
+
     /// The consumer verifies before success. A rejected transfer starts with
     /// a fresh consumer, and never exposes its unverified prefix.
     pub(super) async fn try_peer_blob_async<T, F, Fut>(
@@ -369,19 +456,23 @@ impl NativeCacheClient {
         F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if plan.sources.is_empty() {
-            return None;
-        }
         let blob = plan.blob;
         let mut unavailable = std::collections::BTreeSet::new();
         let candidates = self.direct_candidates(plan);
-        if candidates.is_empty() {
-            for source in &plan.sources {
-                self.routes.prime(source.peer, Role::Worker, &source.routes);
-            }
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.pass(candidates.is_empty());
         }
         for (route, source) in candidates {
             if unavailable.contains(&source.peer) {
+                continue;
+            }
+            if !self
+                .routes
+                .delivery_allowed(source.peer, Role::Worker, route.address)
+            {
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.cooldown_skips = stats.cooldown_skips.saturating_add(1);
+                }
                 continue;
             }
             let remaining = deadline
@@ -403,7 +494,12 @@ impl NativeCacheClient {
                 )
                 .await;
             if let Some(stats) = stats.as_deref_mut() {
-                stats.header(started.elapsed());
+                stats.header(
+                    started.elapsed(),
+                    #[cfg(feature = "dist-client")]
+                    address,
+                    &received,
+                );
             }
             match received {
                 Ok(Some((mut reader, encoding))) => {
@@ -414,6 +510,7 @@ impl NativeCacheClient {
                     if let Some(stats) = stats.as_deref_mut() {
                         stats.body(
                             elapsed,
+                            consumed.is_ok(),
                             #[cfg(feature = "dist-client")]
                             consumed.is_ok().then(|| {
                                 (
@@ -438,9 +535,7 @@ impl NativeCacheClient {
                             }
                             // The real request established this path; sample
                             // other advertised routes away from the critical path.
-                            for source in &plan.sources {
-                                self.routes.prime(source.peer, Role::Worker, &source.routes);
-                            }
+                            self.prime_sources(plan);
                             return Some(value);
                         }
                         Err(error) => {
@@ -455,19 +550,14 @@ impl NativeCacheClient {
                     unavailable.insert(source.peer);
                 }
                 Err(error) => {
-                    // A healthy endpoint may reject an overloaded request.
-                    // HTTP admission/status errors do not invalidate its path.
-                    if error.is::<tokio::time::error::Elapsed>()
-                        || error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(super::interrupted_http)
-                    {
-                        self.routes.failed(source.peer, Role::Worker, address);
-                    }
+                    self.note_delivery_failure(source, address, &error);
                     debug!("native direct content delivery failed: {error:#}");
                 }
             }
         }
+        // A failed pass, including one where every route is cooling down,
+        // should drive bounded authenticated recovery probes.
+        self.prime_sources(plan);
         None
     }
 
@@ -488,6 +578,12 @@ impl NativeCacheClient {
             Transfer::DownloadWire(blob.size),
         ) {
             let address = route.address;
+            if !self
+                .routes
+                .delivery_allowed(source.peer, Role::Worker, address)
+            {
+                continue;
+            }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .min(self.timeout);
@@ -506,13 +602,7 @@ impl NativeCacheClient {
                 Ok(Some(_)) => anyhow::bail!("worker original archive is not raw"),
                 Ok(None) => anyhow::bail!("worker original archive unavailable"),
                 Err(error) => {
-                    if error.is::<tokio::time::error::Elapsed>()
-                        || error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(super::interrupted_http)
-                    {
-                        self.routes.failed(source.peer, Role::Worker, address);
-                    }
+                    self.note_delivery_failure(source, address, &error);
                     last = Some(error);
                 }
             }
@@ -580,7 +670,8 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        crate::http_client::io_runtime()?.block_on(self.await_result_commit_async(ticket, deadline))
+        crate::http_client::io_runtime()?
+            .block_on(self.action_wait(self.await_result_commit_async(ticket, deadline)))
     }
 
     async fn await_result_commit_async(
@@ -800,8 +891,10 @@ impl<'a> ResultDelivery<'a> {
         let runtime = crate::http_client::io_runtime()?;
         let width =
             std::num::NonZeroUsize::new(RESULT_BATCH_WIDTH).context("zero result batch width")?;
-        let completed =
-            runtime.block_on(super::map_bounded(jobs, width, |(blob, plan, file)| {
+        let completed = runtime.block_on(client.action_wait(super::map_bounded(
+            jobs,
+            width,
+            |(blob, plan, file)| {
                 let publication = &publication;
                 async move {
                     // Global cap on active synchronous verification consumers.
@@ -830,7 +923,8 @@ impl<'a> ResultDelivery<'a> {
                     check()?;
                     Ok(blob)
                 }
-            }))?;
+            },
+        )))?;
         self.publication_deadline = publication.into_inner();
         for blob in completed {
             self.record(blob);
@@ -902,6 +996,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let mut delay = Duration::from_millis(10);
         loop {
+            self.check_action()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             anyhow::ensure!(
                 !remaining.is_zero(),
@@ -963,7 +1058,11 @@ impl NativeCacheClient {
                 !remaining.is_zero(),
                 "native worker-owned content unavailable"
             );
+            let sleeping = Instant::now();
             tokio::time::sleep(delay.min(remaining)).await;
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.retry_sleep += sleeping.elapsed();
+            }
             delay = (delay * 2).min(Duration::from_millis(200));
         }
     }
@@ -1026,12 +1125,27 @@ mod tests {
             10501,
         )));
         let mut stats = PeerDownloadStats::default();
-        stats.header(Duration::from_millis(100));
-        stats.body(Duration::from_millis(200), None);
+        stats.pass(true);
+        stats.pass(false);
+        stats.header::<()>(
+            Duration::from_millis(100),
+            route,
+            &Err(anyhow::anyhow!("timeout")),
+        );
+        stats.body(Duration::from_millis(200), false, None);
         assert!(stats.route.is_none());
         assert_eq!(stats.wire_bytes, None);
-        stats.header(Duration::from_millis(20));
-        stats.body(Duration::from_millis(30), Some((peer, route, Some(1234))));
+        stats.header(Duration::from_millis(20), route, &Ok(Some(())));
+        stats.body(
+            Duration::from_millis(30),
+            true,
+            Some((peer, route, Some(1234))),
+        );
+        assert_eq!(stats.passes, 2);
+        assert_eq!(stats.empty_passes, 1);
+        assert_eq!(stats.header_errors, 1);
+        assert_eq!(stats.body_errors, 1);
+        assert_eq!(stats.last_header_failure, Some(route));
         assert_eq!(stats.attempts, 2);
         assert_eq!(stats.headers, Duration::from_millis(120));
         assert_eq!(stats.body, Duration::from_millis(230));

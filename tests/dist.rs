@@ -6,8 +6,9 @@ extern crate sccache;
 extern crate serde_json;
 
 use crate::harness::{
-    cargo_command, get_stats, init_cargo, sccache_command, start_local_daemon, stop_local_daemon,
-    write_json_cfg, write_source,
+    WarmDistCase, WarmDistFixture, cargo_command, get_stats, init_cargo, read_stats,
+    run_warm_regressions, sccache_command, start_local_daemon, stop_local_daemon, write_json_cfg,
+    write_source,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use anyhow::ensure;
@@ -23,65 +24,6 @@ use sccache::errors::*;
 pub mod harness;
 #[path = "harness/namespace.rs"]
 mod namespace;
-/// One worker per compatible group, with independent client-result caches.
-/// Keeping the worker alive also retains verified extracted toolchains. The
-/// namespace and toolchain lifecycle tests below still create cold workers.
-#[cfg(unix)]
-struct RustDistFixture {
-    system: harness::DistSystem,
-    _root: tempfile::TempDir,
-}
-
-#[cfg(unix)]
-struct RustDistCase {
-    root: tempfile::TempDir,
-    config: std::path::PathBuf,
-    cached_config: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl RustDistFixture {
-    fn new(environment: &[(&str, &str)]) -> Result<Self> {
-        let root = tempfile::tempdir()?;
-        let mut system = harness::DistSystem::new(&harness::sccache_path(), root.path());
-        system.add_scheduler();
-        let _worker = system.add_server(environment);
-        Ok(Self {
-            system,
-            _root: root,
-        })
-    }
-
-    fn case(&self) -> Result<RustDistCase> {
-        let root = tempfile::tempdir()?;
-        let path = root.path();
-        let mut cfg = harness::sccache_client_cfg();
-        self.system.configure_client(&mut cfg);
-        let config = path.join("sccache-cfg.json");
-        let cached_config = path.join("sccache-cached-cfg");
-        write_json_cfg(path, "sccache-cfg.json", &cfg);
-        let _ = stop_local_daemon();
-        start_local_daemon(&config, &cached_config);
-        Ok(RustDistCase {
-            root,
-            config,
-            cached_config,
-        })
-    }
-}
-
-#[cfg(unix)]
-impl Drop for RustDistCase {
-    fn drop(&mut self) {
-        let _ = stop_local_daemon();
-        if std::thread::panicking()
-            && let Ok(log) = std::fs::read_to_string(self.config.with_extension("log"))
-        {
-            eprintln!("{log}");
-        }
-    }
-}
-
 fn basic_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path: &Path) -> Output {
     let envs: Vec<(_, &OsStr)> = vec![
         ("RUST_BACKTRACE", "1".as_ref()),
@@ -202,23 +144,13 @@ fn test_dist_basic() {
 /// when their preprocessed C inputs are otherwise identical. The worker must
 /// compile both distinct debug contexts, then restore each from its own key.
 #[cfg(target_os = "linux")]
-#[test]
-#[cfg_attr(
-    not(feature = "dist-tests"),
-    ignore = "requires isolated native distribution harness"
-)]
-fn test_dist_c_debug_compilation_directory_is_cache_identity() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
-    system.add_scheduler();
-    system.add_server(&[]);
-    let config = dist_test_sccache_client_cfg(&system);
-    let config_path = root.join("sccache-cfg.json");
-    write_json_cfg(root, "sccache-cfg.json", &config);
-    let cached_config = root.join("sccache-cached-cfg");
-    let _ = stop_local_daemon();
-    start_local_daemon(&config_path, &cached_config);
+fn dist_c_debug_compilation_directory_is_cache_identity(
+    fixture: &mut WarmDistFixture,
+) -> Result<()> {
+    let case = fixture.case()?;
+    let root = case.root.path();
+    let config_path = &case.config;
+    let cached_config = &case.cached_config;
 
     for compiler in ["gcc", "clang"] {
         let compiler_path = which::which(compiler)?;
@@ -233,8 +165,8 @@ fn test_dist_c_debug_compilation_directory_is_cache_identity() -> Result<()> {
                     .arg(&compiler_path)
                     .args(["-g", "-O2", "-c", "probe.c", "-o", "probe.o"])
                     .current_dir(&cwd)
-                    .env("SCCACHE_CONF", &config_path)
-                    .env("SCCACHE_CACHED_CONF", &cached_config)
+                    .env("SCCACHE_CONF", config_path)
+                    .env("SCCACHE_CACHED_CONF", cached_config)
                     .output()?;
                 assert!(
                     result.status.success(),
@@ -690,21 +622,11 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
 
 // A successful assembler diagnostic may intentionally leave the object
 // absent or retain an existing file. Cache its diagnostic stream, not an object.
-#[test]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_c_success_without_object() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), &root);
-    system.add_scheduler();
-    let _worker = system.add_server(&[]);
-    let mut cfg = harness::sccache_client_cfg();
-    system.configure_client(&mut cfg);
-    let config = root.join("sccache-cfg.json");
-    write_json_cfg(&root, "sccache-cfg.json", &cfg);
-    let cached_config = root.join("sccache-cached-cfg");
-    let _ = stop_local_daemon();
-    start_local_daemon(&config, &cached_config);
+fn dist_c_success_without_object(fixture: &mut WarmDistFixture) -> Result<()> {
+    let case = fixture.case()?;
+    let root = case.root.path().canonicalize()?;
+    let config = &case.config;
+    let cached_config = &case.cached_config;
 
     let source = root.join("probe.S");
     let object = root.join("probe.o");
@@ -717,8 +639,8 @@ fn test_dist_c_success_without_object() -> Result<()> {
             .arg(&source)
             .arg("-o")
             .arg(&object)
-            .env("SCCACHE_CONF", &config)
-            .env("SCCACHE_CACHED_CONF", &cached_config)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_CACHED_CONF", cached_config)
             .current_dir(&root);
         if diagnostic {
             command.arg("-Wa,--version");
@@ -832,19 +754,21 @@ fn test_dist_nobuilder() {
     });
 }
 
-struct FailingServer;
+struct FailingServer {
+    ingress: std::sync::Arc<sccache::build_runtime::TreeIngress>,
+}
 impl ServerIncoming for FailingServer {
     fn executing_jobs(&self) -> usize {
         0
     }
-    fn native_metadata_limit(&self) -> Option<usize> {
-        Some(64 * 1024 * 1024)
+    fn native_metadata_limit(&self) -> usize {
+        64 * 1024 * 1024
     }
 
     fn handle_native_blob(
         &self,
         _blob: sccache::build_runtime::BlobRef,
-    ) -> Result<Option<(std::fs::File, sccache::build_runtime::BlobEncoding)>> {
+    ) -> Result<Option<sccache::dist::WorkerBlobSource>> {
         Ok(None)
     }
 
@@ -871,8 +795,8 @@ impl ServerIncoming for FailingServer {
         None
     }
 
-    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
-        anyhow::bail!("mock has no worker store")
+    fn tree_ingress(&self) -> std::sync::Arc<sccache::build_runtime::TreeIngress> {
+        std::sync::Arc::clone(&self.ingress)
     }
 
     fn capabilities(&self) -> sccache::dist::WorkerCapabilities {
@@ -880,7 +804,16 @@ impl ServerIncoming for FailingServer {
             native_platform: Some(sccache::build_runtime::ContentId::of(
                 harness::TEST_PLATFORM.as_bytes(),
             )),
-            native_placement: Some(sccache::dist::NativePlacement::default()),
+            native_placement: sccache::dist::NativePlacement {
+                queue: sccache::dist::NativeQueueSnapshot {
+                    capacity: 4,
+                    compiler_slots: 1,
+                    staging_slots: 4,
+                    publication_slots: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         }
     }
     fn handle_assign_native_job(
@@ -930,17 +863,31 @@ fn failing_server_process() -> Result<()> {
         .context("custom server scheduler URL should be provided")?;
     let token = env::var(harness::CUSTOM_SERVER_TOKEN_ENV)
         .context("custom server token should be provided")?;
+    let cluster: sccache_peer_identity::PeerConfig =
+        serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?;
+    // The parent fixture owns the entire directory, including this store.
+    let store = sccache::build_runtime::NativeStore::open(&cluster.directory.join("cas"))?;
+    let ingress = std::sync::Arc::new(sccache::build_runtime::TreeIngress::new(
+        store,
+        sccache::build_runtime::TreeIngressLimits {
+            idle_timeout: std::time::Duration::from_secs(60),
+            metadata_bytes: 64 * 1024 * 1024,
+            concurrent_uploads: 4,
+            uploads_per_tree: 4,
+        },
+    )?);
     let server = sccache::dist::http::Server::new(
         server_addr,
         Some(server_addr),
+        None,
         sccache::dist::cluster::open_peer(
-            serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?,
+            cluster,
             &url::Url::parse(&scheduler_url)?,
             sccache_cluster_identity::Role::Worker,
             move || Ok(token.clone()),
         )?,
         None,
-        FailingServer,
+        FailingServer { ingress },
     )
     .context("custom failing server should initialize")?;
     env_logger::try_init().ok();
@@ -1026,7 +973,7 @@ fn test_dist_cargo_build() {
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
 fn test_dist_rust_observed_environment() -> Result<()> {
-    let fixture = RustDistFixture::new(&[("SCCACHE_OBSERVED_MISSING", "worker-only")])?;
+    let mut fixture = WarmDistFixture::new(&[("SCCACHE_OBSERVED_MISSING", "worker-only")])?;
     let case = fixture.case()?;
     let root = case.root.path();
     let cfg_path = &case.config;
@@ -1102,7 +1049,7 @@ fn main() {
 /// by user source. The worker must resolve the original spelling, not a
 /// rewritten environment value, with the exact policy contents.
 #[cfg(unix)]
-fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
+fn rust_clippy_observed_paths(fixture: &mut WarmDistFixture) -> Result<()> {
     use std::fs;
     let case = fixture.case()?;
     let root = case.root.path().canonicalize()?;
@@ -1287,7 +1234,7 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
 
 // MinGW's raw-dylib import library is generated during rlib compilation.
 #[cfg(target_os = "linux")]
-fn rust_windows_gnu_dlltool(fixture: &RustDistFixture) -> Result<()> {
+fn rust_windows_gnu_dlltool(fixture: &mut WarmDistFixture) -> Result<()> {
     use std::io::Write;
     let case = fixture.case()?;
     let root = case.root.path();
@@ -1298,8 +1245,14 @@ fn rust_windows_gnu_dlltool(fixture: &RustDistFixture) -> Result<()> {
     std::fs::create_dir(&tools)?;
     let dlltool = tools.join("x86_64-w64-mingw32-dlltool");
     let assembler = tools.join("x86_64-w64-mingw32-as");
-    std::fs::copy(which::which("x86_64-w64-mingw32-dlltool")?, &dlltool)?;
-    std::fs::copy(which::which("x86_64-w64-mingw32-as")?, &assembler)?;
+    std::fs::copy(
+        which::which("x86_64-w64-mingw32-dlltool").context("MinGW dlltool test prerequisite")?,
+        &dlltool,
+    )?;
+    std::fs::copy(
+        which::which("x86_64-w64-mingw32-as").context("MinGW assembler test prerequisite")?,
+        &assembler,
+    )?;
     write_source(
         root,
         "raw.rs",
@@ -1366,7 +1319,7 @@ pub fn ticks() -> u32 { unsafe { GetTickCount() } }
 // Check the real worker and cache restoration, including zero-length rmeta
 // marker files required by Cargo for executable and test targets.
 #[cfg(unix)]
-fn rust_metadata_outputs(fixture: &RustDistFixture) -> Result<()> {
+fn rust_metadata_outputs(fixture: &mut WarmDistFixture) -> Result<()> {
     let case = fixture.case()?;
     let root = case.root.path();
     let cfg_path = &case.config;
@@ -1460,9 +1413,13 @@ use proc_macro::TokenStream;
 // rustc must resolve a transitive metadata dependency through -L dependency
 // even when the client command explicitly names only the immediate extern.
 #[cfg(unix)]
-fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>) -> Result<()> {
-    let case = fixture.case()?;
-    let root = case.root.path();
+fn dist_rust_dependency_chain(
+    case: &WarmDistCase<'_>,
+    root: &Path,
+    relative: Option<&str>,
+) -> Result<()> {
+    let before = read_stats()?.stats;
+    std::fs::create_dir(root)?;
     let cfg_path = &case.config;
     let cached_cfg = &case.cached_config;
 
@@ -1532,21 +1489,29 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
         compile();
         let initial = std::fs::read(&metadata)?;
         assert_ne!(initial, [] as [u8; 0]);
-        let dep_info = std::fs::read_to_string(target.join(format!("{name}-regression.d")))?;
+        let depfile = target.join(format!("{name}-regression.d"));
+        let dep_info = std::fs::read_to_string(&depfile)?;
         assert!(dep_info.contains(
             &format!("{}:", operand.join(format!("lib{name}-regression.{extension}")).display())
         ));
-        verify_warm_dependency_chain(&metadata, &initial, compile)?;
+        let hits = read_stats()?.stats.cache_hits.all();
+        std::fs::remove_file(&metadata)?;
+        std::fs::remove_file(&depfile)?;
+        compile();
+        assert_eq!(hits + 1, read_stats()?.stats.cache_hits.all());
+        assert_eq!(std::fs::read(&metadata)?, initial);
+        assert_eq!(std::fs::read_to_string(&depfile)?, dep_info);
     }
-    get_stats(|info| {
-        let cold = info.stats.dist_compiles.values().sum::<usize>();
-        assert!(cold <= 3);
-        assert_eq!(
-            6,
-            u64::try_from(cold).unwrap() + info.stats.cache_hits.all()
-        );
-        assert_eq!(0, info.stats.dist_errors);
-    });
+    let after = read_stats()?.stats;
+    let workers =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    let cold = workers(&after) - workers(&before);
+    assert!(cold <= 3);
+    assert_eq!(
+        6,
+        u64::try_from(cold)? + after.cache_hits.all() - before.cache_hits.all()
+    );
+    assert_eq!(after.dist_errors, before.dist_errors);
     Ok(())
 }
 
@@ -1573,28 +1538,19 @@ fn prepare_dependency_chain(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn verify_warm_dependency_chain(
-    metadata: &Path,
-    initial: &[u8],
-    compile: impl FnOnce(),
-) -> Result<()> {
-    // A shared native CAS may already contain the cold action from a
-    // different build root. Check the actual warm transition independently.
-    let prior_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let snapshot = prior_hits.clone();
-    get_stats(move |info| {
-        snapshot.store(
-            info.stats.cache_hits.all(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    });
-    std::fs::remove_file(metadata)?;
-    compile();
-    let prior_hits = prior_hits.load(std::sync::atomic::Ordering::Relaxed);
-    get_stats(move |info| {
-        assert_eq!(prior_hits + 1, info.stats.cache_hits.all());
-    });
-    assert_eq!(std::fs::read(metadata)?, initial);
+fn rust_dependency_chain_layouts(fixture: &mut WarmDistFixture) -> Result<()> {
+    let case = fixture.case()?;
+    for (name, relative) in [
+        ("absolute", None),
+        ("nested", Some("out")),
+        ("sibling", Some("../target")),
+    ] {
+        let start = std::time::Instant::now();
+        dist_rust_dependency_chain(&case, &case.root.path().join(name), relative)
+            .with_context(|| format!("dependency chain {name}"))?;
+        eprintln!("dependency chain {name}: {:.2?}", start.elapsed());
+    }
+    assert_eq!(read_stats()?.stats.dist_errors, 0);
     Ok(())
 }
 
@@ -1602,7 +1558,7 @@ fn verify_warm_dependency_chain(
 /// proc macro artifacts. Compile a consumer of a re-exported proc macro
 /// through a transitive metadata dependency in two independent build roots.
 #[cfg(target_os = "linux")]
-fn rust_cargo_split_root_proc_macro(fixture: &RustDistFixture) -> Result<()> {
+fn rust_cargo_split_root_proc_macro(fixture: &mut WarmDistFixture) -> Result<()> {
     let case = fixture.case()?;
     let root = case.root.path();
     let cfg_path = &case.config;
@@ -1674,65 +1630,43 @@ fn rust_cargo_split_root_proc_macro(fixture: &RustDistFixture) -> Result<()> {
     Ok(())
 }
 
-// Keep compatible cases together within a shard, retaining the extracted
-// toolchain, but run independent groups on different CI VMs. Each group owns
-// its worker and client cache; the legacy daemon is serial within each VM.
-#[cfg(unix)]
-type WarmRegression = (&'static str, fn(&RustDistFixture) -> Result<()>);
-
-#[cfg(unix)]
-fn run_warm_regressions(cases: &[WarmRegression]) -> Result<()> {
-    let fixture = RustDistFixture::new(&[])?;
-    for (name, case) in cases {
-        let start = std::time::Instant::now();
-        let result = case(&fixture).with_context(|| format!("distributed regression: {name}"));
-        eprintln!("{name}: {:.2?}", start.elapsed());
-        result?;
-    }
-    Ok(())
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_cargo() -> Result<()> {
-    run_warm_regressions(&[(
-        "cargo split-root proc macro",
-        rust_cargo_split_root_proc_macro,
-    )])
-}
-
 #[test]
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_clippy() -> Result<()> {
-    run_warm_regressions(&[("Clippy observed paths", rust_clippy_observed_paths)])
-}
-
-#[test]
-#[cfg(unix)]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_dependencies() -> Result<()> {
+fn test_dist_rust_warm_frontends() -> Result<()> {
     run_warm_regressions(&[
-        ("dependency chain absolute", |fixture| {
-            dist_rust_dependency_chain(fixture, None)
-        }),
-        ("dependency chain relative nested", |fixture| {
-            dist_rust_dependency_chain(fixture, Some("out"))
-        }),
-        ("dependency chain relative sibling", |fixture| {
-            dist_rust_dependency_chain(fixture, Some("../target"))
-        }),
+        #[cfg(target_os = "linux")]
+        (
+            "cargo split-root proc macro",
+            rust_cargo_split_root_proc_macro,
+        ),
+        ("Clippy observed paths", rust_clippy_observed_paths),
     ])
 }
 
 #[test]
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_metadata() -> Result<()> {
+fn test_dist_rust_warm_artifacts() -> Result<()> {
     run_warm_regressions(&[
+        ("dependency chain layouts", rust_dependency_chain_layouts),
         ("metadata outputs", rust_metadata_outputs),
         #[cfg(target_os = "linux")]
         ("Windows GNU dlltool", rust_windows_gnu_dlltool),
+    ])
+}
+
+#[test]
+#[cfg_attr(not(feature = "dist-tests"), ignore)]
+fn test_dist_c_warm_output_contracts() -> Result<()> {
+    run_warm_regressions(&[
+        (
+            "debug compilation directory identity",
+            dist_c_debug_compilation_directory_is_cache_identity,
+        ),
+        (
+            "successful diagnostic without object",
+            dist_c_success_without_object,
+        ),
     ])
 }

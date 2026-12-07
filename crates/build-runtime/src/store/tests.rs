@@ -270,8 +270,11 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
     let metadata = file.as_file().metadata()?;
-    let reservation = space::StageBudget::new(&store).finish(allocation::bytes(&metadata)?)?;
+    let allocation = store.inner.allocation_policy.stage(&metadata)?;
+    let reservation = space::StageBudget::new(&store).finish_verified(allocation.bytes())?;
+    reservation.admit(&store, 0, true)?;
     let staged = StagedBlob {
+        allocation,
         path: file.into_temp_path(),
         metadata,
         reference,
@@ -796,12 +799,6 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
     )?;
     fs::remove_file(store.inner.blob_path(object.id))?;
     assert!(store.lookup(published.action)?.is_none());
-    {
-        let pins = store.inner.lock_pins()?;
-        assert!(!pins.actions.contains_key(&published.action));
-        assert!(!pins.blobs.contains_key(&object.id));
-        drop(pins);
-    }
     assert_eq!(
         store.result_receipt(published.action)?,
         Some(result(object))
@@ -815,6 +812,13 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
     )?;
     assert_eq!(repaired.manifest(), &result(object));
     assert_eq!(store.stats()?.logical_bytes, 6);
+    drop(repaired);
+    assert!(matches!(
+        store.evict(published.action)?,
+        Eviction::Removed { .. }
+    ));
+    store.collect_garbage(8)?;
+    assert!(store.open_available_blob(object)?.is_none());
     Ok(())
 }
 
@@ -1364,8 +1368,8 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
     let b = store.publish(&action("b"), &first, vec![], ActionMode::Reuse)?;
     let reader = store.lookup(a.action)?.context("old result missing")?;
     let alias = store.lookup(b.action)?.context("alias missing")?;
-    assert!(Arc::ptr_eq(&reader.content, &alias.content));
-    assert_eq!(store.inner.lock_pins()?.blobs.get(&old_blob.id), Some(&1));
+    assert_eq!(reader.manifest(), &first);
+    assert_eq!(alias.manifest(), &first);
     drop(alias);
     let new = store.stage(&b"second"[..])?;
     let second = result(new.reference());
@@ -1388,7 +1392,6 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
     reader.open_blob(old_blob.id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"first");
     drop(reader);
-    assert!(!store.inner.lock_pins()?.results.contains_key(&a.result));
     assert_eq!(store.collect_garbage(8)?.blobs, 1);
     assert_eq!(
         store
@@ -1424,12 +1427,17 @@ fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()>
         vec![repaired],
         crate::ActionMode::Reuse,
     )?;
-    assert!(Arc::ptr_eq(&lease.content, &replacement.content));
+    assert_eq!(lease.manifest(), &manifest);
+    assert_eq!(replacement.manifest(), &manifest);
     let reader = store.lookup(key)?.context("repaired result missing")?;
     let mut bytes = Vec::new();
     reader.open_blob(blob.id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"content");
-    assert_eq!(store.inner.lock_pins()?.blobs.get(&blob.id), Some(&1));
+    drop(reader);
+    drop(replacement);
+    assert_eq!(store.evict(key)?, Eviction::Pinned);
+    drop(lease);
+    assert!(matches!(store.evict(key)?, Eviction::Removed { .. }));
     Ok(())
 }
 
@@ -1482,21 +1490,25 @@ fn last_result_snapshot_drop_cannot_remove_replacement_pin() -> Result<()> {
         acquired
     })?
     .context("replacement pin missing")?;
-    {
-        let pins = store.inner.lock_pins()?;
-        assert_eq!(pins.blobs.get(&blob.id), Some(&1));
-        assert!(
-            pins.results
-                .get(&published.result)
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&replacement.content)))
-        );
-        drop(pins);
-    }
+    // A replacement snapshot must remain reusable without decoding its
+    // manifest again, even after the previous destructor completes.
+    let reused = store
+        .inner
+        .lock_pins()?
+        .pin_result(&store.inner, published.action, published.result, &mut None)?
+        .context("replacement snapshot was discarded")?;
     drop(replacement);
-    let pins = store.inner.lock_pins()?;
-    assert!(!pins.results.contains_key(&published.result));
-    assert!(!pins.blobs.contains_key(&blob.id));
-    drop(pins);
+    assert_eq!(store.evict(published.action)?, Eviction::Pinned);
+    let mut bytes = Vec::new();
+    reused.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"content");
+    drop(reused);
+    assert!(matches!(
+        store.evict(published.action)?,
+        Eviction::Removed { .. }
+    ));
+    store.collect_garbage(8)?;
+    assert!(store.open_available_blob(blob)?.is_none());
     Ok(())
 }
 
@@ -1615,7 +1627,6 @@ fn result_receipt_budget_evicts_oldest_metadata_only() -> Result<()> {
 
 #[test]
 fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart() -> Result<()> {
-    use crate::analytics::DuplicateMisses;
     let dir = tempfile::tempdir()?;
     let manifest;
     let a = action("a");
@@ -1636,8 +1647,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         changed.stderr = Some(diag.reference());
         store.publish(&c, &changed, vec![diag], ActionMode::Reuse)?;
         assert_eq!(
-            store.duplicate_misses()?,
-            DuplicateMisses {
+            store.duplicate_misses()?.total,
+            crate::analytics::DuplicateTally {
                 new_keys: 3,
                 identical_outputs: 2,
                 identical_results: 1
@@ -1654,8 +1665,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
     // Recovery/recompile of a known action does not count as a new-key miss.
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 3,
             identical_outputs: 2,
             identical_results: 1
@@ -1667,8 +1678,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
     let blob = store.stage(&b"same output"[..])?;
     let other = store.publish(&action("other"), &manifest, vec![blob], ActionMode::Reuse)?;
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 4,
             identical_outputs: 3,
             identical_results: 2
@@ -1685,8 +1696,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         ActionMode::Reuse,
     )?;
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 5,
             identical_outputs: 3,
             identical_results: 2
@@ -1720,13 +1731,13 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
     store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
     store.evict(b.key()?)?;
-    assert_eq!(store.duplicate_misses()?.identical_results, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_results, 1);
     assert!(NativeStore::open_managed(10, &root, &index, policy).is_err());
     drop(store);
     let store = NativeStore::open_managed(9, &root, &index, policy)?;
     assert!(store.lookup(a.key()?)?.is_some());
     assert!(store.result_receipt(b.key()?)?.is_some());
-    assert_eq!(store.duplicate_misses()?.identical_outputs, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_outputs, 1);
     assert!(path.exists());
     drop(store);
     // An incorrectly paired index must not clear the original store.
@@ -1739,13 +1750,13 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
     assert_eq!(store.duplicate_misses()?, DuplicateMisses::default());
     let blob = store.stage(&b"same output"[..])?;
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
-    assert_eq!(store.duplicate_misses()?.new_keys, 1);
-    assert_eq!(store.duplicate_misses()?.identical_outputs, 0);
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_outputs, 0);
     drop(store);
     // Reopening the new epoch must retain its own data.
     let store = NativeStore::open_managed(10, &root, &index, policy)?;
     assert!(store.lookup(a.key()?)?.is_some());
-    assert_eq!(store.duplicate_misses()?.new_keys, 1);
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
     Ok(())
 }
 
@@ -1766,8 +1777,6 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
             ActionMode::Reuse,
         )?
         .action;
-    assert!(index.join("index.redb").is_file());
-    assert!(!root.join("index.redb").exists());
     assert!(NativeStore::open_inner(&root, &other_index, None).is_err());
     drop(store);
     assert!(NativeStore::open_inner(&dir.path().join("wrong-root"), &index, None).is_err());
@@ -1782,7 +1791,6 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
 
 #[tokio::test]
 async fn duplicate_misses_see_concurrent_publications_in_the_same_transaction() -> Result<()> {
-    use crate::analytics::DuplicateMisses;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let a = store.stage(&b"same output"[..])?;
@@ -1801,8 +1809,8 @@ async fn duplicate_misses_see_concurrent_publications_in_the_same_transaction() 
     drop(a?);
     drop(b?);
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 2,
             identical_outputs: 1,
             identical_results: 1

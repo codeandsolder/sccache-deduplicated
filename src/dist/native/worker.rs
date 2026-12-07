@@ -42,19 +42,19 @@ pub struct PackageTransportTracker {
 
 struct TransferSlots {
     limit: NonZeroUsize,
-    permits: tokio::sync::Semaphore,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl TransferSlots {
     fn new(limit: NonZeroUsize) -> Self {
         Self {
             limit,
-            permits: tokio::sync::Semaphore::new(limit.get()),
+            permits: Arc::new(tokio::sync::Semaphore::new(limit.get())),
         }
     }
 
-    async fn acquire(&self, check: &LeaseCheck<'_>) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let mut acquire = std::pin::pin!(self.permits.acquire());
+    async fn acquire(&self, check: &LeaseCheck<'_>) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let mut acquire = std::pin::pin!(Arc::clone(&self.permits).acquire_owned());
         loop {
             check()?;
             tokio::select! {
@@ -94,7 +94,7 @@ impl PackageTransportTracker {
     pub(super) async fn raw_slot(
         &self,
         check: &LeaseCheck<'_>,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
         self.slots.acquire(check).await
     }
 
@@ -252,6 +252,7 @@ pub struct WorkerDelivery<'a> {
         &'a crate::build_runtime::NetworkMeter,
     )>,
     pub transport: &'a PackageTransportTracker,
+    pub owner_leases: &'a Arc<crate::build_runtime::OwnerLeases>,
     pub execution_queue: &'a crate::dist::execution_queue::ExecutionQueue,
     pub artifact_grace: &'a super::ArtifactGrace,
 }

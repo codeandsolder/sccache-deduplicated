@@ -3,12 +3,14 @@
 //! content-addressed artifacts. No compiler wrapper process is spawned per node.
 
 use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
-    os::unix::ffi::OsStrExt as _,
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, OpenOptionsExt as _},
+    },
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
@@ -16,36 +18,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use sccache_build::{BuildGraph, PlanAction, PlanCommand, PlanNode};
+use sccache_build::{
+    BuildGraph, CommandSpec, PlanAction, PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
+};
 
 use crate::commands::{CompileInvocation, CompileSession};
 
-fn environment(command: &PlanCommand) -> Vec<(OsString, OsString)> {
-    let mut env: BTreeMap<_, _> = if command.inherit_environment {
-        std::env::vars_os().collect()
-    } else {
-        BTreeMap::new()
-    };
-    for change in &command.environment {
-        let name = OsStr::from_bytes(&change.name);
-        match &change.value {
-            Some(value) => {
-                env.insert(name.to_owned(), OsStr::from_bytes(value).to_owned());
-            }
-            None => {
-                env.remove(name);
-            }
-        }
-    }
-    // Never inherit a stale external Cargo/make jobserver. Local actions use
-    // the session's jobserver instead; remote jobs use worker admission.
-    for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
-        env.remove(OsStr::new(name));
-    }
-    env.into_iter().collect()
-}
-
-fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
+fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
     CompileInvocation {
         exe: command.executable.as_path(),
         cwd: command.cwd.as_path(),
@@ -54,7 +33,16 @@ fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
             .iter()
             .map(|arg| OsStr::from_bytes(arg).to_owned())
             .collect(),
-        env_vars: environment(command),
+        env_vars: command
+            .environment
+            .iter()
+            .map(|(name, value)| {
+                (
+                    OsStr::from_bytes(name).to_owned(),
+                    OsStr::from_bytes(value).to_owned(),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -100,33 +88,131 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn execute_node(
-    session: &CompileSession<'_>,
-    node: &PlanNode,
-    action: &PlanAction,
-) -> Result<()> {
-    node.validate_action(action)?;
+pub fn local_command(command: &CommandSpec, inherit_stdin: bool) -> Command {
+    use std::os::unix::process::CommandExt as _;
+    let mut process = Command::new(command.executable.as_path());
+    process
+        .args(command.arguments.iter().map(|arg| OsStr::from_bytes(arg)))
+        .current_dir(command.cwd.as_path())
+        .env_clear()
+        .envs(
+            command
+                .environment
+                .iter()
+                .map(|(name, value)| (OsStr::from_bytes(name), OsStr::from_bytes(value))),
+        )
+        .stdin(if inherit_stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    let mask = command.umask;
+    // SAFETY: this changes only the newly forked child's process mask.
+    unsafe {
+        process.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
+    }
+    process
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    (left.dev(), left.ino(), left.file_type()) == (right.dev(), right.ino(), right.file_type())
+}
+
+// Bind captured diagnostics to the actual streams opened by the executor,
+// not to arbitrary files subsequently installed at their names.
+fn verify_output(path: &Path, file: &fs::File) -> Result<()> {
+    ensure!(
+        same_file(&fs::symlink_metadata(path)?, &file.metadata()?),
+        "build script replaced its declared output {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn capture_stream(path: &Path) -> Result<(fs::File, fs::File)> {
+    let write = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create build script stream {}", path.display()))?;
+    // Independent read position; the child receives a write-only stdout/stderr,
+    // with the same access semantics as ordinary process redirection.
+    let read = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(
+        same_file(&write.metadata()?, &read.metadata()?),
+        "build script stream changed during initialization"
+    );
+    Ok((write, read))
+}
+
+/// Initialize a fresh script-owned tree and streams, never silently reuse or
+/// truncate previous outputs. The process remains in the managed local lease.
+fn execute_script(
+    mut process: Command,
+    outputs: &ScriptOutputs,
+    run: impl FnOnce(Command) -> Result<std::process::ExitStatus>,
+) -> Result<ScriptCompletion> {
+    let tree = outputs.tree.as_path();
+    fs::create_dir(tree)
+        .with_context(|| format!("create fresh build script tree {}", tree.display()))?;
+    let (stdout_write, mut stdout) = capture_stream(outputs.stdout.as_path())?;
+    let (stderr_write, mut stderr) = capture_stream(outputs.stderr.as_path())?;
+    process.stdout(stdout_write).stderr(stderr_write);
+    let status = run(process)?;
+    if !status.success() {
+        // Read the original captures, not possibly replaced pathnames.
+        let mut diagnostics = io::stderr().lock();
+        for file in [&mut stdout, &mut stderr] {
+            io::copy(file, &mut diagnostics)?;
+        }
+        anyhow::bail!("build script exited with {status}");
+    }
+    // A script may atomically replace its own generated directory. The
+    // final root must be a real directory, not an alias to another tree.
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(tree)
+        .context("open completed build script tree")?;
+    verify_output(tree, &directory)?;
+    verify_output(outputs.stdout.as_path(), &stdout)?;
+    verify_output(outputs.stderr.as_path(), &stderr)?;
+    Ok(ScriptCompletion {
+        tree: directory,
+        stdout,
+        stderr,
+    })
+}
+
+pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<PlanCompletion> {
+    node.validate()?;
     for directory in &node.directories {
         fs::create_dir_all(directory.as_path())?;
     }
-    match action {
-        PlanAction::Noop => {}
+    match &node.action {
+        PlanAction::CreateDirectory { path } => {
+            fs::create_dir(path.as_path()).with_context(|| {
+                format!(
+                    "create fresh configured output {}",
+                    path.as_path().display()
+                )
+            })?;
+        }
         PlanAction::Compile { command } => {
-            let mut invocation = invocation(command);
-            // The site wrapper opts Cargo invocations into canonical path
-            // identity. Preserve that policy when it is no longer a subprocess.
-            let cargo = invocation
-                .env_vars
-                .iter()
-                .any(|(key, _)| key == "CARGO_MANIFEST_DIR");
-            if cargo {
-                invocation
-                    .env_vars
-                    .retain(|(key, _)| key != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST");
-                invocation
-                    .env_vars
-                    .push(("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()));
-            }
+            ensure!(
+                crate::util::current_umask() == Some(command.umask),
+                "native compiler process mask differs from plan"
+            );
+            let invocation = invocation(command);
+            let cargo = command
+                .environment
+                .contains_key(b"CARGO_MANIFEST_DIR".as_slice());
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = session.execute(invocation, &mut stdout, &mut stderr)?;
@@ -140,43 +226,21 @@ pub fn execute_node(
         }
         PlanAction::Process {
             command,
-            stdout,
-            stderr,
             inherit_stdin,
         } => {
-            let invocation = invocation(command);
-            let mut process = Command::new(invocation.exe);
-            process
-                .args(invocation.cmdline)
-                .current_dir(invocation.cwd)
-                .env_clear()
-                .envs(invocation.env_vars)
-                .stdin(if *inherit_stdin {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                });
-            if let Some(output) = stdout {
-                process.stdout(fs::File::create(output.as_path())?);
-            }
-            if let Some(output) = stderr {
-                process.stderr(fs::File::create(output.as_path())?);
-            }
-            let status = session.execute_process(&mut process)?;
-            if !status.success() {
-                let mut diagnostics = io::stderr().lock();
-                for path in [stdout, stderr].into_iter().flatten() {
-                    let mut file = fs::File::open(path.as_path())?;
-                    io::copy(&mut file, &mut diagnostics)?;
-                }
-                anyhow::bail!("process exited with {status}");
-            }
+            let status = session.execute_process(local_command(command, *inherit_stdin))?;
+            ensure!(status.success(), "process exited with {status}");
         }
-        PlanAction::Publish {
-            source,
-            destination,
-        } => {
-            publish(source.as_path(), destination.as_path())?;
+        PlanAction::BuildScript { command, outputs } => {
+            let command =
+                crate::script_supervisor::command(command, session.script_timeout_secs())?;
+            return execute_script(command, outputs, |process| session.execute_process(process))
+                .map(PlanCompletion::BuildScript);
+        }
+        PlanAction::Publish { artifacts } => {
+            for artifact in artifacts {
+                publish(artifact.source.as_path(), artifact.destination.as_path())?;
+            }
         }
     }
     for output in &node.required_outputs {
@@ -186,7 +250,7 @@ pub fn execute_node(
             output.as_path().display()
         );
     }
-    Ok(())
+    Ok(PlanCompletion::Finished)
 }
 
 /// Dispatch the ready frontier with a bound on outstanding requests, not a
@@ -245,10 +309,141 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{
         Barrier, Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    fn script_fixture(root: &Path, body: &str) -> Result<(CommandSpec, ScriptOutputs)> {
+        let path = |name| {
+            sccache_build::BuildPath::new(root.join(name).into_os_string().into_encoded_bytes())
+        };
+        let outputs = ScriptOutputs {
+            tree: path("out")?,
+            stdout: path("stdout")?,
+            stderr: path("stderr")?,
+        };
+        let command = CommandSpec {
+            umask: 0o022,
+            stdin: None,
+            executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,
+            cwd: sccache_build::BuildPath::new(root.as_os_str().as_encoded_bytes().to_vec())?,
+            arguments: vec![b"-c".to_vec(), body.as_bytes().to_vec()],
+            environment: std::collections::BTreeMap::from([(
+                b"OUT_DIR".to_vec(),
+                outputs.tree.as_bytes().to_vec(),
+            )]),
+        };
+        Ok((command, outputs))
+    }
+
+    #[test]
+    fn local_process_uses_the_declared_command_mask_and_raw_environment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut command, _) =
+            script_fixture(root.path(), "printf %s \"$VALUE\"; printf data > generated")?;
+        command.umask = 0o077;
+        command
+            .environment
+            .insert(b"VALUE".to_vec(), vec![b'x', 0xff]);
+        let output = local_command(&command, false).output()?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, [b'x', 0xff]);
+        assert_eq!(
+            fs::metadata(root.path().join("generated"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_stream_reads_original_bytes_with_independent_position() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("stdout");
+        let (mut writer, mut reader) = capture_stream(&path)?;
+        writer.write_all(b"original")?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        assert_eq!(bytes, b"original");
+        fs::rename(&path, root.path().join("old"))?;
+        fs::write(&path, b"forged")?;
+        assert!(verify_output(&path, &reader).is_err());
+        writer.write_all(b" suffix")?;
+        bytes.clear();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        assert_eq!(bytes, b" suffix");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_owns_fresh_generated_tree_and_captures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (command, outputs) = script_fixture(
+            root.path(),
+            "test -d \"$OUT_DIR\" && printf data > \"$OUT_DIR/generated\" && printf 'cargo::rustc-env=X=1\n' && printf diagnostic >&2",
+        )?;
+        let mut completed =
+            execute_script(local_command(&command, false), &outputs, |mut process| {
+                Ok(process.status()?)
+            })?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut completed.stdout, &mut bytes)?;
+        assert_eq!(bytes, b"cargo::rustc-env=X=1\n");
+        assert!(completed.tree.metadata()?.is_dir());
+        assert_eq!(fs::read(outputs.tree.as_path().join("generated"))?, b"data");
+        assert_eq!(
+            fs::read(outputs.stdout.as_path())?,
+            b"cargo::rustc-env=X=1\n"
+        );
+        assert_eq!(fs::read(outputs.stderr.as_path())?, b"diagnostic");
+        let ran = AtomicBool::new(false);
+        assert!(
+            execute_script(local_command(&command, false), &outputs, |_| {
+                ran.store(true, Ordering::Relaxed);
+                anyhow::bail!("unexpected execution")
+            })
+            .is_err()
+        );
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(fs::read(outputs.tree.as_path().join("generated"))?, b"data");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_can_atomically_replace_generated_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (command, outputs) = script_fixture(
+            root.path(),
+            "mkdir next; printf fresh > next/data; rmdir \"$OUT_DIR\"; mv next \"$OUT_DIR\"",
+        )?;
+        execute_script(local_command(&command, false), &outputs, |mut process| {
+            Ok(process.status()?)
+        })?;
+        assert_eq!(fs::read(outputs.tree.as_path().join("data"))?, b"fresh");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_rejects_missing_tree_and_replaced_capture_streams() -> Result<()> {
+        for body in [
+            "mv stdout old; printf forged > stdout",
+            "mv stderr old; ln -s old stderr",
+            "rmdir \"$OUT_DIR\"",
+            "mv \"$OUT_DIR\" old; ln -s old \"$OUT_DIR\"",
+        ] {
+            let root = tempfile::tempdir()?;
+            let (command, outputs) = script_fixture(root.path(), body)?;
+            let result = execute_script(local_command(&command, false), &outputs, |mut process| {
+                Ok(process.status()?)
+            });
+            assert!(result.is_err(), "accepted replaced output: {body}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn independent_nodes_run_concurrently_and_join_observes_completion() -> Result<()> {

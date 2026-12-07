@@ -1,57 +1,32 @@
 //! Detailed, bounded evidence for differences inside Rust frontend key fields.
 //! This is diagnostic only: no extra input, file read or key modification.
 
+use crate::build_runtime::ContentId;
 use std::{
-    collections::BTreeMap,
     ffi::{OsStr, OsString},
     hash::Hash,
     path::PathBuf,
 };
 
+use super::super::input_evidence::{bounded_role, emit, label};
+use super::input_roles::ExternIdentity;
 use crate::{
     server::activity,
-    util::{Digest, HashToDigest},
+    util::{CompilerKeyHasher, HashToDigest},
 };
-
-// Keep individual extern and environment identities even for large source
-// graphs. The combined bound fits the existing trace evidence envelope.
-const MAX_PER_ROLE: usize = 128;
-
-fn label(role: &str, name: &OsStr) -> String {
-    format!("{role}/{}", blake3::hash(name.as_encoded_bytes()).to_hex())
-}
-
-fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec<(String, String)> {
-    if records.len() <= MAX_PER_ROLE {
-        return records.into_iter().collect();
-    }
-    // A deterministic partition, not a truncated sample: every selected
-    // input contributes even when there are more than 128 distinct names.
-    let mut buckets = BTreeMap::<u8, Digest>::new();
-    for (name, digest) in records {
-        let bucket = blake3::hash(name.as_bytes()).as_bytes()[0] % 128;
-        let target = buckets.entry(bucket).or_default();
-        target.delimiter(name.as_bytes());
-        target.delimiter(digest.as_bytes());
-    }
-    buckets
-        .into_iter()
-        .map(|(bucket, digest)| (format!("{role}-bucket/{bucket:02x}"), digest.finish()))
-        .collect()
-}
 
 fn role_fields<T>(
     role: &str,
     records: &[T],
     name: impl Fn(&T) -> &OsStr,
-    feed: impl Fn(&mut Digest, &T),
-) -> Vec<(String, String)> {
-    // All three key input groups are sorted by logical name. Fold repeated
+    feed: impl Fn(&mut CompilerKeyHasher, &T),
+) -> Vec<(String, ContentId)> {
+    // Named input groups are sorted by logical name. Fold repeated
     // names in key order without allocating a large hasher per source file.
     let fields = records
         .chunk_by(|a, b| name(a) == name(b))
         .map(|group| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             for entry in group {
                 feed(&mut digest, entry);
             }
@@ -61,11 +36,34 @@ fn role_fields<T>(
     bounded_role(role, fields)
 }
 
+/// Keep each selected candidate independently comparable to its raw CAS ID.
+fn extern_fields(externs: &[(String, ExternIdentity)]) -> Vec<(String, ContentId)> {
+    let records = externs
+        .chunk_by(|a, b| a.0 == b.0)
+        .flat_map(|group| {
+            let name = label("extern", OsStr::new(&group[0].0));
+            group.iter().enumerate().map(move |(index, (_, identity))| {
+                let field = format!("{name}/{index:04x}");
+                let digest = if let ExternIdentity::Selected(id) = identity {
+                    *id
+                } else {
+                    let mut digest = CompilerKeyHasher::new();
+                    digest.delimiter(b"rust-name-only-extern-v2");
+                    identity.hash(&mut digest);
+                    digest.finish()
+                };
+                (field, digest)
+            })
+        })
+        .collect();
+    bounded_role("extern", records)
+}
+
 fn fields(
-    sources: &[(PathBuf, String)],
-    externs: &[(String, String)],
+    sources: &[(PathBuf, ContentId)],
+    externs: &[(String, ExternIdentity)],
     environment: &[(OsString, Option<OsString>)],
-) -> Vec<(String, String)> {
+) -> Vec<(String, ContentId)> {
     role_fields(
         "source",
         sources,
@@ -75,15 +73,7 @@ fn fields(
         },
     )
     .into_iter()
-    .chain(role_fields(
-        "extern",
-        externs,
-        |(name, _)| OsStr::new(name),
-        |digest, (_, hash)| {
-            // Empty denotes an unselected/name-only binding, not a file.
-            digest.delimiter(hash.as_bytes());
-        },
-    ))
+    .chain(extern_fields(externs))
     .chain(role_fields(
         "environment",
         environment,
@@ -96,39 +86,83 @@ fn fields(
 }
 
 pub(super) fn record(
-    frontend_key: &str,
-    sources: &[(PathBuf, String)],
-    externs: &[(String, String)],
+    frontend_key: ContentId,
+    sources: &[(PathBuf, ContentId)],
+    externs: &[(String, ExternIdentity)],
     environment: &[(OsString, Option<OsString>)],
 ) {
     if activity::trace_context().is_none() {
         return;
     }
-    let fields = fields(sources, externs, environment);
-    activity::key_evidence(
-        "rust-input-details-v1",
+    emit(
+        "rust-input-details-v4",
         frontend_key,
-        fields
-            .iter()
-            .map(|(name, digest)| (name.as_str(), digest.clone()))
-            .collect(),
+        fields(sources, externs, environment),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::input_evidence::MAX_PER_ROLE;
+
+    fn selected(bytes: &[u8]) -> ExternIdentity {
+        ExternIdentity::Selected(ContentId::of(bytes))
+    }
+
+    #[test]
+    fn explicit_semantic_markers_are_distinct() {
+        let markers = [
+            ("pathless".into(), ExternIdentity::Pathless),
+            ("unselected".into(), ExternIdentity::Unselected),
+        ];
+        let evidence = extern_fields(&markers);
+        assert_eq!(evidence.len(), 2);
+        assert_ne!(evidence[0].1, evidence[1].1);
+    }
+
+    #[test]
+    fn explicit_candidates_report_individual_cas_ids() {
+        let id_a = blake3::hash(b"a");
+        let id_b = blake3::hash(b"b");
+        let bindings = [
+            (
+                "dep".into(),
+                ExternIdentity::Selected(ContentId(*id_a.as_bytes())),
+            ),
+            (
+                "dep".into(),
+                ExternIdentity::Selected(ContentId(*id_b.as_bytes())),
+            ),
+            ("unused".into(), ExternIdentity::Pathless),
+        ];
+        let evidence = extern_fields(&bindings);
+        assert_eq!(evidence.len(), 3);
+        assert!(
+            evidence
+                .iter()
+                .any(|(_, id)| id.as_bytes() == id_a.as_bytes())
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|(_, id)| id.as_bytes() == id_b.as_bytes())
+        );
+    }
 
     #[test]
     fn changes_identify_the_selected_input_role() {
-        let sources = vec![(PathBuf::from("/build/src.rs"), "source-digest".into())];
-        let externs = vec![("dep".into(), "metadata-a".into())];
+        let sources = vec![(
+            PathBuf::from("/build/src.rs"),
+            ContentId::of(b"source-digest"),
+        )];
+        let externs = vec![("dep".into(), selected(b"metadata-a"))];
         let env = vec![
             ("CLIPPY_CONF_DIR".into(), Some("/physical/a".into())),
             ("ABSENT".into(), None),
         ];
         let baseline = fields(&sources, &externs, &env);
-        let changed_extern = vec![("dep".into(), "metadata-b".into())];
+        let changed_extern = vec![("dep".into(), selected(b"metadata-b"))];
         let changed = fields(&sources, &changed_extern, &env);
         let difference = baseline
             .iter()
@@ -145,21 +179,26 @@ mod tests {
         assert!(
             baseline
                 .iter()
-                .all(|(name, value)| !name.contains("src.rs") && value.len() == 64)
+                .all(|(name, value)| !name.contains("src.rs") && value.as_bytes().len() == 32)
         );
     }
 
     #[test]
     fn large_source_sets_are_bounded_without_discarding_changes() {
         let mut sources = (0..1000)
-            .map(|i| (PathBuf::from(format!("/build/{i}.rs")), "same".into()))
+            .map(|i| {
+                (
+                    PathBuf::from(format!("/build/{i}.rs")),
+                    ContentId::of(b"same"),
+                )
+            })
             .collect::<Vec<_>>();
-        let externs = vec![("dep".into(), "metadata".into())];
+        let externs = vec![("dep".into(), selected(b"metadata"))];
         sources.sort();
         let before = fields(&sources, &externs, &[]);
         assert!(before.len() <= MAX_PER_ROLE + 1);
         assert!(before.iter().any(|(name, _)| name.starts_with("extern/")));
-        sources[999].1 = "changed".into();
+        sources[999].1 = ContentId::of(b"changed");
         let after = fields(&sources, &externs, &[]);
         assert_ne!(before, after);
         assert_eq!(before.iter().zip(after).filter(|(a, b)| *a != b).count(), 1);

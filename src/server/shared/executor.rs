@@ -4,13 +4,12 @@ use super::{
     BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, PERMIT_FD, PIDNS_FD, ROOT_FD, STDIN_FD,
     frame, read_sync_frame, retry_interrupted,
 };
-use crate::cache::IpcStorage;
 use crate::client::{ServerConnection, connection_task};
-use crate::config::DistConfig;
 use crate::jobserver::Client;
 use crate::mock_command::ProcessCommandCreator;
 use crate::protocol::{CompileFinished, CompileIdentity, CompileResponse, Request};
 use crate::server::{SccacheService, WaitUntilZero, activity};
+use crate::session::IpcSession;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -190,7 +189,7 @@ async fn compile(
     job: Job,
     broker: UnixStream,
     permit: UnixStream,
-    #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
@@ -198,38 +197,31 @@ async fn compile(
         activity_id: _,
         mut compile,
         aliases,
-        catalogs,
     } = job;
     // Use the attested real executable for both cacheable work and the
     // daemon-owned compiler query; a strict launcher must not resubmit the job.
     compile.exe = aliases.resolve(compile.exe.into())?.into_os_string();
-    let storage = IpcStorage::connect(ServerConnection::new(Box::new(broker))?).await?;
-    let conn = storage.conn();
-    let config = DistConfig {
-        native_installation_catalogs: catalogs,
-        ..DistConfig::default()
-    };
+    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
+    let conn = session.conn();
     #[cfg(feature = "dist-client")]
-    let dist_client = storage.dist_client(
-        &config,
+    let native_client = session.native_client(
+        &[],
+        None,
         aliases.clone(),
-        Some(digest_provider),
+        Some(memos),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
         Some(Arc::new(
             crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
         )),
     );
     #[cfg(not(feature = "dist-client"))]
-    let dist_client = {
-        drop(config);
-        crate::server::DistClientContainer::new_disabled()
-    };
+    let native_client = crate::server::NativeClient::default();
     let jobserver = Client::with_remote(permit)?;
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = WaitUntilZero::new();
     let service = SccacheService::<ProcessCommandCreator>::new(
-        dist_client,
-        Arc::new(storage),
+        native_client,
+        session.into_session(),
         &jobserver,
         tokio::runtime::Handle::current(),
         tx,
@@ -329,7 +321,7 @@ pub(super) fn run() -> Result<()> {
         UnixStream::from(permit),
         &mut io::stdout().lock(),
         #[cfg(feature = "dist-client")]
-        super::digests::provider(UnixStream::from(digest)),
+        super::digests::MemoTransport::new(UnixStream::from(digest)),
         #[cfg(feature = "dist-client")]
         UnixStream::from(preparation),
         #[cfg(feature = "dist-client")]
@@ -364,7 +356,7 @@ async fn report_compile(
     broker: UnixStream,
     permit: UnixStream,
     output: &mut impl Write,
-    #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] memos: super::digests::MemoTransport,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<()> {
@@ -380,7 +372,7 @@ async fn report_compile(
             broker,
             permit,
             #[cfg(feature = "dist-client")]
-            digest_provider,
+            memos,
             #[cfg(feature = "dist-client")]
             preparation,
             #[cfg(feature = "dist-client")]

@@ -17,11 +17,9 @@ use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
     PathTransformerFn, SearchableArgInfo,
 };
-use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerKind, ParsedArguments,
-};
-use crate::compiler::{Cacheable, ColorMode, CompilerArguments, Language, SingleCompileCommand};
-use crate::{counted_array, dist};
+use crate::compiler::c::{ArtifactDescriptor, CCompileContext, CCompilerKind, ParsedArguments};
+use crate::compiler::{ColorMode, CompilerArguments, Language};
+use crate::dist;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -54,8 +52,6 @@ macro_rules! impl_cuda_stage_compiler {
     ($stage:ident, $kind:expr, $language:expr, $args:expr, $offset:expr, $style:expr $(,)?) => {
         #[async_trait::async_trait]
         impl crate::compiler::c::CCompilerImpl for $stage {
-            type LocalCommand = crate::compiler::SingleCompileCommand;
-
             fn kind(&self) -> crate::compiler::c::CCompilerKind {
                 $kind
             }
@@ -82,11 +78,11 @@ macro_rules! impl_cuda_stage_compiler {
             {
                 crate::compiler::cicc::preprocess(context.cwd, context.parsed_args)
             }
-            fn generate_compile_commands(
+            fn generate_native_command(
                 &self,
                 context: crate::compiler::c::CCompileContext<'_>,
-            ) -> crate::compiler::c::CCompileCommands<Self::LocalCommand> {
-                crate::compiler::cicc::generate_compile_commands(context, $style)
+            ) -> crate::errors::Result<crate::compiler::NativeCommand> {
+                crate::compiler::cicc::generate_native_command(context, $style)
             }
         }
     };
@@ -95,7 +91,7 @@ impl_cuda_stage_compiler!(
     Cicc,
     CCompilerKind::Cicc,
     Language::Ptx,
-    &ARGS[..],
+    ARGS,
     3,
     OutputStyle::ObjectFile,
 );
@@ -260,7 +256,6 @@ where
         msvc_explicit_language: false,
         profile_generate: false,
         color_mode: ColorMode::Off,
-        suppress_rewrite_includes_only: false,
     })
 }
 
@@ -289,22 +284,6 @@ pub enum OutputStyle {
 }
 
 impl OutputStyle {
-    fn local_args(self, input: &Path, output: &Path) -> [OsString; 3] {
-        match self {
-            Self::ObjectFile => [
-                input.as_os_str().to_owned(),
-                "-o".into(),
-                output.as_os_str().to_owned(),
-            ],
-            Self::ModuleIdFile => [
-                "--module_id_file_name".into(),
-                output.as_os_str().to_owned(),
-                input.as_os_str().to_owned(),
-            ],
-        }
-    }
-
-    #[cfg(feature = "dist-client")]
     fn dist_args(
         self,
         transformer: &mut dist::PathTransformer,
@@ -326,11 +305,11 @@ impl OutputStyle {
     }
 }
 
-/// Construct local and distributed commands for a CUDA device compiler stage.
-pub fn generate_compile_commands(
+/// Construct a native worker command for a CUDA device compiler stage.
+pub fn generate_native_command(
     context: CCompileContext<'_>,
     output_style: OutputStyle,
-) -> CCompileCommands<SingleCompileCommand> {
+) -> Result<crate::compiler::NativeCommand> {
     let parsed_args = context.parsed_args;
     let executable = context.executable;
     let cwd = context.cwd;
@@ -340,50 +319,17 @@ pub fn generate_compile_commands(
         None => return Err(anyhow!("Missing {lang_str:?} file output")),
     };
 
-    let mut arguments: Vec<OsString> = vec![];
-    arguments.extend_from_slice(&parsed_args.common_args);
-    arguments.extend_from_slice(&parsed_args.unhashed_args);
-    arguments.extend(output_style.local_args(&parsed_args.input, out_file));
-
-    if log_enabled!(log::Level::Trace) {
-        trace!(
-            "[{}]: {} command: {:?}",
-            out_file
-                .file_name()
-                .unwrap_or(out_file.as_os_str())
-                .to_string_lossy(),
-            executable
-                .file_name()
-                .unwrap_or(executable.as_os_str())
-                .to_string_lossy(),
-            [
-                &[format!("cd {} &&", cwd.to_string_lossy())],
-                &[executable.to_str().unwrap_or_default().to_string()][..],
-                &dist::osstrings_to_strings(&arguments).unwrap_or_default()[..]
-            ]
-            .concat()
-            .join(" ")
-        );
-    }
-
-    let command = context.local_command(arguments);
-    #[cfg(feature = "dist-client")]
     let CCompileContext {
         path_transformer,
         env_vars,
         ..
     } = context;
-
-    #[cfg(not(feature = "dist-client"))]
-    let dist_command = None;
-    #[cfg(feature = "dist-client")]
-    let dist_command = (|| {
+    let command = (|| {
         let mut arguments: Vec<String> = vec![];
         arguments.extend(dist::osstrings_to_strings(&parsed_args.common_args)?);
         arguments.extend(dist::osstrings_to_strings(&parsed_args.unhashed_args)?);
         arguments.extend(output_style.dist_args(path_transformer, &parsed_args.input, out_file)?);
-        Some(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(&executable.canonicalize().ok()?)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,
@@ -391,7 +337,9 @@ pub fn generate_compile_commands(
         })
     })();
 
-    Ok((command, dist_command, Cacheable::Yes))
+    command.ok_or_else(|| {
+        anyhow!("CUDA stage arguments cannot be represented in native worker paths or environment")
+    })
 }
 
 ArgData! { pub
@@ -407,15 +355,20 @@ use self::ArgData::{
     GenModuleIdFileFlag, ModuleIdFileName, Output, PassThrough, UnhashedOutput, UnhashedPassThrough,
 };
 
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("--gen_c_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("--gen_device_file_name", PathBuf, Separated, UnhashedOutput),
     flag!("--gen_module_id_file", GenModuleIdFileFlag),
     take_arg!("--include_file_name", OsString, Separated, PassThrough),
-    take_arg!("--module_id_file_name", PathBuf, Separated, ModuleIdFileName),
+    take_arg!(
+        "--module_id_file_name",
+        PathBuf,
+        Separated,
+        ModuleIdFileName
+    ),
     take_arg!("--stub_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("-o", PathBuf, Separated, Output),
-]);
+];
 
 #[cfg(test)]
 mod test {
@@ -496,21 +449,6 @@ mod test {
     }
 
     #[test]
-    fn cuda_output_styles_preserve_argument_order() {
-        let input = Path::new("kernel.cpp1.ii");
-        let output = Path::new("kernel.ptx");
-        assert_eq!(
-            OutputStyle::ObjectFile.local_args(input, output),
-            ["kernel.cpp1.ii", "-o", "kernel.ptx"].map(OsString::from)
-        );
-        assert_eq!(
-            OutputStyle::ModuleIdFile.local_args(input, output),
-            ["--module_id_file_name", "kernel.ptx", "kernel.cpp1.ii"].map(OsString::from)
-        );
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
     fn cuda_output_styles_preserve_distributed_argument_order() {
         let root = std::env::current_dir().expect("current directory");
         let input = root.join("kernel.cpp1.ii");
@@ -549,7 +487,7 @@ mod test {
             "kernel.ptx",
         ]);
 
-        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, &ARGS[..], 3) {
+        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, ARGS, 3) {
             CompilerArguments::Ok(parsed) => parsed,
             other => panic!("Got unexpected parse result: {other:?}"),
         };
@@ -575,11 +513,11 @@ mod test {
             let mut args = os_strings(&["-arch=sm_80", "kernel.ptx", "--some-new-flag"]);
             args.extend(os_strings(&output_args));
 
-            let parsed =
-                match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..], 3) {
-                    CompilerArguments::Ok(parsed) => parsed,
-                    other => panic!("Got unexpected parse result: {other:?}"),
-                };
+            let parsed = match parse_arguments(&args, ".".as_ref(), Language::Cubin, ptxas::ARGS, 3)
+            {
+                CompilerArguments::Ok(parsed) => parsed,
+                other => panic!("Got unexpected parse result: {other:?}"),
+            };
 
             assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
             assert_eq!(
@@ -595,15 +533,15 @@ mod test {
     #[test]
     fn truncated_cuda_arguments_never_select_invalid_input() {
         for (arguments, language, arg_info, offset) in [
-            (os_strings(&[]), Language::Ptx, &ARGS[..], 3),
-            (os_strings(&["-arch"]), Language::Cubin, &ptxas::ARGS[..], 3),
+            (os_strings(&[]), Language::Ptx, ARGS, 3),
+            (os_strings(&["-arch"]), Language::Cubin, ptxas::ARGS, 3),
             (
                 os_strings(&["--output-file=kernel.cubin", "not-a-source"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
                 3,
             ),
-            (os_strings(&[]), Language::CudaFE, &ARGS[..], 1),
+            (os_strings(&[]), Language::CudaFE, ARGS, 1),
         ] {
             let parsed = parse_arguments(&arguments, Path::new("."), language, arg_info, offset);
             assert!(
@@ -618,13 +556,7 @@ mod test {
         // The input suffix is authoritative; a fixed-position fallback must
         // not be evaluated eagerly when the source is already known.
         let arguments = os_strings(&["kernel.ptx", "-o=kernel.cubin"]);
-        let parsed = parse_arguments(
-            &arguments,
-            Path::new("."),
-            Language::Cubin,
-            &ptxas::ARGS[..],
-            3,
-        );
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("short valid PTX invocation was rejected: {parsed:?}");
         };
@@ -647,23 +579,18 @@ mod test {
                 &trailing_missing_value,
                 Path::new("."),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
                 3
             ),
             CompilerArguments::CannotCache("argument parse", Some(_))
         ));
 
         for (arguments, language, arg_info, offset) in [
-            (
-                os_strings(&["kernel.ptx"]),
-                Language::Cubin,
-                &ptxas::ARGS[..],
-                3,
-            ),
+            (os_strings(&["kernel.ptx"]), Language::Cubin, ptxas::ARGS, 3),
             (
                 os_strings(&["kernel.cpp1.ii", "--gen_module_id_file"]),
                 Language::Ptx,
-                &ARGS[..],
+                ARGS,
                 3,
             ),
         ] {
@@ -680,17 +607,17 @@ mod test {
             (
                 os_strings(&["kernel.ptx", "second.ptx", "-o=kernel.cubin"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
             ),
             (
                 os_strings(&["extra-file", "kernel.ptx", "-o=kernel.cubin"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
             ),
             (
                 os_strings(&["kernel.cpp1.ii", "other.cpp1.ii", "-o", "kernel.ptx"]),
                 Language::Ptx,
-                &ARGS[..],
+                ARGS,
             ),
         ] {
             assert!(
@@ -713,13 +640,7 @@ mod test {
             "kernel.ptx",
             "-o=kernel.cubin",
         ]);
-        let parsed = parse_arguments(
-            &arguments,
-            Path::new("."),
-            Language::Cubin,
-            &ptxas::ARGS[..],
-            3,
-        );
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("flag value incorrectly classified as a second input: {parsed:?}");
         };

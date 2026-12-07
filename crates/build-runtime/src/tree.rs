@@ -14,11 +14,50 @@ use crate::{BlobRef, ContentId, identity::typed_digest};
 #[serde(transparent)]
 pub struct TreeId(pub [u8; 32]);
 
-/// An exact relative POSIX path encoded as bytes, without traversal or
-/// ambiguous spellings. Non-UTF-8 filenames are supported.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TreePath(Vec<u8>);
+// Keep construction and wire decoding coupled to the path type's own
+// validation, so neither kind can accidentally derive unchecked decoding.
+macro_rules! validated_path {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+        #[serde(transparent)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            /// Construct an exact canonical path.
+            ///
+            /// # Errors
+            /// Returns an error when the path violates the type's invariants.
+            pub fn new(bytes: Vec<u8>) -> anyhow::Result<Self> {
+                let path = Self(bytes);
+                path.validate()?;
+                Ok(path)
+            }
+
+            #[must_use = "these bytes identify the exact path"]
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                Self::new(<Vec<u8> as serde::Deserialize>::deserialize(deserializer)?)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+pub(crate) use validated_path;
+
+validated_path!(
+    /// An exact relative POSIX path encoded as bytes, without traversal or
+    /// ambiguous spellings. Non-UTF-8 filenames are supported.
+    TreePath
+);
 
 impl std::borrow::Borrow<[u8]> for TreePath {
     fn borrow(&self) -> &[u8] {
@@ -27,21 +66,14 @@ impl std::borrow::Borrow<[u8]> for TreePath {
 }
 
 impl TreePath {
-    /// Create a relative path.
-    ///
-    /// # Errors
-    /// Returns an error for invalid path components.
-    pub fn new(bytes: Vec<u8>) -> Result<Self> {
-        let path = Self(bytes);
-        path.validate()?;
-        Ok(path)
+    pub(crate) fn validate(&self) -> Result<()> {
+        Self::validate_bytes(&self.0)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate_bytes(bytes: &[u8]) -> Result<()> {
         ensure!(
-            !self.0.contains(&0)
-                && self
-                    .0
+            !bytes.contains(&0)
+                && bytes
                     .split(|&byte| byte == b'/')
                     .all(|part| { !part.is_empty() && part != b"." && part != b".." }),
             "invalid relative tree path"
@@ -49,16 +81,14 @@ impl TreePath {
         Ok(())
     }
 
-    #[must_use = "these bytes identify the exact relative path"]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    pub(crate) fn parent(&self) -> Option<Self> {
+    /// Directory prefixes from the immediate parent to the top-level
+    /// directory. A validated path's prefixes are valid paths as well.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &[u8]> {
         self.0
             .iter()
-            .rposition(|&byte| byte == b'/')
-            .map(|index| Self(self.0[..index].to_vec()))
+            .enumerate()
+            .rev()
+            .filter_map(|(index, &byte)| (byte == b'/').then_some(&self.0[..index]))
     }
 }
 
@@ -115,7 +145,7 @@ impl TreeMetadata {
 }
 
 /// Every parent directory must be declared explicitly. A hardlink names an
-/// actual regular-file entry, not another hardlink or a symlink.
+/// actual regular-file or symlink inode, not another hardlink or a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeEntry {
     Directory(TreeMetadata),
@@ -169,14 +199,14 @@ impl TreeManifest {
         Ok(())
     }
 
-    fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+    pub(crate) fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
         self.root.validate()?;
         let mut blobs = BTreeMap::new();
         for (path, entry) in &self.entries {
             path.validate()?;
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.ancestors().next() {
                 ensure!(
-                    matches!(self.entries.get(&parent), Some(TreeEntry::Directory(_))),
+                    matches!(self.entries.get(parent), Some(TreeEntry::Directory(_))),
                     "tree entry does not have a declared directory parent"
                 );
             }
@@ -198,8 +228,11 @@ impl TreeManifest {
                 TreeEntry::Hardlink(target) => {
                     target.validate()?;
                     ensure!(
-                        matches!(self.entries.get(target), Some(TreeEntry::File { .. })),
-                        "hardlink must refer directly to a regular-file entry"
+                        matches!(
+                            self.entries.get(target),
+                            Some(TreeEntry::File { .. } | TreeEntry::Symlink { .. })
+                        ),
+                        "hardlink must refer directly to a regular file or symlink"
                     );
                 }
             }
@@ -252,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_paths_even_after_deserialization() {
+    fn validates_paths_even_after_deserialization() -> Result<()> {
         for invalid in [
             b"".as_slice(),
             b"/a",
@@ -263,6 +296,8 @@ mod tests {
             b"a\0b",
         ] {
             assert!(TreePath::new(invalid.to_vec()).is_err());
+            let raw = bincode::serialize(&invalid.to_vec())?;
+            assert!(bincode::deserialize::<TreePath>(&raw).is_err());
             let tree = TreeManifest {
                 root: metadata(),
                 entries: BTreeMap::from([(
@@ -272,11 +307,17 @@ mod tests {
             };
             assert!(tree.id().is_err());
         }
-        assert!(TreePath::new(vec![0xff]).is_ok());
+        for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
+            let path = TreePath::new(valid.to_vec())?;
+            let encoded = bincode::serialize(&path)?;
+            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
+            assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
+        }
+        Ok(())
     }
 
     #[test]
-    fn rejects_non_directory_parents_and_non_file_hardlink_targets() -> Result<()> {
+    fn rejects_non_directory_parents_and_invalid_hardlink_targets() -> Result<()> {
         let a = TreePath::new(b"a".to_vec())?;
         let child = TreePath::new(b"a/b".to_vec())?;
         let mut tree = TreeManifest {
@@ -294,8 +335,14 @@ mod tests {
         };
         assert!(tree.id().is_err());
         tree.entries.remove(&child);
+        let alias = TreePath::new(b"alias".to_vec())?;
         tree.entries
-            .insert(TreePath::new(b"alias".to_vec())?, TreeEntry::Hardlink(a));
+            .insert(alias.clone(), TreeEntry::Hardlink(a.clone()));
+        tree.validate()?;
+        tree.entries
+            .insert(a.clone(), TreeEntry::Directory(metadata()));
+        assert!(tree.id().is_err());
+        tree.entries.insert(a, TreeEntry::Hardlink(alias));
         assert!(tree.id().is_err());
         Ok(())
     }

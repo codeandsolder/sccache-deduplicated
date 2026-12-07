@@ -17,15 +17,13 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
 use crate::compiler::gcc::ArgData::{
     Language as LanguageArg, PassThrough, PassThroughFlag, PreprocessorArgument,
     PreprocessorArgumentFlag, PreprocessorArgumentPath, Standard,
 };
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
-use crate::counted_array;
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::run_input_output;
 use async_trait::async_trait;
@@ -46,8 +44,6 @@ pub struct Nvhpc {
 
 #[async_trait]
 impl CCompilerImpl for Nvhpc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Nvhpc
     }
@@ -66,7 +62,7 @@ impl CCompilerImpl for Nvhpc {
         gcc::parse_arguments(
             arguments,
             cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
+            (gcc::ARGS, ARGS),
             self.nvcplusplus,
             self.kind(),
         )
@@ -156,25 +152,44 @@ impl CCompilerImpl for Nvhpc {
         }
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        gcc::generate_compile_commands(context, self.kind(), gcc::language_to_gcc_arg)
+    ) -> Result<crate::compiler::NativeCommand> {
+        gcc::generate_native_command(context, self.kind(), gcc::language_to_gcc_arg)
     }
 }
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     //todo: refactor show_includes into dependency_args
-    take_arg!("--gcc-toolchain", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--include-path", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "--gcc-toolchain",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--include-path",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("--linker-options", OsString, CanBeSeparated, PassThrough),
-    take_arg!("--system-include-path", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-
+    take_arg!(
+        "--system-include-path",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-Mconcur", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-Mnostdlib", PreprocessorArgumentFlag),
     take_arg!("-Werror", OsString, CanBeSeparated, PreprocessorArgument),
-    take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Xcompiler",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xfatbinary", OsString, CanBeSeparated, PassThrough),
     take_arg!("-Xlinker", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xnvlink", OsString, CanBeSeparated, PassThrough),
@@ -195,8 +210,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-ta", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-target", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-tp", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg)
-]);
+    take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg),
+];
 
 #[cfg(test)]
 mod test {

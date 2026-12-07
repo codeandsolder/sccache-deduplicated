@@ -1,6 +1,9 @@
 //! Native cache wire messages, shared by clients and workers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -106,13 +109,13 @@ pub struct LeaseRenewal {
 pub enum OwnerObject {
     Result {
         id: crate::ResultId,
-        manifest: ResultManifest,
+        manifest: Arc<ResultManifest>,
     },
     Tree {
         id: TreeId,
-        manifest: TreeManifest,
+        manifest: Arc<TreeManifest>,
     },
-    Package(RetainedPackage),
+    Package(Arc<RetainedPackage>),
 }
 
 #[cfg(all(unix, feature = "store"))]
@@ -152,6 +155,21 @@ impl OwnerObject {
     }
 }
 
+/// Result of deriving the link-facing archive for an exact retained original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerProjection {
+    /// A derived identity is now retained by the group.
+    Projected(BlobRef),
+    /// The original is unchanged or does not admit a metadata-only projection.
+    Unchanged,
+    /// The original bytes could not be opened.
+    Unavailable,
+    /// The requested owner group is no longer live.
+    Expired,
+    /// Keeping this recipe would exceed the active owner metadata budget.
+    Capacity,
+}
+
 /// A scheduler-authorized retention group on one worker. A group can pin
 /// multiple exact result and tree closures; renewal is independent of object count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,9 +187,14 @@ pub enum OwnerLeaseRequest {
     Release {
         group: Ticket,
     },
+    /// Derive only from original content already retained by this group.
+    ProjectArchives {
+        group: Ticket,
+        originals: Vec<BlobRef>,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnerLeaseReply {
     Acquired(LeaseRenewal),
     Renewed(LeaseRenewal),
@@ -180,6 +203,8 @@ pub enum OwnerLeaseReply {
     Expired,
     Capacity,
     Released,
+    /// One outcome per original in request order.
+    Projections(Vec<OwnerProjection>),
 }
 
 /// Identity of the authenticated party permitted to publish a result.
@@ -274,23 +299,12 @@ impl ActionRequest {
     }
 
     pub(crate) fn validate_output_contract(&self, result: &ResultManifest) -> Result<()> {
-        ensure!(
+        result.validate_output_contract(self.required_outputs.keys(), |name| {
             self.required_outputs
-                .keys()
-                .all(|name| result.outputs.contains_key(name)),
-            "missing required output"
-        );
-        for (name, artifact) in &result.outputs {
-            let expected = self
-                .required_outputs
                 .get(name)
-                .or_else(|| self.optional_outputs.get(name));
-            ensure!(
-                expected == Some(&artifact.kind()),
-                "unexpected output name or kind"
-            );
-        }
-        Ok(())
+                .or_else(|| self.optional_outputs.get(name))
+                .copied()
+        })
     }
 }
 
@@ -501,6 +515,8 @@ pub const MAX_PACKAGE_OWNER_ASSOCIATIONS: usize = 4096;
 pub const MAX_PACKAGE_PINS: usize = 256;
 
 pub const MAX_SOURCE_BATCH: usize = 256;
+/// Limit cold archive derivation work per worker RPC.
+pub const MAX_ARCHIVE_PROJECTION_BATCH: usize = 64;
 pub const MAX_BLOB_SOURCES: usize = 4;
 
 /// Fixed header of an upload. Physical bytes follow in the declared encoding.
@@ -1014,6 +1030,86 @@ pub enum NativeRunResult {
         stderr: Vec<u8>,
     },
     JobNotFound,
+}
+
+#[cfg(test)]
+mod owner_object_tests {
+    use super::*;
+    use crate::{PackageCompression, PackageIdentity, PackageReceipt, PackageSource, TreeMetadata};
+
+    // The wire contract remains the value encoding, not an Arc identity.
+    #[derive(Serialize)]
+    enum ValueEncoding<'a> {
+        Result {
+            id: crate::ResultId,
+            manifest: &'a ResultManifest,
+        },
+        Tree {
+            id: TreeId,
+            manifest: &'a TreeManifest,
+        },
+        Package(&'a RetainedPackage),
+    }
+
+    #[test]
+    fn shared_owner_objects_preserve_wire_value_encoding() -> Result<()> {
+        let result = Arc::new(ResultManifest {
+            outputs: BTreeMap::new(),
+            stdout: None,
+            stderr: None,
+        });
+        let tree = Arc::new(TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        });
+        let result_id = result.id()?;
+        let tree_id = tree.id()?;
+        let package = Arc::new(RetainedPackage {
+            receipt: PackageReceipt {
+                source: PackageSource {
+                    identity: PackageIdentity {
+                        sha256: [1; 32],
+                        compression: PackageCompression::Gzip,
+                    },
+                    size: 12,
+                },
+                tree: tree_id,
+            },
+            manifest: tree.as_ref().clone(),
+        });
+        let cases = [
+            (
+                OwnerObject::Result {
+                    id: result_id,
+                    manifest: Arc::clone(&result),
+                },
+                ValueEncoding::Result {
+                    id: result_id,
+                    manifest: &result,
+                },
+            ),
+            (
+                OwnerObject::Tree {
+                    id: tree_id,
+                    manifest: Arc::clone(&tree),
+                },
+                ValueEncoding::Tree {
+                    id: tree_id,
+                    manifest: &tree,
+                },
+            ),
+            (
+                OwnerObject::Package(Arc::clone(&package)),
+                ValueEncoding::Package(&package),
+            ),
+        ];
+        for (object, expected) in cases {
+            let bytes = bincode::serialize(&object)?;
+            assert_eq!(bytes, bincode::serialize(&expected)?);
+            assert_eq!(bincode::deserialize::<OwnerObject>(&bytes)?, object);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

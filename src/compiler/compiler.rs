@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{FileObjectSource, Storage};
+use crate::build_runtime::ContentId;
 use crate::compiler::args::{
-    ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
-    NormalizedDisposition, PathTransformerFn,
+    ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, FromArg, IntoArg, NormalizedDisposition,
+    PathTransformerFn,
 };
 use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
@@ -30,24 +30,21 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
-use crate::compiler::rust::{Rust, RustupProxy};
+use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot, is_clippy_driver};
 use crate::compiler::tasking_vx::TaskingVX;
-#[cfg(feature = "dist-client")]
-use crate::dist::pkg;
+use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
 use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand};
 use crate::server;
 use crate::server::activity::{self, Phase};
+use crate::session::CompilationSession;
 use crate::util::{
-    Digest, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
+    CompilerKeyHasher, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
 };
-use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
-use futures::TryFutureExt;
-use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::env;
@@ -67,105 +64,6 @@ use tempfile::TempDir;
 use crate::errors::anyhow;
 use crate::errors::{Context, ProcessError, Result, bail};
 
-/// Can dylibs (shared libraries or proc macros) be distributed on this platform?
-#[cfg(all(
-    feature = "dist-client",
-    any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        target_os = "freebsd"
-    )
-))]
-pub const CAN_DIST_DYLIBS: bool = true;
-#[cfg(all(
-    feature = "dist-client",
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        target_os = "freebsd"
-    ))
-))]
-pub const CAN_DIST_DYLIBS: bool = false;
-
-pub trait CompileCommand<T>: Send + Sync + 'static
-where
-    T: CommandCreatorSync,
-{
-    fn get_executable(&self) -> PathBuf;
-    fn get_arguments(&self) -> Vec<OsString>;
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)>;
-    fn get_cwd(&self) -> PathBuf;
-}
-
-#[derive(Debug)]
-pub struct CCompileCommand<I>
-where
-    I: CompileCommandImpl,
-{
-    cmd: I,
-}
-
-impl<I> CCompileCommand<I>
-where
-    I: CompileCommandImpl,
-{
-    pub fn boxed<T>(cmd: I) -> Box<dyn CompileCommand<T>>
-    where
-        T: CommandCreatorSync,
-    {
-        Box::new(Self { cmd }) as Box<dyn CompileCommand<T>>
-    }
-}
-
-impl<T, I> CompileCommand<T> for CCompileCommand<I>
-where
-    T: CommandCreatorSync,
-    I: CompileCommandImpl,
-{
-    fn get_executable(&self) -> PathBuf {
-        self.cmd.get_executable()
-    }
-    fn get_arguments(&self) -> Vec<OsString> {
-        self.cmd.get_arguments()
-    }
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
-        self.cmd.get_env_vars()
-    }
-    fn get_cwd(&self) -> PathBuf {
-        self.cmd.get_cwd()
-    }
-}
-
-pub trait CompileCommandImpl: Send + Sync + 'static {
-    fn get_executable(&self) -> PathBuf;
-    fn get_arguments(&self) -> Vec<OsString>;
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)>;
-    fn get_cwd(&self) -> PathBuf;
-}
-
-#[derive(Debug)]
-pub struct SingleCompileCommand {
-    pub executable: PathBuf,
-    pub arguments: Vec<OsString>,
-    pub env_vars: Vec<(OsString, OsString)>,
-    pub cwd: PathBuf,
-}
-
-impl CompileCommandImpl for SingleCompileCommand {
-    fn get_executable(&self) -> PathBuf {
-        self.executable.clone()
-    }
-    fn get_arguments(&self) -> Vec<OsString> {
-        self.arguments.clone()
-    }
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
-        self.env_vars.clone()
-    }
-    fn get_cwd(&self) -> PathBuf {
-        self.cwd.clone()
-    }
-}
-
 /// Supported compilers.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CompilerKind {
@@ -174,11 +72,6 @@ pub enum CompilerKind {
     /// A Rust compiler.
     Rust,
 }
-
-// Used for tests
-// Need to be consistent with `Language`
-#[cfg(test)]
-const EXPECTED_LANGUAGE_COUNT: usize = 21;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
@@ -207,6 +100,31 @@ pub enum Language {
 }
 
 impl Language {
+    pub(crate) const ALL: [Self; 22] = [
+        Self::AssemblerToPreprocess,
+        Self::Assembler,
+        Self::C,
+        Self::Cxx,
+        Self::GenericHeader,
+        Self::CHeader,
+        Self::CPreprocessed,
+        Self::CxxHeader,
+        Self::CxxPreprocessed,
+        Self::ObjectiveC,
+        Self::ObjectiveCHeader,
+        Self::ObjectiveCPreprocessed,
+        Self::ObjectiveCxx,
+        Self::ObjectiveCxxPreprocessed,
+        Self::ObjectiveCxxHeader,
+        Self::Cuda,
+        Self::CudaFE,
+        Self::Ptx,
+        Self::Cubin,
+        Self::Rust,
+        Self::Hip,
+        Self::CxxModule,
+    ];
+
     pub fn from_file_name(file: &Path) -> Option<Self> {
         match file.extension().and_then(|e| e.to_str()) {
             // gcc: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
@@ -381,47 +299,8 @@ impl CompilerKind {
     }
 }
 
-/// Select the remote execution representation before compiler-specific
-/// argument rewriting. Native workers preserve the declared path topology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompileTransport {
-    Archive { rewrite_includes_only: bool },
-    Native,
-}
-
-impl CompileTransport {
-    #[must_use = "this controls compiler preprocessing"]
-    pub const fn rewrite_includes_only(self) -> bool {
-        matches!(
-            self,
-            Self::Archive {
-                rewrite_includes_only: true
-            }
-        )
-    }
-}
-
-pub type GenerateCompileCommandsResult<T> = Result<(
-    Box<dyn CompileCommand<T>>,
-    Option<dist::CompileCommand>,
-    Cacheable,
-)>;
-
 pub type CompilerProxyFuture =
     Pin<Box<dyn Future<Output = Result<(PathBuf, SystemTime)>> + Send + 'static>>;
-
-#[cfg(feature = "dist-client")]
-pub type DistPackagers = (
-    Box<dyn pkg::InputsPackager>,
-    Box<dyn pkg::ToolchainPackager>,
-);
-
-/// Which execution/cache contract the caller intends to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompilerCachePolicy {
-    FinishedArtifact,
-    Native,
-}
 
 /// An interface to a compiler for argument parsing.
 pub trait Compiler<T>: Send + Sync + 'static
@@ -436,7 +315,6 @@ where
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        policy: CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>>;
     fn box_clone(&self) -> Box<dyn Compiler<T>>;
 }
@@ -473,23 +351,71 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
     }
 }
 
-pub struct GenerateHashKeyContext<'a, T> {
+/// Discovery intent determines which observations are needed. Real execution
+/// always carries its preparation resources; fixture-only discovery can inspect
+/// native lowering or semantic keys without contacting the scheduler.
+pub(super) enum DiscoveryIntent {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) native: Option<super::native::NativePreparation>,
+    Native(super::native::NativePreparation),
+    #[cfg(test)]
+    PlanFixture,
+    #[cfg(any(test, not(all(feature = "dist-client", target_os = "linux"))))]
+    KeyOnly,
+}
+
+impl DiscoveryIntent {
+    pub(super) const fn prepares_native_plan(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            Self::Native(_) => true,
+            #[cfg(test)]
+            Self::PlanFixture => true,
+            #[cfg(any(test, not(all(feature = "dist-client", target_os = "linux"))))]
+            Self::KeyOnly => false,
+        }
+    }
+}
+
+/// A rejected compiler plan retains its first unresolved contract. Discovery
+/// fixtures can still inspect its key, but it can never become a worker command.
+#[derive(Clone, Debug)]
+pub(super) enum NativeEligibility {
+    Ready,
+    Rejected(Cow<'static, str>),
+}
+
+impl NativeEligibility {
+    pub(super) const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub(super) fn reject(&mut self, reason: impl Into<Cow<'static, str>>) {
+        if self.is_ready() {
+            *self = Self::Rejected(reason.into());
+        }
+    }
+
+    pub(super) fn require_ready(&self) -> Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Rejected(reason) => bail!("native execution plan rejected: {reason}"),
+        }
+    }
+}
+
+pub struct GenerateHashKeyContext<'a, T> {
+    pub(super) intent: DiscoveryIntent,
     pub creator: &'a T,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
-    pub may_dist: bool,
     pub pool: &'a tokio::runtime::Handle,
-    pub rewrite_includes_only: bool,
-    pub storage: Arc<dyn Storage>,
-    pub cache_control: CacheControl,
+    pub session: Arc<CompilationSession>,
 }
 
 pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub service: &'a server::SccacheService<T>,
     pub creator: T,
-    pub storage: Arc<dyn Storage>,
+    pub session: Arc<CompilationSession>,
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
@@ -510,7 +436,7 @@ where
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>>;
+    ) -> Result<HashResult>;
 
     /// Whether this parsed invocation consumes source from the caller's stdin.
     fn requires_stdin(&self) -> bool {
@@ -545,45 +471,41 @@ where
             let CacheCompileContext {
                 service,
                 creator,
-                storage,
+                session,
                 arguments,
                 cwd,
                 env_vars,
                 cache_control,
                 pool,
             } = context;
+            let mode = cache_control.native_mode()?;
             let native = service.native_compiler().context(
                 "Native scheduler configuration required; compilation cannot run locally",
             )?;
             let out_pretty = self.output_pretty().into_owned();
-            debug!("[{out_pretty}]: native compilation: {arguments:?}");
+            debug!(
+                "[{out_pretty}]: native compilation ({} arguments)",
+                arguments.len()
+            );
             let preparation = native.acquire_preparation().await?;
-            let invocation = super::native::NativePreparation::new(native);
+            let invocation = super::native::NativePreparation::new(Arc::clone(native));
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
-            let result = self
-                .generate_hash_key(GenerateHashKeyContext {
-                    native: Some(invocation.clone()),
+            let result = preparation
+                .scope(self.generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::Native(invocation.clone()),
                     creator: &creator,
                     cwd: cwd.clone(),
                     env_vars,
-                    may_dist: true,
                     pool: &pool,
-                    rewrite_includes_only: false,
-                    storage,
-                    cache_control,
-                })
+                    session,
+                }))
                 .await;
             debug!(
                 "[{out_pretty}]: generate_hash_key took {}",
                 fmt_duration_as_secs(&start.elapsed())
             );
-            let HashResult {
-                key,
-                compilation,
-                cache_control,
-                ..
-            } = match result {
+            let HashResult { key, compilation } = match result {
                 Ok(result) => result,
                 Err(error) => {
                     return match error.downcast::<ProcessError>() {
@@ -597,7 +519,7 @@ where
                 preparation,
                 cwd,
                 compilation,
-                (cache_control, &key),
+                (mode, &key),
                 &pool,
             )
             .await
@@ -615,29 +537,6 @@ where
     fn language(&self) -> Language;
 }
 
-#[cfg(feature = "dist-client")]
-pub(super) fn validate_dist_environment_dependencies(
-    command: &dist::CompileCommand,
-    dependencies: &[(OsString, Option<OsString>)],
-) -> Result<()> {
-    for (name, expected) in dependencies {
-        let actual = command
-            .env_vars
-            .iter()
-            .rev()
-            .find(|(key, _)| OsStr::new(key) == name.as_os_str())
-            .map(|(_, value)| OsStr::new(value));
-        if actual != expected.as_deref() {
-            // Don't print potentially sensitive values from the environment.
-            bail!(
-                "distributed toolchain cannot preserve observed environment variable {}",
-                name.to_string_lossy()
-            );
-        }
-    }
-    Ok(())
-}
-
 impl<T: CommandCreatorSync> Clone for Box<dyn CompilerHasher<T>> {
     fn clone(&self) -> Self {
         self.box_clone()
@@ -645,17 +544,12 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerHasher<T>> {
 }
 
 /// An interface to a compiler for actually invoking compilation.
-pub trait Compilation<T>: Send
-where
-    T: CommandCreatorSync,
-{
-    /// Given information about a compiler command, generate a command that can
-    /// execute the compiler.
-    fn generate_compile_commands(
+pub trait Compilation: Send {
+    /// Construct the required native worker command, or reject the invocation.
+    fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
-    ) -> GenerateCompileCommandsResult<T>;
+    ) -> Result<crate::compiler::NativeCommand>;
 
     /// Immutable stdin bytes, to be declared in an independent native input tree.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -681,10 +575,11 @@ where
         Vec::new()
     }
 
-    /// Compiler-specific result identity policy for the native CAS.
+    /// Whether this action must execute rather than reuse an existing result,
+    /// independently of the caller's requested cache policy.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy {
-        super::CompilerPackagingPolicy::Default
+    fn native_requires_refresh(&self) -> bool {
+        false
     }
 
     /// The native compiler produces an independent object at a fixed
@@ -711,31 +606,16 @@ where
 
     /// Exact environment observations that the final distributed command must preserve.
     #[cfg(feature = "dist-client")]
-    fn dist_environment_dependencies(
-        &self,
-        _transport: CompileTransport,
-    ) -> Vec<(OsString, Option<OsString>)> {
+    fn dist_environment_dependencies(&self) -> Vec<(OsString, Option<OsString>)> {
         Vec::new()
     }
 
-    /// Whether a custom distributed toolchain must provide a Cargo executable for this command.
-    #[cfg(feature = "dist-client")]
-    fn dist_command_uses_cargo(&self) -> bool {
-        false
-    }
-
-    /// Whether the automatically packaged toolchain contains everything this command needs.
-    #[cfg(feature = "dist-client")]
-    fn automatic_dist_toolchain_is_ready(&self) -> bool {
-        true
-    }
-
-    /// Create a function that will create the inputs used to perform a distributed compilation
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(
+    /// Discover inputs and the deferred toolchain inventory for native execution.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn into_native_packaging(
         self: Box<Self>,
-        _path_transformer: dist::PathTransformer,
-    ) -> Result<DistPackagers>;
+        path_transformer: dist::PathTransformer,
+    ) -> Result<super::NativePackaging>;
 
     /// Returns an iterator over the results of this compilation.
     ///
@@ -744,19 +624,24 @@ where
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a>;
 }
 
-/// Result of generating a hash from a compiler command.
-pub struct HashResult<T>
-where
-    T: CommandCreatorSync,
-{
-    /// The hash key of the inputs.
+/// Cache object sourced by a file.
+#[derive(Clone)]
+pub struct FileObjectSource {
+    /// Identifier for this object. Should be unique within a compilation unit.
+    /// Note that a compilation unit is a single source file in C/C++ and a crate in Rust.
     pub key: String,
+    /// Absolute path to the file.
+    pub path: PathBuf,
+    /// Whether the file must be present on disk and is essential for the compilation.
+    pub optional: bool,
+}
+
+/// Result of generating a hash from a compiler command.
+pub struct HashResult {
+    /// The hash key of the inputs.
+    pub key: ContentId,
     /// An object to use for the actual compilation, if necessary.
-    pub compilation: Box<dyn Compilation<T> + 'static>,
-    /// A weak key that may be used to identify the toolchain.
-    pub weak_toolchain_key: String,
-    /// Effective cache policy after compiler-specific safety checks.
-    pub cache_control: CacheControl,
+    pub compilation: Box<dyn Compilation + 'static>,
 }
 
 /// Possible results of parsing compiler arguments.
@@ -806,22 +691,31 @@ pub enum ColorMode {
     Auto,
 }
 
-/// Can this result be stored in cache?
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Cacheable {
-    Yes,
-    No,
-}
-
 /// Control of caching behavior.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CacheControl {
     /// Default caching behavior.
     Default,
-    /// Do not cache the results of the compilation.
-    ForceNoCache,
+    /// The caller explicitly requested uncached execution, which is not supported.
+    RejectUncached,
     /// Ignore existing cache entries, force recompilation.
     ForceRecache,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CacheControl {
+    fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
+        use crate::build_runtime::ActionMode;
+        match self {
+            Self::Default => Ok(ActionMode::Reuse),
+            Self::ForceRecache => Ok(ActionMode::Refresh),
+            Self::RejectUncached => {
+                bail!(
+                    "native compile requires a cacheable identity; uncached execution is prohibited"
+                )
+            }
+        }
+    }
 }
 
 /// Creates a future that will write `contents` to `path` inside of a temporary
@@ -853,13 +747,12 @@ pub async fn write_temp_file(
 /// Returns true if the given path looks like a program known to have
 /// a rustc compatible interface.
 fn is_rustc_like<P: AsRef<Path>>(p: P) -> bool {
-    matches!(
-        p.as_ref()
+    let path = p.as_ref();
+    is_clippy_driver(path)
+        || path
             .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .as_deref(),
-        Some("rustc" | "clippy-driver")
-    )
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("rustc"))
 }
 
 /// Returns true if the given path looks like cudafe++
@@ -923,19 +816,98 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
 /// shares the content memo with its subsequent executable-tree preparation.
 #[derive(Clone, Default)]
 pub struct CompilerDiscovery {
-    pub dist_archive: Option<PathBuf>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub native_digests: Option<Arc<crate::build_runtime::SourceDigestCache>>,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) native_probes: Option<Arc<super::probe_memo::ProbeMemo>>,
 }
 
 impl CompilerDiscovery {
+    /// A native query has explicit invocation and lifetime ownership. Test
+    /// command creators and non-native configurations use the ordinary
+    /// command path, but no longer retain unvalidated compiler objects.
+    async fn native_probe(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        arguments: Vec<OsString>,
+        source: Option<Vec<u8>>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Option<process::Output>> {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(memo) = &self.native_probes {
+            let invocation =
+                super::probe_memo::Invocation::new(executable, cwd, environment, arguments, source);
+            return memo.run(invocation, pool).await.map(Some);
+        }
+        let _ = (executable, cwd, environment, arguments, source, pool);
+        Ok(None)
+    }
+
+    const fn uses_native_identity(&self) -> bool {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            self.native_digests.is_some()
+        }
+        #[cfg(not(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            false
+        }
+    }
+
+    async fn probe_sysroot<T: CommandCreatorSync>(
+        &self,
+        creator: T,
+        executable: &Path,
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        pool: &tokio::runtime::Handle,
+    ) -> Result<PathBuf> {
+        if let Some(output) = self
+            .native_probe(
+                executable,
+                cwd,
+                env,
+                vec!["--print=sysroot".into()],
+                None,
+                pool,
+            )
+            .await?
+        {
+            if !output.status.success() {
+                return Err(ProcessError(output).into());
+            }
+            return Ok(PathBuf::from(String::from_utf8(output.stdout)?.trim_end()));
+        }
+        discover_rust_sysroot(creator, executable, cwd, env).await
+    }
+
     /// Hash one installed tool with the same verified content memo used
     /// by native toolchain capture. Legacy discovery keeps its digest format.
     pub async fn hash_toolchain_file(
         &self,
         path: &Path,
         pool: &tokio::runtime::Handle,
-    ) -> Result<String> {
+    ) -> Result<ContentId> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(cache) = &self.native_digests {
             let path = path.to_owned();
@@ -943,18 +915,18 @@ impl CompilerDiscovery {
             return pool
                 .spawn_blocking(move || {
                     let blob = cache.file_digest(&path)?;
-                    Ok(crate::util::hex(&blob.id.0))
+                    Ok(blob.id)
                 })
                 .await?;
         }
-        Digest::file(path, pool).await
+        CompilerKeyHasher::file(path, pool).await
     }
 
     pub async fn hash_toolchain_files(
         &self,
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ContentId>> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(cache) = &self.native_digests {
             let files = files.to_vec();
@@ -964,7 +936,7 @@ impl CompilerDiscovery {
                     Ok(cache
                         .file_digests(&files, None)?
                         .into_iter()
-                        .map(|blob| crate::util::hex(&blob.id.0))
+                        .map(|blob| blob.id)
                         .collect())
                 })
                 .await?;
@@ -1106,6 +1078,29 @@ where
     }
 }
 
+/// A compiler whose invoked file is the actual compiler member of its
+/// reported installation is already resolved. Rustup's proxy lives outside
+/// the selected sysroot. Compare filesystem resolution, not path spelling:
+/// toolchain aliases and symlinked installations are common.
+fn direct_rust_toolchain_member(executable: &Path, sysroot: &Path) -> bool {
+    if !executable.is_absolute() || !sysroot.is_absolute() || !is_rustc_like(executable) {
+        return false;
+    }
+    let Some(name) = executable.file_name() else {
+        return false;
+    };
+    sysroot.canonicalize().is_ok_and(|root| {
+        executable.canonicalize().is_ok_and(|actual| {
+            actual.starts_with(&root)
+                && root
+                    .join("bin")
+                    .join(name)
+                    .canonicalize()
+                    .is_ok_and(|installed| installed == actual)
+        })
+    })
+}
+
 /// Tries to verify that provided executable is really rust compiler
 /// or rust driver
 async fn resolve_rust_compiler<T>(
@@ -1120,104 +1115,104 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut child = creator.clone().new_command_sync(executable);
-    // We're wrapping rustc if the executable doesn't match the detected rustc_executable. In this case the wrapper
-    // expects rustc as the first argument.
+    // A wrapper operand belongs to the actual query; other compilation
+    // arguments do not participate in compiler version discovery.
+    let mut probe_arguments = Vec::new();
     if rustc_executable != executable {
-        child.arg(&rustc_executable);
+        probe_arguments.push(rustc_executable.as_os_str().to_owned());
     }
-
-    child.env_clear().envs(env.to_vec()).args(&["-vV"]);
-
-    let rustc_vv = run_input_output(child, None).await.map(|output| {
-        if let Ok(stdout) = String::from_utf8(output.stdout.clone())
-            && stdout.starts_with("rustc ")
-        {
-            return Ok(stdout);
-        }
-        Err(ProcessError(output))
-    })?;
+    probe_arguments.push("-vV".into());
+    let output = if let Some(output) = discovery
+        .native_probe(executable, &cwd, env, probe_arguments.clone(), None, &pool)
+        .await?
+    {
+        output
+    } else {
+        let mut child = creator.clone().new_command_sync(executable);
+        child
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(env.to_vec())
+            .args(&probe_arguments);
+        run_input_output(child, None).await?
+    };
+    if !output.status.success() {
+        return Err(ProcessError(output).into());
+    }
+    let rustc_vv = String::from_utf8(output.stdout.clone())
+        .ok()
+        .filter(|stdout| stdout.starts_with("rustc "))
+        .ok_or(ProcessError(output));
 
     // rustc -vV verification status
     match rustc_vv {
         Ok(rustc_verbose_version) => {
-            let rustc_executable2 = rustc_executable.clone();
-
-            let proxy = RustupProxy::find_proxy_executable::<T>(
-                &rustc_executable2,
-                "rustup",
-                creator.clone(),
-                env,
-            );
-            let creator1 = creator.clone();
-            let res = proxy.and_then(move |proxy| async move {
-                match proxy {
-                    Ok(Some(proxy)) => {
-                        trace!("Found rustup proxy executable");
-                        // take the pathbuf for rustc as resolved by the proxy
-                        match proxy.resolve_proxied_executable(creator1, cwd, env).await {
-                            Ok((resolved_path, _time)) => {
-                                trace!(
-                                    "Resolved path with rustup proxy {}",
-                                    crate::util::debug_display(&resolved_path)
-                                );
-                                Ok((Some(proxy), resolved_path))
-                            }
-                            Err(e) => {
-                                trace!("Could not resolve compiler with rustup proxy: {e}");
-                                Ok((None, rustc_executable))
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        trace!("Did not find rustup");
-                        Ok((None, rustc_executable))
-                    }
-                    Err(e) => {
-                        trace!("Did not find rustup due to {e}, compiling without proxy");
-                        Ok((None, rustc_executable))
-                    }
-                }
-            });
-
-            let (proxy, resolved_rustc) = res.await.map_or_else(
-                |_e| {
-                    trace!("Compiling rust without proxy");
-                    (None, rustc_executable2)
-                },
-                |(proxy, resolved_compiler_executable)| {
-                    (
-                        proxy
-                            .map(Box::new)
-                            .map(|x: Box<RustupProxy>| x as Box<dyn CompilerProxy<T>>),
-                        resolved_compiler_executable,
-                    )
-                },
-            );
-
+            // The sysroot is required for compiler construction anyway.
+            // A direct installed member needs no behavioral +stable probe
+            // (which a real compiler interprets as a source filename).
+            let reported = discovery
+                .probe_sysroot(creator.clone(), &rustc_executable, &cwd, env, &pool)
+                .await;
+            let direct = reported
+                .as_ref()
+                .is_ok_and(|root| direct_rust_toolchain_member(&rustc_executable, root));
+            let (proxy, resolved_rustc) = if direct {
+                (None, rustc_executable.clone())
+            } else {
+                resolve_rustup_proxy(creator.clone(), &rustc_executable, &cwd, env).await
+            };
+            let sysroot = if resolved_rustc == rustc_executable {
+                reported?
+            } else {
+                discovery
+                    .probe_sysroot(creator, &resolved_rustc, &cwd, env, &pool)
+                    .await?
+            };
             debug!(
                 "Using rustc at path: {}",
                 crate::util::debug_display(&resolved_rustc)
             );
-
-            Rust::new(
-                creator,
+            let compiler = Rust::new(
                 resolved_rustc,
-                env,
+                sysroot,
                 &rustc_verbose_version,
                 discovery,
                 pool,
             )
-            .await
-            .map(|c| {
-                (
-                    Box::new(c) as Box<dyn Compiler<T>>,
-                    proxy as Option<Box<dyn CompilerProxy<T>>>,
-                )
-            })
+            .await?;
+            Ok((Box::new(compiler), proxy))
         }
         Err(e) => Err(e).context("Failed to launch subprocess for compiler determination"),
     }
+}
+
+async fn resolve_rustup_proxy<T: CommandCreatorSync>(
+    creator: T,
+    executable: &Path,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+) -> (Option<Box<dyn CompilerProxy<T>>>, PathBuf) {
+    match RustupProxy::find_proxy_executable(executable, "rustup", creator.clone(), cwd, env).await
+    {
+        Ok(Ok(Some(proxy))) => match proxy
+            .resolve_proxied_executable(creator, cwd.to_owned(), env)
+            .await
+        {
+            Ok((resolved, _)) => {
+                trace!(
+                    "Resolved path with rustup proxy {}",
+                    crate::util::debug_display(&resolved)
+                );
+                return (Some(Box::new(proxy)), resolved);
+            }
+            Err(error) => trace!("Could not resolve compiler with rustup proxy: {error}"),
+        },
+        Ok(Ok(None)) => trace!("Did not find rustup"),
+        Ok(Err(error)) | Err(error) => {
+            trace!("Did not find rustup due to {error}, compiling without proxy");
+        }
+    }
+    (None, executable.to_owned())
 }
 
 ArgData! {
@@ -1235,10 +1230,31 @@ use self::ArgData::PassThrough as Detect_PassThrough;
 //  This flag specifies the host compiler to use otherwise
 //  gcc is expected to exist on the PATH. So if gcc doesn't exist
 //  compiler detection fails if we don't pass along the ccbin arg
-counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
-    take_arg!("--compiler-bindir", OsString, CanBeSeparated(b'='), Detect_PassThrough),
+static ARGS: &[ArgInfo<ArgData>] = &[
+    take_arg!(
+        "--compiler-bindir",
+        OsString,
+        CanBeSeparated(b'='),
+        Detect_PassThrough
+    ),
     take_arg!("-ccbin", OsString, CanBeSeparated(b'='), Detect_PassThrough),
-]);
+];
+
+// Use the same typed projection to construct the actual vendor query and
+// its memo key. Ordinary compilation arguments never enter this query.
+fn vendor_detection_arguments(arguments: &[OsString]) -> Vec<OsString> {
+    let mut required = Vec::new();
+    for argument in ArgsIter::new(arguments.iter().cloned(), ARGS).flatten() {
+        if let Some(Detect_PassThrough(_)) = argument.get_data() {
+            required.extend(
+                argument
+                    .normalize(NormalizedDisposition::Concatenated)
+                    .iter_os_strings(),
+            );
+        }
+    }
+    required
+}
 
 /// Ask `executable` for the version of the assembler it would run.
 ///
@@ -1347,7 +1363,7 @@ async fn detect_assembler<T>(
     env: &[(OsString, OsString)],
     pool: &tokio::runtime::Handle,
     discovery: &CompilerDiscovery,
-) -> Option<String>
+) -> Option<ContentId>
 where
     T: CommandCreatorSync,
 {
@@ -1366,9 +1382,14 @@ where
     }
     debug!("Found assembler {version:?} at {path:?}");
 
-    let mut m = Digest::new();
+    let mut m = CompilerKeyHasher::new();
     m.update(version.unwrap_or_default().as_bytes());
-    m.update(contents.unwrap_or_default().as_bytes());
+    if let Some(contents) = contents {
+        m.update(&[1]);
+        m.update(contents.as_bytes());
+    } else {
+        m.update(&[0]);
+    }
     Some(m.finish())
 }
 
@@ -1440,37 +1461,44 @@ compiler_id=unknown
 compiler_version=__VERSION__
 "
     .to_vec();
-    let (tempdir, src) = write_temp_file(&pool, "testfile.c".as_ref(), test).await?;
-
-    // Resolve compiler avoiding ccache wrappers to prevent double-caching.
+    // Resolve the executable in the actual caller context before forming
+    // the probe. The memo records this executable and every executed helper.
     let executable = executable.as_ref();
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env);
-
-    let mut cmd = creator.clone().new_command_sync(&resolved_executable);
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)));
-
-    // Iterate over all the arguments for compilation and extract
-    // any that are required for any valid execution of the compiler.
-    // Allowing our compiler vendor detection to always properly execute
-    for arg in ArgsIter::new(arguments.iter().cloned(), &ARGS[..]) {
-        let arg = arg.unwrap_or_else(|_| Argument::Raw(OsString::from("")));
-        if let Some(Detect_PassThrough(_)) = arg.get_data() {
-            let required_arg = arg.normalize(NormalizedDisposition::Concatenated);
-            cmd.args(&required_arg.iter_os_strings().collect_vec());
-        }
-    }
-
-    cmd.arg("-E").arg(src);
-    trace!("compiler {cmd:?}");
-    let child = cmd.spawn().await?;
-    let output = child
-        .wait_with_output()
-        .await
-        .context("failed to read child output")?;
-
-    drop(tempdir);
+    let mut probe_arguments = vendor_detection_arguments(arguments);
+    probe_arguments.push("-E".into());
+    let output = if let Some(output) = discovery
+        .native_probe(
+            &resolved_executable,
+            cwd,
+            &env,
+            probe_arguments.clone(),
+            Some(test.clone()),
+            &pool,
+        )
+        .await?
+    {
+        output
+    } else {
+        let (tempdir, src) = write_temp_file(&pool, "testfile.c".as_ref(), test).await?;
+        let mut cmd = creator.clone().new_command_sync(&resolved_executable);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .current_dir(cwd)
+            .args(&probe_arguments)
+            .arg(src);
+        trace!("compiler {cmd:?}");
+        let output = cmd
+            .spawn()
+            .await?
+            .wait_with_output()
+            .await
+            .context("failed to read child output")?;
+        drop(tempdir);
+        output
+    };
 
     let Ok(stdout) = str::from_utf8(&output.stdout) else {
         bail!("Failed to parse output")
@@ -1490,16 +1518,22 @@ compiler_version=__VERSION__
         match kind {
             "clang" | "clang++" | "apple-clang" | "apple-clang++" => {
                 debug!("Found {kind}");
-                let assembler_digest = detect_assembler(
-                    &creator,
-                    &executable,
-                    &["-fno-integrated-as"],
-                    cwd,
-                    &env,
-                    &pool,
-                    discovery,
-                )
-                .await;
+                let assembler_digest = if discovery.uses_native_identity() {
+                    // Native C identity resolves the actual assembler with
+                    // the action's arguments and verified input inventory.
+                    None
+                } else {
+                    detect_assembler(
+                        &creator,
+                        &executable,
+                        &["-fno-integrated-as"],
+                        cwd,
+                        &env,
+                        &pool,
+                        discovery,
+                    )
+                    .await
+                };
                 return CCompiler::new(
                     Clang {
                         clangplusplus: kind.ends_with("++"),
@@ -1529,8 +1563,11 @@ compiler_version=__VERSION__
             }
             "gcc" | "g++" => {
                 debug!("Found {kind}");
-                let assembler_digest =
-                    detect_assembler(&creator, &executable, &[], cwd, &env, &pool, discovery).await;
+                let assembler_digest = if discovery.uses_native_identity() {
+                    None
+                } else {
+                    detect_assembler(&creator, &executable, &[], cwd, &env, &pool, discovery).await
+                };
                 return CCompiler::new(
                     Gcc {
                         gplusplus: kind == "g++",
@@ -1648,14 +1685,33 @@ where
 mod test {
     use super::*;
     use crate::mock_command::*;
-    use crate::test::mock_storage::MockStorage;
     use crate::test::utils::*;
     use std::sync::Arc;
     use test_case::test_case;
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
-    fn native_toolchain_digest_matches_legacy_encoding() -> Result<()> {
+    fn cache_control_is_resolved_before_discovery() -> Result<()> {
+        use crate::build_runtime::ActionMode;
+        assert_eq!(CacheControl::Default.native_mode()?, ActionMode::Reuse);
+        assert_eq!(
+            CacheControl::ForceRecache.native_mode()?,
+            ActionMode::Refresh
+        );
+        let error = CacheControl::RejectUncached
+            .native_mode()
+            .expect_err("uncached execution cannot become a native action");
+        assert!(
+            error
+                .to_string()
+                .contains("uncached execution is prohibited")
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn toolchain_content_digests_follow_file_changes_and_symlink_targets() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let library = dir.path().join("library.so");
         fs::write(&library, b"library contents")?;
@@ -1665,55 +1721,43 @@ mod test {
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let discovery = CompilerDiscovery {
-            dist_archive: None,
             native_digests: Some(Arc::new(crate::build_runtime::SourceDigestCache::default())),
+            ..CompilerDiscovery::default()
         };
+        let other = dir.path().join("other.so");
+        fs::write(&other, b"other library")?;
         for contents in [
             b"library contents".as_slice(),
             b"changed contents".as_slice(),
         ] {
             fs::write(&library, contents)?;
-            let original = runtime.block_on(crate::util::hash_all(&files, pool))?;
-            let native = runtime.block_on(discovery.hash_toolchain_files(&files, pool))?;
-            assert_eq!(native, original);
+            let expected = [ContentId::of(contents); 2];
+            assert_eq!(
+                runtime.block_on(discovery.hash_toolchain_files(&files, pool))?,
+                expected
+            );
         }
+        fs::remove_file(&files[1])?;
+        std::os::unix::fs::symlink(&other, &files[1])?;
+        assert_eq!(
+            runtime.block_on(discovery.hash_toolchain_files(&files, pool))?,
+            [
+                ContentId::of(b"changed contents"),
+                ContentId::of(b"other library")
+            ]
+        );
+        fs::remove_file(other)?;
+        assert!(
+            runtime
+                .block_on(discovery.hash_toolchain_files(&files, pool))
+                .is_err()
+        );
         Ok(())
     }
 
     #[test]
     fn test_c_preprocessing_consistent() {
-        // Must contain all possible values from `Language`.
-        // Cannot use `enum_iterator` because it adds macro to the real enum,
-        // and we don't want to add additional dependencies.
-        let languages = vec![
-            Language::AssemblerToPreprocess,
-            Language::Assembler,
-            Language::C,
-            Language::Cxx,
-            Language::GenericHeader,
-            Language::CHeader,
-            Language::CPreprocessed,
-            Language::CxxHeader,
-            Language::CxxPreprocessed,
-            Language::ObjectiveC,
-            Language::ObjectiveCHeader,
-            Language::ObjectiveCPreprocessed,
-            Language::ObjectiveCxx,
-            Language::ObjectiveCxxPreprocessed,
-            Language::ObjectiveCxxHeader,
-            Language::Cuda,
-            Language::CudaFE,
-            Language::Ptx,
-            Language::Cubin,
-            Language::Rust,
-            Language::Hip,
-        ];
-
-        assert_eq!(
-            languages.len(),
-            EXPECTED_LANGUAGE_COUNT,
-            "update the list of supported languages"
-        );
+        let languages = Language::ALL;
 
         for lang in languages {
             let maybe_processed = lang.to_c_preprocessed_language();
@@ -1952,6 +1996,116 @@ mod test {
     }
 
     #[test]
+    fn nvcc_vendor_query_projects_host_selection_not_compilation_arguments() {
+        let arguments = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let first = vendor_detection_arguments(&arguments(&[
+            "-c",
+            "one.cu",
+            "-ccbin",
+            "/host/one",
+            "-o",
+            "one.o",
+        ]));
+        let same = vendor_detection_arguments(&arguments(&["-O2", "-ccbin=/host/one", "two.cu"]));
+        let different = vendor_detection_arguments(&arguments(&["-ccbin", "/host/two", "one.cu"]));
+        let long =
+            vendor_detection_arguments(&arguments(&["--compiler-bindir", "/host/one", "one.cu"]));
+        assert_eq!(first, arguments(&["-ccbin=/host/one"]));
+        assert_eq!(first, same);
+        assert_eq!(different, arguments(&["-ccbin=/host/two"]));
+        assert_eq!(long, arguments(&["--compiler-bindir=/host/one"]));
+    }
+
+    #[test]
+    fn installed_rust_compiler_needs_only_version_and_sysroot_queries() -> Result<()> {
+        let f = TestFixture::new();
+        fs::create_dir(f.tempdir.path().join("lib"))?;
+        fs::create_dir(f.tempdir.path().join("bin"))?;
+        let rustc = f.mk_bin("bin/rustc.exe")?;
+        let creator = new_creator();
+        let sysroot = f
+            .tempdir
+            .path()
+            .to_str()
+            .context("sysroot path is not UTF-8")?
+            .to_owned();
+        next_command_calls(&creator, |args| {
+            assert_eq!(args, ["-vV"]);
+            Ok(MockChild::new(
+                exit_status(0),
+                "rustc 1.99.0\nhost: x86_64-unknown-linux-gnu\n",
+                "",
+            ))
+        });
+        next_command_calls(&creator, move |args| {
+            assert_eq!(args, ["--print=sysroot"]);
+            Ok(MockChild::new(exit_status(0), &sysroot, ""))
+        });
+        let runtime = single_threaded_runtime();
+        let (compiler, proxy) = runtime.block_on(detect_compiler(
+            creator,
+            &rustc,
+            f.tempdir.path(),
+            &[],
+            &[],
+            runtime.handle(),
+            CompilerDiscovery::default(),
+        ))?;
+        assert_eq!(compiler.kind(), CompilerKind::Rust);
+        assert!(proxy.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn external_rustup_proxy_still_resolves_the_selected_compiler() -> Result<()> {
+        let f = TestFixture::new();
+        let sysroot = f.tempdir.path().join("toolchain");
+        fs::create_dir_all(sysroot.join("bin"))?;
+        fs::create_dir_all(sysroot.join("lib"))?;
+        let rustc = f.mk_bin("toolchain/bin/rustc.exe")?;
+        let proxy = f.mk_bin("rustc.exe")?;
+        f.mk_bin("rustup")?;
+        let creator = new_creator();
+        let root = sysroot
+            .to_str()
+            .context("sysroot path is not UTF-8")?
+            .to_owned();
+        let resolved = rustc
+            .to_str()
+            .context("compiler path is not UTF-8")?
+            .to_owned();
+        for (args, stdout) in [
+            (
+                vec!["-vV"],
+                "rustc 1.99.0\nhost: x86_64-unknown-linux-gnu\n".to_owned(),
+            ),
+            (vec!["--print=sysroot"], root.clone()),
+            (vec!["+stable"], String::new()),
+            (vec!["--version"], "rustup 1.99.0".to_owned()),
+            (vec!["which", "rustc"], resolved),
+            (vec!["--print=sysroot"], root),
+        ] {
+            next_command_calls(&creator, move |actual| {
+                assert_eq!(actual, args);
+                Ok(MockChild::new(exit_status(0), &stdout, ""))
+            });
+        }
+        let runtime = single_threaded_runtime();
+        let (compiler, proxy) = runtime.block_on(detect_compiler(
+            creator,
+            &proxy,
+            f.tempdir.path(),
+            &[],
+            &[],
+            runtime.handle(),
+            CompilerDiscovery::default(),
+        ))?;
+        assert_eq!(compiler.kind(), CompilerKind::Rust);
+        assert!(proxy.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn test_is_rustc_like() {
         assert!(is_rustc_like("rustc"));
         assert!(is_rustc_like("rustc.exe"));
@@ -1963,6 +2117,8 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
+        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
+        assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
     }
@@ -1993,9 +2149,15 @@ LLVM version: 6.0",
             .path()
             .to_str()
             .ok_or_else(|| anyhow!("temporary rustc sysroot path is not UTF-8"))?;
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
-        next_command(creator, Ok(MockChild::new(exit_status(0), sysroot, "")));
+        let sysroot = sysroot.to_owned();
+        next_command_calls(creator, move |args| {
+            assert_eq!(args, ["--print=sysroot"]);
+            Ok(MockChild::new(exit_status(0), &sysroot, ""))
+        });
+        next_command_calls(creator, |args| {
+            assert_eq!(args, ["+stable"]);
+            Ok(MockChild::new(exit_status(1), "", "not a proxy"))
+        });
         Ok(())
     }
 
@@ -2144,27 +2306,18 @@ LLVM version: 6.0",
                     &creator,
                     Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                 );
-                let mut hasher = match c.parse_arguments(
-                    &arguments,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
-                        cache_control: CacheControl::Default,
+                        session: CompilationSession::for_test(),
                     })
                     .wait()
             })
@@ -2210,27 +2363,18 @@ LLVM version: 6.0",
                 &creator,
                 Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
             );
-            let mut hasher = match c.parse_arguments(
-                arguments,
-                ".".as_ref(),
-                &[],
-                CompilerCachePolicy::FinishedArtifact,
-            ) {
+            let mut hasher = match c.parse_arguments(arguments, ".".as_ref(), &[]) {
                 CompilerArguments::Ok(h) => h,
                 o => bail!("Bad result from parse_arguments: {o:?}"),
             };
             Ok(hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::KeyOnly,
                     creator: &creator,
                     cwd: cwd.to_path_buf(),
                     env_vars: vec![],
-                    may_dist: false,
                     pool,
-                    rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
-                    cache_control: CacheControl::Default,
+                    session: CompilationSession::for_test(),
                 })
                 .wait()?
                 .key)
@@ -2300,33 +2444,24 @@ LLVM version: 6.0",
         .0;
         let arguments = ovec!["-c", "foo.S", "-o", "foo.o"];
 
-        let key_for = |payload: &[u8]| -> Result<String> {
+        let key_for = |payload: &[u8]| -> Result<ContentId> {
             std::fs::write(cwd.join("blob.bin"), payload)?;
             next_command(
                 &creator,
                 Ok(MockChild::new(exit_status(0), ".incbin \"blob.bin\"\n", "")),
             );
-            let mut hasher = match compiler.parse_arguments(
-                &arguments,
-                cwd,
-                &[],
-                CompilerCachePolicy::FinishedArtifact,
-            ) {
+            let mut hasher = match compiler.parse_arguments(&arguments, cwd, &[]) {
                 CompilerArguments::Ok(hasher) => hasher,
                 other => bail!("Bad result from parse_arguments: {other:?}"),
             };
             Ok(hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::PlanFixture,
                     creator: &creator,
                     cwd: cwd.to_path_buf(),
                     env_vars: vec![],
-                    may_dist: true,
                     pool,
-                    rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
-                    cache_control: CacheControl::Default,
+                    session: CompilationSession::for_test(),
                 })
                 .wait()?
                 .key)
@@ -2383,27 +2518,18 @@ LLVM version: 6.0",
                     &creator,
                     Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                 );
-                let mut hasher = match c.parse_arguments(
-                    argument,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(argument, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
-                        cache_control: CacheControl::Default,
+                        session: CompilationSession::for_test(),
                     })
                     .wait()
             })
@@ -2455,27 +2581,18 @@ LLVM version: 6.0",
                         Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                     );
                 }
-                let mut hasher = match c.parse_arguments(
-                    &arguments,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
-                        cache_control: CacheControl::Default,
+                        session: CompilationSession::for_test(),
                     })
                     .wait()
             })
@@ -2538,65 +2655,55 @@ LLVM version: 6.0",
         )
         .wait()?
         .0;
-        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
-        let CompilerArguments::Ok(mut hasher) =
-            compiler.parse_arguments(&arguments, cwd, &[], CompilerCachePolicy::Native)
-        else {
-            bail!("test compiler was not recognized");
+        for arguments in [ovec!["--version"], ovec!["-E", "foo.c"]] {
+            assert!(matches!(
+                compiler.parse_arguments(&arguments, cwd, &[]),
+                CompilerArguments::NotCompilation
+            ));
+        }
+        let commands = vec![ovec!["-c", "foo.c", "-o", "foo.o"]];
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let commands = {
+            let mut commands = commands;
+            // A missing scheduler must not silently switch a compound driver
+            // operation to the retired finished-artifact parser.
+            let link = ovec!["foo.o", "-o", "foo"];
+            let CompilerArguments::Ok(hasher) = compiler.parse_arguments(&link, cwd, &[]) else {
+                bail!("native link invocation was not recognized");
+            };
+            assert_eq!(hasher.output_pretty(), "native link");
+            commands.push(link);
+            commands
         };
-        let storage = Arc::new(MockStorage::new());
-        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        let session = CompilationSession::for_test();
+        let service = server::SccacheService::mock_with_session(session.clone(), pool.clone());
         // No compiler process is queued after discovery.
-        let error = runtime
-            .block_on(hasher.get_cached_or_compile(CacheCompileContext {
-                service: &service,
-                creator,
-                storage,
-                arguments,
-                cwd: cwd.to_owned(),
-                env_vars: vec![],
-                cache_control: CacheControl::Default,
-                pool,
-            }))
-            .expect_err("compile must require native configuration");
-        assert!(format!("{error:#}").contains("Native"));
+        for arguments in commands {
+            let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(&arguments, cwd, &[])
+            else {
+                bail!("test compiler was not recognized");
+            };
+            let error = runtime
+                .block_on(hasher.get_cached_or_compile(CacheCompileContext {
+                    service: &service,
+                    creator: creator.clone(),
+                    session: session.clone(),
+                    arguments,
+                    cwd: cwd.to_owned(),
+                    env_vars: vec![],
+                    cache_control: CacheControl::Default,
+                    pool: pool.clone(),
+                }))
+                .expect_err("compile must require native configuration");
+            assert!(format!("{error:#}").contains("Native"));
+        }
         assert!(!cwd.join("foo.o").exists());
+        assert!(!cwd.join("foo").exists());
         Ok(())
     }
 }
 
-#[cfg(all(test, feature = "dist-client"))]
-mod native_environment_tests {
-    use super::validate_dist_environment_dependencies;
-    use crate::dist::CompileCommand;
-    use crate::errors::Result;
-
-    #[test]
-    fn observed_environment_must_survive_native_planning() -> Result<()> {
-        let mut command = CompileCommand {
-            umask: Some(0o022),
-            executable: "/automatic/rustc".into(),
-            arguments: vec![],
-            env_vars: vec![
-                ("CARGO".into(), "/automatic/cargo".into()),
-                ("EMPTY".into(), String::new()),
-            ],
-            cwd: "/build".into(),
-        };
-        let dependencies = [
-            ("CARGO".into(), Some("/automatic/cargo".into())),
-            ("EMPTY".into(), Some("".into())),
-            ("MISSING".into(), None),
-        ];
-        validate_dist_environment_dependencies(&command, &dependencies)?;
-        command.env_vars[0].1 = "/different/cargo".into();
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars[0].1 = "/automatic/cargo".into();
-        command.env_vars.retain(|(key, _)| key != "EMPTY");
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars.push(("EMPTY".into(), String::new()));
-        command.env_vars.push(("MISSING".into(), String::new()));
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        Ok(())
-    }
+#[test]
+fn argument_table_matches_grammar() {
+    super::args::tests::assert_table_grammar(ARGS);
 }

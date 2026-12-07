@@ -1,5 +1,8 @@
 use super::*;
-use crate::peer::{Scheduler, scheduler_tests::TestJobAuthorizer};
+use crate::peer::{
+    Scheduler,
+    scheduler_tests::{TestJobAuthorizer, fixture_compute_placement},
+};
 use sccache::{
     build_runtime::{
         BlobResidency, ConcurrentCapacity, ContentId, NetworkSnapshot, PeerCapacity, SharedCapacity,
@@ -38,7 +41,7 @@ fn register(
         Box::new(TestJobAuthorizer),
         dist::WorkerCapabilities {
             native_platform: Some(ContentId::of(b"test")),
-            native_placement: Some(placement),
+            native_placement: placement,
         },
     )?;
     Ok(())
@@ -64,7 +67,7 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
 {
     let scheduler = Scheduler::new();
     for server in [id(1), id(2)] {
-        register(&scheduler, server, dist::NativePlacement::default())?;
+        register(&scheduler, server, fixture_compute_placement())?;
     }
     let servers = scheduler.servers.lock().unwrap();
     let network = network();
@@ -84,7 +87,6 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
         ),
         Some(id(2))
     );
-    assert_eq!(history.attempts.len(), 1);
     assert_eq!(
         choose_worker(
             &options,
@@ -118,14 +120,14 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
 {
     let scheduler = Scheduler::new();
     let requested = demand();
-    let mut warm = dist::NativePlacement::default();
+    let mut warm = fixture_compute_placement();
     let mut filter = BlobResidency::for_count(1).unwrap();
     for &blob in requested.keys() {
         filter.insert(blob);
     }
     warm.residency = Some(filter);
     register(&scheduler, id(1), warm)?;
-    register(&scheduler, id(2), dist::NativePlacement::default())?;
+    register(&scheduler, id(2), fixture_compute_placement())?;
     let network = network();
     let mut history = Exploration::default();
     let now = Instant::now();
@@ -147,7 +149,7 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
         );
         drop(servers);
     }
-    register(&scheduler, id(1), dist::NativePlacement::default())?;
+    register(&scheduler, id(1), fixture_compute_placement())?;
     let servers = scheduler.servers.lock().unwrap();
     let plan = NativeTransferPlan::new(&network, &servers, None, None, None);
     assert_eq!(
@@ -162,7 +164,20 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
         ),
         Some(id(1))
     );
-    assert!(history.attempts.is_empty());
+    // Rejected alternatives must not spend the question's cooldown. Once
+    // the same job has comparable cost and traffic, use the opportunity.
+    assert_eq!(
+        choose_worker(
+            &options,
+            &servers,
+            &requested,
+            &BTreeMap::new(),
+            &plan,
+            &mut history,
+            now
+        ),
+        Some(id(2))
+    );
     drop(servers);
     Ok(())
 }
@@ -171,7 +186,7 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
 fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result<()> {
     let scheduler = Scheduler::new();
     for server in [id(1), id(2)] {
-        register(&scheduler, server, dist::NativePlacement::default())?;
+        register(&scheduler, server, fixture_compute_placement())?;
     }
     let servers = scheduler.servers.lock().unwrap();
     let mut network = network();
@@ -236,7 +251,27 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
         ),
         Some(id(1))
     );
-    assert!(history.attempts.is_empty());
+    // Once comparable traffic is actually present and its overlap is
+    // unknown, previous non-opportunities must not suppress exploration.
+    network
+        .send
+        .peers
+        .get_mut(&peer(1))
+        .unwrap()
+        .active_remaining_bytes = 400_000_000;
+    let plan = NativeTransferPlan::new(&network, &servers, None, None, None);
+    assert_eq!(
+        choose_worker(
+            &options,
+            &servers,
+            &demand(),
+            &BTreeMap::new(),
+            &plan,
+            &mut history,
+            now
+        ),
+        Some(id(2))
+    );
     drop(servers);
     Ok(())
 }

@@ -208,6 +208,8 @@ pub struct NativeLinkLayout {
     pub(crate) dep_info: Option<PathBuf>,
     pub(crate) environment: Vec<(OsString, OsString)>,
     pub(crate) codegen_only: std::collections::BTreeSet<PathBuf>,
+    pub(crate) link_metadata: std::collections::BTreeSet<PathBuf>,
+    pub(crate) link_archives: std::collections::BTreeSet<PathBuf>,
     pub(crate) external_linkers: usize,
 }
 
@@ -217,12 +219,16 @@ impl NativeLinkLayout {
         dep_info: Option<PathBuf>,
         environment: Vec<(OsString, OsString)>,
         codegen_only: std::collections::BTreeSet<PathBuf>,
+        link_metadata: std::collections::BTreeSet<PathBuf>,
+        link_archives: std::collections::BTreeSet<PathBuf>,
         external_linkers: usize,
     ) -> Self {
         Self {
             dep_info,
             environment,
             codegen_only,
+            link_metadata,
+            link_archives,
             external_linkers,
         }
     }
@@ -320,7 +326,7 @@ impl NativeLinkWorkspace {
     pub(crate) fn publish(
         &self,
         artifact: &Path,
-        expected: &[crate::cache::FileObjectSource],
+        expected: &[crate::compiler::FileObjectSource],
         cwd: &Path,
         dep_info: Option<&Path>,
     ) -> Result<()> {

@@ -18,12 +18,11 @@ use crate::compiler::args::{
     NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
 };
 use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-    CPreprocessContext, ParsedArguments,
+    ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+    ParsedArguments,
 };
 use crate::compiler::response_files::ResponseFileExpansion;
-use crate::compiler::{ColorMode, CompilerArguments, Language, SingleCompileCommand};
-use crate::counted_array;
+use crate::compiler::{ColorMode, CompilerArguments, Language};
 use crate::errors::Result;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -41,8 +40,6 @@ pub struct Diab {
 
 #[async_trait]
 impl CCompilerImpl for Diab {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Diab
     }
@@ -58,7 +55,7 @@ impl CCompilerImpl for Diab {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..])
+        parse_arguments(arguments, cwd, ARGS)
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -71,17 +68,31 @@ impl CCompilerImpl for Diab {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
             ..
         } = context;
-        preprocess(creator, executable, parsed_args, cwd, env_vars, may_dist).await
+        let mut cmd = creator.clone().new_command_sync(executable);
+        cmd.arg("-E")
+            .arg(&parsed_args.input)
+            .args(&parsed_args.dependency_args)
+            .args(&parsed_args.preprocessor_args)
+            .args(&parsed_args.common_args)
+            .env_clear()
+            .envs(env_vars.to_vec())
+            .current_dir(cwd);
+
+        if log_enabled!(Trace) {
+            trace!("preprocess: {cmd:?}");
+        }
+        run_input_output(cmd, None).await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
-        context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        crate::compiler::c::local_dash_o_compile_commands(&context)
+        _context: CCompileContext<'_>,
+    ) -> Result<crate::compiler::NativeCommand> {
+        Err(crate::errors::anyhow!(
+            "compiler has no native worker planner"
+        ))
     }
 }
 
@@ -103,7 +114,7 @@ use self::ArgData::{
     PreprocessorArgument, PreprocessorArgumentPath, TooHard, TooHardFlag,
 };
 
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", TooHardFlag),
     flag!("-##", TooHardFlag),
     flag!("-###", TooHardFlag),
@@ -119,10 +130,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-VV", TooHardFlag),
     take_arg!("-W", OsString, Separated, PassThrough),
     flag!("-Xmake-dependency", DepArgumentFlag),
-    flag!(
-        "-Xmake-dependency-canonicalize-path-off",
-        DepArgumentFlag
-    ),
+    flag!("-Xmake-dependency-canonicalize-path-off", DepArgumentFlag),
     take_arg!(
         "-Xmake-dependency-savefile",
         PathBuf,
@@ -145,7 +153,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-l", OsString, Separated, PassThrough),
     take_arg!("-o", PathBuf, Separated, Output),
     take_arg!("-t", OsString, Separated, PassThrough),
-]);
+];
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -311,35 +319,7 @@ where
         profile_generate: false,
         // FIXME: Implement me.
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
-}
-
-pub async fn preprocess<T>(
-    creator: &T,
-    executable: &Path,
-    parsed_args: &ParsedArguments,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
-    _may_dist: bool,
-) -> Result<process::Output>
-where
-    T: CommandCreatorSync,
-{
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.arg("-E")
-        .arg(&parsed_args.input)
-        .args(&parsed_args.dependency_args)
-        .args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.common_args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-
-    if log_enabled!(Trace) {
-        trace!("preprocess: {cmd:?}");
-    }
-    run_input_output(cmd, None).await
 }
 
 pub struct ExpandAtArgs<'a> {
@@ -425,7 +405,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..])
+        parse_arguments(&args, ".".as_ref(), ARGS)
     }
 
     #[test_case::test_case(true; "explicit output")]
@@ -642,7 +622,7 @@ mod test {
             args
         );
         assert_eq!(
-            parse_arguments(&args, temp.path(), &ARGS[..]),
+            parse_arguments(&args, temp.path(), ARGS),
             CompilerArguments::CannotCache("-@", None)
         );
 
@@ -757,25 +737,25 @@ mod test {
     }
 
     #[test]
-    fn test_compile_simple() -> crate::errors::Result<()> {
+    fn test_compile_simple() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = Diab { version: None }
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                rewrite_includes_only: false,
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
+        let command = Diab { version: None }.generate_native_command(CCompileContext {
+            path_transformer: &mut path_transformer,
+            executable: compiler,
+            parsed_args: &parsed_args,
+            cwd: f.tempdir.path(),
+            env_vars: &[],
+            native_resolution: None,
+            native_source: false,
+        });
+        assert!(
+            command
+                .unwrap_err()
+                .to_string()
+                .contains("no native worker planner")
+        );
     }
 }

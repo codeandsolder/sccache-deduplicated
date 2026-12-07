@@ -1,19 +1,136 @@
 //! Metadata-only, cross-executor digest memo. All bytes are read in the
 //! credential-isolated executor. The root supervisor inspects only duplicated
 //! open file descriptors, never a requester-supplied pathname.
-use super::{frame, peer, read_sync_frame};
+use super::{
+    frame, peer,
+    probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
+    read_sync_frame,
+};
 use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss,
-    MAX_DESCRIPTOR_DIGEST_BATCH,
+    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache,
 };
 use anyhow::{Result, ensure};
 use rustix::net::{RecvFlags, SendFlags};
 use std::{
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+/// A catalog generation is identified by the actual open regular file, not
+/// just its pathname or modification time.
+#[derive(PartialEq, Eq)]
+struct CatalogVersion {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl CatalogVersion {
+    fn new(path: PathBuf, metadata: &fs::Metadata) -> Self {
+        Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+struct CatalogSnapshot {
+    versions: Vec<CatalogVersion>,
+    cache: Arc<SourceDigestCache>,
+}
+
+/// Catalog paths are supervisor-owned configuration, never peer input.
+/// Keep one decoded immutable generation and observe it at most once per
+/// broker connection that actually needs a catalog.
+pub(super) struct Catalogs {
+    paths: Vec<PathBuf>,
+    current: Mutex<Option<CatalogSnapshot>>,
+}
+
+impl Catalogs {
+    pub(super) const fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            current: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Result<Arc<SourceDigestCache>> {
+        self.snapshot_with(open_trusted_catalog)
+    }
+
+    fn snapshot_with(
+        &self,
+        open: impl Fn(&Path) -> Result<(CatalogVersion, File)>,
+    ) -> Result<Arc<SourceDigestCache>> {
+        let mut current = self
+            .current
+            .lock()
+            .map_err(|_| anyhow::anyhow!("catalog snapshot lock poisoned"))?;
+        let (versions, files): (Vec<_>, Vec<_>) = self
+            .paths
+            .iter()
+            .filter_map(|path| match open(path) {
+                Ok((version, file)) => Some((version, (path.clone(), file))),
+                Err(error) => {
+                    debug!(
+                        "Ignoring unavailable installation catalog {}: {error:#}",
+                        path.display()
+                    );
+                    None
+                }
+            })
+            .unzip();
+        if let Some(snapshot) = current.as_ref()
+            && snapshot.versions == versions
+        {
+            return Ok(Arc::clone(&snapshot.cache));
+        }
+        let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
+        *current = Some(CatalogSnapshot {
+            versions,
+            cache: Arc::clone(&cache),
+        });
+        drop(current);
+        Ok(cache)
+    }
+}
+
+fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
+    let canonical = path.canonicalize()?;
+    for ancestor in canonical.ancestors().skip(1) {
+        let metadata = fs::metadata(ancestor)?;
+        ensure!(
+            metadata.is_dir() && super::root_owned(&metadata),
+            "installation catalog has a writable or untrusted ancestor"
+        );
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&canonical)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && super::root_owned(&metadata),
+        "installation catalog must be a root-owned regular file"
+    );
+    Ok((CatalogVersion::new(canonical, &metadata), file))
+}
 
 pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
     let mount = peer.mount.metadata()?;
@@ -38,12 +155,22 @@ fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
     super::descriptor_wire::send(stream, &[count], files, SendFlags::empty())
 }
 
-fn receive_descriptors(stream: &UnixStream) -> Result<Option<Vec<File>>> {
+enum MemoRequest {
+    Descriptors(Vec<File>),
+    Probe([u8; 32]),
+}
+
+fn receive_request(stream: &mut UnixStream) -> Result<Option<MemoRequest>> {
     let mut marker = [0];
-    let (bytes, files) = super::descriptor_wire::receive(stream, &mut marker, RecvFlags::empty())?;
+    let (bytes, files) =
+        super::descriptor_wire::receive(&*stream, &mut marker, RecvFlags::empty())?;
     if bytes == 0 {
         ensure!(files.is_empty(), "unexpected descriptor on EOF");
         return Ok(None);
+    }
+    if marker[0] == 0 {
+        ensure!(files.is_empty(), "probe request must not carry descriptors");
+        return Ok(Some(MemoRequest::Probe(read_sync_frame(stream)?)));
     }
     ensure!(
         !files.is_empty()
@@ -51,7 +178,17 @@ fn receive_descriptors(stream: &UnixStream) -> Result<Option<Vec<File>>> {
             && usize::from(marker[0]) == files.len(),
         "invalid descriptor message"
     );
-    Ok(Some(files))
+    Ok(Some(MemoRequest::Descriptors(files)))
+}
+
+#[cfg(test)]
+fn receive_descriptors(stream: &UnixStream) -> Result<Option<Vec<File>>> {
+    let mut stream = stream.try_clone()?;
+    match receive_request(&mut stream)? {
+        None => Ok(None),
+        Some(MemoRequest::Descriptors(files)) => Ok(Some(files)),
+        Some(MemoRequest::Probe(_)) => anyhow::bail!("unexpected probe request"),
+    }
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -61,45 +198,122 @@ fn reply<T: serde::Serialize>(stream: &mut UnixStream, result: Result<T>) -> Res
     Ok(())
 }
 
-pub(super) fn serve(mut stream: UnixStream, scope: ContentId, memo: &DescriptorMemo) -> Result<()> {
-    let mut hits = 0_u64;
-    let mut bytes = 0_u64;
-    while let Some(files) = receive_descriptors(&stream)? {
-        let mut pending = Vec::new();
-        let mut outcomes = Vec::with_capacity(files.len());
-        for file in files {
-            match memo.probe(scope, &file) {
-                Ok((probe, value)) => {
-                    if let Some(blob) = value {
-                        hits = hits.saturating_add(1);
-                        bytes = bytes.saturating_add(blob.size);
-                    } else {
-                        // Hold the original descriptor until publication.
-                        pending.push((file, probe));
-                    }
-                    outcomes.push(Ok(value));
-                }
-                Err(error) => outcomes.push(Err(format!("{error:#}"))),
+struct CatalogSession<F> {
+    load: F,
+    snapshot: Option<Arc<SourceDigestCache>>,
+}
+
+impl<F: Fn() -> Result<Arc<SourceDigestCache>>> CatalogSession<F> {
+    fn get(&mut self) -> &SourceDigestCache {
+        self.snapshot.get_or_insert_with(|| {
+            (self.load)().unwrap_or_else(|error| {
+                warn!("Installation catalog snapshot unavailable: {error:#}");
+                Arc::default()
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct DigestStats {
+    hits: u64,
+    bytes: u64,
+    attested_hits: u64,
+    attested_bytes: u64,
+}
+
+pub(super) fn serve(
+    mut stream: UnixStream,
+    scope: ContentId,
+    memo: &DescriptorMemo,
+    load_catalogs: impl Fn() -> Result<Arc<SourceDigestCache>>,
+    probe_scope: ContentId,
+    probes: &ProbeStore,
+) -> Result<()> {
+    let mut stats = DigestStats::default();
+    let mut catalogs = CatalogSession {
+        load: load_catalogs,
+        snapshot: None,
+    };
+    while let Some(request) = receive_request(&mut stream)? {
+        match request {
+            MemoRequest::Descriptors(files) => {
+                serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
+            }
+            MemoRequest::Probe(key) => {
+                let result = probes.transact(probe_scope, key, |candidate| {
+                    stream.write_all(&frame(&candidate.map(serde_bytes::Bytes::new))?)?;
+                    let update: Update = read_sync_frame(&mut stream)?;
+                    Ok(((), update))
+                });
+                reply(&mut stream, result)?;
             }
         }
-        stream.write_all(&frame(&outcomes)?)?;
-        if !pending.is_empty() {
-            let publications: Vec<Option<BlobRef>> = read_sync_frame(&mut stream)?;
-            ensure!(
-                publications.len() == pending.len(),
-                "descriptor publication count mismatch"
-            );
-            let result =
-                pending
-                    .into_iter()
-                    .zip(publications)
-                    .try_for_each(|((file, probe), blob)| {
-                        blob.map_or(Ok(()), |blob| memo.remember(&probe, &file, blob))
-                    });
-            reply(&mut stream, result)?;
+    }
+    debug!(
+        "shared toolchain memo: reused {} files ({} bytes), attested {} files ({} bytes)",
+        stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
+    );
+    Ok(())
+}
+
+fn serve_descriptors(
+    stream: &mut UnixStream,
+    scope: ContentId,
+    memo: &DescriptorMemo,
+    catalogs: &mut CatalogSession<impl Fn() -> Result<Arc<SourceDigestCache>>>,
+    files: Vec<File>,
+    stats: &mut DigestStats,
+) -> Result<()> {
+    // Labels are raw Unix pathname bytes, not UTF-8. Never open them
+    // in this namespace; only inspect the transferred descriptors.
+    let paths: Vec<Vec<u8>> = read_sync_frame(stream)?;
+    ensure!(paths.len() == files.len(), "descriptor path count mismatch");
+    let mut pending = Vec::new();
+    let mut outcomes = Vec::with_capacity(files.len());
+    let probes = memo.probe_batch(scope, &files)?;
+    for ((file, probe), path) in files.into_iter().zip(probes).zip(paths) {
+        match probe {
+            Ok((probe, value)) => {
+                if let Some(blob) = value {
+                    stats.hits = stats.hits.saturating_add(1);
+                    stats.bytes = stats.bytes.saturating_add(blob.size);
+                    outcomes.push(Ok(Some(blob)));
+                    continue;
+                }
+                let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+                match probe.attested(catalogs.get(), path, &file) {
+                    Ok(Some(blob)) => {
+                        stats.attested_hits = stats.attested_hits.saturating_add(1);
+                        stats.attested_bytes = stats.attested_bytes.saturating_add(blob.size);
+                        outcomes.push(Ok(Some(blob)));
+                    }
+                    Ok(None) => {
+                        // Hold the original descriptor until publication.
+                        pending.push((file, probe));
+                        outcomes.push(Ok(None));
+                    }
+                    Err(error) => outcomes.push(Err(format!("{error:#}"))),
+                }
+            }
+            Err(error) => outcomes.push(Err(format!("{error:#}"))),
         }
     }
-    debug!("shared toolchain memo: reused {hits} files ({bytes} bytes)");
+    stream.write_all(&frame(&outcomes)?)?;
+    if !pending.is_empty() {
+        let publications: Vec<Option<BlobRef>> = read_sync_frame(stream)?;
+        ensure!(
+            publications.len() == pending.len(),
+            "descriptor publication count mismatch"
+        );
+        let result = pending
+            .into_iter()
+            .zip(publications)
+            .try_for_each(|((file, probe), blob)| {
+                blob.map_or(Ok(()), |blob| memo.remember(&probe, &file, blob))
+            });
+        reply(stream, result)?;
+    }
     Ok(())
 }
 
@@ -107,74 +321,170 @@ fn local_digests(count: usize, resolve: &mut DescriptorMiss<'_>) -> Result<Vec<B
     (0..count).map(resolve).collect()
 }
 
-pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
-    let stream = Mutex::new(Some(stream));
-    Arc::new(move |files, resolve| {
-        ensure!(
-            !files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
-            "invalid descriptor digest batch"
-        );
-        let mut guard = stream
+/// The same authenticated, CLOEXEC channel serves both descriptor digests
+/// and opaque probe records. A transaction owns the stream through its reply.
+#[derive(Clone)]
+pub struct MemoTransport {
+    stream: Arc<Mutex<Option<UnixStream>>>,
+}
+
+impl MemoTransport {
+    pub(super) fn new(stream: UnixStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(Some(stream))),
+        }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn probe<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
+    ) -> Result<T> {
+        let mut guard = self
+            .stream
             .lock()
-            .map_err(|_| anyhow::anyhow!("descriptor memo channel poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("probe memo channel poisoned"))?;
         let Some(stream) = guard.as_mut() else {
             drop(guard);
-            return local_digests(files.len(), resolve);
+            return work(None).map(|(result, _)| result);
         };
         let lookup = (|| {
-            send_descriptors(stream, files)?;
-            let outcomes = read_sync_frame::<Vec<Reply<Option<BlobRef>>>>(stream)?;
+            stream.write_all(&[0])?;
+            stream.write_all(&frame(&key)?)?;
+            let candidate: Option<serde_bytes::ByteBuf> = read_sync_frame(stream)?;
             ensure!(
-                outcomes.len() == files.len(),
-                "descriptor lookup count mismatch"
+                candidate
+                    .as_ref()
+                    .is_none_or(|bytes| bytes.len() <= MAX_ENTRY_BYTES),
+                "oversized probe record"
             );
-            Ok::<_, anyhow::Error>(outcomes)
+            Ok::<_, anyhow::Error>(candidate)
         })();
-        let outcomes = match lookup {
-            Ok(outcomes) => outcomes,
+        let candidate = match lookup {
+            Ok(candidate) => candidate,
             Err(error) => {
-                warn!("shared toolchain memo transport unavailable: {error:#}");
+                warn!("shared compiler probe memo unavailable: {error:#}");
                 *guard = None;
                 drop(guard);
-                return local_digests(files.len(), resolve);
+                return work(None).map(|(result, _)| result);
             }
         };
-        let mut values = Vec::with_capacity(files.len());
-        let mut publications = Vec::new();
-        for (index, outcome) in outcomes.into_iter().enumerate() {
-            let value = match outcome {
-                Ok(Some(blob)) => Ok(blob),
-                Ok(None) => {
-                    let digest = resolve(index);
-                    publications.push(digest.as_ref().ok().copied());
-                    digest
-                }
-                Err(error) => {
-                    debug!("shared toolchain memo unavailable for descriptor: {error}");
-                    resolve(index)
-                }
-            };
-            values.push(value);
-        }
-        if !publications.is_empty() {
-            let acknowledgement = (|| {
-                stream.write_all(&frame(&publications)?)?;
-                read_sync_frame::<Reply<()>>(stream)
-            })();
-            match acknowledgement {
-                Ok(Ok(())) => (),
-                Ok(Err(error)) => return Err(anyhow::Error::msg(error)),
-                Err(error) => {
-                    // The bytes were independently verified under the caller's
-                    // credentials; a lost memo publication cannot change them.
-                    warn!("shared toolchain memo publication unavailable: {error:#}");
-                    *guard = None;
-                }
-            }
+        let result = work(candidate.as_deref().map(AsRef::as_ref));
+        let update = result
+            .as_ref()
+            .map_or(&Update::Discard, |(_, update)| update);
+        let publication = (|| {
+            stream.write_all(&frame(update)?)?;
+            let acknowledgement: Reply<()> = read_sync_frame(stream)?;
+            acknowledgement.map_err(anyhow::Error::msg)
+        })();
+        if let Err(error) = publication {
+            warn!("shared compiler probe publication unavailable: {error:#}");
+            *guard = None;
         }
         drop(guard);
-        values.into_iter().collect()
-    })
+        result.map(|(result, _)| result)
+    }
+
+    pub(crate) fn digest_provider(&self) -> DescriptorDigestProvider {
+        let stream = Arc::clone(&self.stream);
+        Arc::new(move |files, resolve| {
+            ensure!(
+                !files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
+                "invalid descriptor digest batch"
+            );
+            let mut guard = stream
+                .lock()
+                .map_err(|_| anyhow::anyhow!("descriptor memo channel poisoned"))?;
+            let Some(stream) = guard.as_mut() else {
+                drop(guard);
+                return local_digests(files.len(), resolve);
+            };
+            let lookup = (|| {
+                let descriptors = files.iter().map(|(_, file)| *file).collect::<Vec<_>>();
+                let paths = files
+                    .iter()
+                    .map(|(path, _)| path.as_os_str().as_bytes())
+                    .collect::<Vec<_>>();
+                let labels = frame(&paths)?;
+                send_descriptors(stream, &descriptors)?;
+                stream.write_all(&labels)?;
+                let outcomes = read_sync_frame::<Vec<Reply<Option<BlobRef>>>>(stream)?;
+                ensure!(
+                    outcomes.len() == files.len(),
+                    "descriptor lookup count mismatch"
+                );
+                Ok::<_, anyhow::Error>(outcomes)
+            })();
+            let outcomes = match lookup {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    warn!("shared toolchain memo transport unavailable: {error:#}");
+                    *guard = None;
+                    drop(guard);
+                    return local_digests(files.len(), resolve);
+                }
+            };
+            let mut values = Vec::with_capacity(files.len());
+            let mut publications = Vec::new();
+            for (index, outcome) in outcomes.into_iter().enumerate() {
+                let value = match outcome {
+                    Ok(Some(blob)) => Ok(blob),
+                    Ok(None) => {
+                        let digest = resolve(index);
+                        publications.push(digest.as_ref().ok().copied());
+                        digest
+                    }
+                    Err(error) => {
+                        debug!("shared toolchain memo unavailable for descriptor: {error}");
+                        resolve(index)
+                    }
+                };
+                values.push(value);
+            }
+            if !publications.is_empty() {
+                let acknowledgement = (|| {
+                    stream.write_all(&frame(&publications)?)?;
+                    read_sync_frame::<Reply<()>>(stream)
+                })();
+                match acknowledgement {
+                    Ok(Ok(())) => (),
+                    Ok(Err(error)) => return Err(anyhow::Error::msg(error)),
+                    Err(error) => {
+                        // The bytes were independently verified under the caller's
+                        // credentials; a lost memo publication cannot change them.
+                        warn!("shared toolchain memo publication unavailable: {error:#}");
+                        *guard = None;
+                    }
+                }
+            }
+            drop(guard);
+            values.into_iter().collect()
+        })
+    }
+}
+
+#[cfg(test)]
+pub fn test_transport(
+    scope: ContentId,
+    probes: Arc<ProbeStore>,
+) -> Result<(MemoTransport, std::thread::JoinHandle<Result<()>>)> {
+    let (client, server) = UnixStream::pair()?;
+    let thread = std::thread::spawn(move || {
+        serve(
+            server,
+            scope,
+            &DescriptorMemo::default(),
+            || Ok(Arc::default()),
+            scope,
+            &probes,
+        )
+    });
+    Ok((MemoTransport::new(client), thread))
 }
 
 #[cfg(test)]
@@ -186,7 +496,47 @@ mod tests {
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 
     fn request(provider: &DescriptorDigestProvider, files: &[&File]) -> Result<Vec<BlobRef>> {
-        provider(files, &mut |index| hash_descriptor(files[index]))
+        let inputs = files
+            .iter()
+            .map(|file| (Path::new("/test"), *file))
+            .collect::<Vec<_>>();
+        provider(&inputs, &mut |index| hash_descriptor(files[index]))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn probe_records_survive_private_connection_and_interleave_with_descriptors() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"authenticated caller");
+        let key = [42; 32];
+        let open = || test_transport(scope, Arc::clone(&probes));
+        let (first, broker) = open()?;
+        first.probe(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Publish(vec![1, 2, 3])))
+        })?;
+        drop(first);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        let (second, broker) = open()?;
+        second.probe(key, |candidate| {
+            assert_eq!(candidate, Some([1, 2, 3].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        let file = tempfile::tempfile()?;
+        assert_eq!(
+            request(&second.digest_provider(), &[&file])?,
+            [hash_descriptor(&file)?]
+        );
+        drop(second);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        Ok(())
     }
 
     #[test]
@@ -206,23 +556,62 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn descriptor_batch_mixed_hits_and_misses_preserve_order() -> Result<()> {
-        use std::io::Seek;
-        let dir = tempfile::tempdir()?;
-        let paths = [
-            dir.path().join("a"),
-            dir.path().join("b"),
-            dir.path().join("c"),
-        ];
-        for (index, path) in paths.iter().enumerate() {
-            std::fs::write(path, [u8::try_from(index)?])?;
+    fn prepare_mature_dir(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<PathBuf> {
+        let dir = root.join(name);
+        fs::create_dir(&dir)?;
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes)?;
         }
+        Ok(dir)
+    }
+
+    #[test]
+    fn mature_descriptor_and_catalog_contracts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mixed = prepare_mature_dir(
+            root.path(),
+            "mixed",
+            &[("a", &[0]), ("b", &[1]), ("c", &[2])],
+        )?;
+        let scopes = prepare_mature_dir(
+            root.path(),
+            "scopes",
+            &[("tool", b"original"), ("other", b"distinct")],
+        )?;
+        let snapshots = prepare_mature_dir(
+            root.path(),
+            "snapshots",
+            &[("tool", b"compiler"), ("successor", b"replacement")],
+        )?;
+        let memo = prepare_mature_dir(root.path(), "memo", &[("tool", b"compiler")])?;
+        // All four scenarios need the same real filesystem maturity window.
         std::thread::sleep(std::time::Duration::from_secs(3));
+        descriptor_batch_mixed_hits_and_misses_preserve_order(&mixed)
+            .context("mixed descriptor batch")?;
+        supervisor_attests_across_scopes_without_opening_peer_paths(&scopes)
+            .context("cross-scope attestation")?;
+        catalog_snapshot_observes_atomic_replacement_and_removal(&snapshots)
+            .context("catalog replacement and removal")?;
+        ordinary_memo_hits_do_not_observe_catalogs(&memo).context("memo without catalog lookup")?;
+        Ok(())
+    }
+
+    fn descriptor_batch_mixed_hits_and_misses_preserve_order(dir: &Path) -> Result<()> {
+        use std::io::Seek;
+        let paths = [dir.join("a"), dir.join("b"), dir.join("c")];
         let (client, server) = UnixStream::pair()?;
         let scope = ContentId::of(b"test scope");
-        let worker = std::thread::spawn(move || serve(server, scope, &DescriptorMemo::default()));
-        let provider = provider(client);
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                scope,
+                &DescriptorMemo::default(),
+                || Ok(Arc::default()),
+                scope,
+                &ProbeStore::default(),
+            )
+        });
+        let provider = MemoTransport::new(client).digest_provider();
         let first = request(
             &provider,
             &[&File::open(&paths[0])?, &File::open(&paths[1])?],
@@ -249,6 +638,240 @@ mod tests {
         worker
             .join()
             .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        Ok(())
+    }
+
+    fn supervisor_attests_across_scopes_without_opening_peer_paths(dir: &Path) -> Result<()> {
+        use crate::build_runtime::{
+            InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+        };
+        use std::{io::Seek, os::unix::ffi::OsStrExt};
+        let path = dir.join("tool");
+        let other_path = dir.join("other");
+        let path = path.canonicalize()?;
+        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        mapping.add_file(
+            TreePath::new(b"tool".to_vec())?,
+            path.clone(),
+            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+        )?;
+        let (catalog, report) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+        assert_eq!(report.verified_files, 1);
+        let catalog_path = dir.join("installation.catalog");
+        catalog.write(File::create(&catalog_path)?)?;
+        let attestations = Arc::new(SourceDigestCache::default().with_catalogs(vec![catalog_path]));
+        let memo = Arc::new(DescriptorMemo::default());
+        let expected = BlobRef {
+            id: ContentId::of(b"original"),
+            size: 8,
+        };
+        for scope in [b"namespace one".as_slice(), b"namespace two".as_slice()] {
+            let (client, server) = UnixStream::pair()?;
+            let catalog = Arc::clone(&attestations);
+            let memo = Arc::clone(&memo);
+            let scope = ContentId::of(scope);
+            let worker = std::thread::spawn(move || {
+                serve(
+                    server,
+                    scope,
+                    &memo,
+                    || Ok(Arc::clone(&catalog)),
+                    scope,
+                    &ProbeStore::default(),
+                )
+            });
+            let provider = MemoTransport::new(client).digest_provider();
+            let mut matching = File::open(&path)?;
+            let mut wrong_label = File::open(&path)?;
+            let mut wrong_file = File::open(&other_path)?;
+            // A non-UTF8, nonexistent path label must survive transport but
+            // never be opened by the supervisor.
+            let nonexistent = Path::new(std::ffi::OsStr::from_bytes(b"/absent-\xff"));
+            let inputs = [
+                (path.as_path(), &matching),
+                (nonexistent, &wrong_label),
+                (path.as_path(), &wrong_file),
+            ];
+            let result = provider(&inputs, &mut |index| hash_descriptor(inputs[index].1))?;
+            assert_eq!(
+                result,
+                [
+                    expected,
+                    expected,
+                    BlobRef {
+                        id: ContentId::of(b"distinct"),
+                        size: 8,
+                    }
+                ]
+            );
+            assert_eq!(matching.stream_position()?, 0);
+            assert_eq!(wrong_label.stream_position()?, 8);
+            assert_eq!(wrong_file.stream_position()?, 8);
+            drop(provider);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        }
+        assert_eq!(attestations.catalog_hits(), (2, 16));
+
+        // A same-size edit invalidates the trusted record. The current
+        // descriptor is hashed normally even in a new namespace.
+        fs::write(&path, b"modified")?;
+        let (client, server) = UnixStream::pair()?;
+        let catalog = Arc::clone(&attestations);
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                ContentId::of(b"namespace three"),
+                &memo,
+                || Ok(Arc::clone(&catalog)),
+                ContentId::of(b"namespace three"),
+                &ProbeStore::default(),
+            )
+        });
+        let provider = MemoTransport::new(client).digest_provider();
+        let mut modified = File::open(&path)?;
+        assert_eq!(
+            provider(&[(&path, &modified)], &mut |_| hash_descriptor(&modified))?[0].id,
+            ContentId::of(b"modified")
+        );
+        assert_eq!(modified.stream_position()?, 8);
+        drop(provider);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+        assert_eq!(attestations.catalog_hits(), (2, 16));
+        Ok(())
+    }
+
+    fn catalog_snapshot_observes_atomic_replacement_and_removal(dir: &Path) -> Result<()> {
+        use crate::build_runtime::{
+            InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
+        };
+        use std::io::Seek;
+
+        let source = dir.join("tool");
+        let successor = dir.join("successor");
+        let catalog_path = dir.join("catalog");
+        let source = source.canonicalize()?;
+        let successor = successor.canonicalize()?;
+        let make_catalog = |path: &Path| -> Result<_> {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_file(
+                TreePath::new(b"tool".to_vec())?,
+                path.to_owned(),
+                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+            )?;
+            InstallationCatalog::from_prepared(&mapping.prepare()?)
+        };
+        let (catalog, _) = make_catalog(&source)?;
+        let (next_catalog, _) = make_catalog(&successor)?;
+        let catalogs = Catalogs::new(vec![catalog_path.clone()]);
+        // Exercise the reload logic as an ordinary test user; production
+        // always uses the root-owned file and directory validation.
+        let open = |path: &Path| -> Result<_> {
+            let file = File::open(path)?;
+            let version = CatalogVersion::new(path.to_owned(), &file.metadata()?);
+            Ok((version, file))
+        };
+        let empty = catalogs.snapshot_with(open)?;
+        let replacement = tempfile::NamedTempFile::new_in(dir)?;
+        catalog.write(replacement.as_file())?;
+        replacement.persist(&catalog_path)?;
+        let first = catalogs.snapshot_with(open)?;
+        let memo = DescriptorMemo::default();
+        let file = File::open(&source)?;
+        let (probe, _) = memo.probe(ContentId::of(b"scope"), &file)?;
+        let blob = probe
+            .attested(&first, &source, &file)?
+            .context("missing attestation")?;
+        assert_eq!(blob.id, ContentId::of(b"compiler"));
+        assert!(probe.attested(&empty, &source, &file)?.is_none());
+        assert_eq!(
+            probe.attested(catalogs.snapshot_with(open)?.as_ref(), &source, &file)?,
+            Some(blob)
+        );
+        let next_file = File::open(&successor)?;
+        let (next_probe, _) = memo.probe(ContentId::of(b"scope"), &next_file)?;
+        assert!(
+            next_probe
+                .attested(&first, &successor, &next_file)?
+                .is_none()
+        );
+        let replacement = tempfile::NamedTempFile::new_in(dir)?;
+        next_catalog.write(replacement.as_file())?;
+        replacement.persist(&catalog_path)?;
+        let second = catalogs.snapshot_with(open)?;
+        assert!(probe.attested(&second, &source, &file)?.is_none());
+        let next_blob = next_probe
+            .attested(&second, &successor, &next_file)?
+            .context("missing replacement attestation")?;
+        assert_eq!(next_blob.id, ContentId::of(b"replacement"));
+        fs::remove_file(&catalog_path)?;
+        let removed = catalogs.snapshot_with(open)?;
+        assert!(probe.attested(&removed, &source, &file)?.is_none());
+        assert!(
+            next_probe
+                .attested(&removed, &successor, &next_file)?
+                .is_none()
+        );
+        // Requests already holding a generation retain their snapshot.
+        assert_eq!(probe.attested(&first, &source, &file)?, Some(blob));
+        assert_eq!(
+            next_probe.attested(&second, &successor, &next_file)?,
+            Some(next_blob)
+        );
+        let mut file = file;
+        assert_eq!(file.stream_position()?, 0);
+        // A malformed replacement must not inherit the previous catalog.
+        fs::write(&catalog_path, b"invalid catalog")?;
+        let invalid = catalogs.snapshot_with(open)?;
+        assert!(probe.attested(&invalid, &source, &file)?.is_none());
+        assert!(
+            next_probe
+                .attested(&invalid, &successor, &next_file)?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    fn ordinary_memo_hits_do_not_observe_catalogs(dir: &Path) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = dir.join("tool");
+        let memo = Arc::new(DescriptorMemo::default());
+        let observations = Arc::new(AtomicUsize::new(0));
+        for expected in [1, 1] {
+            let (client, server) = UnixStream::pair()?;
+            let memo = Arc::clone(&memo);
+            let observations_for_server = Arc::clone(&observations);
+            let worker = std::thread::spawn(move || {
+                let scope = ContentId::of(b"scope");
+                serve(
+                    server,
+                    scope,
+                    &memo,
+                    || {
+                        observations_for_server.fetch_add(1, Ordering::Relaxed);
+                        Ok(Arc::default())
+                    },
+                    scope,
+                    &ProbeStore::default(),
+                )
+            });
+            let provider = MemoTransport::new(client).digest_provider();
+            for _ in 0..2 {
+                let file = File::open(&path)?;
+                assert_eq!(
+                    request(&provider, &[&file])?[0].id,
+                    ContentId::of(b"compiler")
+                );
+            }
+            drop(provider);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
+            assert_eq!(observations.load(Ordering::Relaxed), expected);
+        }
         Ok(())
     }
 

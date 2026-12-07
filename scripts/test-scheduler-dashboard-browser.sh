@@ -33,13 +33,25 @@ trap cleanup EXIT
 # them synchronously so a not-yet-scheduled child cannot race the first read.
 touch "$root/scheduler.log" "$root/driver.log" "$root/fixture.log"
 if [[ -n "$binary" ]]; then
-jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" '{
+jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" --arg index "$root/native-index" '{
     public_addr: "127.0.0.1:0",
     cluster_directory: $cluster,
     maintenance_drain_file: $drain,
-    job_slack: {static_jobs: 0, percent: 200.0},
     client_auth: {type: "token", token: "test-client"},
     server_auth: {type: "token", token: "test-worker"},
+    native_cache: {
+        public_addr: "127.0.0.3:0",
+        index_directory: $index,
+        idle_timeout_secs: 120,
+        max_sessions: 128,
+        max_result_bytes: 1073741824,
+        max_result_blobs: 1024,
+        max_tree_bytes: 21474836480,
+        max_tree_blobs: 200000,
+        http_threads: 16,
+        max_metadata_bytes: 67108864,
+        result_catalog_bytes: 67108864
+    },
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
 }' > "$root/scheduler.json"
 SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" --peer scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
@@ -64,7 +76,7 @@ if [[ -n "$binary" ]]; then
 fi
 chrome="$(command -v chromium || command -v google-chrome || command -v google-chrome-stable)"
 caps="$(jq -n --arg chrome "$chrome" --arg profile "$root/chrome" '{
-    capabilities: {alwaysMatch: {browserName: "chrome", pageLoadStrategy: "eager", timeouts: {pageLoad: 20000, script: 20000}, "goog:chromeOptions": {
+    capabilities: {alwaysMatch: {browserName: "chrome", pageLoadStrategy: "eager", timeouts: {pageLoad: 20000, script: 45000}, "goog:chromeOptions": {
         binary: $chrome, args: ["--headless=new", "--disable-dev-shm-usage", "--no-sandbox", "--no-proxy-server", "--remote-debugging-pipe", "--no-first-run", ("--user-data-dir=" + $profile)]
     }}}
 }')"
@@ -78,20 +90,51 @@ fi
 session="$(jq -er '.value.sessionId' "$root/session.json")"
 echo "Chrome session established; loading $dashboard"
 webdriver() {
-    curl --noproxy '*' -fsS --max-time 30 -H 'Content-Type: application/json' -d "$2" "$driver/session/$session/$1"
+    curl --noproxy '*' -fsS --max-time 50 -H 'Content-Type: application/json' -d "$2" "$driver/session/$session/$1"
 }
 js() {
     webdriver execute/sync "$(jq -n --arg script "$1" '{script: $script, args: []}')"
 }
 await_js() {
-    for ((i=0;i<200;i++)); do
-        if js "$1" | jq -e '.value == true' >/dev/null; then return 0; fi
-        sleep .2
-    done
-    echo "browser assertion timed out: $1" >&2
+    # Wait inside the real browser event loop. This allows SSE, hydration and
+    # rendering to progress normally without round-tripping a WebDriver
+    # request (and spawning curl/jq) for each poll. Preserve the 40s deadline.
+    local script result timing
+    script="$(cat <<JS
+const done = arguments[arguments.length - 1];
+const predicate = () => { $1 };
+const start = performance.now();
+let lastError = null;
+function poll() {
+    try {
+        if (predicate() === true) {
+            done({passed: true, elapsedMs: performance.now() - start});
+            return;
+        }
+        lastError = null;
+    } catch (error) {
+        lastError = String(error);
+    }
+    if (performance.now() - start >= 40000) {
+        done({passed: false, lastError});
+        return;
+    }
+    setTimeout(poll, 50);
+}
+poll();
+JS
+)"
+    if result="$(webdriver execute/async "$(jq -n --arg script "$script" '{script: $script, args: []}')")" &&
+        timing="$(jq -er '.value | select(.passed == true) | if .elapsedMs >= 1000 then ((.elapsedMs | round | tostring) + " ms") else "" end' <<< "$result")"; then
+        if [[ -n "$timing" ]]; then printf 'Browser wait %s: %.100s\n' "$timing" "$1"; fi
+        return 0
+    fi
+    echo "browser assertion timed out or failed: $1" >&2
+    printf '%s\n' "$result" >&2
     js 'return document.body.innerText' >&2
     return 1
 }
+
 select_tab() {
     js "const tab=[...document.querySelectorAll('nav button')].find(x=>x.textContent.trim()==='$1'); tab.click(); return true" >/dev/null
 }
@@ -118,7 +161,7 @@ await_js 'return document.querySelector("#topology svg") !== null && document.qu
 js 'const e=document.querySelector("#topology select"); e.selectedIndex=1; e.dispatchEvent(new Event("change",{bubbles:true})); return true' >/dev/null
 await_js 'return document.querySelector("#topology article")?.innerText.includes("Scheduler") === true'
 select_tab "Cache storage"
-await_js 'return document.querySelector("#cache-analytics") !== null && document.querySelector("#metrics h2")?.textContent.trim() === "Historical cache storage"'
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage") && document.querySelector("#metrics") === null'
 select_tab Topology
 await_js 'return document.querySelector("#topology article")?.innerText.includes("Scheduler") === true && document.querySelector("#metrics") === null'
 # Enroll a real authenticated client after hydration; membership must arrive via SSE.
@@ -187,9 +230,13 @@ await_js 'return workerRow===document.querySelector("#workers tbody tr") && work
 select_tab Jobs
 await_js 'return document.querySelectorAll("#jobs tbody tr").length===2 && !document.querySelector("#jobs").innerText.includes("fixture-crate-0")'
 select_tab CAS
-await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
+await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 256") && document.querySelector("#cas").innerText.includes("Admission reservations / limit") && document.querySelector("#cas").innerText.includes("1/128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
+js 'document.querySelector("#cas button").click(); return true' >/dev/null
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage")'
 select_tab Network
-await_js 'return document.querySelector("#network")?.innerText.includes("fixture-worker") && document.querySelector("#network").innerText.includes("50.0%")'
+await_js 'return document.querySelector("#network")?.innerText.includes("fixture-worker") && document.querySelector("#network").innerText.includes("50.0%") && document.querySelector("#measured-routes tbody tr")?.innerText.includes("Transferring")'
+control phase 5
+await_js 'return document.querySelector("#network")?.innerText.includes("No scheduler-local bulk transfers observed") && document.querySelector("#measured-routes tbody tr")?.innerText.includes("fixture-worker") && !document.querySelector("#network").innerText.includes("50.0%")'
 select_tab Topology
 await_js 'return document.querySelector("#topology")?.innerText.includes("3 identities") && document.querySelector("#topology tbody tr")?.innerText.includes("Transferring")'
 js 'window.routeRow=document.querySelector("#topology tbody tr"); window.routeCell=routeRow.cells[3]; window.routePath=document.querySelector("#topology svg path[marker-end]"); window.oldRoute=routeCell.innerText; return true' >/dev/null
@@ -241,15 +288,15 @@ await_js 'return document.querySelector("#trace-completed:not([hidden]) tbody tr
 
 control phase 6
 select_tab "Cache hits"
-await_js 'return [...document.querySelectorAll("#duplicate-misses strong")].map(x=>x.textContent).join(",")==="14,11,26"'
-js 'window.duplicateCounter=document.querySelector("#duplicate-misses strong"); return true' >/dev/null
+await_js 'return [...document.querySelectorAll("#duplicate-misses tbody td:not(:first-child)")].map(x=>x.textContent).join(",")==="16,9,8,8,5,3,2,0,1,26,14,11"'
+js 'window.duplicateCounter=document.querySelector("#duplicate-misses tbody td:not(:first-child)"); return true' >/dev/null
 control phase 7
-await_js 'return duplicateCounter===document.querySelector("#duplicate-misses strong") && [...document.querySelectorAll("#duplicate-misses strong")].map(x=>x.textContent).join(",")==="15,12,27"'
+await_js 'return duplicateCounter===document.querySelector("#duplicate-misses tbody td:not(:first-child)") && [...document.querySelectorAll("#duplicate-misses tbody td:not(:first-child)")].map(x=>x.textContent).join(",")==="17,10,9,8,5,3,2,0,1,27,15,12"'
 control phase 6
-await_js 'return document.querySelector("#admission")?.innerText.includes("80.0%") && document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3").textContent==="Cache hit rate (rolling)"&&a.innerText.includes("80.0%"))'
+await_js 'return document.querySelector("#admission")?.innerText.includes("80.0%") && document.querySelectorAll("#metrics article").length===17 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3").textContent==="Cache hit rate (rolling)"&&a.innerText.includes("80.0%"))'
 await_js 'return [...document.querySelectorAll("#metrics select")[1].options].some(o=>o.value==="fixture-client")'
 js 'const e=document.querySelectorAll("#metrics select")[1]; e.value="fixture-client"; e.dispatchEvent(new Event("change",{bubbles:true})); return true' >/dev/null
-await_js 'return document.querySelectorAll("#metrics article").length===20 && document.querySelectorAll("#metrics select")[1].value==="fixture-client" && document.querySelector("#metrics [role=status]").textContent.trim()==="Live"'
+await_js 'return document.querySelectorAll("#metrics article").length===17 && document.querySelectorAll("#metrics select")[1].value==="fixture-client" && document.querySelector("#metrics [role=status]").textContent.trim()==="Live"'
 test "$(curl --noproxy '*' -fsS --max-time 5 "$fixture_metrics/fixture/selected")" -gt 0
 js 'window.metricCard=(title)=>[...document.querySelectorAll("#metrics article")].find(a=>a.querySelector("h3")?.textContent===title); window.statCard=metricCard("Cache hit rate (rolling)"); window.statValue=statCard.querySelector("strong"); window.metricHistory=metricCard("Completed cache hit rate · client history"); window.metricPath=metricHistory.querySelector("svg path[stroke-linecap]"); window.oldMetricPath=metricPath.getAttribute("d"); return !!statValue' | jq -e '.value==true' >/dev/null
 control mode 1
@@ -261,9 +308,9 @@ await_js 'return statCard.innerText.includes("No samples") && statCard.querySele
 control mode 0
 
 select_tab "Cache storage"
-await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Worker native CAS storage") && document.querySelector("#cache-analytics tbody tr")?.cells[2].textContent.trim()==="2" && document.querySelector("#cache-analytics tbody tr")?.cells[3].textContent.includes("8.0 KiB / 32.0 GiB") && document.querySelectorAll("#metrics article").length===10 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("meter"))'
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Worker native CAS storage") && document.querySelector("#cache-analytics tbody tr")?.cells[2].textContent.trim()==="2" && document.querySelector("#cache-analytics tbody tr")?.cells[3].textContent.includes("8.0 KiB / 32.0 GiB") && document.querySelector("#metrics")===null && metricSource().readyState===EventSource.CLOSED'
 select_tab "Fleet metrics"
-await_js 'return document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
+await_js 'return document.querySelectorAll("#metrics article").length===19 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
 select_tab Overview
 await_js 'return document.querySelector("#metrics")===null && metricSource().readyState===EventSource.CLOSED'
 # Allow the disconnected response to release its lease, then advance

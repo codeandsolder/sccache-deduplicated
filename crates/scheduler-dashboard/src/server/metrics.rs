@@ -830,14 +830,18 @@ mod tests {
     #[test]
     fn manifest_is_complete_and_client_cannot_inject_promql() -> Result<()> {
         let panels: Vec<PanelDefinition> = serde_json::from_str(include_str!("../panels.json"))?;
-        assert_eq!(panels.len(), 50);
-        assert_eq!(
-            panels
-                .iter()
-                .filter(|panel| panel.group == crate::MetricGroup::CacheStorage)
-                .count(),
-            10
-        );
+        assert_eq!(panels.len(), 36);
+        for query in panels.iter().flat_map(|panel| &panel.queries) {
+            for obsolete in [
+                "sccache_cache_tier_",
+                "sccache_cache_level_",
+                "sccache_cache_levels",
+                "sccache_preprocessor_cache_mode",
+                "sccache_cache_size_bytes",
+            ] {
+                assert!(!query.expr.contains(obsolete), "{}", query.expr);
+            }
+        }
         assert!(
             panels
                 .iter()

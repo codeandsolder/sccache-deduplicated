@@ -15,14 +15,40 @@
 ))]
 pub mod discovery;
 
+/// Which information a native compiler discovery query needs.
+#[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryMode {
+    /// Collect filesystem and executable observations without rewriting metadata.
+    Observe,
+    /// Only identify the first successful subsequent executable invocation.
+    /// No filesystem metadata is observed or changed.
+    SelectExecutable,
+    /// Capture bounded process output and own descendant lifetime, without
+    /// observing filesystem or executable inputs.
+    CaptureOnly,
+    /// Capture physical lookup evidence for a reusable deterministic probe,
+    /// including unsuccessful pathname lookups.
+    Witness,
+    /// Collect observations and normalize metadata to the worker contract.
+    NormalizeAndObserve,
+    /// Normalize metadata when the compiler itself reports the input closure.
+    NormalizeOnly,
+}
+
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 pub mod executable;
 
 pub mod analytics;
+#[cfg(feature = "archive")]
+pub mod archive;
 mod graph;
 pub use graph::BuildGraph;
 mod plan;
-pub use plan::{EnvironmentChange, PlanAction, PlanCommand, PlanNode};
+pub use plan::{
+    ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
+    ScriptCompletion, ScriptOutputs,
+};
 mod identity;
 mod installation;
 mod network;
@@ -40,7 +66,8 @@ pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
     PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
-    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, validate_upstream_name,
+    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, VerifiedRegistryPackage,
+    sha256_hex, validate_upstream_name,
 };
 mod recipe;
 mod residency;
@@ -48,6 +75,8 @@ pub use residency::BlobResidency;
 mod space_policy;
 pub use space_policy::SpacePolicy;
 mod spec;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use recipe::PreparedComposition;
 pub use recipe::{TreeLayer, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,
@@ -86,18 +115,22 @@ mod owner_leases;
 mod owner_test_support;
 #[cfg(all(unix, feature = "store"))]
 pub use owner_leases::OwnerLeases;
+pub use wire::OwnerProjection;
 
 #[cfg(all(unix, feature = "store"))]
 mod remote_owners;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_owners::{
-    OwnerDirectory, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, OwnerManifest,
-    RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult, RemoteTree,
+    OwnerDirectory, OwnerDiscovery, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport,
+    OwnerManifest, OwnerMissEvidence, RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult,
+    RemoteTree, VerifiedOwnerManifest,
 };
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;
 #[cfg(all(unix, feature = "store"))]
-pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults};
+pub use owner_results::{
+    CompileReason, OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults,
+};
 
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
@@ -117,23 +150,28 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute,
-    RecomputePreparation, SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus,
-    TicketStatus,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
+    ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
+    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
-    CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, GarbageCollected,
-    NativeIndexAudit, NativeStore, PackageArchiveLease, PackageDecoder, PackageImport,
-    PackageImportLimits, PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published,
-    ResultCatalog, ResultCatalogStats, ResultLease, ResultReceipt, SchemaInventory, SpaceReport,
-    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease,
-    UploadReservation, VerifiedPackage, decode_package_process,
+    CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, EvictionObservation,
+    EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore, PackageArchiveLease,
+    PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy, PackagePreparation,
+    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultCatalogStats, ResultLease,
+    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
+    decode_package_process,
 };
 
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+mod checkpoint;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use checkpoint::Checkpoint;
 #[cfg(all(target_os = "linux", feature = "store"))]
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -151,6 +189,8 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
+#[cfg(target_os = "linux")]
+mod file_version;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -159,8 +199,8 @@ mod source;
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
     InstallationReport, InvocationDigests, MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree,
-    OpenedBlob, PreparedTree, ReferenceBlobProvider, ReferenceResolver, SourceDigestCache,
-    hash_descriptor, open_input_data, open_input_descriptor,
+    OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree, ReferenceBlobProvider,
+    ReferenceReplacement, ReferenceResolver, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

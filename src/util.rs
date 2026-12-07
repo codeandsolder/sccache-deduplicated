@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::build_runtime::ContentId;
 use crate::mock_command::{CommandChild, RunCommand};
 use blake3::Hasher as blake3_Hasher;
-use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
@@ -125,30 +125,39 @@ struct DirectoryHashEntry {
 #[derive(Clone)]
 struct DigestAudit {
     kind: &'static str,
-    fields: Vec<(&'static str, String)>,
+    fields: Vec<(&'static str, ContentId)>,
     field: Option<(&'static str, blake3_Hasher)>,
 }
 
 impl DigestAudit {
     fn finish_field(&mut self) {
         if let Some((name, digest)) = self.field.take() {
-            self.fields.push((name, hex(digest.finalize().as_bytes())));
+            self.fields
+                .push((name, ContentId(*digest.finalize().as_bytes())));
         }
     }
 
-    fn emit(mut self, key: &str) {
+    fn emit(mut self, key: ContentId) {
         self.finish_field();
-        crate::server::activity::key_evidence(self.kind, key, self.fields);
+        crate::server::activity::key_evidence(
+            &format!("{}-canonical-hex-v1", self.kind),
+            &key.to_hex(),
+            self.fields
+                .into_iter()
+                .map(|(name, id)| (name, id.to_hex()))
+                .collect(),
+        );
     }
 }
 
+/// Hasher for the compiler semantic-key schema.
 #[derive(Clone)]
-pub struct Digest {
+pub struct CompilerKeyHasher {
     inner: blake3_Hasher,
     audit: Option<Box<DigestAudit>>,
 }
 
-impl Digest {
+impl CompilerKeyHasher {
     #[must_use = "the returned hasher must receive the bytes to be hashed"]
     pub fn new() -> Self {
         Self {
@@ -182,21 +191,21 @@ impl Digest {
         }
     }
 
-    /// Calculate the BLAKE3 digest of the contents of `path`, running
+    /// Calculate the binary BLAKE3 digest of the contents of `path`, running
     /// the actual hash computation on a background thread in `pool`.
-    pub async fn file<T>(path: T, pool: &tokio::runtime::Handle) -> Result<String>
+    pub async fn file<T>(path: T, pool: &tokio::runtime::Handle) -> Result<ContentId>
     where
         T: AsRef<Path>,
     {
         Self::reader(path.as_ref().to_owned(), pool).await
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`.
-    pub fn reader_sync<R: Read>(reader: R) -> Result<String> {
+    /// Calculate the binary BLAKE3 digest of the contents read from `reader`.
+    pub fn reader_sync<R: Read>(reader: R) -> Result<ContentId> {
         Self::reader_sync_with(reader, |_| {}).map(Self::finish)
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`, calling
+    /// Stream the contents of `reader` into a compiler-key hasher, calling
     /// `each` before each time the digest is updated.
     pub fn reader_sync_with<R: Read, F: FnMut(&[u8])>(mut reader: R, mut each: F) -> Result<Self> {
         let mut m = Self::default();
@@ -207,10 +216,10 @@ impl Digest {
         Ok(m)
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`, while
+    /// Calculate the binary BLAKE3 digest of the contents read from `reader`, while
     /// also checking for the presence of time macros.
     /// See [`TimeMacroFinder`] for more details.
-    pub fn reader_sync_time_macros<R: Read>(reader: R) -> Result<(String, TimeMacroFinder)> {
+    pub fn reader_sync_time_macros<R: Read>(reader: R) -> Result<(ContentId, TimeMacroFinder)> {
         let mut finder = TimeMacroFinder::new();
 
         Ok((
@@ -219,13 +228,13 @@ impl Digest {
         ))
     }
 
-    /// Calculate the BLAKE3 digest of the contents of `path`, running
+    /// Calculate the binary BLAKE3 digest of the contents of `path`, running
     /// the actual hash computation on a background thread in `pool`.
-    pub async fn reader(path: PathBuf, pool: &tokio::runtime::Handle) -> Result<String> {
+    pub async fn reader(path: PathBuf, pool: &tokio::runtime::Handle) -> Result<ContentId> {
         pool.spawn_blocking(move || Self::path_sync(&path)).await?
     }
 
-    pub(crate) fn path_sync(path: &Path) -> Result<String> {
+    pub(crate) fn path_sync(path: &Path) -> Result<ContentId> {
         let is_directory = path.is_dir();
         // A different BLAKE3 domain keeps a file whose literal bytes
         // equal a directory serialization from sharing its digest.
@@ -365,17 +374,18 @@ impl Digest {
         self.update(b"\0");
     }
 
-    #[must_use = "the returned digest is the calculated content identifier"]
-    pub fn finish(self) -> String {
-        let key = hex(self.inner.finalize().as_bytes());
+    /// Finish hashing without encoding or rehashing the digest.
+    #[must_use = "the returned digest identifies the hashed input"]
+    pub fn finish(self) -> ContentId {
+        let key = ContentId(*self.inner.finalize().as_bytes());
         if let Some(audit) = self.audit {
-            audit.emit(&key);
+            audit.emit(key);
         }
         key
     }
 }
 
-impl Default for Digest {
+impl Default for CompilerKeyHasher {
     fn default() -> Self {
         Self::new()
     }
@@ -481,21 +491,19 @@ impl TimeMacroFinder {
     }
 }
 
-const fn hex_nibble(byte: u8) -> char {
-    match byte {
-        0..=9 => (b'0' + byte) as char,
-        _ => (b'a' + byte - 10) as char,
-    }
-}
-
-#[must_use = "the encoded hexadecimal text is returned rather than modifying the bytes"]
-pub fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        s.push(hex_nibble(byte & 0xf));
-        s.push(hex_nibble((byte >> 4) & 0xf));
-    }
-    s
+/// Native preparation may own a remote admission across blocking work.
+pub(crate) async fn blocking_input_work<F, R>(
+    pool: &tokio::runtime::Handle,
+    work: F,
+) -> std::result::Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    return crate::compiler::preparation::blocking(pool, work).await;
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    pool.spawn_blocking(work).await
 }
 
 /// Execute one ordered blocking batch rather than one task/thread per input.
@@ -531,30 +539,29 @@ where
     // Dropping an async caller cannot interrupt an in-progress blocking
     // file read, but must not continue through the rest of the batch.
     let guard = CancelBatch(Arc::clone(&cancelled));
-    let hashes = pool
-        .spawn_blocking(move || {
-            inputs
-                .iter()
-                .map(|input| {
-                    anyhow::ensure!(
-                        !cancelled.load(Ordering::Relaxed),
-                        "input hash batch cancelled"
-                    );
-                    hash(input)
-                })
-                .collect()
-        })
-        .await?;
+    let hashes = blocking_input_work(pool, move || {
+        inputs
+            .iter()
+            .map(|input| {
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "input hash batch cancelled"
+                );
+                hash(input)
+            })
+            .collect()
+    })
+    .await?;
     drop(guard);
     hashes
 }
 
 /// Calculate the digest of each file in `files` on background threads in
 /// `pool`.
-pub async fn hash_all(files: &[PathBuf], pool: &tokio::runtime::Handle) -> Result<Vec<String>> {
+pub async fn hash_all(files: &[PathBuf], pool: &tokio::runtime::Handle) -> Result<Vec<ContentId>> {
     let start = time::Instant::now();
     let count = files.len();
-    let hashes = hash_input_batch(files, pool, |path| Digest::path_sync(path)).await?;
+    let hashes = hash_input_batch(files, pool, |path| CompilerKeyHasher::path_sync(path)).await?;
     trace!(
         "Hashed {count} files in {}",
         fmt_duration_as_secs(&start.elapsed())
@@ -595,66 +602,57 @@ pub fn fmt_duration_as_secs(duration: &Duration) -> String {
     format!("{}.{:03} s", duration.as_secs(), duration.subsec_millis())
 }
 
-/// If `input`, write it to `child`'s stdin while also reading `child`'s stdout and stderr, then wait on `child` and return its status and output.
-///
-/// This was lifted from `std::process::Child::wait_with_output` and modified
-/// to also write to stdin.
+async fn drain_child_pipe<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    name: &'static str,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)
+            .await
+            .with_context(|| format!("failed to read {name}"))?;
+    }
+    Ok(bytes)
+}
+
+/// Deliver all requested input, drain both output streams and reap the child.
+/// Preserve the compiler's diagnostics if it exits unsuccessfully.
 async fn wait_with_input_output<T>(mut child: T, input: Option<Vec<u8>>) -> Result<process::Output>
 where
     T: CommandChild + 'static,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stdin = input.and_then(|i| {
-        child.take_stdin().map(|mut stdin| async move {
-            stdin.write_all(&i).await.context("failed to write stdin")
-        })
-    });
-    let stdout = child.take_stdout();
-    let stdout = async move {
-        match stdout {
-            Some(mut stdout) => {
-                let mut buf = Vec::new();
-                stdout
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("failed to read stdout")?;
-                Result::Ok(Some(buf))
-            }
-            None => Ok(None),
+    use tokio::io::AsyncWriteExt;
+    let stdin = input.map(|bytes| (bytes, child.take_stdin()));
+    let write_input = async move {
+        if let Some((bytes, pipe)) = stdin {
+            let mut pipe = pipe.context("requested compiler stdin is unavailable")?;
+            pipe.write_all(&bytes)
+                .await
+                .context("failed to write stdin")?;
         }
+        Result::Ok(())
     };
-
-    let stderr = child.take_stderr();
-    let stderr = async move {
-        match stderr {
-            Some(mut stderr) => {
-                let mut buf = Vec::new();
-                stderr
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("failed to read stderr")?;
-                Result::Ok(Some(buf))
-            }
-            None => Ok(None),
-        }
-    };
-
-    // Finish writing stdin before waiting, because waiting drops stdin.
+    let stdout = drain_child_pipe(child.take_stdout(), "stdout");
+    let stderr = drain_child_pipe(child.take_stderr(), "stderr");
     let status = async move {
-        if let Some(stdin) = stdin {
-            let _ = stdin.await;
-        }
-
-        child.wait().await.context("failed to wait for child")
+        // Waiting closes stdin, so finish the write before waiting.
+        // Keep its error until the exit status and diagnostics are known.
+        let written = write_input.await;
+        let status = child.wait().await.context("failed to wait for child")?;
+        Result::Ok((status, written))
     };
-
-    let (status, stdout, stderr) = futures::future::try_join3(status, stdout, stderr).await?;
-
-    Ok(process::Output {
+    let (status, stdout, stderr) = futures::future::join3(status, stdout, stderr).await;
+    let (status, written) = status?;
+    let output = process::Output {
         status,
-        stdout: stdout.unwrap_or_default(),
-        stderr: stderr.unwrap_or_default(),
-    })
+        stdout: stdout?,
+        stderr: stderr?,
+    };
+    if output.status.success() {
+        written?;
+    }
+    Ok(output)
 }
 
 /// Run `command`, writing `input` to its stdin if it is `Some` and return the exit status and output.
@@ -714,11 +712,7 @@ where
 {
     // One write: with TCP_NODELAY, writing the length on its own would send it
     // as a separate packet whenever the body overflows the caller's BufWriter.
-    let mut bytes = vec![0; 4];
-    bincode::serialize_into(&mut bytes, &data)?;
-    let len =
-        u32::try_from(bytes.len() - 4).context("serialized payload exceeds u32 length prefix")?;
-    BigEndian::write_u32(&mut bytes[..4], len);
+    let bytes = crate::ipc::frame(&data)?;
     writer.write_all(&bytes)?;
     writer.flush()?;
     Ok(())
@@ -1084,7 +1078,7 @@ impl MetadataCtimeExt for std::fs::Metadata {
 }
 
 pub struct HashToDigest<'a> {
-    pub digest: &'a mut Digest,
+    pub digest: &'a mut CompilerKeyHasher,
 }
 
 impl Hasher for HashToDigest<'_> {
@@ -1094,57 +1088,14 @@ impl Hasher for HashToDigest<'_> {
 
     fn finish(&self) -> u64 {
         // This adapter forwards Hash writes into the BLAKE3 digest; callers
-        // obtain the real result from Digest. A deterministic sentinel
+        // obtain the real result from CompilerKeyHasher. A deterministic sentinel
         // satisfies Hasher without inventing a second unrelated hash.
         0
     }
 }
 
-/// Close every file descriptor we inherited from whoever spawned us, keeping
-/// stdin/out/err and anything in `preserve`.
 #[cfg(not(windows))]
-fn close_inherited_fds(preserve: &[std::os::unix::io::RawFd]) {
-    use std::os::unix::io::RawFd;
-
-    let keep = |fd: RawFd| fd <= libc::STDERR_FILENO || preserve.contains(&fd);
-
-    // macOS/BSD: /dev/fd; Linux: /proc/self/fd
-    let listing = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"));
-    let victims: Option<Vec<RawFd>> = listing.ok().map(|entries| {
-        entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
-            .filter(|fd| !keep(*fd))
-            .collect()
-    });
-
-    if let Some(fds) = victims {
-        for fd in fds {
-            // SAFETY: these descriptor numbers came from the process fd table,
-            // and preserved descriptors were filtered out above.
-            unsafe { libc::close(fd) };
-        }
-    } else {
-        // No fd directory to enumerate, so fall back to sweeping the whole
-        // range. Bounded by the soft limit rather than the hard one to keep
-        // this from turning into a million syscalls.
-        // SAFETY: sysconf with _SC_OPEN_MAX takes no pointers and has no
-        // memory-safety preconditions.
-        let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-        let max = if max < 0 {
-            4096
-        } else {
-            max.min(65536) as RawFd
-        };
-        for fd in (libc::STDERR_FILENO + 1)..max {
-            if !keep(fd) {
-                // SAFETY: close accepts any integer descriptor; invalid or
-                // already-closed descriptors are reported as an OS error.
-                unsafe { libc::close(fd) };
-            }
-        }
-    }
-}
+mod inherited_fds;
 
 #[cfg(not(windows))]
 static PREV_SIGSEGV: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
@@ -1176,9 +1127,9 @@ extern "C" fn crash_signal_handler(
     }
 
     let previous = match signum {
-        libc::SIGBUS => PREV_SIGBUS.load(Ordering::Relaxed),
-        libc::SIGILL => PREV_SIGILL.load(Ordering::Relaxed),
-        _ => PREV_SIGSEGV.load(Ordering::Relaxed),
+        libc::SIGBUS => PREV_SIGBUS.load(Ordering::Acquire),
+        libc::SIGILL => PREV_SIGILL.load(Ordering::Acquire),
+        _ => PREV_SIGSEGV.load(Ordering::Acquire),
     };
 
     let _ = writeln!(Stderr, "signal {signum} received");
@@ -1194,66 +1145,81 @@ extern "C" fn crash_signal_handler(
     }
 }
 
-/// Pipe `cmd`'s stdio to `/dev/null`, unless a specific env var is set.
-///
-/// `preserve_fds` lists descriptors the caller opened before daemonizing and
-/// still needs afterwards; everything else inherited is closed.
 #[cfg(not(windows))]
-pub fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+fn install_crash_handler(signum: libc::c_int, previous: &AtomicPtr<libc::sigaction>) -> Result<()> {
+    // SAFETY: zero is a valid initial representation for sigaction; all
+    // pointers passed to libc refer to live objects of the correct type.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: query only, with writable storage for the old action.
+    if unsafe { libc::sigaction(signum, std::ptr::null(), &raw mut old) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("query crash signal action");
+    }
+    // Publish the fully initialized previous action before installing the
+    // handler. The storage intentionally lives until process exit.
+    previous.store(Box::into_raw(Box::new(old)), Ordering::Release);
+    // SAFETY: initialize the new action before passing it to libc.
+    let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
+    new.sa_sigaction = (crash_signal_handler as *const libc::c_void).expose_provenance();
+    new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    // SAFETY: the initialized action is borrowed only for this call.
+    if unsafe { libc::sigaction(signum, &raw const new, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("install crash signal handler");
+    }
+    Ok(())
+}
+
+/// Daemonize unless foreground startup was requested, then close inherited
+/// descriptors except standard I/O and explicitly preserved resources.
+///
+/// # Safety
+/// Call only once at single-threaded executable startup, before initializing any
+/// runtime or networking resources. Every descriptor above stderr outside
+/// `preserve_fds` must be inherited and unowned; no Rust resource may use it.
+///
+/// # Errors
+/// Returns an error if daemonization, descriptor cleanup or signal setup fails.
+#[cfg(not(windows))]
+pub unsafe fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
     use daemonix::Daemonize;
     use std::env;
-    use std::mem;
 
-    match env::var("SCCACHE_NO_DAEMON") {
-        Ok(ref val) if val == "1" => {}
-        _ => {
-            Daemonize::new().start().context("failed to daemonize")?;
-        }
+    if env::var("SCCACHE_NO_DAEMON").as_deref() != Ok("1") {
+        Daemonize::new().start().context("failed to daemonize")?;
     }
 
-    close_inherited_fds(preserve_fds);
+    // SAFETY: startup owns the unpreserved descriptors by contract.
+    unsafe { inherited_fds::close_inherited_fds(preserve_fds) }
+        .context("failed to close inherited descriptors")?;
 
-    // We don't have a parent process any more once we've reached this point,
-    // which means that no one's probably listening for our exit status.
-    // In order to assist with debugging crashes of the server we configure our
-    // rlimit to allow runtime dumps and we also install a signal handler for
-    // segfaults which at least prints out what just happened.
-    // SAFETY: the previous-handler storage is initialized before each handler is
-    // installed and intentionally leaked for process lifetime. All libc pointers
-    // below reference live local/static objects for the duration of each call.
-    unsafe {
-        match env::var("SCCACHE_ALLOW_CORE_DUMPS") {
-            Ok(ref val) if val == "1" => {
-                let rlim = libc::rlimit {
-                    rlim_cur: libc::RLIM_INFINITY,
-                    rlim_max: libc::RLIM_INFINITY,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &raw const rlim);
-            }
-            _ => {}
+    if env::var("SCCACHE_ALLOW_CORE_DUMPS").as_deref() == Ok("1") {
+        let rlim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: rlim is initialized and the pointer is borrowed for this call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const rlim) } != 0 {
+            warn!(
+                "failed to enable unlimited core dumps: {}",
+                std::io::Error::last_os_error()
+            );
         }
-
-        let prev_sigsegv = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        let prev_sigbus = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        let prev_sigill = Box::into_raw(Box::new(mem::zeroed::<libc::sigaction>()));
-        PREV_SIGSEGV.store(prev_sigsegv, Ordering::Relaxed);
-        PREV_SIGBUS.store(prev_sigbus, Ordering::Relaxed);
-        PREV_SIGILL.store(prev_sigill, Ordering::Relaxed);
-
-        let mut new: libc::sigaction = mem::zeroed();
-        new.sa_sigaction = (crash_signal_handler as *const libc::c_void).expose_provenance();
-        new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-        libc::sigaction(libc::SIGSEGV, &raw const new, prev_sigsegv);
-        libc::sigaction(libc::SIGBUS, &raw const new, prev_sigbus);
-        libc::sigaction(libc::SIGILL, &raw const new, prev_sigill);
     }
-
+    for (signal, previous) in [
+        (libc::SIGSEGV, &PREV_SIGSEGV),
+        (libc::SIGBUS, &PREV_SIGBUS),
+        (libc::SIGILL, &PREV_SIGILL),
+    ] {
+        install_crash_handler(signal, previous)?;
+    }
     Ok(())
 }
 
 /// This is a no-op on Windows.
+///
+/// # Safety
+/// The executable startup contract is identical across platforms.
 #[cfg(windows)]
-pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
+pub unsafe fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
     Ok(())
 }
 
@@ -1724,9 +1690,78 @@ pub fn resolve_compiler_avoiding_wrapper(
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
+    use super::{CompilerKeyHasher, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
+
+    #[tokio::test]
+    async fn compiler_stdin_delivery_preserves_exit_diagnostics_and_reaps_child()
+    -> anyhow::Result<()> {
+        use crate::mock_command::{ChildOrCall, MockChild, MockCommand, MockInput};
+        use anyhow::Context as _;
+        use std::{
+            io::ErrorKind,
+            sync::{Arc, atomic::Ordering},
+        };
+
+        let input = b"compiler input";
+        for (code, pipe, expected_bytes, required) in [
+            (0, Some(MockInput::default()), input.as_slice(), true),
+            (0, Some(MockInput::with_limit(3)), &input[..3], true),
+            (1, Some(MockInput::with_limit(3)), &input[..3], true),
+            (0, None, &[][..], true),
+            (1, None, &[][..], true),
+            (0, None, &[][..], false),
+        ] {
+            let mut child = MockChild::new(
+                super::exit_status_from_code(code),
+                b"stdout",
+                b"compiler diagnostic",
+            );
+            child.stdin = pipe.clone();
+            let waited = Arc::clone(&child.waited);
+            let result = super::run_input_output(
+                MockCommand {
+                    child: Some(ChildOrCall::Child(Ok(child))),
+                    args: Vec::new(),
+                },
+                required.then(|| input.to_vec()),
+            )
+            .await;
+            assert!(waited.load(Ordering::Relaxed));
+            if let Some(pipe) = &pipe {
+                assert_eq!(pipe.written()?, expected_bytes);
+            }
+            if code != 0 {
+                let error = result.expect_err("compiler should have failed");
+                let process = error
+                    .downcast_ref::<crate::errors::ProcessError>()
+                    .context("missing compiler diagnostic")?;
+                assert_eq!(process.0.status.code(), Some(code));
+                assert_eq!(process.0.stdout, b"stdout");
+                assert_eq!(process.0.stderr, b"compiler diagnostic");
+            } else if required && expected_bytes != input {
+                let error = result.expect_err("incomplete input must fail");
+                if pipe.is_some() {
+                    assert_eq!(
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .context("missing write error")?
+                            .kind(),
+                        ErrorKind::BrokenPipe
+                    );
+                } else {
+                    assert_eq!(error.to_string(), "requested compiler stdin is unavailable");
+                }
+            } else {
+                let output = result?;
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"stdout");
+                assert_eq!(output.stderr, b"compiler diagnostic");
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn ordered_hash_batch_matches_individual_file_and_directory_digests() -> anyhow::Result<()>
@@ -1749,12 +1784,12 @@ mod tests {
         let pool = tokio::runtime::Handle::current();
         let expected = files
             .iter()
-            .map(|path| Digest::path_sync(path))
+            .map(|path| CompilerKeyHasher::path_sync(path))
             .collect::<anyhow::Result<Vec<_>>>()?;
         assert_eq!(super::hash_all(&files, &pool).await?, expected);
         assert_eq!(
             super::hash_all(&[], &pool).await?,
-            [] as [std::string::String; 0]
+            [] as [crate::build_runtime::ContentId; 0]
         );
         files.push(root.join("absent"));
         assert!(super::hash_all(&files, &pool).await.is_err());
@@ -1772,16 +1807,21 @@ mod tests {
         for boundary in boundaries {
             for len in [boundary - 1, boundary, boundary + 1] {
                 let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
-                let mut expected = Digest::new();
+                let mut expected = CompilerKeyHasher::new();
                 expected.update(&data);
                 let expected = expected.finish();
-                assert_eq!(Digest::reader_sync(data.as_slice()).unwrap(), expected);
+                assert_eq!(
+                    CompilerKeyHasher::reader_sync(data.as_slice()).unwrap(),
+                    expected
+                );
             }
             // A time macro split by the chunk boundary is still found.
             let mut data = vec![0u8; boundary + HASH_BUFFER_SIZE];
             let start = boundary - b"__TIME__".len() / 2;
             data[start..][..b"__TIME__".len()].copy_from_slice(b"__TIME__");
-            let finder = Digest::reader_sync_time_macros(data.as_slice()).unwrap().1;
+            let finder = CompilerKeyHasher::reader_sync_time_macros(data.as_slice())
+                .unwrap()
+                .1;
             assert!(finder.found_time());
         }
     }
@@ -2486,20 +2526,61 @@ mod tests {
         assert_eq!(normalized, b"");
     }
 
+    #[test]
+    fn digest_text_is_standard_hex_for_all_byte_values() -> anyhow::Result<()> {
+        use std::fmt::Write as _;
+        for offset in 0..8_u8 {
+            let mut raw = [0; 32];
+            for (index, byte) in (0..32_u8).zip(&mut raw) {
+                *byte = offset * 32 + index;
+            }
+            let mut canonical = String::new();
+            for byte in raw {
+                write!(canonical, "{byte:02x}")?;
+            }
+            let digest = crate::build_runtime::ContentId(raw);
+            assert_eq!(digest.to_hex(), canonical);
+            assert_eq!(digest.as_bytes(), &raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_checksum_is_standard_and_not_a_compiler_key() {
+        use sha2::{Digest as _, Sha256};
+        let raw: [u8; 32] = Sha256::digest(b"abc").into();
+        assert_eq!(
+            crate::build_runtime::sha256_hex(&raw),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn binary_digest_matches_standard_blake3() {
+        let mut digest = CompilerKeyHasher::new();
+        digest.update(b"abc");
+        let digest = digest.finish();
+        assert_eq!(digest, crate::build_runtime::ContentId::of(b"abc"));
+        assert_eq!(
+            digest.to_hex(),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+    }
+
     #[tokio::test]
     async fn test_digest_reader_hashes_file() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("hello.txt");
         std::fs::write(&path, b"hello, world").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let hash = Digest::reader(path, &pool).await.unwrap();
-        assert_eq!(hash.len(), 64, "blake3 hex digest is 64 chars");
+        let hash = CompilerKeyHasher::reader(path, &pool).await.unwrap();
+        assert_eq!(hash, crate::build_runtime::ContentId::of(b"hello, world"));
     }
 
     // Regression for https://github.com/mozilla/sccache/issues/2653: rustc's
     // dep-info may list a directory path (e.g. from a proc macro that calls
     // `proc_macro::tracked_path::path()` on a directory). The four tests below
-    // exercise Digest::reader against directories.
+    // exercise CompilerKeyHasher::reader against directories.
 
     #[tokio::test]
     async fn test_digest_reader_hashes_directory() {
@@ -2511,8 +2592,10 @@ mod tests {
         std::fs::write(dir.join("nested/deeper/deep.txt"), b"deep").unwrap();
 
         let pool = tokio::runtime::Handle::current();
-        let hash = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
-        assert_eq!(hash.len(), 64);
+        let hash = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
+        assert_eq!(hash.to_hex().len(), 64);
     }
 
     #[tokio::test]
@@ -2530,10 +2613,10 @@ mod tests {
         populate(t1.path());
         populate(t2.path());
         let pool = tokio::runtime::Handle::current();
-        let h1 = Digest::reader(t1.path().to_path_buf(), &pool)
+        let h1 = CompilerKeyHasher::reader(t1.path().to_path_buf(), &pool)
             .await
             .unwrap();
-        let h2 = Digest::reader(t2.path().to_path_buf(), &pool)
+        let h2 = CompilerKeyHasher::reader(t2.path().to_path_buf(), &pool)
             .await
             .unwrap();
         assert_eq!(h1, h2);
@@ -2546,9 +2629,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/data.txt"), b"before").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let before = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let before = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         std::fs::write(dir.join("sub/data.txt"), b"after").unwrap();
-        let after = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let after = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(before, after);
     }
 
@@ -2564,10 +2651,10 @@ mod tests {
         std::fs::write(t1.path().join("sub/a.txt"), b"x").unwrap();
         std::fs::write(t2.path().join("sub/b.txt"), b"x").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let h1 = Digest::reader(t1.path().to_path_buf(), &pool)
+        let h1 = CompilerKeyHasher::reader(t1.path().to_path_buf(), &pool)
             .await
             .unwrap();
-        let h2 = Digest::reader(t2.path().to_path_buf(), &pool)
+        let h2 = CompilerKeyHasher::reader(t2.path().to_path_buf(), &pool)
             .await
             .unwrap();
         assert_ne!(h1, h2);
@@ -2581,9 +2668,9 @@ mod tests {
         std::fs::write(&empty_file, []).unwrap();
         std::fs::create_dir(&empty_dir).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let empty_dir_digest = Digest::reader(empty_dir, &pool).await.unwrap();
+        let empty_dir_digest = CompilerKeyHasher::reader(empty_dir, &pool).await.unwrap();
         assert_ne!(
-            Digest::reader(empty_file, &pool).await.unwrap(),
+            CompilerKeyHasher::reader(empty_file, &pool).await.unwrap(),
             empty_dir_digest,
         );
 
@@ -2592,15 +2679,17 @@ mod tests {
         let forged = temp.path().join("forged-directory");
         std::fs::write(&forged, b"\0SCCACHE\0directory-tree-v2\0").unwrap();
         assert_ne!(
-            Digest::reader(forged, &pool).await.unwrap(),
+            CompilerKeyHasher::reader(forged, &pool).await.unwrap(),
             empty_dir_digest,
         );
 
         let tree = temp.path().join("tracked");
         std::fs::create_dir(&tree).unwrap();
-        let before = Digest::reader(tree.clone(), &pool).await.unwrap();
+        let before = CompilerKeyHasher::reader(tree.clone(), &pool)
+            .await
+            .unwrap();
         std::fs::create_dir(tree.join("new-empty-directory")).unwrap();
-        let after = Digest::reader(tree, &pool).await.unwrap();
+        let after = CompilerKeyHasher::reader(tree, &pool).await.unwrap();
         assert_ne!(before, after);
     }
 
@@ -2615,10 +2704,10 @@ mod tests {
         std::fs::write(split.path().join("b"), b"y").unwrap();
         let pool = tokio::runtime::Handle::current();
         assert_ne!(
-            Digest::reader(single.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(single.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
-            Digest::reader(split.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(split.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
         );
@@ -2645,10 +2734,10 @@ mod tests {
         }
         let pool = tokio::runtime::Handle::current();
         assert_ne!(
-            Digest::reader(left.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(left.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
-            Digest::reader(right.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(right.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
         );
@@ -2665,14 +2754,20 @@ mod tests {
         std::fs::write(dir.join("second"), b"same").unwrap();
         symlink("first", dir.join("alias")).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let first = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let first = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         std::fs::remove_file(dir.join("alias")).unwrap();
         symlink("second", dir.join("alias")).unwrap();
-        let second = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let second = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(first, second);
 
         std::fs::write(dir.join("second"), b"changed").unwrap();
-        let third = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let third = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(second, third);
     }
 
@@ -2684,7 +2779,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         symlink(".", temp.path().join("loop")).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let error = Digest::reader(temp.path().to_path_buf(), &pool)
+        let error = CompilerKeyHasher::reader(temp.path().to_path_buf(), &pool)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("Recursive directory symlink"));

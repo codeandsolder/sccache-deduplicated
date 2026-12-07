@@ -27,8 +27,10 @@ fn main() {
         let mut args = std::env::args_os();
         let executable = args.next();
         if args.next().is_some_and(|argument| argument == "--peer") {
-            peer::main(executable.into_iter().chain(args));
+            // SAFETY: fresh executable entry, before resources or threads are created.
+            unsafe { peer::main(executable.into_iter().chain(args)) };
         }
     }
-    sccache::main();
+    // SAFETY: fresh executable entry, before resources or threads are created.
+    unsafe { sccache::main() };
 }

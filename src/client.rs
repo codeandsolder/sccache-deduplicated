@@ -18,7 +18,6 @@ use crate::protocol::{CompileOutput, Request, Response, TransferReply, TransferR
 use crate::util;
 use anyhow::ensure;
 use backon::BlockingRetryable;
-use byteorder::{BigEndian, ByteOrder};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -77,6 +76,7 @@ impl ServerConnection {
 
     /// Read the next terminal response, consuming liveness notifications.
     pub fn read_one_response(&mut self) -> Result<Response> {
+        ensure!(!self.closed.is_cancelled(), IpcTransportFailure);
         let mut output = CompileOutput::default();
         loop {
             let frame = self.read_frame();
@@ -127,12 +127,9 @@ impl ServerConnection {
             };
             anyhow::Error::new(e).context(context)
         })?;
-        let len = BigEndian::read_u32(&bytes);
-        trace!("Should read {len} more bytes");
-        let mut data = vec![0; len as usize];
+        let mut data = crate::ipc::allocate_body(bytes)?;
         self.reader.read_exact(&mut data)?;
-        trace!("Done reading");
-        Ok(bincode::deserialize(&data)?)
+        crate::ipc::decode(&data)
     }
 }
 
@@ -314,6 +311,40 @@ mod test {
     use std::net::{TcpListener, TcpStream};
 
     #[test]
+    fn invalid_response_frame_closes_session() -> Result<()> {
+        use std::io::Write as _;
+        for body in [
+            None,
+            Some(vec![0xff]),
+            Some({
+                let mut body = bincode::serialize(&Response::ZeroStats)?;
+                body.push(0);
+                body
+            }),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let stream = TcpStream::connect(listener.local_addr()?)?;
+            let (mut server, _) = listener.accept()?;
+            let len = body
+                .as_ref()
+                .map_or(Ok(u32::MAX), |bytes| u32::try_from(bytes.len()))?;
+            server.write_all(&len.to_be_bytes())?;
+            if let Some(body) = &body {
+                server.write_all(body)?;
+            }
+            let mut conn = ServerConnection::new(Box::new(stream))?;
+            let err = conn.read_one_response().expect_err("invalid frame");
+            assert!(err.is::<IpcTransportFailure>());
+            if body.is_none() {
+                assert!(err.root_cause().to_string().contains("exceeds"));
+            }
+            assert!(conn.session_health().is_cancelled());
+            assert!(conn.request(Request::ZeroStats).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn heartbeat_frames_do_not_replace_terminal_response() -> Result<()> {
         use crate::server::activity::{CompileActivity, Phase};
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -340,9 +371,12 @@ mod test {
         };
         util::write_length_prefixed_bincode(
             &mut server,
-            Response::CompileProgress(progress.clone()),
+            Response::CompileProgress(Box::new(progress.clone())),
         )?;
-        util::write_length_prefixed_bincode(&mut server, Response::CompileProgress(progress))?;
+        util::write_length_prefixed_bincode(
+            &mut server,
+            Response::CompileProgress(Box::new(progress)),
+        )?;
         util::write_length_prefixed_bincode(&mut server, Response::Heartbeat)?;
         util::write_length_prefixed_bincode(
             &mut server,

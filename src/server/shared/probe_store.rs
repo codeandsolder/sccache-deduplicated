@@ -1,0 +1,440 @@
+//! Retained compiler probe records cross private executor lifetimes, but
+//! never cross authenticated caller scopes. The supervisor treats records as
+//! opaque bounded bytes; only an executor may interpret and validate paths.
+use crate::build_runtime::ContentId;
+use anyhow::{Result, ensure};
+use lru::LruCache;
+use serde::{Deserialize, Serialize};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+// Loader witnesses are typically much smaller than the maximum entry.
+// Bound both payload memory and per-record index overhead independently.
+const ENTRY_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(8191);
+const PAYLOAD_LIMIT: usize = 64 * 1024 * 1024;
+type Key = (ContentId, [u8; 32]);
+// Singleflight is a latency optimization, not a dependency between compiler
+// processes. A wrapper may issue a nested managed compiler request.
+const COALESCE_WAIT: Duration = Duration::from_secs(1);
+
+struct Budget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+struct RetainedRecord {
+    bytes: Box<[u8]>,
+    budget: Arc<Budget>,
+}
+
+impl RetainedRecord {
+    fn try_new(bytes: Vec<u8>, budget: &Arc<Budget>) -> std::result::Result<Self, Vec<u8>> {
+        let size = bytes.len();
+        if budget
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(size).filter(|next| *next <= budget.limit)
+            })
+            .is_err()
+        {
+            return Err(bytes);
+        }
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+            budget: Arc::clone(budget),
+        })
+    }
+}
+
+impl Drop for RetainedRecord {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(self.bytes.len(), Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct SlotState {
+    entry: Option<RetainedRecord>,
+    active: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn is_empty(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
+        Ok(!state.active && state.entry.is_none())
+    }
+
+    fn lease(&self) -> Result<Option<Lease<'_>>> {
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(
+                self.state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?,
+                COALESCE_WAIT,
+                |state| state.active,
+            )
+            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
+        if state.active {
+            return Ok(None);
+        }
+        state.active = true;
+        let entry = state.entry.take();
+        drop(state);
+        Ok(Some(Lease { slot: self, entry }))
+    }
+}
+
+/// Release the producer slot even if validation unwinds.
+struct Lease<'a> {
+    slot: &'a Slot,
+    entry: Option<RetainedRecord>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !std::thread::panicking() {
+            state.entry = self.entry.take();
+        }
+        state.active = false;
+        drop(state);
+        self.slot.ready.notify_one();
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Update {
+    Keep,
+    Discard,
+    Publish(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+impl Update {
+    fn validate(&self, has_candidate: bool) -> Result<()> {
+        match self {
+            Self::Keep => ensure!(has_candidate, "cannot retain an absent probe record"),
+            Self::Discard => {}
+            Self::Publish(bytes) => ensure!(
+                !bytes.is_empty() && bytes.len() <= MAX_ENTRY_BYTES,
+                "invalid retained probe size"
+            ),
+        }
+        Ok(())
+    }
+}
+
+struct Index {
+    slots: LruCache<Key, Arc<Slot>>,
+    budget: Arc<Budget>,
+}
+
+impl Index {
+    // The index owns one reference. An additional reference means a
+    // producer or waiter is using this slot: its record must stay charged
+    // even while it has been moved out of the slot into the producer lease.
+    fn evict_idle(&mut self) -> bool {
+        let victim = self
+            .slots
+            .iter()
+            .rev()
+            .find_map(|(key, slot)| (Arc::strong_count(slot) == 1).then_some(*key));
+        victim.is_some_and(|key| self.slots.pop(&key).is_some())
+    }
+
+    fn slot(&mut self, key: Key) -> Option<Arc<Slot>> {
+        if let Some(slot) = self.slots.get(&key) {
+            return Some(Arc::clone(slot));
+        }
+        if self.slots.len() == self.slots.cap().get() && !self.evict_idle() {
+            return None;
+        }
+        let slot = Arc::new(Slot::default());
+        self.slots.put(key, Arc::clone(&slot));
+        Some(slot)
+    }
+
+    fn retain(&mut self, mut bytes: Vec<u8>) -> Option<RetainedRecord> {
+        if bytes.len() > self.budget.limit {
+            return None;
+        }
+        loop {
+            match RetainedRecord::try_new(bytes, &self.budget) {
+                Ok(record) => return Some(record),
+                Err(unretained) => bytes = unretained,
+            }
+            if !self.evict_idle() {
+                return None;
+            }
+        }
+    }
+}
+
+pub struct ProbeStore {
+    index: Mutex<Index>,
+}
+
+impl Default for ProbeStore {
+    fn default() -> Self {
+        Self::with_limits(ENTRY_LIMIT, PAYLOAD_LIMIT)
+    }
+}
+
+impl ProbeStore {
+    fn with_limits(entries: NonZeroUsize, bytes: usize) -> Self {
+        Self {
+            index: Mutex::new(Index {
+                slots: LruCache::new(entries),
+                budget: Arc::new(Budget {
+                    limit: bytes,
+                    used: AtomicUsize::new(0),
+                }),
+            }),
+        }
+    }
+
+    fn index(&self) -> Result<std::sync::MutexGuard<'_, Index>> {
+        self.index
+            .lock()
+            .map_err(|_| anyhow::anyhow!("probe index poisoned"))
+    }
+
+    fn unretained<T>(work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>) -> Result<T> {
+        let (result, update) = work(None)?;
+        update.validate(false)?;
+        Ok(result)
+    }
+
+    /// Coalesce scoped queries without an indefinite producer dependency.
+    /// The index and slot mutexes are never held across filesystem or IPC
+    /// operations. After the coalescing deadline, or if all indexed slots
+    /// are active, run independently and discard that publication.
+    pub(crate) fn transact<T>(
+        &self,
+        scope: ContentId,
+        key: [u8; 32],
+        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
+    ) -> Result<T> {
+        let key = (scope, key);
+        let slot = self.index()?.slot(key);
+        let Some(slot) = slot else {
+            return Self::unretained(work);
+        };
+        let Some(mut lease) = slot.lease()? else {
+            return Self::unretained(work);
+        };
+        let result = work(lease.entry.as_ref().map(|record| record.bytes.as_ref())).and_then(
+            |(result, update)| {
+                update.validate(lease.entry.is_some())?;
+                match update {
+                    Update::Keep => {}
+                    Update::Discard => lease.entry = None,
+                    Update::Publish(bytes) => {
+                        // Release the prior charge before admitting the
+                        // replacement. Active leases retain their full
+                        // charge; pressure can evict only idle records.
+                        lease.entry = None;
+                        lease.entry = self.index()?.retain(bytes);
+                    }
+                }
+                Ok(result)
+            },
+        );
+        if result.is_err() {
+            lease.entry = None;
+        }
+        let empty = lease.entry.is_none();
+        drop(lease);
+        if empty {
+            let mut index = self.index()?;
+            if Arc::strong_count(&slot) == 2 && slot.is_empty()? {
+                index.slots.pop(&key);
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_transaction_never_waits_indefinitely_or_overwrites_producer() -> Result<()> {
+        let store = ProbeStore::default();
+        let scope = ContentId::of(b"nested caller");
+        let key = [7; 32];
+        store.transact(scope, key, |candidate| {
+            assert!(candidate.is_none());
+            store.transact(scope, key, |nested| {
+                assert!(nested.is_none());
+                Ok(((), Update::Publish(vec![2])))
+            })?;
+            Ok(((), Update::Publish(vec![1])))
+        })?;
+        store.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })
+    }
+
+    #[test]
+    fn retained_records_are_scope_bound_and_capacity_limited() -> Result<()> {
+        let store = ProbeStore::with_limits(NonZeroUsize::MIN.saturating_add(1), 32);
+        let a = ContentId::of(b"caller A");
+        let b = ContentId::of(b"caller B");
+        let key = [42; 32];
+        store.transact(a, key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Publish(vec![1])))
+        })?;
+        store.transact(b, key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Publish(vec![2])))
+        })?;
+        store.transact(a, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        store.transact(a, [43; 32], |_| Ok(((), Update::Publish(vec![3]))))?;
+        // Observe the recently used entry before the next distinct key
+        // needs a new slot at the deliberately tiny index limit.
+        store.transact(a, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        store.transact(b, key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Discard))
+        })?;
+        assert!(
+            store
+                .transact(a, key, |_| Ok((
+                    (),
+                    Update::Publish(vec![0; MAX_ENTRY_BYTES + 1])
+                )))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn byte_pressure_preserves_recent_small_records_and_releases_replacements() -> Result<()> {
+        let store = ProbeStore::with_limits(NonZeroUsize::MIN.saturating_add(7), 12);
+        let scope = ContentId::of(b"byte budget");
+        let put = |key: u8, size: usize| {
+            store.transact(scope, [key; 32], |_| {
+                Ok(((), Update::Publish(vec![key; size])))
+            })
+        };
+        let get = |key: u8| {
+            store.transact(scope, [key; 32], |candidate| {
+                Ok((
+                    candidate.map(<[u8]>::to_vec),
+                    if candidate.is_some() {
+                        Update::Keep
+                    } else {
+                        Update::Discard
+                    },
+                ))
+            })
+        };
+        for key in 1..=4 {
+            put(key, 3)?;
+        }
+        assert_eq!(get(1)?, Some(vec![1; 3]));
+        put(5, 6)?;
+        assert_eq!(get(1)?, Some(vec![1; 3]));
+        assert_eq!(get(4)?, Some(vec![4; 3]));
+        assert_eq!(get(2)?, None);
+        assert_eq!(get(3)?, None);
+        assert_eq!(get(5)?, Some(vec![5; 6]));
+        // Shrinking a replacement frees its exact old byte charge.
+        put(5, 1)?;
+        put(6, 5)?;
+        for (key, size) in [(1, 3), (4, 3), (5, 1), (6, 5)] {
+            assert_eq!(get(key)?, Some(vec![key; size]));
+        }
+        put(7, 13)?;
+        assert_eq!(get(7)?, None);
+        assert_eq!(get(6)?, Some(vec![6; 5]));
+        Ok(())
+    }
+
+    #[test]
+    fn active_records_keep_their_charge_and_cannot_be_evicted() -> Result<()> {
+        let scope = ContentId::of(b"active lease");
+        for entries in [NonZeroUsize::MIN, NonZeroUsize::MIN.saturating_add(1)] {
+            let store = ProbeStore::with_limits(entries, 8);
+            let a = [1; 32];
+            let b = [2; 32];
+            store.transact(scope, a, |_| Ok(((), Update::Publish(vec![1; 8]))))?;
+            store.transact(scope, a, |candidate| {
+                assert_eq!(candidate, Some([1; 8].as_slice()));
+                // Neither entry pressure nor byte pressure can evict the
+                // active record. The independent computation still succeeds.
+                assert_eq!(
+                    store.transact(scope, b, |nested| {
+                        assert!(nested.is_none());
+                        Ok((7, Update::Publish(vec![2; 8])))
+                    })?,
+                    7
+                );
+                Ok(((), Update::Keep))
+            })?;
+            store.transact(scope, a, |candidate| {
+                assert_eq!(candidate, Some([1; 8].as_slice()));
+                Ok(((), Update::Discard))
+            })?;
+            store.transact(scope, b, |candidate| {
+                assert!(candidate.is_none());
+                Ok(((), Update::Publish(vec![2; 8])))
+            })?;
+            store.transact(scope, b, |candidate| {
+                assert_eq!(candidate, Some([2; 8].as_slice()));
+                Ok(((), Update::Keep))
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_records_can_exceed_the_previous_count_limit() -> Result<()> {
+        let store = ProbeStore::default();
+        let scope = ContentId::of(b"small records");
+        for index in 0_u32..512 {
+            let key = *blake3::hash(&index.to_le_bytes()).as_bytes();
+            store.transact(scope, key, |_| Ok(((), Update::Publish(vec![1; 4096]))))?;
+        }
+        for index in 0_u32..512 {
+            let key = *blake3::hash(&index.to_le_bytes()).as_bytes();
+            store.transact(scope, key, |candidate| {
+                assert_eq!(candidate, Some([1; 4096].as_slice()));
+                Ok(((), Update::Keep))
+            })?;
+        }
+        Ok(())
+    }
+}

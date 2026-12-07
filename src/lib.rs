@@ -28,15 +28,19 @@ pub mod errors;
 pub use sccache_build as build_runtime;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_plan;
-pub mod cache;
 #[cfg(target_os = "linux")]
 mod cargo_launcher;
 mod client;
 mod cmdline;
 mod commands;
 mod compiler;
+#[cfg(target_os = "linux")]
+mod runtime_requirements;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod script_supervisor;
+pub mod session;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use compiler::rust_link;
@@ -44,6 +48,7 @@ pub mod config;
 pub mod dist;
 #[cfg(feature = "http-client")]
 pub mod http_client;
+mod ipc;
 mod jobserver;
 pub mod latency_trace;
 mod mock_command;
@@ -62,6 +67,12 @@ pub mod util;
 pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(feature = "dist-server")]
     "peer",
+    #[cfg(feature = "dist-server")]
+    "scheduler-config-v2",
+    #[cfg(feature = "dist-server")]
+    "worker-config-v2",
+    #[cfg(feature = "dist-server")]
+    "peer-log-filter-v1",
     #[cfg(feature = "direct-metrics")]
     telemetry::CAPABILITY,
 ];
@@ -81,14 +92,29 @@ pub const BUILD_REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/source-
 /// Human-readable package version and embedded source revision.
 pub const BUILD_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/build-version"));
 
-/// Release-wide cache lifetime, embedded from the canonical release manifest.
-pub const RELEASE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/release-epoch.rs"));
+/// Persistent cache identity epoch, independent of coordinated wire upgrades.
+pub const CACHE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/cache-epoch.rs"));
 
 /// Used to denote the environment variable that controls
 /// logging for the client and peer services.
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 
-pub fn main() {
+/// Run the executable frontend.
+///
+/// # Safety
+/// Must be called at fresh single-threaded executable startup, before any
+/// runtime initialization or acquisition of owned nonstandard descriptors.
+pub unsafe fn main() {
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(result) = script_supervisor::run_if_requested() {
+        std::process::exit(match result {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("sccache build script supervisor: {error:#}");
+                2
+            }
+        });
+    }
     #[cfg(target_os = "linux")]
     if let Some(result) = server::shared::run_if_requested() {
         std::process::exit(match result {
@@ -138,7 +164,8 @@ pub fn main() {
         },
     };
 
-    std::process::exit(match commands::run_command(command) {
+    // SAFETY: the startup contract is unchanged by synchronous argument parsing.
+    std::process::exit(match unsafe { commands::run_command(command) } {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {e}");

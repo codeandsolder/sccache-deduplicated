@@ -204,7 +204,7 @@ pub(in crate::dist::http) fn enrich(
     public_addr: SocketAddr,
     enrollment: &SchedulerEnrollment,
     requester: &SchedulerRequester,
-    network: Option<&NetworkMeter>,
+    network: &NetworkMeter,
 ) -> Result<()> {
     let mut graph = Graph {
         hosts: snapshot
@@ -262,9 +262,7 @@ pub(in crate::dist::http) fn enrich(
     for route in snapshot.topology.links.drain(..) {
         graph.observe(route);
     }
-    if let Some(network) = network {
-        graph.meter(&scheduler, network);
-    }
+    graph.meter(&scheduler, network);
     for host in graph.hosts.values_mut() {
         host.addresses.sort_unstable();
         host.addresses.dedup();

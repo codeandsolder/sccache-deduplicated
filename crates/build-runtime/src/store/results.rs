@@ -9,7 +9,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use super::{
     ACTIONS, ActionRecord, Attachment, BLOB_LAYOUTS, BLOBS, BlobIndex, NativeStore,
     PENDING_DELETIONS, Publication, Published, RESULT_ACTIONS, RESULTS, ResultLease,
-    ResultSnapshot, StagedBlob, duplicate_results, encoding, history, space::Root,
+    ResultSnapshot, StagedBlob, duplicate_results, encoding, history, space::UsageRoot,
 };
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, BlobRef, ContentId, ResultId, ResultManifest,
@@ -20,7 +20,7 @@ pub(super) struct PreparedResult<'a> {
     manifest: Cow<'a, ResultManifest>,
     action: ActionKey,
     result: ResultId,
-    output_identity: [u8; 32],
+    output_identity: duplicate_results::OutputIdentity,
     blobs: BTreeMap<ContentId, u64>,
     staged: BTreeMap<ContentId, StagedBlob>,
     mode: ActionMode,
@@ -41,7 +41,7 @@ impl<'a> PreparedResult<'a> {
     ) -> Result<Self> {
         let action = fingerprint.key()?;
         let result = manifest.id()?;
-        let output_identity = duplicate_results::output_identity(&manifest)?;
+        let output_identity = duplicate_results::OutputIdentity::new(&manifest)?;
         let blobs = manifest.blobs()?;
         let staged = store.prepare_staging(&blobs, staged)?;
         // Validate all staged descriptors before entering a shared transaction;
@@ -211,13 +211,14 @@ impl<'a> PreparedResult<'a> {
             actions.insert(&self.action.0, encoding().serialize(&record)?.as_slice())?;
             result_actions.insert(&self.result.0, &self.action.0)?;
             if let Some(previous) = &plan.previous {
-                NativeStore::release_result_reference(
+                let (_, retired) = NativeStore::release_result_reference(
                     write,
                     &mut results,
                     &mut result_actions,
                     self.action,
                     previous.result,
                 )?;
+                publication.retired_results.extend(retired);
             }
         }
         drop(result_actions);
@@ -226,10 +227,9 @@ impl<'a> PreparedResult<'a> {
         duplicate_results::observe(
             write,
             self.action,
-            &self.output_identity,
+            self.output_identity,
             &self.result.0,
             self.mode == ActionMode::Reuse && plan.previous.is_none(),
-            !self.manifest.outputs.is_empty(),
         )?;
         history::forget(write, self.action)
     }
@@ -243,7 +243,7 @@ impl<'a> PreparedResult<'a> {
         let lease = pins
             .pin_result(&store.inner, self.action, self.result, &mut prepared)?
             .context("missing prepared result snapshot")?;
-        pins.touch(Root::Action(self.action));
+        pins.touch(UsageRoot::Result(self.result));
         drop(pins);
         Ok(lease)
     }

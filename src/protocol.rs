@@ -17,9 +17,9 @@ pub enum Request {
     /// Execute a compile or fetch a cached compilation result.
     Compile(Compile),
 
-    // --- Storage RPCs (client-side mode) ---
-    /// One-shot handshake: client requests cache metadata from the daemon.
-    StorageHandshake,
+    // --- Namespace RPCs (client-side mode) ---
+    /// One-shot handshake: client requests execution policy from the daemon.
+    NamespaceHandshake,
     /// Transfer an opaque blob without sharing filesystem paths.
     Transfer(TransferRequest),
     /// Merge per-invocation stats into the daemon's running totals.
@@ -54,15 +54,15 @@ pub enum Response {
     /// Second response for `Request::Compile`, containing the results of the compilation.
     CompileFinished(CompileFinished),
 
-    // --- Storage RPC responses (client-side mode) ---
-    /// Response for `Request::StorageHandshake`.
-    StorageHandshake(StorageHandshakeInfo),
+    // --- Namespace RPC responses (client-side mode) ---
+    /// Response for `Request::NamespaceHandshake`.
+    NamespaceHandshake(NamespaceHandshakeInfo),
     /// Response for a namespace-safe transfer request.
     Transfer(Result<TransferReply, String>),
     /// Response for `Request::RecordStats`.
     RecordStats,
     /// Liveness notification, carrying the actual phase and age.
-    CompileProgress(crate::server::activity::CompileActivity),
+    CompileProgress(Box<crate::server::activity::CompileActivity>),
     /// Terminal failure; no automatic duplicate compilation is permitted.
     CompileAborted,
     /// Active daemon-owned compiler requests.
@@ -84,7 +84,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 16;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 17;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -127,6 +127,10 @@ pub enum TransferRequest {
         offline: bool,
     },
     Abort,
+    IntermediateProjectArchives {
+        session: crate::build_runtime::wire::Ticket,
+        originals: Vec<crate::build_runtime::BlobRef>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +139,7 @@ pub enum TransferReply {
     Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
     Ack,
     IntermediateOpened(crate::build_runtime::wire::Ticket),
+    IntermediateProjected(Vec<crate::build_runtime::OwnerProjection>),
 }
 
 impl TransferRequest {
@@ -146,6 +151,7 @@ impl TransferRequest {
                 | Self::IntermediateRead { .. }
                 | Self::IntermediateChunk
                 | Self::IntermediatePackage { .. }
+                | Self::IntermediateProjectArchives { .. }
         )
     }
 }
@@ -165,6 +171,7 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediateChunk => "IntermediateChunk",
             Self::IntermediatePackage { .. } => "IntermediatePackage",
             Self::Abort => "Abort",
+            Self::IntermediateProjectArchives { .. } => "IntermediateProjectArchives",
         };
         f.write_str(name)
     }
@@ -177,6 +184,7 @@ impl std::fmt::Debug for TransferReply {
             Self::Chunk(bytes) => f.debug_tuple("Chunk").field(&bytes.len()).finish(),
             Self::Ack => f.write_str("Ack"),
             Self::IntermediateOpened(_) => f.write_str("IntermediateOpened"),
+            Self::IntermediateProjected(_) => f.write_str("IntermediateProjected"),
         }
     }
 }
@@ -400,7 +408,7 @@ fn compiler_output_rejects_malformed_streams() -> anyhow::Result<()> {
 }
 
 /// The contents of a compile request from a client.
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Compile {
     /// Caller PID for correlating a request with local build processes.
     pub client_pid: u32,
@@ -412,6 +420,18 @@ pub struct Compile {
     pub args: Vec<OsString>,
     /// The environment variables present when the compiler was executed, as (var, val).
     pub env_vars: Vec<(OsString, OsString)>,
+}
+
+impl std::fmt::Debug for Compile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compile")
+            .field("client_pid", &self.client_pid)
+            .field("exe", &self.exe)
+            .field("cwd", &self.cwd)
+            .field("argument_count", &self.args.len())
+            .field("environment_count", &self.env_vars.len())
+            .finish()
+    }
 }
 
 /// Compiler identity for observation only. Arguments and environment are
@@ -433,14 +453,12 @@ impl From<&Compile> for CompileIdentity {
     }
 }
 
-/// Cache metadata returned by the daemon on `StorageHandshake`.
+/// Session metadata returned by the daemon on `NamespaceHandshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct StorageHandshakeInfo {
-    pub location: String,
-    pub cache_type_name: String,
-    pub basedirs: Vec<Vec<u8>>,
-    pub max_size: Option<u64>,
+pub struct NamespaceHandshakeInfo {
     pub namespace_protocol: u32,
+    pub scheduler_endpoint: String,
+    pub basedirs: Vec<Vec<u8>>,
     pub transfer_chunk_bytes: usize,
     pub native: Option<NativeNamespacePolicy>,
 }
@@ -460,6 +478,30 @@ pub struct NativeNamespacePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_debug_redacts_arguments_and_environment_without_changing_wire() -> anyhow::Result<()>
+    {
+        let compile = Compile {
+            client_pid: 123,
+            exe: "rustc".into(),
+            cwd: "/build".into(),
+            args: vec!["argument-sentinel".into()],
+            env_vars: vec![("variable-sentinel".into(), "value-sentinel".into())],
+        };
+        let request = Request::Compile(compile.clone());
+        let diagnostic = format!("{request:?}");
+        assert!(!diagnostic.contains("sentinel"));
+        assert!(diagnostic.contains("argument_count: 1"));
+        assert!(diagnostic.contains("environment_count: 1"));
+        let Request::Compile(decoded) = bincode::deserialize(&bincode::serialize(&request)?)?
+        else {
+            anyhow::bail!("unexpected request");
+        };
+        assert_eq!(decoded.args, compile.args);
+        assert_eq!(decoded.env_vars, compile.env_vars);
+        Ok(())
+    }
 
     #[test]
     fn bulk_transfer_frames_roundtrip_full_chunk() -> anyhow::Result<()> {

@@ -3,9 +3,11 @@
 #[cfg(feature = "dist-client")]
 pub mod descriptor_wire;
 #[cfg(feature = "dist-client")]
-mod digests;
+pub mod digests;
 mod executor;
 mod peer;
+#[cfg(feature = "dist-client")]
+pub mod probe_store;
 pub use peer::Peer;
 
 use super::{Message, SccacheResponse, SccacheService, activity};
@@ -16,10 +18,9 @@ use crate::protocol::{
     Compile, CompileFinished, CompileOutput, CompileOutputChunk, CompileResponse, Response,
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown};
 #[cfg(feature = "dist-client")]
@@ -29,10 +30,12 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const HELPER_ARG: &str = "--internal-shared-executor";
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+use crate::ipc::MAX_FRAME_BYTES as MAX_FRAME;
+use crate::ipc::{frame, read_sync as read_sync_frame};
 const BROKER_FD: libc::c_int = 3;
 const MOUNT_FD: libc::c_int = 4;
 const ROOT_FD: libc::c_int = 5;
@@ -62,7 +65,6 @@ struct Job {
     activity_id: String,
     compile: Compile,
     aliases: CompilerAliases,
-    catalogs: Vec<std::path::PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,10 +82,13 @@ pub(super) struct SharedExecutor {
     #[cfg(feature = "dist-client")]
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
-    catalogs: Vec<std::path::PathBuf>,
+    #[cfg(feature = "dist-client")]
+    attestations: Arc<digests::Catalogs>,
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
+    #[cfg(feature = "dist-client")]
+    probe_store: Arc<probe_store::ProbeStore>,
 }
 
 fn root_owned(metadata: &fs::Metadata) -> bool {
@@ -190,36 +195,6 @@ fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     })
 }
 
-fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let body = bincode::serialize(value)?;
-    ensure!(
-        body.len() <= MAX_FRAME,
-        "shared executor frame exceeds limit"
-    );
-    let mut bytes = Vec::with_capacity(body.len() + 4);
-    bytes.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
-    bytes.extend_from_slice(&body);
-    Ok(bytes)
-}
-
-fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_FRAME as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?)
-}
-
-fn read_sync_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
-    let mut length = [0_u8; 4];
-    input.read_exact(&mut length)?;
-    let len = u32::from_be_bytes(length) as usize;
-    ensure!(len <= MAX_FRAME, "shared executor input exceeds limit");
-    let mut data = vec![0; len];
-    input.read_exact(&mut data)?;
-    decode_frame(&data)
-}
-
 async fn read_result(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     activity: &activity::Activity,
@@ -227,11 +202,7 @@ async fn read_result(
 ) -> Result<CompileFinished> {
     let mut output = CompileOutput::default();
     loop {
-        let len = reader.read_u32().await? as usize;
-        ensure!(len <= MAX_FRAME, "shared executor result exceeds limit");
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes).await?;
-        match decode_frame(&bytes)? {
+        match crate::ipc::read_async(reader).await? {
             ExecutorEvent::Progress(sample) => activity.observe_executor(*sample)?,
             ExecutorEvent::Output(chunk) => output.push(chunk, result_byte_limit)?,
             ExecutorEvent::Finished(result) => return output.finish(result),
@@ -290,7 +261,10 @@ impl SharedExecutor {
             preparations,
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
-            catalogs: config.dist.native_installation_catalogs.clone(),
+            #[cfg(feature = "dist-client")]
+            attestations: Arc::new(digests::Catalogs::new(
+                config.dist.native_installation_catalogs.clone(),
+            )),
             result_byte_limit: config
                 .dist
                 .native
@@ -299,7 +273,13 @@ impl SharedExecutor {
                 .max_result_bytes,
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
+            #[cfg(feature = "dist-client")]
+            probe_store: Arc::default(),
         })
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.executors.available_permits()
     }
 
     pub(super) fn response<C>(
@@ -319,6 +299,32 @@ impl SharedExecutor {
                     .map(Response::CompileFinished)
             }),
         )
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn serve_memos(
+        &self,
+        peer: &Peer,
+        digest_broker: UnixStream,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let scope = digests::scope(peer)?;
+        let memo = Arc::clone(&self.digest_memo);
+        let probes = Arc::clone(&self.probe_store);
+        let attestations = Arc::clone(&self.attestations);
+        let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
+            scope,
+            peer.credentials.umask,
+        ))?);
+        Ok(tokio::task::spawn_blocking(move || {
+            digests::serve(
+                digest_broker,
+                scope,
+                &memo,
+                || attestations.snapshot(),
+                probe_scope,
+                &probes,
+            )
+        }))
     }
 
     async fn execute<C>(
@@ -373,9 +379,7 @@ impl SharedExecutor {
         #[cfg(feature = "dist-client")]
         let digest_task = {
             drop(digest_helper);
-            let scope = digests::scope(&peer)?;
-            let memo = Arc::clone(&self.digest_memo);
-            tokio::task::spawn_blocking(move || digests::serve(digest_broker, scope, &memo))
+            self.serve_memos(&peer, digest_broker)?
         };
         #[cfg(feature = "dist-client")]
         let preparation_task = {
@@ -405,7 +409,6 @@ impl SharedExecutor {
             activity_id: activity.snapshot().id,
             compile,
             aliases: self.aliases.clone(),
-            catalogs: self.catalogs.clone(),
         };
         input.write_all(&frame(&peer.credentials)?).await?;
         input.write_all(&frame(&job)?).await?;

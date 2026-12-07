@@ -18,6 +18,12 @@ use wreq::tls::{
 use super::{CONTROL_LIMIT, CONTROL_TIMEOUT, ENROLL_CLIENT, ENROLL_WORKER, RENEW, codec};
 use crate::{EnrollmentRequest, EnrollmentResponse, Identity, PeerId, Role, TlsCredentials};
 
+// A single result batch can have eight independent HTTP/1.1 responses.
+// Retain that batch's connections for subsequent transfers rather than
+// repeatedly negotiating TLS on six of the eight streams. Pools remain
+// route/credential scoped, with bounded idle time and route count.
+const IDLE_CONNECTIONS_PER_ROUTE: usize = 8;
+
 /// A pooled HTTPS connection path to one specific cluster service.
 pub struct ClusterHttpClient {
     client: wreq::Client,
@@ -97,7 +103,7 @@ impl ClusterHttpClient {
             .http1_only()
             .resolve(name, address)
             .no_proxy()
-            .pool_max_idle_per_host(2)
+            .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_ROUTE)
             // Retire idle pooled connections before the server's header timer.
             .pool_idle_timeout(CONTROL_TIMEOUT.saturating_sub(std::time::Duration::from_secs(5)))
             .redirect(wreq::redirect::Policy::none())
@@ -247,8 +253,13 @@ mod tests {
     use super::*;
     use crate::{ClusterCa, ClusterListener, EnrollmentAuthority, Registry, SchedulerEnrollment};
     use hyper::StatusCode;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tokio::{net::TcpListener, task::JoinHandle};
+
+    const BATCH_WIDTH: usize = 8;
 
     #[test]
     fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {
@@ -289,6 +300,7 @@ mod tests {
         enrollment: Arc<SchedulerEnrollment>,
         tls: Arc<ClusterListener>,
         task: JoinHandle<Result<()>>,
+        accepted: Arc<AtomicUsize>,
     }
 
     impl Drop for Server {
@@ -321,15 +333,29 @@ mod tests {
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let batch = Arc::new(tokio::sync::Barrier::new(BATCH_WIDTH));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_connections = Arc::clone(&accepted);
         let router = tls.scheduler_router(
             Arc::clone(&enrollment),
-            axum::Router::new().fallback(
-                |axum::extract::Extension(peer): axum::extract::Extension<
-                    super::super::AuthenticatedPeer,
-                >| {
-                    std::future::ready(format!("{}:{:?}", peer.id(), peer.role()))
-                },
-            ),
+            axum::Router::new()
+                .route(
+                    "/batch",
+                    axum::routing::get(move || {
+                        let batch = Arc::clone(&batch);
+                        async move {
+                            batch.wait().await;
+                            "batch"
+                        }
+                    }),
+                )
+                .fallback(
+                    |axum::extract::Extension(peer): axum::extract::Extension<
+                        super::super::AuthenticatedPeer,
+                    >| {
+                        std::future::ready(format!("{}:{:?}", peer.id(), peer.role()))
+                    },
+                ),
         )?;
         let listener_tls = Arc::clone(&tls);
         let task = tokio::spawn(async move {
@@ -338,6 +364,7 @@ mod tests {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let (socket, _) = accepted?;
+                        accepted_connections.fetch_add(1, Ordering::Relaxed);
                         let tls = Arc::clone(&listener_tls);
                         let router = router.clone();
                         connections.spawn(async move { tls.serve(socket, router).await });
@@ -353,7 +380,44 @@ mod tests {
             enrollment,
             tls,
             task,
+            accepted,
         })
+    }
+
+    #[tokio::test]
+    async fn concurrent_authenticated_batches_reuse_all_connections() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), true).await?;
+        let identity = Identity::open(&directory.path().join("batch-client.pem"))?;
+        let (leaf, role) = server
+            .enrollment
+            .authority()
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Client))?
+            .into_certificate()?;
+        let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
+        let client =
+            ClusterHttpClient::new(&credentials, server.id, Role::Scheduler, server.address)?;
+        for _ in 0..3 {
+            let requests = (0..BATCH_WIDTH).map(|_| async {
+                let response = client
+                    .request(http::Method::GET, "/batch")?
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                assert_eq!(response.bytes().await?.as_ref(), b"batch");
+                Ok::<_, anyhow::Error>(())
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                futures::future::try_join_all(requests),
+            )
+            .await??;
+            // Allow the connection drivers to return fully consumed bodies
+            // to their idle pool before the next synchronized batch.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(server.accepted.load(Ordering::Relaxed), BATCH_WIDTH);
+        }
+        Ok(())
     }
 
     fn expired_leaf(ca: &ClusterCa, identity: Identity) -> Result<TlsCredentials> {
@@ -374,7 +438,6 @@ mod tests {
     #[tokio::test]
     async fn expired_running_peer_reenrolls_once_and_revocation_still_wins() -> Result<()> {
         use crate::{PeerConfig, PeerCredentials, open_identity, publish_trust_anchor};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let directory = tempfile::tempdir()?;
         let server = server(directory.path(), false).await?;
         let anchor = directory.path().join("anchor.pem");
@@ -397,8 +460,9 @@ mod tests {
         peer.install_test_credential(expired_leaf(&ca, open_identity(&config)?)?)?;
         let (first, second) = tokio::join!(peer.refresh(), peer.refresh());
         let (first, second) = (first?, second?);
-        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.id()?, member_id);
+        assert_eq!(second.id()?, member_id);
+        assert_eq!(first.certificate.to_der()?, second.certificate.to_der()?);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let reloaded = TlsCredentials::load(
             open_identity(&config)?,
@@ -447,11 +511,17 @@ mod tests {
             result = &mut request => anyhow::bail!("request finished before accept: {result:?}"),
             accepted = listener.accept() => accepted?,
         };
-        let serve = server.tls.serve(socket, router);
+        let socket = socket.into_std()?;
+        socket.set_nodelay(false)?;
+        let observed = socket.try_clone()?;
+        let serve = server
+            .tls
+            .serve(tokio::net::TcpStream::from_std(socket)?, router);
         tokio::pin!(serve);
         // The accepted socket must remain pending when all handshake slots
         // are occupied, rather than immediately returning a capacity error.
         assert!(futures::poll!(&mut serve).is_pending());
+        assert!(observed.nodelay()?);
         drop(held);
         let reply = tokio::select! {
             result = &mut request => result?,

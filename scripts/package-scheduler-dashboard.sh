@@ -41,7 +41,7 @@ generation="$("$stage/bundle/sccache" --peer verify-dashboard --assets "$stage/b
 [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]]
 {
     printf 'dashboard_generation=%s\n' "$generation"
-    printf 'source_sha=%s\nrust_toolchain=%s\ndist_protocol=%s\nrollout_epoch=%s\n' "$source_sha" "$rust_toolchain" "$dist_protocol" "$rollout_epoch"
+    printf 'source_sha=%s\nrust_toolchain=%s\ndist_protocol=%s\nrollout_epoch=%s\ncache_epoch=%s\n' "$source_sha" "$rust_toolchain" "$dist_protocol" "$rollout_epoch" "$cache_epoch"
     printf 'build_kind=portable-dashboard-scheduler\n'
 } > "$stage/bundle/build.txt"
 (

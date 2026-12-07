@@ -5,11 +5,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::{Dependency, Manifest, Registries, Registry, Workspace};
+use crate::{
+    Dependency, Manifest, Registries, RegistryArchive, RegistryRequest, Workspace, WorkspaceInputs,
+    manifest::WorkspaceLocation, workspace_io::Reader,
+};
+
+mod git;
+mod lock;
+mod lock_index;
+pub use lock_index::dependency_reference;
+use lock_index::{LockIndex, LockedChildren};
 
 /// The manifest graph no longer agrees with its lockfile. Distinguish this
 /// from source acquisition and compiler errors; only this error permits
@@ -134,25 +142,91 @@ impl<K: Ord, V: Clone> Memo<K, V> {
 }
 
 type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
-type PackageProjection<'a> =
-    dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
+type PackageProjection<'a> = dyn Fn(&RegistryRequest) -> Result<PathBuf> + Sync + 'a;
+
+struct CachedWorkspace {
+    workspace: Workspace,
+    inputs: WorkspaceInputs,
+}
+
+struct LocatedManifest {
+    manifest: Arc<Manifest>,
+    workspace_root: PathBuf,
+    inputs: WorkspaceInputs,
+    shared: Option<Arc<CachedWorkspace>>,
+}
+
+impl LocatedManifest {
+    fn from_workspace(
+        workspace: &Workspace,
+        root: &Path,
+        inputs: WorkspaceInputs,
+        shared: Option<Arc<CachedWorkspace>>,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            manifest: workspace.package(root)?,
+            workspace_root: workspace.root.clone(),
+            inputs,
+            shared,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct LocalObservations {
+    inputs: WorkspaceInputs,
+    packages: BTreeSet<PathBuf>,
+    workspaces: BTreeSet<PathBuf>,
+}
+
+impl LocalObservations {
+    fn record(&mut self, location: &LocatedManifest, alias: &WorkspaceInputs) -> Result<()> {
+        self.inputs.merge(alias)?;
+        if self.packages.insert(location.manifest.root.clone()) {
+            self.inputs.merge(&location.inputs)?;
+        }
+        if let Some(shared) = &location.shared
+            && self.workspaces.insert(shared.workspace.root.clone())
+        {
+            self.inputs.merge(&shared.inputs)?;
+        }
+        Ok(())
+    }
+}
+
+type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
+
+/// Private, invocation-scoped Git object exchange between the host package
+/// preflight and its immutable runtime. Restoration never writes here.
+#[derive(Debug)]
+pub enum GitHandoff {
+    Capture(PathBuf),
+    Restore(PathBuf),
+}
 
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
-    lock_index: BTreeMap<String, Vec<usize>>,
+    lock_index: LockIndex,
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
+    pub git_handoff: Option<GitHandoff>,
     /// Read mutable registry index records (not package payloads).
     pub download: Option<&'a IndexDownload<'a>>,
     /// Registry package acquisition is delegated to the managed source
     /// provider, which must expose a verified, privately leased CAS tree.
     pub package_tree: Option<&'a PackageProjection<'a>>,
-    pub registries: Registries,
-    materialized: Memo<String, PathBuf>,
-    manifests: Memo<PathBuf, Manifest>,
+    registries: Registries,
+    registry_requests: Memo<usize, Arc<RegistryRequest>>,
+    registry_trees: Memo<RegistryArchive, PathBuf>,
+    manifests: Memo<PathBuf, Arc<LocatedManifest>>,
+    source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
+    local_observations: Mutex<LocalObservations>,
+    git_pins: OnceLock<Result<git::PinIndex, String>>,
+    git_objects: Memo<git::ObjectKey, PathBuf>,
     git_checkouts: Memo<String, PathBuf>,
-    git_packages: Memo<String, Vec<Manifest>>,
+    git_resolutions: Memo<String, String>,
+    git_packages: Memo<String, Arc<GitManifestIndex>>,
 }
 
 pub fn identity(package: &LockedPackage) -> String {
@@ -162,23 +236,6 @@ pub fn identity(package: &LockedPackage) -> String {
         package.version,
         package.source.as_deref().unwrap_or("path")
     )
-}
-
-pub fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
-    let mut fields = edge.splitn(3, ' ');
-    if fields.next() != Some(package.name.as_str()) {
-        return false;
-    }
-    if let Some(version) = fields.next()
-        && version != package.version.to_string()
-    {
-        return false;
-    }
-    if let Some(source) = fields.next() {
-        return source.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
-            == package.source.as_deref();
-    }
-    true
 }
 
 impl<'a> Sources<'a> {
@@ -192,26 +249,25 @@ impl<'a> Sources<'a> {
     ) -> Self {
         Self {
             workspace,
-            lock_index: Self::index(&lock),
+            lock_index: LockIndex::new(&lock),
             lock,
             import_root,
             scratch,
+            git_handoff: None,
             download: None,
             package_tree: None,
             registries: Registries::default(),
-            materialized: Memo::default(),
+            registry_requests: Memo::default(),
+            registry_trees: Memo::default(),
             manifests: Memo::default(),
+            source_workspaces: Memo::default(),
+            local_observations: Mutex::default(),
+            git_pins: OnceLock::new(),
+            git_objects: Memo::default(),
             git_checkouts: Memo::default(),
+            git_resolutions: Memo::default(),
             git_packages: Memo::default(),
         }
-    }
-
-    fn index(lock: &Lockfile) -> BTreeMap<String, Vec<usize>> {
-        let mut index = BTreeMap::<String, Vec<usize>>::new();
-        for (i, package) in lock.packages.iter().enumerate() {
-            index.entry(package.name.clone()).or_default().push(i);
-        }
-        index
     }
 
     /// Borrow the exact resolution snapshot.
@@ -219,17 +275,36 @@ impl<'a> Sources<'a> {
         &self.lock
     }
 
+    /// Replace registry configuration before resolution. Route requests are
+    /// invalidated; already verified immutable archive projections remain reusable.
+    pub fn set_registries(&mut self, registries: Registries) {
+        self.registries = registries;
+        self.registry_requests = Memo::default();
+    }
+
+    #[must_use = "use the active registry configuration"]
+    pub const fn registries(&self) -> &Registries {
+        &self.registries
+    }
+
     pub fn replace_lock(&mut self, lock: Lockfile) {
-        self.lock_index = Self::index(&lock);
+        self.git_pins = OnceLock::new();
+        self.registry_requests = Memo::default();
+        self.lock_index = LockIndex::new(&lock);
         self.lock = lock;
     }
 
     fn packages_named(&self, name: &str) -> impl Iterator<Item = &LockedPackage> {
         self.lock_index
-            .get(name)
-            .into_iter()
-            .flatten()
+            .named(name)
+            .iter()
             .map(|&i| &self.lock.packages[i])
+    }
+
+    pub(crate) fn contains_locked_identity(&self, candidate: &LockedPackage) -> bool {
+        self.packages_named(&candidate.name).any(|package| {
+            package.version == candidate.version && package.source == candidate.source
+        })
     }
 
     /// # Errors
@@ -239,29 +314,126 @@ impl<'a> Sources<'a> {
         manifest: &Manifest,
         source: Option<&str>,
     ) -> Result<Option<&LockedPackage>> {
-        let mut matches = self
-            .packages_named(&manifest.package.name)
-            .filter(|p| p.version == manifest.package.version && p.source.as_deref() == source);
-        let result = matches.next();
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous lock identity for {}",
-            manifest.package.name
-        );
-        Ok(result)
+        self.locked_identity(&manifest.package.name, &manifest.package.version, source)
     }
 
-    /// # Errors
-    /// Invalid manifest or filesystem access failure.
-    pub fn manifest(&self, root: &Path) -> Result<Manifest> {
-        let root = root.canonicalize()?;
-        self.manifests.get(root.clone(), || {
-            if self.workspace.members.contains(&root) {
-                self.workspace.package(&root)
-            } else {
-                load_discovered(&root)
+    pub(crate) fn locked_identity(
+        &self,
+        name: &str,
+        version: &Version,
+        source: Option<&str>,
+    ) -> Result<Option<&LockedPackage>> {
+        Ok(self
+            .lock_index
+            .lookup(&self.lock, name, version, source)?
+            .map(|index| &self.lock.packages[index]))
+    }
+
+    fn local_package_index(&self, manifest: &Manifest) -> Result<Option<usize>> {
+        Ok(self.lock_index.lookup(
+            &self.lock,
+            &manifest.package.name,
+            &manifest.package.version,
+            None,
+        )?)
+    }
+
+    fn located_manifest(&self, root: &Path) -> Result<Arc<LocatedManifest>> {
+        self.manifests.get(root.to_owned(), || {
+            if self.workspace.members.iter().any(|member| member == root) {
+                return LocatedManifest::from_workspace(
+                    self.workspace,
+                    root,
+                    WorkspaceInputs::default(),
+                    None,
+                );
             }
+            let mut reader = Reader::default();
+            let location = WorkspaceLocation::discover(&mut reader, &root.join("Cargo.toml"))?;
+            let mut shared = None;
+            if let Some(candidate_root) = location.root.as_ref() {
+                if candidate_root == &self.workspace.root {
+                    if location.is_member(self.workspace)? {
+                        return LocatedManifest::from_workspace(
+                            self.workspace,
+                            root,
+                            reader.inputs,
+                            None,
+                        );
+                    }
+                } else {
+                    let external = self.source_workspaces.get(candidate_root.clone(), || {
+                        let mut root_reader = Reader::default();
+                        let workspace = location.load_root(&mut root_reader)?;
+                        Ok(Arc::new(CachedWorkspace {
+                            workspace,
+                            inputs: root_reader.inputs,
+                        }))
+                    })?;
+                    if location.is_member(&external.workspace)? {
+                        return LocatedManifest::from_workspace(
+                            &external.workspace,
+                            root,
+                            reader.inputs,
+                            Some(Arc::clone(&external)),
+                        );
+                    }
+                    shared = Some(external);
+                }
+            }
+            let workspace = location.load_standalone(&mut reader)?;
+            LocatedManifest::from_workspace(&workspace, root, reader.inputs, shared)
         })
+    }
+
+    fn locate(&self, path: &Path) -> Result<(Arc<LocatedManifest>, WorkspaceInputs)> {
+        let mut reader = Reader::default();
+        let root = reader.canonicalize(path)?;
+        Ok((self.located_manifest(&root)?, reader.inputs))
+    }
+
+    fn record_local(&self, location: &LocatedManifest, alias: &WorkspaceInputs) -> Result<()> {
+        self.local_observations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .record(location, alias)
+    }
+
+    /// Load a mutable path dependency and retain its exact namespace and
+    /// content observations, including the original path alias.
+    /// # Errors
+    /// Invalid manifest, changing inputs or filesystem access failure.
+    pub fn manifest(&self, path: &Path) -> Result<Arc<Manifest>> {
+        let (location, alias) = self.locate(path)?;
+        self.record_local(&location, &alias)?;
+        Ok(Arc::clone(&location.manifest))
+    }
+
+    pub(crate) fn observe_local_path(&self, path: &Path) -> Result<PathBuf> {
+        let mut reader = Reader::default();
+        let root = reader.canonicalize(path)?;
+        self.local_observations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .inputs
+            .merge(&reader.inputs)?;
+        Ok(root)
+    }
+
+    pub(crate) fn immutable_manifest(&self, root: &Path) -> Result<Arc<Manifest>> {
+        Ok(Arc::clone(&self.locate(root)?.0.manifest))
+    }
+
+    /// Borrow the combined local source observations after all resolution
+    /// workers have joined. Immutable sources retain their content identities.
+    /// # Errors
+    /// A source observation worker panicked while updating the inventory.
+    pub fn local_inputs(&mut self) -> Result<&WorkspaceInputs> {
+        Ok(&self
+            .local_observations
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .inputs)
     }
 
     /// # Errors
@@ -270,11 +442,10 @@ impl<'a> Sources<'a> {
         if let Some(source) = source.filter(|s| s.starts_with("git+")) {
             self.git_checkout(source)
         } else if source.is_none() {
-            if manifest.root.starts_with(&self.workspace.root) {
-                Ok(self.workspace.root.clone())
-            } else {
-                Ok(Workspace::discover(&manifest.root.join("Cargo.toml"))?.root)
-            }
+            Ok(self
+                .located_manifest(&manifest.root)?
+                .workspace_root
+                .clone())
         } else {
             Ok(manifest.root.clone())
         }
@@ -284,103 +455,11 @@ impl<'a> Sources<'a> {
     /// # Errors
     /// Stale or ambiguous locked edges, or invalid workspace manifests.
     pub fn validate_workspace_lock(&self) -> Result<()> {
-        if self.lock.version.is_none() {
-            return Ok(());
-        }
-        let mut pending = Vec::new();
-        for root in &self.workspace.members {
-            let manifest = self.manifest(root)?;
-            let locked = self.locked_parent(&manifest, None)?.ok_or_else(|| {
-                LockMismatch(format!(
-                    "workspace member {} is absent",
-                    manifest.package.name
-                ))
-            })?;
-            let children = self.locked_children(locked)?;
-            self.validate_member_edges(&manifest, &children)?;
-            pending.push(locked);
-        }
-        let mut seen = BTreeSet::new();
-        while let Some(package) = pending.pop() {
-            if seen.insert(identity(package)) {
-                pending.extend(self.locked_children(package)?);
-            }
-        }
-        if seen.len() != self.lock.packages.len() {
-            return Err(LockMismatch("unreachable or duplicate locked packages".into()).into());
-        }
-        Ok(())
+        lock::validate(self)
     }
 
-    fn locked_children(&self, parent: &LockedPackage) -> Result<Vec<&LockedPackage>> {
-        parent
-            .dependencies
-            .iter()
-            .map(|edge| {
-                let name = edge.split(' ').next().unwrap_or_default();
-                let mut candidates = self
-                    .packages_named(name)
-                    .filter(|child| locked_edge(edge, child));
-                let child = candidates.next().ok_or_else(|| {
-                    LockMismatch(format!("missing locked edge {} -> {edge}", parent.name))
-                })?;
-                if candidates.next().is_some() {
-                    return Err(LockMismatch(format!(
-                        "ambiguous locked edge {} -> {edge}",
-                        parent.name
-                    ))
-                    .into());
-                }
-                Ok(child)
-            })
-            .collect()
-    }
-
-    fn validate_member_edges(
-        &self,
-        manifest: &Manifest,
-        children: &[&LockedPackage],
-    ) -> Result<()> {
-        let mut requested = BTreeSet::new();
-        crate::resolve::all_features(manifest, &mut requested);
-        let features = crate::resolve::feature_request(manifest, &requested)?;
-        let mut covered_edges = BTreeSet::new();
-        for dep in &manifest.dependencies {
-            if dep.optional && !features.optional.contains(&dep.alias) {
-                continue;
-            }
-            let mut found = false;
-            for (index, child) in children.iter().enumerate() {
-                if child.name != dep.name || !dep.requirement.matches(&child.version) {
-                    continue;
-                }
-                let matches = if let Some(path) = &dep.path {
-                    let actual = self.manifest(path)?;
-                    child.source.is_none()
-                        && actual.package.name == child.name
-                        && actual.package.version == child.version
-                } else {
-                    self.matches_source(dep, child)?
-                };
-                if matches {
-                    covered_edges.insert(index);
-                    found = true;
-                }
-            }
-            if !found {
-                return Err(LockMismatch(format!(
-                    "missing declaration {} -> {}",
-                    manifest.package.name, dep.alias
-                ))
-                .into());
-            }
-        }
-        if covered_edges.len() != children.len() {
-            return Err(
-                LockMismatch(format!("obsolete dependency of {}", manifest.package.name)).into(),
-            );
-        }
-        Ok(())
+    fn locked_children(&self, parent: &LockedPackage) -> Result<LockedChildren<'_>> {
+        Ok(self.lock_index.children(&self.lock, parent)?)
     }
 
     /// The lockfile provides the selected exact versions, including duplicate
@@ -393,13 +472,13 @@ impl<'a> Sources<'a> {
         parent: &Manifest,
         parent_source: Option<&str>,
         dep: &Dependency,
-    ) -> Result<(Manifest, Option<String>)> {
+    ) -> Result<(Arc<Manifest>, Option<String>)> {
         if let Some(path) = &dep.path {
-            let root = path
-                .canonicalize()
+            let (location, alias) = self
+                .locate(path)
                 .with_context(|| format!("resolve path dependency {}", dep.alias))?;
-            let manifest = self.manifest(&root)?;
-            validate_dependency(&manifest, dep)?;
+            let manifest = &location.manifest;
+            validate_dependency(manifest, dep)?;
             let child_source = if self.lock.version.is_none() {
                 parent_source.map(str::to_owned)
             } else {
@@ -407,21 +486,25 @@ impl<'a> Sources<'a> {
                     .locked_parent(parent, parent_source)?
                     .ok_or_else(|| LockMismatch(format!("{} is absent", parent.package.name)))?;
                 let child = self
-                    .locked_parent(&manifest, parent_source)?
-                    .or(self.locked_parent(&manifest, None)?)
+                    .locked_parent(manifest, parent_source)?
+                    .or(self.locked_parent(manifest, None)?)
                     .ok_or_else(|| {
                         LockMismatch(format!("path dependency {} is absent", dep.alias))
                     })?;
-                if !locked
-                    .dependencies
+                if !self
+                    .locked_children(locked)?
+                    .named(&child.name)
                     .iter()
-                    .any(|edge| locked_edge(edge, child))
+                    .any(|package| std::ptr::eq(package, child))
                 {
                     return Err(LockMismatch(format!("path edge {} is absent", dep.alias)).into());
                 }
                 child.source.clone()
             };
-            return Ok((manifest, child_source));
+            if child_source.is_none() {
+                self.record_local(&location, &alias)?;
+            }
+            return Ok((Arc::clone(manifest), child_source));
         }
         let parent_lock = self.locked_parent(parent, parent_source)?.ok_or_else(|| {
             LockMismatch(format!(
@@ -429,28 +512,22 @@ impl<'a> Sources<'a> {
                 parent.package.name, dep.alias
             ))
         })?;
-        let mut candidates = Vec::new();
-        for package in self.packages_named(&dep.name) {
-            if dep.requirement.matches(&package.version)
-                && parent_lock
-                    .dependencies
-                    .iter()
-                    .any(|edge| locked_edge(edge, package))
-                && self.matches_source(dep, package)?
-            {
-                candidates.push(package.clone());
+        let mut candidate = None;
+        let mut count = 0;
+        for package in self.locked_children(parent_lock)?.named(&dep.name).iter() {
+            if dep.requirement.matches(&package.version) && self.matches_source(dep, package)? {
+                candidate = Some(package);
+                count += 1;
             }
         }
-        if candidates.len() != 1 {
+        if count != 1 {
             return Err(LockMismatch(format!(
-                "edge {} -> {} has {} candidates",
-                parent.package.name,
-                dep.alias,
-                candidates.len()
+                "edge {} -> {} has {count} candidates",
+                parent.package.name, dep.alias
             ))
             .into());
         }
-        let locked = &candidates[0];
+        let locked = candidate.context("missing unique dependency candidate")?;
         let root = match locked.source.as_deref() {
             Some(source) if source.starts_with("registry+") || source.starts_with("sparse+") => {
                 self.registry(locked)?
@@ -459,7 +536,11 @@ impl<'a> Sources<'a> {
             None => self.patched_path(dep, locked)?,
             Some(source) => bail!("unsupported locked source {source}"),
         };
-        let manifest = self.manifest(&root)?;
+        let manifest = if locked.source.is_none() {
+            self.manifest(&root)?
+        } else {
+            Arc::clone(&self.locate(&root)?.0.manifest)
+        };
         validate_dependency(&manifest, dep)?;
         ensure!(
             manifest.package.version == locked.version,
@@ -505,7 +586,7 @@ impl<'a> Sources<'a> {
                     alias,
                     value,
                     dep.kind,
-                    dep.platform.as_deref(),
+                    dep.platform.as_ref(),
                     &self.workspace.root,
                     Some(self.workspace),
                 )?;
@@ -519,10 +600,7 @@ impl<'a> Sources<'a> {
 
     fn matches_source(&self, dep: &Dependency, package: &LockedPackage) -> Result<bool> {
         let original = if dep.git.is_some() {
-            package
-                .source
-                .as_deref()
-                .is_some_and(|source| matches_git_source(dep, source))
+            self.matches_git_source(dep, package.source.as_deref())?
         } else {
             let registry = self.registries.get(dep.registry.as_deref())?;
             package
@@ -540,12 +618,7 @@ impl<'a> Sources<'a> {
             if patch.path.is_some() && package.source.is_none() {
                 return Ok(true);
             }
-            if patch.git.is_some()
-                && package
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| matches_git_source(&patch, source))
-            {
+            if patch.git.is_some() && self.matches_git_source(&patch, package.source.as_deref())? {
                 return Ok(true);
             }
             if patch.registry.is_some() {
@@ -569,8 +642,8 @@ impl<'a> Sources<'a> {
                 continue;
             }
             if let Some(path) = patch.path {
-                let path = path.canonicalize()?;
                 let manifest = self.manifest(&path)?;
+                let path = manifest.root.clone();
                 if manifest.package.name == package.name
                     && manifest.package.version == package.version
                 {
@@ -588,272 +661,146 @@ impl<'a> Sources<'a> {
         found.pop_first().context("missing path patch")
     }
 
-    fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let checksum = package
-            .checksum
-            .as_deref()
-            .context("registry lock has no checksum")?;
-        let key = format!("{} {checksum}", identity(package));
-        self.materialized
-            .get(key.clone(), || self.registry_uncached(package, &key))
+    pub(crate) fn registry_request(&self, package: &LockedPackage) -> Result<Arc<RegistryRequest>> {
+        let index = self
+            .lock_index
+            .lookup(
+                &self.lock,
+                &package.name,
+                &package.version,
+                package.source.as_deref(),
+            )?
+            .context("registry package absent from lockfile")?;
+        ensure!(
+            self.lock.packages[index].checksum == package.checksum,
+            "registry package checksum differs from lockfile"
+        );
+        self.registry_requests.get(index, || {
+            let source = package
+                .source
+                .as_deref()
+                .context("missing registry source")?;
+            let registry = self.registries.get(Some(source))?;
+            Ok(Arc::new(RegistryRequest::new(package, registry)?))
+        })
     }
 
-    fn registry_uncached(&self, package: &LockedPackage, key: &str) -> Result<PathBuf> {
-        let source = package
-            .source
-            .as_deref()
-            .context("missing registry source")?;
-        let registry = self.registries.get(Some(source))?.clone();
-        let name = &package.name;
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "invalid registry package name"
-        );
-        let stem = format!("{name}-{}", package.version);
-        let tree = self
-            .package_tree
-            .context("registry resolution requires a verified package-tree provider")?;
-        let root = tree(package, &registry, key, &stem)?;
-        ensure!(
-            root.join("Cargo.toml").is_file(),
-            "verified package tree lacks Cargo.toml"
-        );
-        Ok(root)
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+        let request = self.registry_request(package)?;
+        self.registry_trees.get(request.archive().clone(), || {
+            let tree = self
+                .package_tree
+                .context("registry resolution requires a verified package-tree provider")?;
+            let root = tree(&request)?;
+            ensure!(
+                root.file_name()
+                    .is_some_and(|name| name == request.archive().stem())
+                    && root.join("Cargo.toml").is_file(),
+                "verified package tree lacks its exact manifest root"
+            );
+            Ok(root)
+        })
     }
 
     fn git(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let key = identity(package);
-        self.materialized.get(key.clone(), || {
-            let source = package.source.as_deref().context("missing git source")?;
-            let mut found = self
-                .git_manifests(source, &package.name)?
-                .into_iter()
-                .filter(|manifest| manifest.package.version == package.version)
-                .collect::<Vec<_>>();
-            ensure!(
-                found.len() == 1,
-                "cannot locate unique locked git package {key}"
-            );
-            Ok(found.remove(0).root)
-        })
+        let source = package.source.as_deref().context("missing git source")?;
+        let mut found = self
+            .git_manifests(source, &package.name)?
+            .into_iter()
+            .filter(|manifest| manifest.package.version == package.version);
+        let first = found
+            .next()
+            .with_context(|| format!("cannot locate locked git package {}", identity(package)))?;
+        ensure!(
+            found.next().is_none(),
+            "cannot locate unique locked git package {}",
+            identity(package)
+        );
+        Ok(first.root.clone())
     }
 
     /// # Errors
     /// Ambiguous Git pin, invalid reference or source resolution failure.
     pub fn git_source(&self, dep: &Dependency) -> Result<String> {
-        let prefix = git_source_prefix(dep)?;
-        let mut pinned = self
-            .lock
-            .packages
-            .iter()
-            .filter_map(|p| p.source.as_deref())
-            .filter(|source| {
-                source
-                    .split_once('#')
-                    .is_some_and(|(source, _)| source == prefix)
-            })
-            .collect::<BTreeSet<_>>();
-        if pinned.len() == 1 {
-            return Ok(pinned.pop_first().context("missing git pin")?.to_owned());
+        let request = git::SourceRequest::from_dependency(dep)?;
+        let prefix = request.prefix();
+        if let Some(source) = self.git_pin_index()?.unique(&prefix)? {
+            return Ok(source.to_owned());
         }
-        ensure!(
-            pinned.is_empty(),
-            "ambiguous existing Git source pins for {}",
-            dep.alias
-        );
-        let url = dep.git.as_deref().context("missing Git URL")?;
-        let reference = match dep
-            .git_reference
-            .as_ref()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-        {
-            Some(("rev", value))
-                if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                return Ok(format!("{prefix}#{value}"));
-            }
-            Some(("branch", value)) => format!("refs/heads/{value}"),
-            Some(("tag", value)) => format!("refs/tags/{value}"),
-            Some(("rev", value)) => value.to_owned(),
-            None => "HEAD".to_owned(),
-            Some((key, _)) => bail!("invalid Git reference type {key}"),
-        };
-        // First resolve a reference in the imported object's repository.
-        if self.download.is_none() {
-            let import = self
-                .import_root
-                .as_ref()
-                .context("offline Git reference needs an object cache")?;
-            let mut commits = BTreeSet::new();
-            for entry in fs::read_dir(import.join("git/db"))? {
-                let root = entry?.path();
-                let origin = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&root)
-                    .args(["config", "--get", "remote.origin.url"])
-                    .output()?;
-                if !origin.status.success() || String::from_utf8_lossy(&origin.stdout).trim() != url
-                {
-                    continue;
-                }
-                let output = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&root)
-                    .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
-                    .output()?;
-                if output.status.success() {
-                    commits.insert(String::from_utf8(output.stdout)?.trim().to_owned());
-                }
-            }
-            ensure!(
-                commits.len() == 1,
-                "cannot uniquely resolve offline Git reference {reference}"
-            );
-            return Ok(format!(
-                "{prefix}#{}",
-                commits.pop_first().context("missing commit")?
-            ));
-        }
-        let output = Command::new("git")
-            .args([
-                "ls-remote",
-                "--",
-                url,
-                &reference,
-                &format!("{reference}^{{}}"),
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "cannot resolve Git reference {}",
-            dep.alias
-        );
-        let output = String::from_utf8(output.stdout)?;
-        let mut candidates = output
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(_, name)| !name.ends_with("^{}"));
-        let (commit, _) = candidates
-            .first()
-            .context("Git reference did not resolve")?;
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid Git commit"
-        );
-        Ok(format!("{prefix}#{commit}"))
+        self.git_resolutions
+            .get(prefix.clone(), || git::resolve(self, &request, &prefix))
     }
 
-    fn git_checkout(&self, source: &str) -> Result<PathBuf> {
+    fn git_pin_index(&self) -> Result<&git::PinIndex> {
+        self.git_pins
+            .get_or_init(|| {
+                git::PinIndex::from_lock(&self.lock).map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| LockMismatch(error.clone()).into())
+    }
+
+    fn matches_git_source(&self, dep: &Dependency, source: Option<&str>) -> Result<bool> {
+        let Some(source) = source.filter(|source| source.starts_with("git+")) else {
+            return Ok(false);
+        };
+        let prefix = git_source_prefix(dep)?;
+        Ok(self.git_pin_index()?.matches(&prefix, source))
+    }
+
+    pub(crate) fn git_checkout(&self, source: &str) -> Result<PathBuf> {
         self.git_checkouts
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }
 
-    fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
-        let mut repository = None;
+    fn git_write_root(&self) -> &Path {
+        match &self.git_handoff {
+            Some(GitHandoff::Capture(root)) => root,
+            _ => &self.scratch,
+        }
+    }
+
+    fn git_object_database(&self, key: &git::ObjectKey) -> Result<PathBuf> {
+        self.git_objects
+            .get(key.clone(), || self.acquire_git_objects(key))
+    }
+
+    fn acquire_git_objects(&self, key: &git::ObjectKey) -> Result<PathBuf> {
+        let commit = key.commit();
+        let repo = key.path(self.git_write_root());
+        if git::contains_commit(&repo, commit)? {
+            return Ok(repo);
+        }
+        if let Some(GitHandoff::Restore(root)) = &self.git_handoff {
+            let shared = key.path(root);
+            if git::contains_commit(&shared, commit)? {
+                return Ok(shared);
+            }
+        }
         if let Some(import) = &self.import_root {
             let db = import.join("git/db");
             if db.is_dir() {
                 for entry in fs::read_dir(db)? {
                     let path = entry?.path();
-                    if Command::new("git")
-                        .arg("--git-dir")
-                        .arg(&path)
-                        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()?
-                        .success()
-                    {
-                        repository = Some(path);
-                        break;
+                    if git::contains_commit(&path, commit)? {
+                        if matches!(self.git_handoff, Some(GitHandoff::Capture(_))) {
+                            return git::retain_locked(self.git_write_root(), key, &path);
+                        }
+                        return Ok(path);
                     }
                 }
             }
         }
-        if repository.is_none() {
-            ensure!(
-                self.download.is_some(),
-                "locked git commit is not available offline"
-            );
-            let repo = self
-                .scratch
-                .join("git-objects")
-                .join(blake3::hash(source.as_bytes()).to_hex().as_str());
-            fs::create_dir_all(&repo)?;
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["init", "--bare", "--quiet"])
-                    .status()?
-                    .success(),
-                "git init failed"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["fetch", "--no-tags", "--depth=1", "--", url, commit])
-                    .status()?
-                    .success(),
-                "git fetch failed"
-            );
-            repository = Some(repo);
-        }
-        repository.context("missing git object database")
-    }
-
-    fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
-        let listing = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-tree", "-r", "-z", commit])
-            .output()?;
-        ensure!(listing.status.success(), "git tree inspection failed");
-        if listing
-            .stdout
-            .split(|b| *b == 0)
-            .any(|line| line.starts_with(b"160000 "))
-        {
-            ensure!(
-                self.download.is_some(),
-                "locked git submodules require online acquisition"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(root)
-                    .args([
-                        "submodule",
-                        "update",
-                        "--init",
-                        "--recursive",
-                        "--checkout",
-                        "--depth=1"
-                    ])
-                    .status()?
-                    .success(),
-                "cannot acquire pinned git submodules"
-            );
-        }
-        Ok(())
+        ensure!(
+            self.download.is_some(),
+            "locked git commit is not available offline"
+        );
+        git::fetch_locked(self.git_write_root(), key)
     }
 
     fn git_checkout_uncached(&self, source: &str) -> Result<PathBuf> {
-        let (url, commit) = source
-            .strip_prefix("git+")
-            .context("not a git source")?
-            .rsplit_once('#')
-            .context("git lock lacks commit")?;
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid git commit"
-        );
-        let url = url.split('?').next().context("missing git URL")?;
+        let pin = git::PinnedSource::parse(source)?;
+        let commit = pin.commit.as_str();
         let root = self
             .scratch
             .join("git")
@@ -863,58 +810,9 @@ impl<'a> Sources<'a> {
                 fs::remove_dir_all(&root)?;
             }
             fs::create_dir_all(&root)?;
-            let repo = self.git_object_database(source, url, commit)?;
-            // Use an actual isolated checkout rather than git archive:
-            // export-ignore and export-subst must not change source inputs,
-            // and build scripts must be able to query the pinned commit.
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["init", "--quiet"])
-                    .status()?
-                    .success(),
-                "git init failed"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["fetch", "--no-tags", "--depth=1", "--"])
-                    .arg(&repo)
-                    .arg(commit)
-                    .status()?
-                    .success(),
-                "cannot import locked git objects"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["remote", "add", "origin", url])
-                    .status()?
-                    .success(),
-                "cannot configure source origin"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args([
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "core.symlinks=true",
-                        "checkout",
-                        "--detach",
-                        "--force",
-                        commit
-                    ])
-                    .status()?
-                    .success(),
-                "cannot check out locked git commit"
-            );
-            self.checkout_submodules(&root, commit)?;
+            // Preserve real checkout semantics (including build-script Git queries),
+            // not git archive's export-ignore/export-subst semantics.
+            git::checkout_pinned(self, &root, &pin)?;
             fs::write(root.join(".git/sccache-source-ready"), commit)?;
         }
         Ok(root)
@@ -922,13 +820,20 @@ impl<'a> Sources<'a> {
 
     /// # Errors
     /// Checkout, manifest discovery or filesystem failure.
-    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
+    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Arc<Manifest>>> {
         let all = self.git_packages.get(source.to_owned(), || {
-            fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
+            fn find(
+                sources: &Sources<'_>,
+                root: &Path,
+                found: &mut GitManifestIndex,
+            ) -> Result<()> {
                 if root.join("Cargo.toml").is_file()
-                    && let Ok(manifest) = sources.manifest(root)
+                    && let Ok((location, _)) = sources.locate(root)
                 {
-                    found.push(manifest);
+                    found
+                        .entry(location.manifest.package.name.clone())
+                        .or_default()
+                        .push(Arc::clone(&location.manifest));
                 }
                 for entry in fs::read_dir(root)? {
                     let entry = entry?;
@@ -941,41 +846,20 @@ impl<'a> Sources<'a> {
                 Ok(())
             }
             let root = self.git_checkout(source)?;
-            let mut found = Vec::new();
+            let mut found = BTreeMap::new();
             find(self, &root, &mut found)?;
-            Ok(found)
+            Ok(Arc::new(found))
         })?;
-        Ok(all
-            .into_iter()
-            .filter(|manifest| manifest.package.name == name)
-            .collect())
+        Ok(all.get(name).cloned().unwrap_or_default())
     }
 }
 
-fn git_source_prefix(dep: &Dependency) -> Result<String> {
-    let url = dep.git.as_deref().context("missing git source")?;
-    let mut source = format!("git+{url}");
-    if let Some((key, value)) = &dep.git_reference {
-        ensure!(!value.contains(['#', '&', '?']), "ambiguous git reference");
-        source.push('?');
-        source.push_str(key);
-        source.push('=');
-        source.push_str(value);
-    }
-    Ok(source)
+pub fn git_metadata_source(dep: &Dependency) -> Result<String> {
+    Ok(git::SourceRequest::from_dependency(dep)?.metadata_source())
 }
 
-fn matches_git_source(dep: &Dependency, source: &str) -> bool {
-    git_source_prefix(dep).is_ok_and(|prefix| {
-        source
-            .split_once('#')
-            .is_some_and(|(source, _)| source == prefix)
-    })
-}
-
-pub fn load_discovered(root: &Path) -> Result<Manifest> {
-    let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
-    workspace.package(root)
+pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
+    Ok(git::SourceRequest::from_dependency(dep)?.prefix())
 }
 
 pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
@@ -992,6 +876,206 @@ pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> 
 #[cfg(test)]
 mod lockfile_tests {
     use super::*;
+
+    fn write_package(root: &Path, name: &str, extra: &str) -> Result<()> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\n{extra}\n"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn registry_requests_revalidate_routes_and_lock_replacements() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = root.join("app");
+        write_package(&app, "app", "version='1.0.0'\nedition='2024'")?;
+        let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+        let package = |name: &str, checksum: &str, source: &str| LockedPackage {
+            name: name.into(),
+            version: Version::new(1, 0, 0),
+            source: Some(source.into()),
+            checksum: Some(checksum.into()),
+            dependencies: Vec::new(),
+        };
+        let original = package("reg", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let same_bytes_other_root = package("other", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let mut lock = Lockfile {
+            version: Some(4),
+            packages: vec![original.clone(), same_bytes_other_root.clone()],
+        };
+        let count = AtomicUsize::new(0);
+        let project = |request: &RegistryRequest| -> Result<PathBuf> {
+            count.fetch_add(1, Ordering::Relaxed);
+            let archive = request.archive();
+            let path = archive
+                .destination(&root.join("trees"))
+                .join(archive.stem());
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("Cargo.toml"), "fixture")?;
+            Ok(path)
+        };
+        let mut sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
+        sources.package_tree = Some(&project);
+        let first = sources.registry_request(&original)?;
+        let repeated = sources.registry_request(&original)?;
+        assert_eq!(first.archive(), repeated.archive());
+        assert_eq!(first.origin(), repeated.origin());
+        let first_root = sources.registry(&original)?;
+        assert_ne!(first_root, sources.registry(&same_bytes_other_root)?);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let mut changed = original.clone();
+        changed.checksum = Some("cd".repeat(32));
+        assert!(sources.registry(&changed).is_err());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert_ne!(first_root, sources.registry(&changed)?);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        changed.checksum = Some("invalid".into());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert!(sources.registry(&changed).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        lock.packages[0] = original.clone();
+        sources.replace_lock(lock);
+        let invalid = Registries::from_settings(&toml::from_str(
+            "[registries.crates-io]\nindex='sparse+https://index.crates.io/'\nsccache-upstream='invalid/name'\n",
+        )?)?;
+        sources.set_registries(invalid);
+        assert!(
+            sources.registry(&original).is_err(),
+            "cached tree bypassed route validation"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        sources.set_registries(Registries::default());
+        assert_eq!(sources.registry(&original)?, first_root);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn external_members_share_one_root_and_excluded_paths_keep_their_own_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let shared = root.join("shared");
+        let a = shared.join("a");
+        let b = shared.join("b");
+        let excluded = main.join("excluded");
+        write_package(&main.join("app"), "app", "version='0.1.0'\nedition='2024'")?;
+        write_package(&excluded, "excluded", "version='0.1.0'\nedition='2024'")?;
+        write_package(&a, "a", "version.workspace=true\nedition.workspace=true")?;
+        write_package(
+            &b,
+            "b",
+            "version.workspace=true\nedition.workspace=true\nworkspace='..'",
+        )?;
+        fs::write(
+            main.join("Cargo.toml"),
+            "[workspace]\nmembers=['app']\nexclude=['excluded']\nresolver='3'\n",
+        )?;
+        fs::write(
+            shared.join("Cargo.toml"),
+            "[workspace]\nmembers=['a','b']\nresolver='3'\n[workspace.package]\nversion='2.0.0'\nedition='2024'\n",
+        )?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| sources.located_manifest(&a));
+            let second = scope.spawn(|| sources.located_manifest(&b));
+            Ok::<_, anyhow::Error>((
+                first
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source thread failed"))??,
+                second
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source thread failed"))??,
+            ))
+        })?;
+        assert_eq!(first.workspace_root, shared);
+        assert_eq!(second.workspace_root, shared);
+        assert_eq!(first.manifest.package.version, Version::new(2, 0, 0));
+        assert_eq!(second.manifest.package.edition, "2024");
+        let repeated = sources.located_manifest(&a)?;
+        assert_eq!(repeated.workspace_root, shared);
+        assert_eq!(repeated.manifest.package.version, Version::new(2, 0, 0));
+        let repeated = sources.manifest(&b)?;
+        assert_eq!(repeated.package.version, Version::new(2, 0, 0));
+        assert_eq!(repeated.package.edition, "2024");
+        assert_eq!(sources.source_root(&second.manifest, None)?, shared);
+        let manifest = sources.manifest(&excluded)?;
+        assert_eq!(sources.source_root(&manifest, None)?, excluded);
+        Ok(())
+    }
+
+    #[test]
+    fn local_source_observations_retain_external_workspace_inheritance() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let external = root.join("external");
+        let member = external.join("member");
+        write_package(&main, "main", "version='0.1.0'\nedition='2024'")?;
+        write_package(
+            &member,
+            "member",
+            "version.workspace=true\nedition.workspace=true",
+        )?;
+        let root_manifest = external.join("Cargo.toml");
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers=['member']\nresolver='3'\n[workspace.package]\nversion='2.0.0'\nedition='2024'\n",
+        )?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let mut sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        let package = sources.manifest(&member)?;
+        assert_eq!(package.package.version, Version::new(2, 0, 0));
+        assert!(sources.local_inputs()?.validate()?);
+        assert!(
+            sources
+                .local_inputs()?
+                .files()
+                .any(|path| path == root_manifest)
+        );
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers=['member']\nresolver='3'\n[workspace.package]\nversion='3.0.0'\nedition='2024'\n",
+        )?;
+        assert!(!sources.local_inputs()?.validate()?);
+        assert_eq!(
+            sources.manifest(&member)?.package.version,
+            Version::new(2, 0, 0)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutable_path_alias_retargeting_invalidates_resolution() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let first = root.join("first");
+        let second = root.join("second");
+        let alias = root.join("alias");
+        for (path, name) in [(&main, "main"), (&first, "first"), (&second, "second")] {
+            write_package(path, name, "version='0.1.0'\nedition='2024'")?;
+        }
+        std::os::unix::fs::symlink(&first, &alias)?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let mut sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        assert_eq!(sources.manifest(&alias)?.root, first);
+        assert!(sources.local_inputs()?.validate()?);
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&second, &alias)?;
+        assert!(!sources.local_inputs()?.validate()?);
+        assert!(sources.manifest(&alias).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stale_inactive_workspace_edges_are_rejected_without_fetching() -> Result<()> {
@@ -1040,6 +1124,222 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 .validate_workspace_lock()
                 .is_err_and(|e| e.is::<LockMismatch>())
         );
+        Ok(())
+    }
+
+    fn path_fixture(root: &Path, name: &str, extra: &str) -> Result<PathBuf> {
+        let path = root.join(name);
+        fs::create_dir_all(path.join("src"))?;
+        fs::write(path.join("src/lib.rs"), "")?;
+        let manifest = path.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!("[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n{extra}\n"),
+        )?;
+        Ok(manifest)
+    }
+
+    fn validate_fixture(manifest: &Path, lock: &Lockfile) -> Result<()> {
+        let workspace = Workspace::discover(manifest)?;
+        let scratch = workspace.root.join("scratch");
+        let sources = Sources::new(&workspace, lock.clone(), None, scratch.clone());
+        let result = sources.validate_workspace_lock();
+        assert!(
+            !scratch.exists(),
+            "lock validation acquired package sources"
+        );
+        result
+    }
+
+    #[test]
+    fn external_path_lock_validates_inactive_platform_and_propagates_features() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            r#"
+[dependencies]
+external = { path = "../external", default-features = false }
+[features]
+extra = ["external/extra"]
+[target.'cfg(windows)'.dependencies]
+bridge = { path = "../bridge" }
+"#,
+        )?;
+        let external = r#"
+[dependencies]
+leaf = { path = "../leaf", optional = true }
+unrequested = { path = "../unrequested", optional = true }
+[target.'cfg(windows)'.build-dependencies]
+build_input = { path = "../build_input" }
+[dev-dependencies]
+dev_only = { path = "../dev_only" }
+[features]
+extra = ["dep:leaf"]
+"#;
+        path_fixture(root, "external", external)?;
+        path_fixture(root, "leaf", "")?;
+        path_fixture(root, "build_input", "")?;
+        path_fixture(root, "unrequested", "")?;
+        path_fixture(root, "dev_only", "")?;
+        path_fixture(
+            root,
+            "bridge",
+            "[dependencies]\nexternal={path=\"../external\",default-features=false}",
+        )?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["bridge", "external"]
+[[package]]
+name = "bridge"
+version = "1.0.0"
+dependencies = ["external"]
+[[package]]
+name = "external"
+version = "1.0.0"
+dependencies = ["leaf", "build_input"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+[[package]]
+name = "build_input"
+version = "1.0.0"
+"#,
+        )?;
+        validate_fixture(&app, &lock)?;
+        // Non-member dev dependencies are intentionally absent from a
+        // workspace lock; optional features not requested are absent too.
+        path_fixture(
+            root,
+            "external",
+            &external.replace("dev_only = { path = \"../dev_only\" }", ""),
+        )?;
+        validate_fixture(&app, &lock)?;
+        // An inactive target declaration is still part of the lock graph.
+        path_fixture(
+            root,
+            "external",
+            &external.replace("build_input = { path = \"../build_input\" }", ""),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        path_fixture(
+            root,
+            "external",
+            &external.replace(
+                "extra = [\"dep:leaf\"]",
+                "extra = [\"dep:leaf\", \"dep:unrequested\"]",
+            ),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        Ok(())
+    }
+
+    #[test]
+    fn external_path_feature_union_is_independent_of_visit_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            "[dependencies]\na={path=\"../a\"}\nz={path=\"../z\"}",
+        )?;
+        path_fixture(
+            root,
+            "a",
+            "[dependencies]\nleaf={path=\"../leaf\",optional=true}\n[features]\nextra=[\"dep:leaf\"]",
+        )?;
+        path_fixture(
+            root,
+            "z",
+            "[dependencies]\na={path=\"../a\",features=[\"extra\"]}",
+        )?;
+        path_fixture(root, "leaf", "")?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["a","z"]
+[[package]]
+name = "a"
+version = "1.0.0"
+dependencies = ["leaf"]
+[[package]]
+name = "z"
+version = "1.0.0"
+dependencies = ["a"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+"#,
+        )?;
+        validate_fixture(&app, &lock)?;
+        path_fixture(root, "z", "[dependencies]\na={path=\"../a\"}")?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_registry_parent_path_patch_is_checked_without_fetching() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            r#"
+[dependencies]
+remote = "1"
+[patch.crates-io]
+patched = { path = "../patched" }
+"#,
+        )?;
+        let patched = r#"
+[dependencies]
+leaf = { path = "../leaf" }
+optional = { path = "../optional", optional = true }
+"#;
+        path_fixture(root, "patched", patched)?;
+        path_fixture(root, "leaf", "")?;
+        path_fixture(root, "optional", "")?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["remote"]
+[[package]]
+name = "remote"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["patched"]
+[[package]]
+name = "patched"
+version = "1.0.0"
+dependencies = ["leaf","optional"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+[[package]]
+name = "optional"
+version = "1.0.0"
+"#,
+        )?;
+        // The immutable parent's features are unknown during preflight;
+        // it may have selected the optional path dependency.
+        validate_fixture(&app, &lock)?;
+        path_fixture(
+            root,
+            "patched",
+            &patched.replace("leaf = { path = \"../leaf\" }", ""),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
         Ok(())
     }
 

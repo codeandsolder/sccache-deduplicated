@@ -66,7 +66,8 @@ the implicit `native` CPU at the compilation request's origin.
 
 ## Execution and communication
 
-Distributed compilation uses the native scheduler-owned content store.
+Distributed compilation uses worker-owned content stores and a metadata-only
+scheduler.
 The Linux client declares immutable inputs and executable identity, the
 scheduler selects a compatible Linux worker, and the worker executes the
 declared task in a bubblewrap namespace. Code generation and linking are
@@ -76,8 +77,10 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Heartbeat protocol v5 advertises native execution capacity only. Deploy
-scheduler and worker binaries together while the cluster is drained.
+Worker heartbeats advertise native execution capacity. Coordinate protocol-
+incompatible upgrades across the scheduler, workers and clients; the current
+release protocol, rollout epoch and independent persistent cache epoch are recorded in
+[release-protocol.env](../contrib/codeandsolder/release-protocol.env).
 
 There are three axes of security in this setup:
 
@@ -323,6 +326,23 @@ candidates fall back to the configured route. There is no mDNS dependency.
 Explicit bind addresses restrict the listener; by default non-loopback workers
 and native cache listeners bind the configured address family on all interfaces.
 
+For a worker or native metadata listener behind NAT, a TCP forwarder, or an
+externally hosted VPN endpoint, set `advertised_routes` to the exact alternate
+socket addresses clients can reach (at the top level of the worker config or
+within `[native_cache]` for the scheduler). For example:
+
+```toml
+public_addr = "100.64.0.1:10501"
+advertised_routes = ["[fd7a:115c:a1e0::1]:10501"]
+```
+
+This replaces automatic local-interface discovery, retains `public_addr` as
+the primary route, and does not change listener binding. Omit the field for
+automatic discovery; an empty list advertises only the primary. At most eight
+distinct alternate unicast endpoints are allowed. Each external endpoint must
+forward to the same authenticated service; mTLS peer validation is unchanged.
+
+
 For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
 rejects revoked peers and distributes permanent revocations in heartbeats.
@@ -331,12 +351,12 @@ stale, without interrupting authorized transfers already in progress.
 `sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
 
-Protocol 5 / rollout epoch 6 is incompatible with the previous transport; do
-not mix binaries or use the old HTTP health endpoint. The managed fleet's
-`fleet/prepare-host ROLE CA_PEM SCHEDULER_ID` stages the new trust configuration
-before the coordinated cutover. The scheduler host requires a native bundle
-built with `--scheduler-dashboard`, including the matching WASM/JS/CSS assets.
-The held release timers resume only after all hosts have committed the cutover.
+Use matching fleet releases for incompatible transport upgrades. The scheduler
+requires the metadata listener; dashboard-enabled releases also require
+the matching WASM/JS/CSS assets when a dashboard is configured. The managed
+release transaction validates candidate configuration and can roll it back with
+the previous binary. Historical migration tooling under `fleet/` targets
+specific older deployments, not current configuration templates.
 
 ## Configuration
 
@@ -355,10 +375,6 @@ cluster_directory = "/var/lib/sccache-cluster/scheduler"
 # Existing distributed jobs can therefore drain without being interrupted.
 maintenance_drain_file = "/run/sccache-scheduler-maintenance-drain"
 
-[job_slack]
-static_jobs = 0
-percent = 200.0
-
 [client_auth]
 type = "token"
 token = "my client token"
@@ -366,31 +382,38 @@ token = "my client token"
 [server_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
+
+[native_cache]
+public_addr = "127.0.0.1:10602"
+index_directory = "/var/lib/sccache-native-index/scheduler"
+idle_timeout_secs = 120
+max_sessions = 128
+max_result_bytes = 1073741824
+max_result_blobs = 1024
+max_tree_bytes = 21474836480
+max_tree_blobs = 200000
+http_threads = 256
+max_metadata_bytes = 67108864
+result_catalog_bytes = 536870912
 ```
 
 
 #### Admission policy
 
-The `[job_slack]` section is required. For a worker advertising `C` CPUs,
-the limit on outstanding assignments is `max(1, ceil(C)) + static_jobs + floor(C * percent / 100)`.
-A worker advertising zero effective CPUs can still accept at least one job. The
-example admits three assignments per advertised CPU, including assignments
-waiting for toolchain transfer and assignment RPCs. It does not change the
-worker's execution width. Negative or nonfinite percentages are rejected.
+The scheduler derives the reservation limit from each worker's advertised
+native dispatcher capacity, not its CPU count. Admission also considers live
+reservations, worker health, and staging/placement estimates. Compiler slots
+are a separate limit; reservations can include actions still staging inputs.
 
-Status reports `max_jobs` (the sum of individual worker limits) and
-`available_jobs` (the sum of each worker's remaining slots, or zero while
-draining). When a worker reduces its advertised width, its existing jobs
-are not cancelled. Consequently available slots need not equal the fleet
-limit minus aggregate in-progress jobs.
-
-Upgrade all clients and the scheduler together for protocol 5, adding the
-required configuration before starting the new scheduler. Remove the former
-scheduler slack environment variables; they no longer participate in admission.
+Status reports `max_jobs` (the sum of advertised reservation capacities) and
+`available_jobs` (the sum of eligible worker headroom, or zero while draining).
+Existing reservations are not cancelled simply because a worker reduces its
+advertised capacity. Available slots need not equal the fleet limit minus
+aggregate in-progress jobs.
 
 #### Maintenance drain
 
-If `maintenance_drain_file` is configured, creating that file makes the scheduler refuse new job allocations with the normal allocation-failure response while continuing to accept worker heartbeats and job-state transitions for already assigned jobs. Clients therefore fall back to local compilation while the existing distributed queue drains. Removing the file immediately restores allocations. The additive `GET /api/v1/scheduler/drain_status` endpoint returns `1` while draining and `0` otherwise; the scheduler status reports zero available admission slots while draining.
+If `maintenance_drain_file` is configured, creating that file makes the scheduler refuse new job allocations with the normal allocation-failure response while continuing to accept worker heartbeats and job-state transitions for already assigned jobs. New distributed compilations cannot be admitted during the drain; there is no local compilation fallback. Removing the file immediately restores allocations. The additive `GET /api/v1/scheduler/drain_status` endpoint returns `1` while draining and `0` otherwise; the scheduler status reports zero available admission slots while draining.
 
 The drain file path must be absolute. The scheduler only checks for its existence; a privileged service manager or deployment tool should create and remove it.
 
@@ -463,12 +486,13 @@ type = "DANGEROUSLY_INSECURE"
 ```
 
 
-# Building the Distributed Server Binaries
+## Building distributed binaries
 
-Until these binaries [are included in releases](https://github.com/mozilla/sccache/issues/393) I've put together a Docker container that can be used to easily build a release binary:
-```
-docker run -ti --rm -v $PWD:/sccache luser/sccache-musl-build:0.1 /bin/bash -c "cd /sccache; cargo build --release --target x86_64-unknown-linux-musl --features=dist-server && strip target/x86_64-unknown-linux-musl/release/sccache && cd target/x86_64-unknown-linux-musl/release/ && tar czf sccache.tar.gz sccache"
-```
+Use the repository's pinned release workflow or the native fleet build
+configuration described in [contrib/codeandsolder/README.md](../contrib/codeandsolder/README.md).
+The unified binary supports client and peer subcommands. Compute peers require
+Linux and Bubblewrap; the historical standalone archive-builder images are not
+supported.
 
 ## Local scheduler status dashboard
 
@@ -580,8 +604,9 @@ CAS logical accounting, garbage collection and directional network estimates, in
 concurrent-capacity groups. CAS/network samples have their own cadence and
 are not recomputed in response to scheduler mutations.
 All scheduler-owned reservations, including assignment RPCs in flight, are
-available through a searchable, paginated table. Native admission headroom is shown directly. CAS execution describes the
-transport/execution protocol, not the compiler's target architecture. Native job rows include the executable basename,
+available through a searchable, paginated table. Native admission headroom is shown directly, once per worker.
+The worker label distinguishes CAS execution from storage-only peers based on advertised compiler slots,
+not instantaneous CPU load or the compiler's target architecture. Native job rows include the executable basename,
 Rust crate name or declared output basename, explicit target when present,
 requester identity and total/remaining input bytes and blob counts. The Jobs
 tab supports multi-term search, a phase filter, sorting by age, input backlog,
@@ -660,6 +685,21 @@ reclaimable bytes; pinned and shared content cannot be reclaimed by a single
 root. The read-only scan is best effort for concurrent filesystem changes and
 does not invoke eviction. Per-worker summaries accompany existing heartbeats;
 do not sum replicated host content to infer cluster-wide uniqueness.
+
+Daemon statistics use one ingestion path for local compile outcomes and
+private executor deltas. CLI `--zero-stats` and executor drain reset only the
+current snapshot; direct metrics retain monotonic process-lifetime counters.
+Counters and accumulated durations saturate at their representation limits.
+Compiler rejection and crate-type details are classified into finite labels;
+the optional diagnostic log retains the original invocation detail. Unknown
+language labels collapse to `other`. The first 128 canonical peer identities
+are retained for the daemon lifetime; subsequent identities and invalid peer
+labels aggregate into `other`, including across CLI resets. All counts
+remain represented up to saturation. Inconsistent executor label totals are
+rejected before mutation. Scheduler status is refreshed at the metrics
+heartbeat; a disconnected status clears capacity gauges and fleet maximum
+panels select connected clients only. If a process stops emitting entirely,
+the metrics backend's usual stale-series handling applies.
 
 With direct metrics enabled, the client samples each legacy cache tier every
 five minutes independently of compilation. Disk reports indexed serialized

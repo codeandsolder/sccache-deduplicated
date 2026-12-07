@@ -10,8 +10,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, ActionKey, BuildPath, CommandInput, ContentId, ExecutionSpec, OutputSpec,
-    ResultId, ResultManifest, TreeId, TreeManifest, identity::typed_digest, wire::ActionRequest,
+    ActionFingerprint, ActionKey, BlobRef, BuildPath, CommandInput, ContentId, ExecutionSpec,
+    OutputSpec, ResultId, ResultManifest, TreeId, TreeManifest, identity::typed_digest,
+    wire::ActionRequest,
 };
 
 mod graph;
@@ -41,12 +42,22 @@ pub enum ArtifactRole {
     RustCodegen,
 }
 
+/// The actual native-link archive view is derived from one exact original
+/// artifact. This is path-scoped frontend evidence, never a global digest
+/// alias or a substitution of the admitted execution tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveInputProjection {
+    pub original: BlobRef,
+    pub projected: BlobRef,
+}
+
 /// Frontend observations made at the actual native compiler boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontendEvidence {
     pub coordinates: CoordinateMappings,
     pub externs: BTreeSet<BuildPath>,
     pub outputs: BTreeMap<String, ArtifactRole>,
+    pub archive_projections: BTreeMap<crate::TreePath, ArchiveInputProjection>,
 }
 
 /// Immutable declaration of the exact admitted input and output contracts.
@@ -94,7 +105,7 @@ impl ActionProvenance {
     /// Returns an error if serialization fails.
     pub fn id(&self) -> Result<ContentId> {
         Ok(ContentId(typed_digest(
-            b"sccache-action-provenance-v3\0",
+            b"sccache-action-provenance-v4\0",
             self,
         )?))
     }
@@ -160,6 +171,55 @@ impl ActionProvenance {
                     ArtifactRole::RustCodegen => output.kind == crate::OutputKind::GeneratedTree,
                 },
                 "frontend output role disagrees with output contract"
+            );
+        }
+        Ok(())
+    }
+
+    /// Return the frontend's archive derivation only at the actual observed
+    /// root path and for the exact admitted projected content.
+    #[must_use = "projection evidence belongs to a particular input placement"]
+    pub fn archive_projection(&self, input: &ObservedInput) -> Option<ArchiveInputProjection> {
+        let InputLocation::Root(path) = &input.location else {
+            return None;
+        };
+        let projection = self.frontend.archive_projections.get(path)?;
+        (input.blob == Some(projection.projected)).then_some(*projection)
+    }
+
+    /// The original producer identity of an actual observed input. The
+    /// execution input identity itself remains unchanged.
+    #[must_use = "trace producer edges through the original exact artifact"]
+    pub fn producer_blob(&self, input: &ObservedInput) -> Option<BlobRef> {
+        self.archive_projection(input)
+            .map_or(input.blob, |projection| Some(projection.original))
+    }
+
+    fn verify_archive_projections(&self, root: &TreeManifest) -> Result<()> {
+        for (path, projection) in &self.frontend.archive_projections {
+            ensure!(
+                projection.original != projection.projected,
+                "unchanged archive projection"
+            );
+            let absolute = BuildPath::new([b"/", path.as_bytes()].concat())?;
+            ensure!(
+                !self
+                    .mounts
+                    .keys()
+                    .any(|mount| absolute.within(mount.as_bytes())),
+                "projected archive hidden by mount"
+            );
+            let entry = match root.entries.get(path) {
+                Some(crate::TreeEntry::Hardlink(target)) => root.entries.get(target),
+                entry => entry,
+            };
+            ensure!(
+                matches!(entry, Some(crate::TreeEntry::File { blob, .. }) if *blob == projection.projected),
+                "archive projection differs from admitted input"
+            );
+            ensure!(
+                self.references_blob(projection.projected),
+                "archive projection lacks immutable source reference"
             );
         }
         Ok(())
@@ -305,6 +365,7 @@ impl ActionProvenance {
         self.request.root.verify(root.id()?)?;
         self.verify_contract(trees)?;
         self.verify_frontend(&self.frontend)?;
+        self.verify_archive_projections(&root)?;
         Ok(root)
     }
 

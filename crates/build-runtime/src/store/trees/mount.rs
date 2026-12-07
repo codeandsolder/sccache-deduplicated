@@ -32,7 +32,7 @@ use crate::{MaterializationStats, MaterializedTree};
 const TTL: Duration = Duration::from_secs(3600);
 
 enum Kind {
-    Directory(BTreeMap<OsString, INodeNo>),
+    Directory(Vec<(OsString, INodeNo)>),
     File(BlobRef),
     Symlink(Vec<u8>),
 }
@@ -42,6 +42,20 @@ struct Node {
     metadata: TreeMetadata,
     parent: INodeNo,
     nlink: u32,
+}
+
+// FUSE page-cache reads must deliver the entire requested logical range
+// except at true EOF. A short Read after a later frame fails must not be
+// interpreted by the kernel as zero-filled data.
+fn read_file_range(reader: &mut BlobReader, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+    let count = usize::try_from(reader.len().saturating_sub(offset).min(u64::from(size)))
+        .map_err(io::Error::other)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(io::Error::other)?;
+    out.resize(count, 0);
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(&mut out)?;
+    Ok(out)
 }
 
 struct OpenHandles {
@@ -58,16 +72,17 @@ struct VirtualFs {
 }
 
 impl VirtualFs {
-    fn new(lease: Arc<TreeLease>) -> Result<Self> {
+    fn new(lease: Arc<TreeLease>, check: &mut crate::Checkpoint<'_>) -> Result<Self> {
         let root = lease.manifest().root;
         let mut nodes = vec![Node {
-            kind: Kind::Directory(BTreeMap::new()),
+            kind: Kind::Directory(Vec::new()),
             metadata: root,
             parent: INodeNo::ROOT,
             nlink: 2,
         }];
         let mut paths = BTreeMap::from([(Vec::new(), INodeNo::ROOT)]);
         for (path, entry) in &lease.manifest().entries {
+            check()?;
             if matches!(entry, TreeEntry::Hardlink(_)) {
                 continue;
             }
@@ -79,7 +94,7 @@ impl VirtualFs {
                 .get(parent_path)
                 .context("missing FUSE parent directory")?;
             let (kind, metadata) = match entry {
-                TreeEntry::Directory(meta) => (Kind::Directory(BTreeMap::new()), *meta),
+                TreeEntry::Directory(meta) => (Kind::Directory(Vec::new()), *meta),
                 TreeEntry::File { blob, metadata } => (Kind::File(*blob), *metadata),
                 TreeEntry::Symlink { target, modified } => (
                     Kind::Symlink(target.clone()),
@@ -102,12 +117,7 @@ impl VirtualFs {
             let Kind::Directory(children) = &mut parent_node.kind else {
                 anyhow::bail!("FUSE parent is not a directory");
             };
-            ensure!(
-                children
-                    .insert(OsStr::from_bytes(name).to_owned(), ino)
-                    .is_none(),
-                "duplicate FUSE child"
-            );
+            children.push((OsStr::from_bytes(name).to_owned(), ino));
             if is_dir {
                 parent_node.nlink = parent_node
                     .nlink
@@ -117,6 +127,7 @@ impl VirtualFs {
             paths.insert(bytes.to_vec(), ino);
         }
         for (path, entry) in &lease.manifest().entries {
+            check()?;
             let TreeEntry::Hardlink(target) = entry else {
                 continue;
             };
@@ -130,9 +141,13 @@ impl VirtualFs {
             let ino = *paths
                 .get(target.as_bytes())
                 .context("missing FUSE hardlink target")?;
-            let Kind::File(_) = nodes[usize::try_from(ino.0 - 1)?].kind else {
-                anyhow::bail!("hardlink targets must be regular files");
-            };
+            ensure!(
+                matches!(
+                    nodes[usize::try_from(ino.0 - 1)?].kind,
+                    Kind::File(_) | Kind::Symlink(_)
+                ),
+                "hardlink target must be a regular file or symlink"
+            );
             let target = &mut nodes[usize::try_from(ino.0 - 1)?];
             target.nlink = target
                 .nlink
@@ -141,13 +156,9 @@ impl VirtualFs {
             let Kind::Directory(children) = &mut nodes[usize::try_from(parent.0 - 1)?].kind else {
                 anyhow::bail!("FUSE hardlink parent is not a directory");
             };
-            ensure!(
-                children
-                    .insert(OsStr::from_bytes(name).to_owned(), ino)
-                    .is_none(),
-                "duplicate FUSE hardlink"
-            );
+            children.push((OsStr::from_bytes(name).to_owned(), ino));
         }
+        Self::sort_children(&mut nodes, check)?;
         Ok(Self {
             lease,
             nodes,
@@ -158,6 +169,23 @@ impl VirtualFs {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         })
+    }
+
+    fn sort_children(nodes: &mut [Node], check: &mut crate::Checkpoint<'_>) -> Result<()> {
+        // The namespace is immutable after construction. A sorted array
+        // preserves byte-name order for lookup and makes continuation cookies
+        // direct indices instead of walking the preceding tree entries.
+        for node in nodes {
+            check()?;
+            if let Kind::Directory(children) = &mut node.kind {
+                children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                ensure!(
+                    children.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                    "duplicate FUSE child"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn node(&self, ino: INodeNo) -> Option<&Node> {
@@ -210,7 +238,10 @@ fn timestamp(ts: TreeTimestamp) -> Result<SystemTime> {
 impl Filesystem for VirtualFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let found = self.node(parent).and_then(|node| match &node.kind {
-            Kind::Directory(children) => children.get(name).copied(),
+            Kind::Directory(children) => children
+                .binary_search_by(|(child, _)| child.as_os_str().cmp(name))
+                .ok()
+                .map(|index| children[index].1),
             _ => None,
         });
         match found.and_then(|ino| self.attr(ino).ok()) {
@@ -278,7 +309,8 @@ impl Filesystem for VirtualFs {
             reply.ok();
             return;
         }
-        for (idx, (name, &child)) in children.iter().enumerate().skip(offset.saturating_sub(2)) {
+        for (idx, (name, child)) in children.iter().enumerate().skip(offset.saturating_sub(2)) {
+            let child = *child;
             let kind = match self.node(child).map(|node| &node.kind) {
                 Some(Kind::Directory(_)) => FileType::Directory,
                 Some(Kind::File(_)) => FileType::RegularFile,
@@ -320,7 +352,14 @@ impl Filesystem for VirtualFs {
             .lease
             .inner
             .blob_encoding(blob.id)
-            .and_then(|encoding| BlobReader::open(File::open(path)?, encoding));
+            .and_then(|encoding| {
+                let reader = BlobReader::open(File::open(path)?, encoding)?;
+                ensure!(
+                    reader.len() == blob.size,
+                    "virtual CAS file length mismatch"
+                );
+                Ok(reader)
+            });
         match opened {
             Ok(reader) => {
                 let Ok(mut handles) = self.handles.lock() else {
@@ -370,12 +409,8 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EIO);
             return;
         };
-        let mut out = vec![0; size as usize];
-        let result = reader
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| reader.read(&mut out));
-        match result {
-            Ok(n) => reply.data(&out[..n]),
+        match read_file_range(&mut reader, offset, size) {
+            Ok(out) => reply.data(&out),
             Err(error) => {
                 log::error!("virtual CAS decode failed: {error}");
                 reply.error(Errno::EIO);
@@ -417,8 +452,13 @@ pub struct ReadOnlyView {
 }
 
 impl ReadOnlyView {
-    pub(crate) fn mount_fuse(lease: Arc<TreeLease>, parent: &Path) -> Result<Self> {
-        let filesystem = VirtualFs::new(Arc::clone(&lease))?;
+    pub(crate) fn mount_fuse(
+        lease: Arc<TreeLease>,
+        parent: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<Self> {
+        let filesystem = VirtualFs::new(Arc::clone(&lease), check)?;
+        check()?;
         let directory = tempfile::Builder::new()
             .prefix("build-fuse-")
             .tempdir_in(parent)?;
@@ -567,7 +607,12 @@ impl MountedTree {
     ///
     /// # Errors
     /// Returns an error for invalid directories, clone failure or I/O failure.
-    pub fn mark_writable(&mut self, relative: &Path) -> Result<()> {
+    pub fn mark_writable(
+        &mut self,
+        relative: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<()> {
+        check()?;
         if self.writable.contains_key(relative) {
             return Ok(());
         }
@@ -587,7 +632,7 @@ impl MountedTree {
                     .map_or_else(|| self.view.lease(), OverlayFiles::lease),
             );
             let parent = self.mutable_directory()?.to_owned();
-            let mut private = lease.materialize(&parent)?;
+            let mut private = lease.materialize(&parent, check)?;
             for existing in self.writable.keys() {
                 private.mark_writable(existing);
             }
@@ -614,7 +659,7 @@ impl MountedTree {
         // directories behind after cleanup.
         self.scratch_directories.push(scratch.clone());
         let mut links = BTreeMap::new();
-        copy_directory(&source, &scratch, &mut links)?;
+        copy_directory(&source, &scratch, &mut links, check)?;
         self.writable.insert(relative.to_owned(), scratch);
         Ok(())
     }
@@ -641,16 +686,23 @@ impl Drop for MountedTree {
     }
 }
 
-fn copy_directory(src: &Path, dst: &Path, links: &mut BTreeMap<(u64, u64), PathBuf>) -> Result<()> {
+fn copy_directory(
+    src: &Path,
+    dst: &Path,
+    links: &mut BTreeMap<(u64, u64), PathBuf>,
+    check: &mut crate::Checkpoint<'_>,
+) -> Result<()> {
+    check()?;
     fs::create_dir(dst)?;
     let src_meta = fs::symlink_metadata(src)?;
     for entry in fs::read_dir(src)? {
+        check()?;
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.is_dir() {
-            copy_directory(&src_path, &dst_path, links)?;
+            copy_directory(&src_path, &dst_path, links, check)?;
         } else if meta.is_symlink() {
             symlink(fs::read_link(&src_path)?, &dst_path)?;
             copy_time(&dst_path, &meta)?;
@@ -659,9 +711,12 @@ fn copy_directory(src: &Path, dst: &Path, links: &mut BTreeMap<(u64, u64), PathB
             if let Some(previous) = links.get(&identity) {
                 fs::hard_link(previous, &dst_path)?;
             } else {
-                let mut source = File::open(&src_path)?;
+                let source = File::open(&src_path)?;
                 let mut target = File::create(&dst_path)?;
-                io::copy(&mut source, &mut target)?;
+                io::copy(
+                    &mut crate::checkpoint::CheckedReader::new(source, check),
+                    &mut target,
+                )?;
                 links.insert(identity, dst_path.clone());
                 fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
                 copy_time(&dst_path, &meta)?;
@@ -700,7 +755,11 @@ impl TreeLease {
     /// Returns an error when the mount, manifest or filesystem is unavailable.
     pub fn mount_readonly(self, parent: &Path) -> Result<MountedTree> {
         Ok(MountedTree::from_view(
-            Arc::new(ReadOnlyView::mount_fuse(Arc::new(self), parent)?),
+            Arc::new(ReadOnlyView::mount_fuse(
+                Arc::new(self),
+                parent,
+                &mut || Ok(()),
+            )?),
             parent,
         ))
     }
@@ -711,6 +770,122 @@ mod tests {
     use super::super::overlay::compatible_regular_file_overlays;
     use super::*;
     use crate::{Eviction, NativeStore};
+
+    #[test]
+    fn large_directory_pages_preserve_sorted_byte_names_and_hardlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let staged = store.stage(&b"content"[..])?;
+        let metadata = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let original = TreePath::new(b"original".to_vec())?;
+        let mut entries = BTreeMap::from([(
+            original.clone(),
+            TreeEntry::File {
+                blob: staged.reference(),
+                metadata,
+            },
+        )]);
+        let mut names = vec![OsString::from("original")];
+        for index in (0..2048).rev() {
+            let name = format!("entry-{index:04}-long-filename-for-pagination");
+            entries.insert(
+                TreePath::new(name.as_bytes().to_vec())?,
+                TreeEntry::Hardlink(original.clone()),
+            );
+            names.push(name.into());
+        }
+        // Construct this directly: a CAS backing filesystem may enforce UTF-8
+        // filenames even though the virtual namespace accepts arbitrary bytes.
+        entries.insert(
+            TreePath::new(b"entry-\xff".to_vec())?,
+            TreeEntry::Symlink {
+                target: b"original".to_vec(),
+                modified: metadata.modified,
+            },
+        );
+        names.push(OsStr::from_bytes(b"entry-\xff").to_owned());
+        names.sort_unstable();
+        let lease = store.publish_tree_pinned(
+            &TreeManifest {
+                root: metadata,
+                entries,
+            },
+            vec![staged],
+        )?;
+        let mounted = lease.mount_readonly(temp.path())?;
+        let actual = fs::read_dir(mounted.root())?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, names);
+        assert_eq!(
+            fs::metadata(mounted.root().join("original"))?.ino(),
+            fs::metadata(
+                mounted
+                    .root()
+                    .join("entry-2047-long-filename-for-pagination")
+            )?
+            .ino()
+        );
+        assert_eq!(
+            fs::read(mounted.root().join(OsStr::from_bytes(b"entry-\xff")))?,
+            b"content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual comparison of continuation-page traversal costs"]
+    fn benchmark_directory_page_traversal() {
+        use std::{hint::black_box, time::Instant};
+        let ordered = (0..65_536u64)
+            .map(|index| (format!("entry-{index:05}"), INodeNo(index + 2)))
+            .collect::<BTreeMap<_, _>>();
+        let indexed = ordered.iter().collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut old_count = 0;
+        for offset in (0..ordered.len()).step_by(64) {
+            for entry in ordered.iter().skip(black_box(offset)).take(64) {
+                black_box(entry);
+                old_count += 1;
+            }
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        let mut new_count = 0;
+        for offset in (0..indexed.len()).step_by(64) {
+            for entry in indexed.iter().skip(black_box(offset)).take(64) {
+                black_box(entry);
+                new_count += 1;
+            }
+        }
+        let new = start.elapsed();
+        assert_eq!(old_count, new_count);
+        println!("65,536 entries, 64/page: tree {old:?}, indexed {new:?}");
+    }
+
+    #[test]
+    fn virtual_read_range_rejects_late_frame_failure_and_clamps_only_at_eof() -> Result<()> {
+        use std::io::Write as _;
+        let (mut reader, input) = crate::blob_codec::corrupt_second_frame_fixture()?;
+        let first = read_file_range(&mut reader, 0, 64)?;
+        assert_eq!(first, input[..64]);
+        assert!(read_file_range(&mut reader, 0, u32::try_from(input.len())?).is_err());
+        assert_eq!(read_file_range(&mut reader, 0, 64)?, first);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abcdefgh")?;
+        let mut reader = BlobReader::open(file.try_clone()?, crate::BlobEncoding::Raw)?;
+        assert_eq!(read_file_range(&mut reader, 6, 8)?, b"gh");
+        assert_eq!(read_file_range(&mut reader, 9, 8)?, [] as [u8; 0]);
+        file.set_len(4)?;
+        assert!(read_file_range(&mut reader, 0, 8).is_err());
+        Ok(())
+    }
 
     #[test]
     fn file_overlay_compatibility_checks_complete_namespace_topology() -> Result<()> {
@@ -865,7 +1040,7 @@ mod tests {
         let store = NativeStore::open(&temp.path().join("store"))?;
         let first = store.capture_tree(&input)?;
         let first_id = first.id();
-        let first_view = store.mount_tree_protected(first, temp.path(), &[])?;
+        let first_view = store.mount_tree_protected(first, temp.path(), &[], &mut || Ok(()))?;
         let cached_root = first_view.root().to_owned();
         fs::write(input.join("src/variable"), b"second version")?;
         fs::set_permissions(
@@ -877,7 +1052,8 @@ mod tests {
         assert_ne!(next.id(), first_id);
         let target_id = next.id();
         let mut next_view =
-            store.mount_tree_protected(next, temp.path(), &[PathBuf::from("out")])?;
+            store
+                .mount_tree_protected(next, temp.path(), &[PathBuf::from("out")], &mut || Ok(()))?;
         assert_eq!(next_view.root(), cached_root);
         let replaced = next_view.overlay_bindings().collect::<Vec<_>>();
         assert_eq!(replaced.len(), 1);
@@ -896,15 +1072,19 @@ mod tests {
         );
         assert_eq!(store.evict_tree(first_id)?, Eviction::Pinned);
         assert_eq!(store.evict_tree(target_id)?, Eviction::Pinned);
-        next_view.mark_writable(Path::new("out"))?;
+        next_view.mark_writable(Path::new("out"), &mut || Ok(()))?;
         fs::write(
             next_view.writable_path(Path::new("out"))?.join("result"),
             b"private output",
         )?;
         assert!(!cached_root.join("out/result").exists());
         let target_lease = store.lookup_tree(target_id)?.context("missing target")?;
-        let fallback =
-            store.mount_tree_protected(target_lease, temp.path(), &[PathBuf::from("src")])?;
+        let fallback = store.mount_tree_protected(
+            target_lease,
+            temp.path(),
+            &[PathBuf::from("src")],
+            &mut || Ok(()),
+        )?;
         assert_eq!(fallback.overlay_bindings().count(), 0);
         assert_ne!(fallback.root(), cached_root);
         drop(fallback);
@@ -933,6 +1113,7 @@ mod tests {
         )?;
         fs::hard_link(input.join("bin/compiler"), input.join("bin/alias"))?;
         symlink("compiler", input.join("bin/link"))?;
+        fs::hard_link(input.join("bin/link"), input.join("bin/link-alias"))?;
         fs::write(input.join("out/original"), b"untouched")?;
         let store = NativeStore::open(&temp.path().join("store"))?;
         let lease = store.capture_tree(&input)?;
@@ -958,11 +1139,23 @@ mod tests {
         assert_eq!(metadata.stx_nlink, 2);
         assert_eq!(fs::read_link(root.join("bin/link"))?, Path::new("compiler"));
         assert_eq!(
+            fs::read_link(root.join("bin/link-alias"))?,
+            Path::new("compiler")
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("bin/link"))?.ino(),
+            fs::symlink_metadata(root.join("bin/link-alias"))?.ino()
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("bin/link-alias"))?.nlink(),
+            2
+        );
+        assert_eq!(
             fs::metadata(root.join("bin/compiler"))?.mode() & 0o777,
             0o755
         );
         assert!(fs::write(root.join("bin/compiler"), b"bad").is_err());
-        mounted.mark_writable(Path::new("out"))?;
+        mounted.mark_writable(Path::new("out"), &mut || Ok(()))?;
         let writable = mounted.writable_path(Path::new("out"))?.to_owned();
         assert_eq!(fs::read(writable.join("original"))?, b"untouched");
         fs::write(writable.join("new"), b"build-output")?;
@@ -989,7 +1182,8 @@ mod tests {
         let store = NativeStore::open(&temporary.path().join("store"))?;
         let original = store.capture_tree(&input)?;
         let mut manifest = original.manifest().clone();
-        let base_view = store.mount_tree_protected(original, temporary.path(), &[])?;
+        let base_view =
+            store.mount_tree_protected(original, temporary.path(), &[], &mut || Ok(()))?;
         let shared_root = base_view.root().to_owned();
         let name = TreePath::new(b"src/source".to_vec())?;
         let mut variants = Vec::new();
@@ -1019,7 +1213,8 @@ mod tests {
                     let shared_root = &shared_root;
                     scope.spawn(move || -> Result<()> {
                         let lease = store.lookup_tree(*id)?.context("variant missing")?;
-                        let mounted = store.mount_tree_protected(lease, scratch, &[])?;
+                        let mounted =
+                            store.mount_tree_protected(lease, scratch, &[], &mut || Ok(()))?;
                         assert_eq!(mounted.root(), shared_root);
                         let changed = mounted.overlay_bindings().collect::<Vec<_>>();
                         assert_eq!(changed.len(), 1);
@@ -1070,7 +1265,7 @@ mod tests {
         let store = NativeStore::open(&parent.join("store"))?;
         let original = store.capture_tree(&input)?;
         let old_id = original.id();
-        let base = store.mount_tree_protected(original, parent, &[])?;
+        let base = store.mount_tree_protected(original, parent, &[], &mut || Ok(()))?;
         let base_root = base.root().to_owned();
 
         fs::write(work.join("source"), b"second")?;
@@ -1081,7 +1276,8 @@ mod tests {
         let newer = store.capture_tree(&input)?;
         let newer_id = newer.id();
         assert_ne!(old_id, newer_id);
-        let mut view = store.mount_tree_protected(newer, parent, &[PathBuf::from("out")])?;
+        let mut view =
+            store.mount_tree_protected(newer, parent, &[PathBuf::from("out")], &mut || Ok(()))?;
         assert_eq!(view.root(), base_root);
         let bindings = view.overlay_bindings().collect::<Vec<_>>();
         assert_eq!(bindings.len(), 1);
@@ -1108,7 +1304,7 @@ mod tests {
             .context("missing materialization counters")?;
         assert_eq!(stats.cloned_files, 0);
         assert_eq!(stats.copied_files, 2);
-        view.mark_writable(Path::new("out"))?;
+        view.mark_writable(Path::new("out"), &mut || Ok(()))?;
         fs::write(
             view.writable_path(Path::new("out"))?.join("private"),
             b"private",
@@ -1139,7 +1335,7 @@ mod tests {
         }
         let store = NativeStore::open(&temp.path().join("store"))?;
         let base = store.capture_tree(&input)?;
-        let cached = store.mount_tree_protected(base, temp.path(), &[])?;
+        let cached = store.mount_tree_protected(base, temp.path(), &[], &mut || Ok(()))?;
         let cached_root = cached.root().to_owned();
         let mut variants = Vec::new();
         let source = store.capture_tree(&input)?;
@@ -1190,7 +1386,8 @@ mod tests {
                     let cached_root = &cached_root;
                     scope.spawn(move || -> Result<()> {
                         let target = store.lookup_tree(*id)?.context("missing variant")?;
-                        let view = store.mount_tree_protected(target, scratch, &[])?;
+                        let view =
+                            store.mount_tree_protected(target, scratch, &[], &mut || Ok(()))?;
                         assert_eq!(view.root(), cached_root);
                         let bindings = view.overlay_bindings().collect::<Vec<_>>();
                         assert_eq!(bindings.len(), 1);
@@ -1239,19 +1436,19 @@ mod tests {
         let scratch_two = temp.path().join("action-two");
         fs::create_dir(&scratch_one)?;
         fs::create_dir(&scratch_two)?;
-        let mut first = store.mount_tree_protected(lease, &scratch_one, &[])?;
+        let mut first = store.mount_tree_protected(lease, &scratch_one, &[], &mut || Ok(()))?;
         let root = first.root().to_owned();
         let cached_tool_inode = fs::metadata(root.join("bin/tool"))?.ino();
         let lease = store.lookup_tree(id)?.context("missing compressed tree")?;
-        let mut second = store.mount_tree_protected(lease, &scratch_two, &[])?;
+        let mut second = store.mount_tree_protected(lease, &scratch_two, &[], &mut || Ok(()))?;
         assert_eq!(root, second.root(), "immutable FUSE tree should be shared");
         assert_eq!(
             fs::metadata(second.root().join("bin/tool"))?.ino(),
             cached_tool_inode
         );
 
-        first.mark_writable(Path::new("out"))?;
-        second.mark_writable(Path::new("out"))?;
+        first.mark_writable(Path::new("out"), &mut || Ok(()))?;
+        second.mark_writable(Path::new("out"), &mut || Ok(()))?;
         assert!(first.private_tree.is_none());
         assert!(second.private_tree.is_none());
         let first_out = first.writable_path(Path::new("out"))?.to_owned();
@@ -1295,9 +1492,9 @@ mod tests {
         fs::hard_link(input.join("lib/shared"), input.join("out/alias"))?;
         let store = NativeStore::open(&temp.path().join("store"))?;
         let lease = store.capture_tree(&input)?;
-        let mut mounted = store.mount_tree_protected(lease, temp.path(), &[])?;
+        let mut mounted = store.mount_tree_protected(lease, temp.path(), &[], &mut || Ok(()))?;
         let immutable_root = mounted.root().to_owned();
-        mounted.mark_writable(Path::new("out"))?;
+        mounted.mark_writable(Path::new("out"), &mut || Ok(()))?;
         assert!(
             mounted.private_tree.is_some(),
             "cross-mount hardlinks need one private materialized tree"
@@ -1329,17 +1526,20 @@ mod tests {
         fs::write(input.join("src/source"), b"first")?;
         let store = NativeStore::open(&temp.path().join("store"))?;
         let lease = store.capture_tree(&input)?;
-        let base = store.mount_tree_protected(lease, temp.path(), &[])?;
+        let base = store.mount_tree_protected(lease, temp.path(), &[], &mut || Ok(()))?;
         let root = base.root().to_owned();
 
         // Preserve the directory metadata so only one immutable regular file
         // changes and the target can reuse the original FUSE mount.
         fs::write(input.join("src/source"), b"second")?;
         let lease = store.capture_tree(&input)?;
-        let mut target = store.mount_tree_protected(lease, temp.path(), &[PathBuf::from("out")])?;
+        let mut target =
+            store.mount_tree_protected(lease, temp.path(), &[PathBuf::from("out")], &mut || {
+                Ok(())
+            })?;
         assert_eq!(target.root(), root);
         assert_eq!(target.overlay_bindings().count(), 1);
-        target.mark_writable(Path::new("out"))?;
+        target.mark_writable(Path::new("out"), &mut || Ok(()))?;
         assert!(target.private_tree.is_some());
         assert_ne!(target.root(), root);
         assert_eq!(target.overlay_bindings().count(), 0);
@@ -1370,7 +1570,7 @@ mod tests {
         let scratch_two = temp.path().join("build-two");
         fs::create_dir(&scratch_one)?;
         fs::create_dir(&scratch_two)?;
-        let first = store.mount_tree_protected(first_lease, &scratch_one, &[])?;
+        let first = store.mount_tree_protected(first_lease, &scratch_one, &[], &mut || Ok(()))?;
         let root = first.root().to_owned();
         let ino = fs::metadata(root.join("artifact"))?.ino();
         assert_eq!(
@@ -1378,7 +1578,7 @@ mod tests {
             b"generated compiler output"
         );
         let second_lease = store.lookup_tree(id)?.context("tree not indexed")?;
-        let second = store.mount_tree_protected(second_lease, &scratch_two, &[])?;
+        let second = store.mount_tree_protected(second_lease, &scratch_two, &[], &mut || Ok(()))?;
         assert_eq!(root, second.root());
         assert_eq!(fs::metadata(second.root().join("artifact"))?.ino(), ino);
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);

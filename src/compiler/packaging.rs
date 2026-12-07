@@ -1,0 +1,271 @@
+//! Concrete native compiler input and deferred toolchain discovery.
+use super::{
+    c::{CInputsPackager, CToolchainPackager},
+    rust::{RustInputsPackager, RustToolchainPackager},
+};
+use crate::{
+    build_runtime::{CompilerResultIdentity, ContentId, MappedTree},
+    dist::pkg::{NativeInputPlan, NativeToolchain},
+    errors::Result,
+};
+
+/// C's driver searches may be normalized only for a proven source contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CToolchainScope {
+    Full,
+    Preprocessed,
+}
+
+/// Rust never needs an unconditionally complete installation inventory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RustToolchainScope {
+    Compiler,
+    Opaque,
+}
+
+/// The C frontend owns source replay and normalized-driver decisions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CPackagingPolicy {
+    Full,
+    Preprocessed,
+    SourceReplay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RustResultPolicy {
+    Semantic,
+    Exact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectDriverStage {
+    Compile,
+    Link,
+}
+
+pub(super) struct SelectedToolchain {
+    pub(super) package: NativeToolchain,
+    pub(super) preprocessed_c: bool,
+    pub(super) additional_code: Vec<std::path::PathBuf>,
+}
+
+/// Input discovery runs before the toolchain scope is selected from the
+/// prepared input manifest. The linker already owns both mapped inventories.
+pub struct NativePackaging(CompilerInventory);
+
+enum CompilerInventory {
+    C(CInputsPackager, CToolchainPackager, CPackagingPolicy),
+    Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
+    DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
+}
+
+pub(super) enum DeferredToolchain {
+    C(CToolchainPackager, CPackagingPolicy),
+    Rust(RustToolchainPackager, RustResultPolicy),
+    DirectDriver(NativeToolchain),
+}
+
+impl NativePackaging {
+    pub(super) const fn c(
+        inputs: CInputsPackager,
+        toolchain: CToolchainPackager,
+        policy: CPackagingPolicy,
+    ) -> Self {
+        Self(CompilerInventory::C(inputs, toolchain, policy))
+    }
+
+    pub(super) const fn rust(
+        inputs: RustInputsPackager,
+        toolchain: RustToolchainPackager,
+        policy: RustResultPolicy,
+    ) -> Self {
+        Self(CompilerInventory::Rust(inputs, toolchain, policy))
+    }
+
+    pub(super) const fn direct_driver(
+        inputs: MappedTree,
+        toolchain: NativeToolchain,
+        stage: DirectDriverStage,
+    ) -> Self {
+        Self(CompilerInventory::DirectDriver(inputs, toolchain, stage))
+    }
+
+    pub(super) const fn is_direct_link(&self) -> bool {
+        matches!(
+            self.0,
+            CompilerInventory::DirectDriver(_, _, DirectDriverStage::Link)
+        )
+    }
+
+    pub(super) fn discover_inputs(self) -> Result<(NativeInputPlan, DeferredToolchain)> {
+        Ok(match self.0 {
+            CompilerInventory::C(inputs, toolchain, policy) => (
+                inputs.native_mapping()?,
+                DeferredToolchain::C(toolchain, policy),
+            ),
+            CompilerInventory::Rust(inputs, toolchain, policy) => (
+                inputs.native_mapping()?,
+                DeferredToolchain::Rust(toolchain, policy),
+            ),
+            CompilerInventory::DirectDriver(mapping, toolchain, _) => (
+                NativeInputPlan {
+                    mapping,
+                    codegen_only: std::collections::BTreeSet::new(),
+                    link_metadata: std::collections::BTreeSet::new(),
+                    link_archives: std::collections::BTreeSet::new(),
+                    source_prefix_maps: None,
+                },
+                DeferredToolchain::DirectDriver(toolchain),
+            ),
+        })
+    }
+}
+
+impl DeferredToolchain {
+    pub(super) const fn uses_opaque_scope(&self) -> bool {
+        matches!(self, Self::Rust(..) | Self::C(..))
+    }
+
+    pub(super) const fn preserves_environment(&self) -> bool {
+        matches!(
+            self,
+            Self::Rust(..) | Self::DirectDriver(_) | Self::C(_, CPackagingPolicy::SourceReplay)
+        )
+    }
+
+    pub(super) const fn is_rust(&self) -> bool {
+        matches!(self, Self::Rust(..))
+    }
+
+    pub(super) fn compiler_result(&self, key: &ContentId) -> Option<CompilerResultIdentity> {
+        matches!(
+            self,
+            Self::C(..) | Self::Rust(_, RustResultPolicy::Semantic)
+        )
+        .then(|| CompilerResultIdentity { semantic: *key })
+    }
+
+    pub(super) fn discover(
+        self,
+        opaque: bool,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<SelectedToolchain> {
+        let (package, preprocessed_c, additional_code) = match self {
+            Self::C(toolchain, policy) => {
+                let preprocessed = policy == CPackagingPolicy::SourceReplay
+                    || (policy == CPackagingPolicy::Preprocessed && !opaque);
+                let scope = if preprocessed {
+                    CToolchainScope::Preprocessed
+                } else {
+                    CToolchainScope::Full
+                };
+                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(command);
+                let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                let package = builder.into_native_toolchain()?;
+                anyhow::ensure!(
+                    !preprocessed || package.search.is_some(),
+                    "C toolchain did not establish its execution environment"
+                );
+                (package, preprocessed, additional_code)
+            }
+            Self::Rust(toolchain, _) => {
+                let scope = if opaque {
+                    RustToolchainScope::Opaque
+                } else {
+                    RustToolchainScope::Compiler
+                };
+                (
+                    toolchain.package_builder(scope)?.into_native_toolchain()?,
+                    false,
+                    Vec::new(),
+                )
+            }
+            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new()),
+        };
+        Ok(SelectedToolchain {
+            package,
+            preprocessed_c,
+            additional_code,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{TreeMetadata, TreePath};
+    use crate::dist::pkg::NativeSearchEnvironment;
+
+    #[test]
+    fn prebuilt_driver_inventory_has_exact_identity_and_intrinsic_stage() -> Result<()> {
+        for stage in [DirectDriverStage::Compile, DirectDriverStage::Link] {
+            let metadata = TreeMetadata::COMPILER_DIRECTORY;
+            let packaging = NativePackaging::direct_driver(
+                MappedTree::new(metadata),
+                NativeToolchain {
+                    mapping: MappedTree::new(metadata),
+                    search: None,
+                },
+                stage,
+            );
+            assert_eq!(packaging.is_direct_link(), stage == DirectDriverStage::Link);
+            let (_, toolchain) = packaging.discover_inputs()?;
+            assert!(
+                toolchain
+                    .compiler_result(&ContentId::of(b"irrelevant"))
+                    .is_none()
+            );
+            assert!(toolchain.preserves_environment());
+            assert!(!toolchain.uses_opaque_scope());
+            assert!(!toolchain.is_rust());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_link_inventory_retains_trees_and_runtime_search() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let tree = |directory: &[u8]| -> Result<MappedTree> {
+            let mut mapping = MappedTree::new(metadata);
+            mapping.add_directory(TreePath::new(directory.to_vec())?)?;
+            Ok(mapping)
+        };
+        let expected_input = tree(b"input")?.prepare()?.id();
+        let expected_toolchain = tree(b"tools")?.prepare()?.id();
+        let inputs = tree(b"input")?;
+        let tools = tree(b"tools")?;
+        let (inputs, toolchain) = NativePackaging::direct_driver(
+            inputs,
+            NativeToolchain {
+                mapping: tools,
+                search: Some(NativeSearchEnvironment {
+                    path: Some(b"/tools".to_vec()),
+                    libraries: Some(b"/lib".to_vec()),
+                }),
+            },
+            DirectDriverStage::Link,
+        )
+        .discover_inputs()?;
+        assert_eq!(inputs.mapping.prepare()?.id(), expected_input);
+        assert!(inputs.codegen_only.is_empty());
+        assert!(inputs.link_metadata.is_empty());
+        assert!(inputs.source_prefix_maps.is_none());
+        let command = crate::compiler::NativeCommand {
+            executable: "/tools/driver".into(),
+            arguments: Vec::new(),
+            env_vars: Vec::new(),
+            cwd: "/".into(),
+        }
+        .into_spec()?;
+        let selection = toolchain.discover(false, &command)?;
+        assert!(!selection.preprocessed_c);
+        let toolchain = selection.package;
+        assert_eq!(toolchain.mapping.prepare()?.id(), expected_toolchain);
+        let search = toolchain
+            .search
+            .ok_or_else(|| anyhow::anyhow!("missing link search contract"))?;
+        assert_eq!(search.path.as_deref(), Some(b"/tools".as_slice()));
+        assert_eq!(search.libraries.as_deref(), Some(b"/lib".as_slice()));
+        Ok(())
+    }
+}

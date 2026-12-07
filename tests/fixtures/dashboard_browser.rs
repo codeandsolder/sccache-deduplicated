@@ -145,11 +145,9 @@ fn snapshot(phase: u64) -> Snapshot {
         compiler_demand: jobs.len(),
         max_jobs: 12,
         available: 12 - jobs.len(),
-        native_available: Some(12 - jobs.len()),
-        native: Some(NativeWorker {
+        native: NativeWorker {
             cache_analytics: Some(analytics().site_summary()),
             reservations: jobs.len(),
-            capacity: 12,
             compiler_active: if phase >= 2 { 2 } else { 1 },
             compiler_slots: 8,
             staging_slots: 2,
@@ -161,7 +159,7 @@ fn snapshot(phase: u64) -> Snapshot {
             input_bytes_per_second: 1_000_000,
             publication_ns: 2_000_000,
             residency_reported: true,
-        }),
+        },
     };
     Snapshot {
         totals: Totals {
@@ -216,6 +214,31 @@ fn snapshot(phase: u64) -> Snapshot {
     }
 }
 
+fn duplicate_misses(phase: u64) -> sccache_build::analytics::DuplicateMisses {
+    sccache_build::analytics::DuplicateMisses {
+        total: sccache_build::analytics::DuplicateTally {
+            new_keys: 20 + phase,
+            identical_outputs: 8 + phase,
+            identical_results: 5 + phase,
+        },
+        payload: sccache_build::analytics::DuplicateTally {
+            new_keys: 10 + phase,
+            identical_outputs: 3 + phase,
+            identical_results: 2 + phase,
+        },
+        zero_byte: sccache_build::analytics::DuplicateTally {
+            new_keys: 8,
+            identical_outputs: 5,
+            identical_results: 3,
+        },
+        no_artifacts: sccache_build::analytics::DuplicateTally {
+            new_keys: 2,
+            identical_outputs: 0,
+            identical_results: 1,
+        },
+    }
+}
+
 fn telemetry(phase: u64) -> NativeTelemetry {
     let rows = if phase == 9 {
         Vec::new()
@@ -266,11 +289,7 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             refreshes: 1,
             ..Default::default()
         }),
-        duplicate_misses: Some(sccache_build::analytics::DuplicateMisses {
-            new_keys: 20 + phase,
-            identical_outputs: 8 + phase,
-            identical_results: 5 + phase,
-        }),
+        duplicate_misses: Some(duplicate_misses(phase)),
         sampled_at: now(),
         result_catalog: Some(ResultCatalogStatus {
             entries: 17,
@@ -285,7 +304,8 @@ fn telemetry(phase: u64) -> NativeTelemetry {
                 registered: 3,
                 action: 2,
                 tree: 1,
-                pending: 1,
+                admitting: 1,
+                pending: 0,
                 publishing: 0,
                 ready: 2,
                 failed: 0,
@@ -297,15 +317,18 @@ fn telemetry(phase: u64) -> NativeTelemetry {
                 bytes: 4096,
             }),
         }),
-        network: vec![NetworkPeer {
-            peer: "fixture-worker".into(),
-            direction: "Send".into(),
-            observed_bytes_per_second: 1_000_000,
-            isolated_bytes_per_second: 0,
-            wire_per_mille: 500,
-            remaining_bytes: 4096,
-            body_bytes: 12288,
-        }],
+        network: (phase != 5)
+            .then(|| NetworkPeer {
+                peer: "fixture-worker".into(),
+                direction: "Send".into(),
+                observed_bytes_per_second: 1_000_000,
+                isolated_bytes_per_second: 0,
+                wire_per_mille: 500,
+                remaining_bytes: 4096,
+                body_bytes: 12288,
+            })
+            .into_iter()
+            .collect(),
         ..Default::default()
     }
 }

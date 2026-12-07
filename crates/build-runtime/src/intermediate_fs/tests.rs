@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::fd::AsRawFd,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -13,33 +13,99 @@ struct Content {
 const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
 const BAD: &[u8] = b"unavailable artifact";
+const THIRD: &[u8] = b"third artifact";
+const EXECUTABLE: &[u8] = b"#!/bin/sh\nexit 37\n";
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
         ensure!(reference.session == self.session, "wrong test session");
         ensure!(
-            [GOOD, OTHER, BAD]
+            [GOOD, OTHER, BAD, THIRD, EXECUTABLE]
                 .iter()
                 .any(|bytes| reference.blob == blob(bytes)),
             "unknown test content"
         );
         Ok(())
     }
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()> {
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         self.authorize(reference)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
         if self.unavailable.load(Ordering::SeqCst) || reference.blob == blob(BAD) {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
         }
-        let bytes = if reference.blob == blob(GOOD) {
-            GOOD
-        } else {
-            OTHER
-        };
+        let bytes = [GOOD, OTHER, THIRD, EXECUTABLE]
+            .into_iter()
+            .find(|bytes| reference.blob == blob(bytes))
+            .context("unknown test content")?;
         destination.write_all(bytes)?;
         Ok(())
     }
 }
+#[test]
+fn verified_spool_counts_only_completed_writes_and_checks_exact_content() -> Result<()> {
+    struct ShortWriter(Vec<u8>);
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = bytes.len().min(3);
+            self.0.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = ShortWriter(Vec::new());
+    let mut verifier = VerifiedSpool::new(&mut output, blob(GOOD));
+    verifier.write_all(GOOD)?;
+    verifier.finish()?;
+    assert_eq!(output.0, GOOD);
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    verifier.write_all(&GOOD[..GOOD.len() - 1])?;
+    assert!(verifier.finish().is_err());
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    verifier.write_all(&[0; GOOD.len()])?;
+    assert!(verifier.finish().is_err());
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    assert!(verifier.write_all(&[GOOD, b"!"].concat()).is_err());
+    assert!(verifier.finish().is_err());
+
+    VerifiedSpool::new(Vec::new(), blob(b"")).finish()?;
+    Ok(())
+}
+
+#[test]
+fn directory_snapshot_handle_survives_concurrent_final_forget() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fd: File = rfs::open(temp.path(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?.into();
+    let metadata = fd.metadata()?;
+    let mut namespace = Namespace {
+        root_inode: 0,
+        nodes: BTreeMap::new(),
+        handles: BTreeMap::new(),
+        next: 1,
+    };
+    let (ino, node) = namespace.register(fd, &metadata)?;
+    namespace.forget(ino, 1);
+    assert!(!namespace.nodes.contains_key(&ino));
+    // The pinned snapshot descriptor still owns the inode after forget.
+    let handle =
+        namespace.directory_handle(ino, node, vec![(ino, FileType::Directory, ".".into())])?;
+    let entry = namespace
+        .nodes
+        .get(&ino)
+        .context("missing pinned directory")?;
+    assert_eq!(entry.lookups, 0);
+    assert_eq!(entry.opens, 1);
+    namespace.release(handle);
+    assert!(!namespace.nodes.contains_key(&ino));
+    assert!(namespace.handles.is_empty());
+    Ok(())
+}
+
 fn blob(bytes: &[u8]) -> BlobRef {
     BlobRef {
         id: ContentId::of(bytes),
@@ -47,9 +113,8 @@ fn blob(bytes: &[u8]) -> BlobRef {
     }
 }
 fn publish(path: &Path, session: Ticket, bytes: &[u8]) -> Result<()> {
-    let file = File::create_new(path)?;
-    attach_intermediate(
-        &file,
+    create_intermediate(
+        path,
         IntermediateReference {
             session,
             blob: blob(bytes),
@@ -87,7 +152,7 @@ fn verify_metadata_only_access(
     alias: &Path,
     b: &Path,
     content: &Content,
-) -> Result<(File, crate::PreparedTree)> {
+) -> Result<(crate::PinnedInput, crate::PreparedTree)> {
     fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
     assert_eq!(fs::metadata(alias)?.mode() & 0o777, 0o640);
     assert_eq!(fs::metadata(alias)?.ino(), fs::metadata(moved)?.ino());
@@ -104,19 +169,20 @@ fn verify_metadata_only_access(
     assert_eq!(metadata.stx_nlink, 2);
     assert_eq!(metadata.stx_mode & 0o777, 0o640);
     assert_eq!(
-        intermediate_reference(&crate::open_input_descriptor(alias, false)?)?
+        intermediate_reference(&crate::PinnedInput::open(alias, false)?)?
             .context("missing reference")?
             .blob,
         blob(GOOD)
     );
     // Metadata-only access must not bypass read permissions, even when
     // the inode is already pinned and its CAS reference is known.
-    let pinned = crate::open_input_descriptor(alias, false)?;
+    let pinned = crate::PinnedInput::open(alias, false)?;
     fs::set_permissions(moved, fs::Permissions::from_mode(0o000))?;
     if rustix::process::geteuid().as_raw() != 0 {
         assert!(intermediate_reference(&pinned).is_err());
     }
     fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
+    let pinned = crate::PinnedInput::open(alias, false)?;
     assert_eq!(
         intermediate_reference(&pinned)?
             .context("missing reference after permission restoration")?
@@ -176,6 +242,18 @@ fn mount_fixture(
     Arc<Content>,
     fuser::BackgroundSession,
 )> {
+    mount_fixture_with_limits(session, None)
+}
+
+fn mount_fixture_with_limits(
+    session: Ticket,
+    limits: Option<spool::Limits>,
+) -> Result<(
+    tempfile::TempDir,
+    PathBuf,
+    Arc<Content>,
+    fuser::BackgroundSession,
+)> {
     let scratch = tempfile::tempdir()?;
     let mount = scratch.path().join("mount");
     let backing = scratch.path().join("backing");
@@ -188,22 +266,93 @@ fn mount_fixture(
         fetches: AtomicUsize::new(0),
         unavailable: AtomicBool::new(false),
     });
-    let filesystem = mount_intermediates(
+    let filesystem = mount_with_limits(
         &mount,
         &backing,
         &spool,
         session,
         Arc::clone(&content) as Arc<dyn IntermediateContent>,
+        limits.map_or_else(|| spool::Limits::for_scratch(&spool), Ok)?,
     )?;
     Ok((scratch, mount, content, filesystem))
 }
 
 #[test]
 #[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_reference_can_execute_with_publication_descriptor_still_open() -> Result<()> {
+    let session = Ticket([23; 32]);
+    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let staging = mount.join("staging");
+    let destination = mount.join("executable");
+    let reference = IntermediateReference {
+        session,
+        blob: blob(EXECUTABLE),
+    };
+    let mut writer = File::create_new(&staging)?;
+    assert!(attach_intermediate(&writer, reference).is_err());
+    writer.write_all(EXECUTABLE)?;
+    writer.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let error = std::process::Command::new(&staging)
+        .status()
+        .expect_err("writable logical inode must not execute");
+    assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+    drop(writer);
+    fs::remove_file(&staging)?;
+    let publication = File::from(rfs::open(
+        &staging,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    attach_intermediate(&publication, reference)?;
+    publication.set_permissions(fs::Permissions::from_mode(0o700))?;
+    fs::rename(&staging, &destination)?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    // Keep the publication descriptor alive across exec. A write-open
+    // descriptor on the same logical inode would produce ETXTBSY.
+    let status = std::process::Command::new(&destination).status()?;
+    assert_eq!(status.code(), Some(37));
+    assert_eq!(publication.metadata()?.len(), reference.blob.size);
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
+    drop(publication);
+    drop(filesystem);
+    Ok(())
+}
+
+fn verify_retained_directory_capture(mount: &Path, content: &Content) -> Result<()> {
+    let directory =
+        crate::PreparedTree::capture_directory(&File::open(mount)?, &mut || Ok(()), |file, _| {
+            let reference = intermediate_reference(file)?.context("missing retained reference")?;
+            Ok(Some((
+                reference.blob,
+                crate::ReferenceBlobProvider::retained(reference.session, |_| {
+                    anyhow::bail!("unexpected content read")
+                }),
+            )))
+        })?;
+    assert_eq!(directory.referenced_blobs().count(), 2);
+    assert_eq!(
+        directory.manifest().entries[b"dangling-alias".as_slice()],
+        crate::TreeEntry::Hardlink(crate::TreePath::new(b"dangling".to_vec())?)
+    );
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
 fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> Result<()> {
     let session = Ticket([7; 32]);
-    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let (scratch, mount, content, filesystem) = mount_fixture(session)?;
     assert_eq!(intermediate_session(&mount)?, Some(session));
+    // Both ordinary and leased files on a private userspace filesystem
+    // have the same credential-sensitive descriptor classification.
+    let ordinary = mount.join("ordinary");
+    fs::write(&ordinary, b"local data")?;
+    assert!(is_fuse(&File::open(&ordinary)?)?);
+    assert!(!is_fuse(&File::open(
+        scratch.path().join("backing/ordinary")
+    )?)?);
+    fs::remove_file(ordinary)?;
     let a = mount.join("a");
     let b = mount.join("b");
     let c = mount.join("c");
@@ -221,6 +370,7 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     verify_dangling_symlink_hardlink(&mount)?;
 
     let _metadata_guards = verify_metadata_only_access(&moved, &alias, &b, &content)?;
+    verify_retained_directory_capture(&mount, &content)?;
     let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567);
     let data = File::open(&moved)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
@@ -233,7 +383,7 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     drop(data);
     assert!(File::open(&c).is_err());
     assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
-    assert!(intermediate_reference(&crate::open_input_descriptor(&c, false)?)?.is_some());
+    assert!(intermediate_reference(&crate::PinnedInput::open(&c, false)?)?.is_some());
     std::thread::scope(|scope| -> Result<()> {
         let left = scope.spawn(|| fs::read(&symlink));
         let right = scope.spawn(|| fs::read(&b));
@@ -259,7 +409,10 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     let mut writable = fs::OpenOptions::new().append(true).open(&alias)?;
     writable.write_all(b"!")?;
     drop(writable);
-    assert_eq!(intermediate_reference(&File::open(&moved)?)?, None);
+    assert_eq!(
+        intermediate_reference(&crate::PinnedInput::open(&moved, false)?)?,
+        None
+    );
     assert_eq!(fs::read(&moved)?, [GOOD, b"!"].concat());
     assert_eq!(fs::read(&b)?, GOOD);
     File::create(&c)?.write_all(b"replacement")?;
@@ -268,11 +421,27 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     let bad = mount.join("bad");
     publish(&bad, session, BAD)?;
     assert!(File::open(&bad).is_err());
-    assert!(intermediate_reference(&crate::open_input_descriptor(&bad, false)?)?.is_some());
+    assert!(intermediate_reference(&crate::PinnedInput::open(&bad, false)?)?.is_some());
     // Truncating a leased artifact does not read unavailable old content.
     File::create(&bad)?.write_all(b"replacement")?;
     assert_eq!(fs::read(&bad)?, b"replacement");
     assert_eq!(content.fetches.load(Ordering::SeqCst), 4);
+    // Metadata is observed afresh, including across inode aliases; only
+    // immutable descriptor properties are reused.
+    let mutable = mount.join("mutable");
+    let mutable_alias = mount.join("mutable-alias");
+    fs::write(&mutable, b"old")?;
+    fs::hard_link(&mutable, &mutable_alias)?;
+    let old_inode = fs::metadata(&mutable)?.ino();
+    fs::write(&mutable_alias, b"longer contents")?;
+    assert_eq!(fs::metadata(&mutable)?.len(), 15);
+    fs::remove_file(&mutable)?;
+    fs::create_dir(&mutable)?;
+    assert!(fs::metadata(&mutable)?.is_dir());
+    assert_eq!(fs::metadata(&mutable_alias)?.ino(), old_inode);
+    assert!(fs::metadata(&mutable_alias)?.is_file());
+    assert_eq!(fs::read(&mutable_alias)?, b"longer contents");
+
     let open = File::open(&b)?;
     fs::remove_file(&b)?;
     let mut contents = Vec::new();
@@ -281,6 +450,85 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     drop(open);
     drop(filesystem);
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_spool_eviction_preserves_live_mmap_after_file_close() -> Result<()> {
+    struct Mapping {
+        address: *mut libc::c_void,
+        len: usize,
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this mapping owns the exact range returned by mmap.
+            unsafe { libc::munmap(self.address, self.len) };
+        }
+    }
+
+    let session = Ticket([19; 32]);
+    let (_scratch, mount, content, _filesystem) =
+        mount_fixture_with_limits(session, Some(spool::Limits::testing(1 << 24, 2)))?;
+    let a = mount.join("a");
+    let b = mount.join("b");
+    let c = mount.join("c");
+    publish(&a, session, GOOD)?;
+    publish(&b, session, OTHER)?;
+    publish(&c, session, THIRD)?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    let file = File::open(&a)?;
+    // SAFETY: the verified read-only backing file remains immutable throughout
+    // this test. The successful mmap owns a readable range until munmap.
+    let address = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            GOOD.len(),
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mapping = Mapping {
+        address,
+        len: GOOD.len(),
+    };
+    drop(file);
+    // FUSE RELEASE can occur asynchronously. Keep the second file open
+    // through the admission check so the descriptor bound is deterministic.
+    let second = File::open(&b)?;
+    let error = File::open(&c).expect_err("both spools pinned");
+    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+    drop(second);
+    // Closing a file lets the kernel issue RELEASE, which may run after
+    // close returns. Retry only the explicit pinned-capacity refusal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match fs::read(&c) {
+            Ok(bytes) => {
+                assert_eq!(bytes, THIRD);
+                break;
+            }
+            Err(error)
+                if error.raw_os_error() == Some(libc::EMFILE)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 3);
+    content.unavailable.store(true, Ordering::SeqCst);
+    // The first page fault takes place after eviction and remote failure.
+    // SAFETY: mapping is still live and immutable, with the verified length.
+    let bytes = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), mapping.len) };
+    assert_eq!(bytes, GOOD);
+    drop(mapping);
     Ok(())
 }
 
@@ -323,25 +571,23 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
     let first = mount.join("first");
     let second = mount.join("second");
     let invalid = mount.join("invalid");
-    assert!(project_registry_package(&package, identity, "wrong", session, &invalid).is_err());
+    assert!(package.verify_registry(identity, "wrong").is_err());
+    let verified = package.verify_registry(identity, "crate-1.0.0")?;
     assert!(!invalid.exists());
-    assert!(
-        project_registry_package(&package, identity, "crate-1.0.0", Ticket([0; 32]), &invalid)
-            .is_err()
-    );
+    assert!(project_registry_package(&verified, Ticket([0; 32]), &invalid).is_err());
     assert!(!invalid.exists());
-    project_registry_package(&package, identity, "crate-1.0.0", session, &first)?;
-    project_registry_package(&package, identity, "crate-1.0.0", session, &second)?;
+    project_registry_package(&verified, session, &first)?;
+    project_registry_package(&verified, session, &second)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     let a = first.join("crate-1.0.0/Cargo.toml");
     let b = second.join("crate-1.0.0/Cargo.toml");
     assert_eq!(
-        intermediate_reference(&crate::open_input_descriptor(&a, false)?)?
+        intermediate_reference(&crate::PinnedInput::open(&a, false)?)?
             .context("missing source reference")?
             .blob,
         blob(GOOD)
     );
-    assert!(project_registry_package(&package, identity, "crate-1.0.0", session, &first).is_err());
+    assert!(project_registry_package(&verified, session, &first).is_err());
     fs::write(&a, b"private mutation")?;
     assert_eq!(fs::read(&a)?, b"private mutation");
     assert_eq!(fs::read(&b)?, GOOD);

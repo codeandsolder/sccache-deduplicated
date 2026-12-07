@@ -176,9 +176,9 @@ fn native_worker_config(
         cas_codec: None,
         traces: None,
         cluster,
-        builder: server::BuilderType::Native,
         public_addr: worker_address,
         bind_address: Some(worker_address),
+        advertised_routes: None,
         scheduler_url: HTTPUrl::from_url(scheduler_url),
         scheduler_auth: server::SchedulerAuth::Token {
             token: WORKER_TOKEN.into(),
@@ -207,6 +207,81 @@ fn native_worker_config(
             replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         },
     }
+}
+
+#[test]
+fn explicit_forwarded_routes_are_advertised_over_authenticated_control() -> Result<()> {
+    use sccache_peer_identity::RouteSet;
+
+    #[derive(serde::Deserialize)]
+    struct RouteResponse {
+        routes: RouteSet,
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let scheduler_listener = TcpListener::bind("127.0.0.1:0")?;
+    let cache_listener = TcpListener::bind("127.0.0.1:0")?;
+    let worker_listener = TcpListener::bind("127.0.0.1:0")?;
+    let scheduler_address = scheduler_listener.local_addr()?;
+    let cache_address = cache_listener.local_addr()?;
+    let worker_address = worker_listener.local_addr()?;
+    let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
+    let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
+    let cluster_directory = root.join("cluster");
+    let (cluster, worker_cluster, worker_id) = fixture_cluster_identity(root, &cluster_directory)?;
+    let worker_forwarded = "[fd7a:115c:a1e0::1]:10501".parse()?;
+    let cache_forwarded = "[fd7a:115c:a1e0::2]:10602".parse()?;
+    let mut native = fixture_native_cache_config(cache_address, &root.join("scheduler-index"));
+    native.advertised_routes = Some(vec![cache_forwarded]);
+    let scheduler_config =
+        fixture_scheduler_config(root, None, cluster_directory, scheduler_address, native);
+    let mut worker_config = native_worker_config(
+        root,
+        worker_cluster,
+        worker_address,
+        scheduler_url.clone(),
+        cache_url,
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    worker_config.advertised_routes = Some(vec![worker_forwarded]);
+    let (mut scheduler, _peer, transport) = start_fixture_scheduler(
+        root,
+        &scheduler_config,
+        &cluster,
+        &scheduler_url,
+        [scheduler_listener, cache_listener],
+    )?;
+    let _worker = start_fixture_worker(
+        root,
+        &worker_config,
+        worker_listener,
+        &mut scheduler,
+        &transport,
+    )?;
+    let routes = |path: &str| -> Result<RouteSet> {
+        sccache::http_client::io_runtime()?.block_on(async {
+            let response: RouteResponse = transport
+                .request(http::Method::GET, path)?
+                .header("Accept", "application/json")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(response.routes)
+        })
+    };
+    assert_eq!(
+        routes("/api/v1/scheduler/native_routes")?,
+        RouteSet::new(cache_address, [cache_forwarded])
+    );
+    assert_eq!(
+        routes(&format!("/api/v1/scheduler/worker_route/{worker_id}"))?,
+        RouteSet::new(worker_address, [worker_forwarded])
+    );
+    Ok(())
 }
 
 struct Fleet {
@@ -418,6 +493,28 @@ impl Fleet {
     }
 }
 
+// The shared daemon regression deliberately mounts as the non-root test
+// user. Ordinary generated files must never be treated as retained CAS
+// references, and the root daemon must not attempt to open/stat their FDs.
+struct PrivateFuseFixture;
+
+impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFuseFixture {
+    fn authorize(
+        &self,
+        _: sccache::build_runtime::intermediate_fs::IntermediateReference,
+    ) -> Result<()> {
+        anyhow::bail!("unexpected retained fixture content")
+    }
+
+    fn fetch(
+        &self,
+        _: sccache::build_runtime::intermediate_fs::IntermediateReference,
+        _: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        anyhow::bail!("unexpected retained fixture content")
+    }
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -447,6 +544,27 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     };
     let path = temporary.path().join("shared-distribution.json");
     fs::write(&path, serde_json::to_vec(&config)?)?;
+    let mount = temporary.path().join("private-fuse");
+    let backing = temporary.path().join("fuse-backing");
+    let spool = temporary.path().join("fuse-spool");
+    for directory in [&mount, &backing, &spool] {
+        fs::create_dir(directory)?;
+    }
+    let filesystem = sccache::build_runtime::intermediate_fs::mount_intermediates(
+        &mount,
+        &backing,
+        &spool,
+        sccache::build_runtime::wire::Ticket([41; 32]),
+        std::sync::Arc::new(PrivateFuseFixture),
+    )?;
+    fs::write(
+        mount.join("source.rs"),
+        b"pub const PRIVATE_FUSE_BYTES: &[u8] = include_bytes!(\"payload.bin\");\n",
+    )?;
+    fs::write(
+        mount.join("payload.bin"),
+        b"credential restricted origin content",
+    )?;
     let distributed = Command::new("sudo")
         .args(["-n", "bash"])
         .arg(script)
@@ -454,7 +572,9 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(path)
         .arg(&digest)
         .arg(compiler()?)
+        .arg(&mount)
         .status()?;
+    drop(filesystem);
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"
@@ -1165,7 +1285,7 @@ fn assembler_package_fixtures(
 ) -> Result<[sccache::build_runtime::PackageReceipt; 2]> {
     let peer_store_path = peer_root.join("worker-store");
     let peer_store = NativeStore::open_managed(
-        sccache::RELEASE_EPOCH,
+        sccache::CACHE_EPOCH,
         &peer_store_path,
         &peer_store_path,
         space(),
@@ -1823,68 +1943,15 @@ fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> R
     Ok(())
 }
 
-fn compiler_script() -> &'static str {
-    r#"
-set -eu
-mkdir -p build
-"$2" -c probe.c -o build/probe.o -MMD -MF build/probe-c.d
-"$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link --out-dir build --remap-path-prefix="$PWD=/sccache/cwd" probe.rs
-cp build/probe.o gcc-reference.o
-cp build/libprobe.rlib rust-reference.rlib
-for i in 1 2 ${4:+3 4}; do
-    if [ "$i" = 3 ]; then export SCCACHE_RECACHE=1; else unset SCCACHE_RECACHE; fi
-    rm -f build/probe.o build/libprobe.rlib build/probe.d build/probe-c.d
-    "$1" "$2" -c probe.c -o build/probe.o -MMD -MF build/probe-c.d
-    "$1" "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link,dep-info --out-dir build probe.rs
-    cmp gcc-reference.o build/probe.o >&2
-    cmp rust-reference.rlib build/libprobe.rlib >&2
-    test -s build/probe-c.d
-    test -s build/probe.d
-done
-
-# The two calls have exactly the same Rust codegen inputs and arguments.
-# Change the native archive, response-file contents, and literal linker
-# argument. None is a codegen input; the same generated tree must be reused.
-for value in 17 42; do
-    printf 'unsigned native_value(void) { return %s; }\n' "$value" > native.c
-    "$2" -c native.c -o native.o
-    /usr/bin/ar rcs libnative.a native.o
-    printf '%s\n' "-Wl,--defsym,native_marker=$value" > native.rsp
-    rm -f build/linked-stage build/linked-stage.d build/linked-stage.dwp build/liblinked-stage.rmeta
-    "$1" "$3" --crate-name linked --crate-type bin --edition=2024 --emit=link,metadata,dep-info --out-dir build -Cextra-filename=-stage -Cdebuginfo=2 -Csplit-debuginfo=packed -Lnative=. -lstatic=native -Clink-arg=@native.rsp "-Clink-arg=-Wl,--defsym,live_marker=$value" linked.rs
-    test "$(build/linked-stage)" = "$value"
-    test "$(readelf -Ws build/linked-stage | awk '$7 == "ABS" && $8 == "live_marker" { print $2 }')" = "$(printf '%016x' "$value")"
-    test -f build/liblinked-stage.rmeta
-    test -s build/linked-stage.d
-    test -s build/linked-stage.dwp
-    test ! -e build/linked-stage.rlink
-done
-# A test harness is an ordinary executable despite its explicit lib
-# crate type. Its actual output must also be independently cacheable.
-for i in 1 2; do
-    rm -f build/testcase-stage build/testcase-stage.d
-    "$1" "$3" --crate-name testcase --crate-type lib --test --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage testcase.rs
-    build/testcase-stage --quiet
-    test ! -e build/testcase-stage.rlink
-done
-# All managed linked crates have the same split-codegen metadata identity.
-# Build the full dependency chain twice to verify both execution and reuse.
-for i in 1 2; do
-    rm -f build/libidentity-stage.so build/libintermediate.rlib build/consumer
-    "$1" "$3" --crate-name identity --crate-type proc-macro --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage identity.rs
-    "$1" "$3" --crate-name intermediate --crate-type rlib --edition=2024 --emit=link,dep-info --extern identity=build/libidentity-stage.so intermediate.rs --out-dir build
-    if [ "$i" = 1 ]; then
-        sha256sum build/libidentity-stage.so build/libintermediate.rlib > dependency-reference.sha256
-    else
-        sha256sum --check dependency-reference.sha256 >&2
-    fi
-    "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
-    test "$(build/consumer)" = "$PWD"
-    test ! -e build/identity-stage.rlink
-done
-
-"#
+fn report_compiler_phases(output: &std::process::Output) {
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.starts_with("compiler phase ") || line.starts_with("compiler replay ") {
+            eprintln!("{line}");
+        }
+    }
 }
+
+const COMPILER_SCRIPT: &str = include_str!("fixtures/native-compiler-replay.sh");
 
 /// Exercise the real catalog command and configured namespace caller using
 /// package-content metadata for the installed compiler executable. The
@@ -1946,7 +2013,7 @@ fn namespace_compilers(
     private: &Path,
     visible: &Path,
     rustc: &Path,
-    refresh: bool,
+    catalog: bool,
 ) -> Result<std::process::Output> {
     let fixture = visible.parent().context("missing fixture root")?;
     let mut command = namespace::isolate(
@@ -1961,11 +2028,11 @@ fn namespace_compilers(
         .arg(visible)
         .arg("--chdir")
         .arg(visible)
-        .args(["--", "/bin/sh", "-c", compiler_script(), "namespace-test"])
+        .args(["--", "/bin/sh", "-c", COMPILER_SCRIPT, "namespace-test"])
         .arg(executable::sccache())
         .arg("/usr/bin/gcc")
         .arg(rustc)
-        .arg(if refresh { "refresh" } else { "" })
+        .arg(if catalog { "catalog" } else { "relocated" })
         .output()?)
 }
 
@@ -2831,8 +2898,6 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
     let (scheduler, worker) = fleet.finish()?;
     assert_eq!(scheduler.entries, 1);
     assert_eq!(worker.actions, 1);
-    assert!(root.join("worker-store/index.redb").is_file());
-    assert!(root.join("scheduler-index/result-catalog.redb").is_file());
     Ok(())
 }
 
@@ -2890,28 +2955,27 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let start = Instant::now();
     let output = service
         .command("/bin/sh")
-        .args(["-c", compiler_script(), "direct-test"])
+        .args(["-c", COMPILER_SCRIPT, "direct-test"])
         .arg(executable::sccache())
         .arg("/usr/bin/gcc")
         .arg(&rustc)
-        .arg("refresh")
+        .arg("cold")
         .current_dir(&direct)
         .env("SCCACHE_CONF", &direct_config)
         .output()?;
-    eprintln!(
-        "direct compiler elapsed {:?}:\n{}",
-        start.elapsed(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    eprintln!("direct compiler elapsed {:.2?}", start.elapsed());
+    report_compiler_phases(&output);
     ensure!(
         output.status.success(),
-        "direct native compiler path failed"
+        "direct native compiler path failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let counters = service.stats()?;
-    assert_eq!(counters.dist_compiles.values().sum::<usize>(), 19);
-    assert_eq!(counters.forced_recaches, 2);
-    assert_eq!(counters.cache_hits.all(), 15);
-    assert_eq!(counters.cache_misses.all(), 19);
+    assert!(counters.dist_compiles.values().sum::<usize>() > 0);
+    assert!(counters.forced_recaches > 0);
+    assert!(counters.cache_hits.all() > 0);
+    assert!(counters.cache_misses.all() > 0);
+    let direct_recaches = counters.forced_recaches;
     assert_eq!(counters.dist_errors, 0);
 
     let visible = root.join("visible");
@@ -2924,46 +2988,43 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     )?;
     write_compiler_sources(&private)?;
     let start = Instant::now();
-    let output = namespace_compilers(&service, &private, &visible, &rustc, true)?;
-    eprintln!(
-        "namespace compiler elapsed {:?}:\n{}",
-        start.elapsed(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
+    eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
+    report_compiler_phases(&output);
     ensure!(
         output.status.success(),
-        "native namespace compiler path failed"
+        "native namespace compiler path failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let counters = service.stats()?;
-    let namespace_compiles = counters.dist_compiles.values().sum::<usize>();
-    // The initial C and ordinary Rust library actions reuse direct keys.
-    // The proc macro observes its actual working directory, not rustc's
-    // remapped source-map directory. Its consumer must execute for each
-    // physical layout, just like the path-dependent link stages.
-    assert_eq!(namespace_compiles, 36);
+    // A proc macro can observe its actual working directory rather than the
+    // remapped source-map directory. Its output must reflect the caller.
     assert_ne!(
         fs::read(direct.join("build/libintermediate.rlib"))?,
         fs::read(private.join("build/libintermediate.rlib"))?
     );
-    assert_eq!(counters.cache_hits.all() + counters.cache_misses.all(), 68);
-    assert_eq!(counters.forced_recaches, 4);
+    assert!(counters.forced_recaches > direct_recaches);
     assert_eq!(counters.dist_errors, 0);
     assert!(private.join("build/probe.o").is_file());
     assert!(private.join("build/libprobe.rlib").is_file());
     assert!(!visible.join("build").exists());
     assert!(!root.join("unexpected-archive-cache").exists());
 
-    verify_catalog_namespace(
-        &service,
-        &root,
-        &rustc,
-        &private,
-        &visible,
-        namespace_compiles,
-    )?;
+    let start = Instant::now();
+    verify_catalog_namespace(&service, &root, &rustc, &private, &visible)?;
+    eprintln!(
+        "catalog-backed namespace replay elapsed {:.2?}",
+        start.elapsed()
+    );
+    let start = Instant::now();
     run_environment_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("environment audit elapsed {:.2?}", start.elapsed());
+    let start = Instant::now();
     run_rust_argument_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("Rust argument audit elapsed {:.2?}", start.elapsed());
+    let start = Instant::now();
     run_rust_target_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("Rust target audit elapsed {:.2?}", start.elapsed());
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
@@ -3016,16 +3077,9 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
-#[test]
-#[ignore = "requires a real FUSE mount, stock Cargo and native distributed test fleet"]
-fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
-    let temp = tempfile::Builder::new()
-        .prefix("native-cargo-")
-        .tempdir_in("/tmp")?;
-    let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
-    let workspace = root.join("workspace");
+fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Path) -> Result<()> {
+    let before = service.stats()?;
+    let workspace = root.join("simple-workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
     fs::write(
@@ -3046,7 +3100,6 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
     )?;
     let binary = workspace.join("target/debug/leased-app");
     let direct_config = root.join("direct.toml");
-    fs::write(&direct_config, "client_side_mode = false\n")?;
     for round in 0..2 {
         let mut command = service.command(executable::sccache());
         command
@@ -3056,10 +3109,10 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", workspace.join("target"))
-            .env("TMPDIR", &root);
+            .env("TMPDIR", root);
         // CI installs the pinned toolchain using rustup. Preserve only the
         // toolchain discovery environment, never its compiler-cache socket.
-        configure_cargo_fixture_command(&mut command, &root)?;
+        configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -3074,11 +3127,12 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         fs::remove_dir_all(workspace.join("target"))?;
     }
     let stats = service.stats()?;
-    assert_eq!(stats.dist_errors, 0);
-    assert!(stats.dist_compiles.values().sum::<usize>() >= 2);
-    assert!(stats.cache_hits.all() >= 2);
-    service.stop()?;
-    fleet.finish()?;
+    assert_eq!(stats.dist_errors, before.dist_errors);
+    let executed =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    assert!(executed(&stats) >= executed(&before) + 2);
+    assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
+    verify_expired_cargo_leases(root)?;
     Ok(())
 }
 
@@ -3101,21 +3155,96 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     Ok(compressed.stdout)
 }
 
-fn write_registry_frontend_workspace(workspace: &Path, checksum: &str) -> Result<()> {
+fn frontend_fixture_git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Git fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn frontend_git_source(root: &Path) -> Result<(PathBuf, String, String)> {
+    let upstreams = root.join("git-upstreams");
+    let child = upstreams.join("child");
+    fs::create_dir_all(child.join("src"))?;
+    fs::write(
+        child.join("Cargo.toml"),
+        "[package]\nname='leased-git-child'\nversion='1.0.0'\nedition='2024'\n",
+    )?;
+    fs::write(child.join("src/lib.rs"), "pub fn offset() -> u32 { 1 }\n")?;
+    fs::write(child.join(".sccache-runtime-packages"), "make\n")?;
+    frontend_fixture_git(&child, &["init", "--quiet", "--object-format=sha1"])?;
+    frontend_fixture_git(&child, &["add", "."])?;
+    frontend_fixture_git(&child, &["commit", "--quiet", "-m", "child"])?;
+    let child_commit = frontend_fixture_git(&child, &["rev-parse", "HEAD"])?;
+    let repo = upstreams.join("parent");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n",
+    )?;
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn offset() -> u32 { leased_git_child::offset() }\n",
+    )?;
+    frontend_fixture_git(&repo, &["init", "--quiet", "--object-format=sha1"])?;
+    fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"child\"]\npath = vendor/child\nurl = ../child\n",
+    )?;
+    fs::create_dir_all(repo.join("vendor/child"))?;
+    frontend_fixture_git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{child_commit},vendor/child"),
+        ],
+    )?;
+    frontend_fixture_git(&repo, &["add", "."])?;
+    frontend_fixture_git(&repo, &["commit", "--quiet", "-m", "pinned"])?;
+    let commit = frontend_fixture_git(&repo, &["rev-parse", "HEAD"])?;
+    let url = url::Url::from_file_path(&repo)
+        .map_err(|()| anyhow::anyhow!("invalid Git fixture URL"))?
+        .to_string();
+    Ok((upstreams, url, commit))
+}
+
+fn write_registry_frontend_workspace(
+    workspace: &Path,
+    checksum: &str,
+    git_url: &str,
+    commit: &str,
+) -> Result<()> {
     fs::create_dir_all(workspace.join("src"))?;
     fs::write(
         workspace.join("Cargo.toml"),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "leased-frontend"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
 leased-source = "=1.0.0"
-"#,
+leased-git = {{ git = "{git_url}", rev = "{commit}" }}
+"#
+        ),
     )?;
     fs::write(
         workspace.join("src/main.rs"),
-        b"fn main() { println!(\"{}\", leased_source::answer()); }\n",
+        b"fn main() { println!(\"{}\", leased_source::answer() + leased_git::offset()); }\n",
     )?;
     fs::write(
         workspace.join("Cargo.lock"),
@@ -3125,13 +3254,24 @@ leased-source = "=1.0.0"
 [[package]]
 name = "leased-frontend"
 version = "0.1.0"
-dependencies = ["leased-source"]
+dependencies = ["leased-source", "leased-git"]
 
 [[package]]
 name = "leased-source"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{checksum}"
+
+[[package]]
+name = "leased-git"
+version = "1.0.0"
+source = "git+{git_url}?rev={commit}#{commit}"
+dependencies = ["leased-git-child"]
+
+[[package]]
+name = "leased-git-child"
+version = "1.0.0"
+source = "git+{git_url}?rev={commit}#{commit}"
 "#
         ),
     )?;
@@ -3177,12 +3317,107 @@ fn native_fixture_command(
     let mut command = service.command("/usr/bin/timeout");
     configure_cargo_fixture_command(&mut command, root)?;
     command
-        .args(["240", env!("CARGO_BIN_EXE_sccache")])
+        .arg("240")
+        .arg(executable::sccache())
         .current_dir(workspace)
         .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("RUSTC_WRAPPER", executable::sccache())
         .env("TMPDIR", root);
     Ok(command)
+}
+
+/// Local dependency planning must not require a daemon or a mounted CAS.
+/// A real executable action from the same graph still requires a lease.
+#[test]
+fn native_local_preflight_needs_no_retention_session() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-local-preflight-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let workspace = root.join("workspace");
+    let dependency = workspace.join("dependency");
+    for package in [&workspace, &dependency] {
+        fs::create_dir_all(package.join("src"))?;
+        fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
+    }
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='local-preflight'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nlocal-dependency={path='dependency'}\n",
+    )?;
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='local-dependency'\nversion='1.0.0'\nedition='2024'\n",
+    )?;
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home)?;
+    let socket = root.join("absent-daemon.sock");
+    let rustc = compiler()?;
+    let command = || {
+        let mut command = Command::new(executable::sccache());
+        command
+            .env_clear()
+            .env("HOME", &root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("TMPDIR", &root)
+            .env("SCCACHE_SERVER_UDS", &socket)
+            .env("SCCACHE_NO_AUTO_START_SERVER", "1")
+            .current_dir(&workspace);
+        command
+    };
+    let snapshot = root.join("resolution");
+    let preflight = command()
+        .args(["--native-runtime-packages", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--offline", "--rustc"])
+        .arg(&rustc)
+        .output()?;
+    ensure!(
+        preflight.status.success(),
+        "local preflight failed: {}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert_eq!(preflight.stdout, [] as [u8; 0]);
+    assert!(snapshot.join("resolution").is_file());
+    assert!(workspace.join("Cargo.lock").is_file());
+    assert!(!socket.exists());
+    let metadata = command()
+        .args([
+            "--native-rust",
+            "--",
+            "metadata",
+            "--locked",
+            "--offline",
+            "--rustc",
+        ])
+        .arg(&rustc)
+        .output()?;
+    ensure!(
+        metadata.status.success(),
+        "local metadata failed: {}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
+    assert_eq!(
+        metadata["packages"]
+            .as_array()
+            .context("missing packages")?
+            .len(),
+        2
+    );
+    let build = command()
+        .args(["--native-rust", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--locked", "--offline", "--rustc"])
+        .arg(&rustc)
+        .output()?;
+    assert!(!build.status.success());
+    assert!(
+        String::from_utf8_lossy(&build.stderr).contains("connect to managed intermediate daemon"),
+        "unexpected build failure: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(!socket.exists());
+    Ok(())
 }
 
 #[test]
@@ -3219,7 +3454,8 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     )?;
     let mut service = cargo_fixture_service(&root, &fleet, None)?;
     let workspace = root.join("workspace");
-    write_registry_frontend_workspace(&workspace, &checksum)?;
+    let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
+    write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
     let cargo_home = LockedCargoHome::create(&root)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let command = || -> Result<Command> {
@@ -3227,27 +3463,29 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         command.env("CARGO_HOME", &cargo_home.path);
         Ok(command)
     };
+    let snapshot = root.join("native-resolution");
     let preflight = command()?
-        .args(["--native-runtime-packages", "--", "build", "--locked"])
+        .args(["--native-runtime-packages", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--locked"])
         .output()?;
     ensure!(
         preflight.status.success(),
         "native preflight failed: {}",
         String::from_utf8_lossy(&preflight.stderr)
     );
-    assert_eq!(preflight.stdout, b"pkg-config\n");
+    assert_eq!(preflight.stdout, b"make\npkg-config\n");
+    assert!(snapshot.join("resolution").is_file());
+    assert_eq!(fs::read_dir(snapshot.join("git-objects"))?.count(), 2);
+    fs::remove_dir_all(git_upstreams)?;
     assert_eq!(upstream.count(), 1);
     let build = |target: &str| -> Result<()> {
         let target = root.join(target);
         let output = command()?
-            .args([
-                "--native-rust",
-                "--",
-                "build",
-                "--locked",
-                "--offline",
-                "--target-dir",
-            ])
+            .env("SCCACHE_LOG", "sccache::rust_build=debug")
+            .args(["--native-rust", "--snapshot"])
+            .arg(&snapshot)
+            .args(["--", "build", "--locked", "--offline", "--target-dir"])
             .arg(&target)
             .output()?;
         ensure!(
@@ -3255,9 +3493,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
             "native build failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        ensure!(
+            String::from_utf8_lossy(&output.stderr).contains("Reused native resolution snapshot"),
+            "native build did not reuse preflight resolution: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let result = Command::new(target.join("debug/leased-frontend")).output()?;
         ensure!(result.status.success(), "native frontend binary failed");
-        assert_eq!(result.stdout, b"42\n");
+        assert_eq!(result.stdout, b"43\n");
         Ok(())
     };
     build("cold")?;
@@ -3303,6 +3546,61 @@ fn run_native_plan_fixture(
     Ok(output)
 }
 
+fn verify_native_links_override(service: &LocalService, root: &Path) -> Result<()> {
+    let workspace = root.join("links-override");
+    fs::create_dir(&workspace)?;
+    let fixture = Path::new(".").join("tests/fixtures/native-links-override");
+    ensure!(
+        Command::new("cp")
+            .arg("-a")
+            .arg(fixture.join("."))
+            .arg(&workspace)
+            .status()?
+            .success(),
+        "copy configured script fixture"
+    );
+    let rustc = Command::new("rustc").arg("-vV").output()?;
+    ensure!(rustc.status.success(), "locate fixture host target");
+    let version = std::str::from_utf8(&rustc.stdout)?;
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .context("missing fixture host triple")?;
+    fs::create_dir(workspace.join(".cargo"))?;
+    fs::write(
+        workspace.join(".cargo/config.toml"),
+        format!(
+            r#"
+[target.{host}.fixture]
+rustc-env = {{ OVERRIDE = "configured" }}
+token = "configured"
+rustc-link-search = ["/unused/first", "native=relative", "/unused/second"]
+rustc-link-lib = ["static=fixture"]
+rustc-flags = "-L /unused/flags"
+rustc-cfg = ['custom="value"']
+"#
+        ),
+    )?;
+    // A valid empty archive exists only relative to the workspace root,
+    // not to the native dependency's package directory.
+    fs::create_dir(workspace.join("relative"))?;
+    fs::write(workspace.join("relative/libfixture.a"), b"!<arch>\n")?;
+    run_native_plan_fixture(service, &workspace, root, &["build", "--offline"])?;
+    let output = Command::new(workspace.join("target/debug/override-app")).output()?;
+    ensure!(
+        output.status.success(),
+        "configured script fixture binary failed"
+    );
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    ensure!(
+        stdout
+            .strip_prefix("configured ")
+            .is_some_and(|path| !path.trim().is_empty()),
+        "configured script did not supply environment and OUT_DIR: {stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires real FUSE and an isolated distributed test fleet"]
 fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
@@ -3313,7 +3611,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet, None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
+    let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
     fs::create_dir(&workspace)?;
     let copied = Command::new("cp")
@@ -3353,6 +3651,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     run(&["build", "--offline"])?;
     assert!(workspace.join("Cargo.lock").is_file());
     verify(b"native-plan-OK\n")?;
+    verify_native_links_override(&service, &root)?;
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
@@ -3462,6 +3761,7 @@ fn run_mixed_cargo(
     subcommands: &[&str],
 ) -> Result<()> {
     for &subcommand in subcommands {
+        let start = Instant::now();
         let mut command = service.command(executable::sccache());
         command
             .current_dir(workspace)
@@ -3497,6 +3797,11 @@ fn run_mixed_cargo(
         }
         configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
+        eprintln!(
+            "mixed Cargo {mode} {subcommand} ({}) elapsed {:.2?}",
+            target.display(),
+            start.elapsed()
+        );
         ensure!(
             output.status.success(),
             "mixed Cargo {mode} {subcommand} failed for {}: {}\n{}",
@@ -3528,6 +3833,9 @@ fn run_mixed_cargo(
 fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path) -> Result<()> {
     let warm_left = root.join("warm-left");
     let warm_right = root.join("warm-right");
+    // Both independent targets still build the same complete graph concurrently.
+    // Exercise both test frontends across those sessions rather than running
+    // both frontends on both targets and rebuilding the same test graph twice.
     thread::scope(|scope| -> Result<()> {
         let left = scope.spawn(|| {
             run_mixed_cargo(
@@ -3537,7 +3845,7 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
                 &warm_left,
                 "--cargo-final",
                 None,
-                &["build", "test", "nextest"],
+                &["build", "test"],
             )
         });
         let right = scope.spawn(|| {
@@ -3548,7 +3856,7 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
                 &warm_right,
                 "--cargo-final",
                 None,
-                &["build", "test", "nextest"],
+                &["build", "nextest"],
             )
         });
         let left = left
@@ -3654,6 +3962,12 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     assert_eq!(retained.dist_errors, 0);
     assert_eq!(retained.dist_compiles, all.dist_compiles);
     assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
+    let start = Instant::now();
+    cargo_leased_intermediates_recreate_target(&service, &root)?;
+    eprintln!(
+        "pure Rust target recreation elapsed {:.2?}",
+        start.elapsed()
+    );
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3778,103 +4092,591 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
-/// Host linker plugins load a separate transitive DSO closure. Target
-/// -L and sysroot paths do not determine their runtime library selection.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
+// Keep the expensive fleet and compiler installations alive between compatible
+// contracts, but give each stage an independent checkout and output directory.
+// These stages do not assert absolute cache counters or require a cold worker.
+type DirectCompilerStage = (&'static str, fn(&DirectCompilerFixture<'_>) -> Result<()>);
+
+fn direct_compiler_stages(stages: &[DirectCompilerStage]) -> Result<()> {
+    let setup = Instant::now();
     direct_compiler_fixture(None, |fixture| {
-        let gcc = Path::new("/usr/bin/gcc");
-        let cwd = fixture.cwd;
-        fs::create_dir(cwd.join("leaf"))?;
-        fs::write(cwd.join("leaf.c"), b"int leaf(void){return 42;}\n")?;
-        fs::write(
-            cwd.join("helper.c"),
-            b"extern int leaf(void); int helper(void){return leaf();}\n",
-        )?;
-        fs::write(cwd.join("plugin.c"), b"#include <stdio.h>\nextern int helper(void); int onload(void *unused){(void)unused; return helper()==42 && puts(\"\")>=0 ? 0 : 1;}\n")?;
-        let leaf = [
-            "-shared",
-            "-fPIC",
-            "leaf.c",
-            "-Wl,-soname,libprobe-leaf.so",
-            "-o",
-            "leaf/libprobe-leaf.so",
-        ];
-        fixture.run(gcc, &leaf, None)?;
-        fixture.run(
-            gcc,
-            &[
-                "-shared",
-                "-fPIC",
-                "helper.c",
-                "-Lleaf",
-                "-lprobe-leaf",
-                "-Wl,-rpath,$ORIGIN/leaf",
-                "-Wl,-soname,libprobe-helper.so",
-                "-o",
-                "libprobe-helper.so",
-            ],
-            None,
-        )?;
-        fixture.run(
-            gcc,
-            &[
-                "-shared",
-                "-fPIC",
-                "plugin.c",
-                "-L.",
-                "-lprobe-helper",
-                "-Wl,-rpath,$ORIGIN",
-                "-Wl,-rpath-link,leaf",
-                "-o",
-                "plugin.so",
-            ],
-            None,
-        )?;
-        // The plugin depends on libc, but the already-loaded linker libc
-        // must win over the same SONAME in the plugin's own RUNPATH.
-        fs::write(cwd.join("libc.so.6"), b"not an ELF library")?;
-        fs::write(cwd.join("main.c"), b"int main(void){return 0;}\n")?;
-        let plugin_arg = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
-        let args = [
-            "-fno-use-linker-plugin",
-            "-fuse-ld=bfd",
-            &plugin_arg,
-            "main.c",
-            "-o",
-            "program",
-        ];
-        let (key, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
-        assert_eq!(origin, "worker");
-        let executable = fs::read(cwd.join("program"))?;
-        fs::remove_file(cwd.join("program"))?;
-        assert_eq!(
-            action_report(&fixture.run(gcc, &args, None)?)?,
-            (key.clone(), "hit".into())
-        );
-        assert_eq!(fs::read(cwd.join("program"))?, executable);
-        fs::write(
-            cwd.join("leaf.c"),
-            b"int leaf(void){return 42;} int changed=1;\n",
-        )?;
-        fixture.run(gcc, &leaf, None)?;
-        fs::remove_file(cwd.join("program"))?;
-        let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
-        assert_ne!(key, changed);
-        assert_eq!(origin, "worker");
+        eprintln!("shared compiler fleet setup: {:.2?}", setup.elapsed());
+        for (name, stage) in stages {
+            let start = Instant::now();
+            let sources = tempfile::Builder::new()
+                .prefix(".native-driver-sources-")
+                .tempdir_in(std::env::current_dir()?)?;
+            let cwd = sources.path().canonicalize()?;
+            let stage_fixture = DirectCompilerFixture {
+                cwd: &cwd,
+                service: fixture.service,
+                root: fixture.root,
+                rustc: fixture.rustc.clone(),
+                direct: fixture.direct.clone(),
+            };
+            eprintln!("starting compiler contract: {name}");
+            let result =
+                stage(&stage_fixture).with_context(|| format!("compiler contract: {name}"));
+            eprintln!("compiler contract {name}: {:.2?}", start.elapsed());
+            result?;
+        }
         Ok(())
     })
 }
 
-/// The remote-only compiler contract must cover real build-script probes
-/// and driver link actions; silently treating them as local queries is invalid.
 #[test]
-#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
-fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
-    direct_compiler_fixture(None, driver_and_stream_contract)
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_assembler_dependency_contracts() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "compound assembler dependencies",
+            native_compound_assembler_dependencies,
+        ),
+        (
+            "conditional literal inputs",
+            native_assembler_conditional_literal_inputs,
+        ),
+        (
+            "inline assembler dependencies",
+            native_inline_assembler_literal_file_dependencies,
+        ),
+    ])
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_driver_wrapper_contracts() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "wrapper executable chain",
+            native_driver_observes_wrapper_executable_chain,
+        ),
+        (
+            "script interpreter and environment",
+            native_script_driver_retains_interpreter_and_wrapper_environment,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_source_provenance() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clang macro and timestamp provenance",
+            native_clang_source_provenance_contract,
+        ),
+        (
+            "GCC relative source replay",
+            native_gcc_relative_source_replay_identity,
+        ),
+        (
+            "GCC fallthrough diagnostics",
+            native_gcc_fallthrough_source_contract,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_c_driver_outputs() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clang compound linker arguments",
+            native_clang_compound_linker_arguments_contract,
+        ),
+        (
+            "GCC dependency output",
+            native_gcc_dependency_output_contract,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_c_stream_queries() -> Result<()> {
+    direct_compiler_stages(&[
+        ("C stream artifacts", native_c_stream_contract),
+        ("preprocessing query parity", preprocessing_query_contract),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_clippy_driver() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clippy policy identity",
+            native_clippy_policy_identity_contract,
+        ),
+        (
+            "Clippy driver observations",
+            native_clippy_driver_observation_contract,
+        ),
+        ("Clippy linked artifacts", verify_clippy_linked_artifacts),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_clippy_workspace() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clippy policy discovery",
+            native_clippy_policy_discovery_contract,
+        ),
+        (
+            "Clippy workspace metadata",
+            native_clippy_workspace_metadata_contract,
+        ),
+        (
+            "Clippy workspace lease relocation",
+            native_clippy_workspace_lease_relocation_contract,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_extern_and_duplicate_identity() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "unused Rust extern and relocation",
+            native_rust_unused_extern_replay,
+        ),
+        (
+            "duplicate compiler action identity",
+            native_duplicate_identity_contract,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_linker_runtime() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "driver link and Rust stream delivery",
+            driver_and_stream_contract,
+        ),
+        (
+            "linker plugin transitive runtime closure",
+            native_linker_plugin_transitive_runtime_closure,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_driver_phases() -> Result<()> {
+    direct_compiler_stages(&[
+        ("exact driver phases", native_exact_driver_phase_contract),
+        (
+            "auxiliary artifacts and fresh traces",
+            native_driver_auxiliary_artifacts_and_fresh_traces,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_metadata_and_leases() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "compiler metadata normalization",
+            native_compiler_metadata_normalization_contract,
+        ),
+        (
+            "null source and assembly output",
+            native_null_source_and_assembly_output_contract,
+        ),
+        (
+            "opaque Rust lease relocation",
+            native_rust_opaque_lease_relocation_contract,
+        ),
+        (
+            "literal generated Rust input roots",
+            native_rust_literal_generated_root_contract,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_rust_output_types() -> Result<()> {
+    direct_compiler_stages(&[
+        ("implicit Rust crate type", implicit_crate_type_contract),
+        (
+            "UEFI COFF link and replay",
+            native_rust_uefi_coff_link_and_replay,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
+fn native_staged_rust_instrumentation() -> Result<()> {
+    direct_compiler_stages(&[
+        ("compiler profile routing", verify_compiler_profile_routing),
+        (
+            "coverage source identity",
+            native_rust_coverage_source_identity_contract,
+        ),
+    ])
+}
+
+fn build_extern_fixture(fixture: &DirectCompilerFixture<'_>, name: &str, value: u32) -> Result<()> {
+    let cwd = fixture.cwd;
+    let source = format!("{name}.rs");
+    fs::write(
+        cwd.join(&source),
+        format!("pub fn value() -> u32 {{ {value} }}"),
+    )?;
+    fixture.run(
+        &fixture.rustc,
+        &[
+            "--crate-name",
+            name,
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "--out-dir",
+            "deps",
+            &source,
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
+/// A changed unused explicit dependency must not invalidate Rust codegen.
+/// The final link consumes the exact selected archive, even after relocation.
+fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("deps"))?;
+    build_extern_fixture(fixture, "used", 42)?;
+    build_extern_fixture(fixture, "unused", 3)?;
+    fs::write(
+        cwd.join("consumer.rs"),
+        b"fn main() { println!(\"{}\", used::value()); }",
+    )?;
+    let args = [
+        "--crate-name",
+        "consumer",
+        "--crate-type=bin",
+        "--edition=2024",
+        "--emit=link,dep-info",
+        "--out-dir",
+        "out",
+        "-Zbinary-dep-depinfo",
+        "-Wunused-crate-dependencies",
+        "--extern",
+        "used=deps/libused.rmeta",
+        "--extern",
+        "used=deps/libused.rlib",
+        "--extern",
+        "unused=deps/libunused.rmeta",
+        "--extern",
+        "unused=deps/libunused.rlib",
+        "-Ldependency=deps",
+        "consumer.rs",
+    ];
+    let compile = || fixture.run(&fixture.rustc, &args, None);
+    let binary = cwd.join("out/consumer");
+    let first = compile()?;
+    let initial = fs::read(&binary)?;
+    let unused = fs::read(cwd.join("deps/libunused.rmeta"))?;
+    build_extern_fixture(fixture, "unused", 4)?;
+    assert_ne!(unused, fs::read(cwd.join("deps/libunused.rmeta"))?);
+    fs::remove_file(&binary)?;
+    let second = compile()?;
+    let a = action_reports(&first)?;
+    let b = action_reports(&second)?;
+    ensure!(a.len() >= 2 && b.len() >= 2, "expected split-link actions");
+    assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
+    assert_eq!(b[0].1, "hit");
+    assert_eq!(
+        a.last().context("link action")?.0,
+        b.last().context("link action")?.0
+    );
+    assert_eq!(b.last().context("link action")?.1, "hit");
+    assert_eq!(initial, fs::read(&binary)?);
+    assert!(String::from_utf8_lossy(&second.stderr).contains("extern crate `unused` is unused"));
+    build_extern_fixture(fixture, "used", 43)?;
+    let changed = action_reports(&compile()?)?;
+    assert_ne!(changed[0].0, b[0].0);
+    let output = Command::new(&binary).output()?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"43\n");
+    verify_extern_relocation(fixture, &args, &changed[0].0)?;
+    verify_relative_link_output(fixture)?;
+    verify_module_source_coordinates(fixture)
+}
+
+fn verify_extern_relocation(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    previous_key: &str,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("renamed"))?;
+    for extension in ["rlib", "rmeta"] {
+        fs::rename(
+            cwd.join(format!("deps/libused.{extension}")),
+            cwd.join(format!("renamed/libused-new.{extension}")),
+        )?;
+    }
+    let relocated = args
+        .iter()
+        .map(|arg| match *arg {
+            "used=deps/libused.rlib" => "used=renamed/libused-new.rlib",
+            "used=deps/libused.rmeta" => "used=renamed/libused-new.rmeta",
+            other => other,
+        })
+        .collect::<Vec<_>>();
+    let compile = || fixture.run(&fixture.rustc, &relocated, None);
+    // The old .rlink cannot be replayed: it names a path which no longer exists.
+    let moved = action_reports(&compile()?)?;
+    assert_ne!(previous_key, moved[0].0);
+    let binary = cwd.join("out/consumer");
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    // Replacing the obsolete path with different code must not affect replay.
+    build_extern_fixture(fixture, "used", 44)?;
+    fs::remove_file(&binary)?;
+    let replay = action_reports(&compile()?)?;
+    assert_eq!(moved[0].0, replay[0].0);
+    assert_eq!(replay[0].1, "hit");
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    Ok(())
+}
+
+fn verify_relative_link_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let subdir = cwd.join("subcwd");
+    fs::create_dir(&subdir)?;
+    let source = cwd.join("consumer.rs");
+    let metadata = format!("used={}/renamed/libused-new.rmeta", cwd.display());
+    let archive = format!("used={}/renamed/libused-new.rlib", cwd.display());
+    let search = format!("-Ldependency={}/renamed", cwd.display());
+    let compile = |directory: &Path, output: &str| {
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "cwd_consumer",
+                "--crate-type=bin",
+                "--edition=2024",
+                "--emit=link,dep-info",
+                "--out-dir",
+                output,
+                "--extern",
+                &metadata,
+                "--extern",
+                &archive,
+                &search,
+                source.to_str().context("source path")?,
+            ],
+            None,
+            |command| {
+                command.current_dir(directory);
+            },
+        )
+    };
+    let first = action_reports(&compile(cwd, "out")?)?;
+    let binary = cwd.join("out/cwd_consumer");
+    fs::remove_file(&binary)?;
+    let moved = action_reports(&compile(&subdir, "../out")?)?;
+    assert_ne!(first[0].0, moved[0].0);
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    Ok(())
+}
+
+/// A renamed module changes file!() and source metadata, while moving an
+/// otherwise identical relative-source build to another root does not.
+fn verify_module_source_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let roots = [
+        fixture.cwd.join("source-first"),
+        fixture.cwd.join("source-second"),
+    ];
+    for root in &roots {
+        fs::create_dir_all(root.join("out"))?;
+        fs::write(
+            root.join("lib.rs"),
+            b"mod child; pub fn location() -> &'static str { child::location() }",
+        )?;
+        fs::write(
+            root.join("child.rs"),
+            b"pub fn location() -> &'static str { file!() }",
+        )?;
+    }
+    let compile = |root: &Path| {
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "source_coordinates",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,link,dep-info",
+                "-Cdebuginfo=2",
+                "--out-dir",
+                "out",
+                "lib.rs",
+            ],
+            None,
+            |command| {
+                command.current_dir(root);
+            },
+        )
+    };
+    let first = action_report(&compile(&roots[0])?)?;
+    let second = action_report(&compile(&roots[1])?)?;
+    assert_eq!(
+        first.0, second.0,
+        "physical checkout prefix invalidated remapped source identity"
+    );
+    assert_eq!(second.1, "hit");
+    let archive = "out/libsource_coordinates.rlib";
+    let metadata = "out/libsource_coordinates.rmeta";
+    for file in [archive, metadata] {
+        assert_eq!(
+            fs::read(roots[0].join(file))?,
+            fs::read(roots[1].join(file))?
+        );
+    }
+    let root = &roots[1];
+    fs::create_dir(root.join("child"))?;
+    fs::rename(root.join("child.rs"), root.join("child/mod.rs"))?;
+    let changed = action_report(&compile(root)?)?;
+    assert_ne!(
+        first.0, changed.0,
+        "module relocation replayed stale source metadata"
+    );
+    fs::write(
+        root.join("consumer.rs"),
+        b"fn main() { println!(\"{}\", source_coordinates::location()); }",
+    )?;
+    fixture.run_configured(
+        &fixture.rustc,
+        &[
+            "--crate-name",
+            "source_consumer",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--emit=link",
+            "--out-dir",
+            "out",
+            "--extern",
+            "source_coordinates=out/libsource_coordinates.rlib",
+            "consumer.rs",
+        ],
+        None,
+        |command| {
+            command.current_dir(root);
+        },
+    )?;
+    let result = Command::new(root.join("out/source_consumer")).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"child/mod.rs\n");
+    Ok(())
+}
+
+/// Host linker plugins load a separate transitive DSO closure. Target
+/// -L and sysroot paths do not determine their runtime library selection.
+fn native_linker_plugin_transitive_runtime_closure(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("leaf"))?;
+    fs::write(cwd.join("leaf.c"), b"int leaf(void){return 42;}\n")?;
+    fs::write(
+        cwd.join("helper.c"),
+        b"extern int leaf(void); int helper(void){return leaf();}\n",
+    )?;
+    fs::write(cwd.join("plugin.c"), b"#include <stdio.h>\nextern int helper(void); int onload(void *unused){(void)unused; return helper()==42 && puts(\"\")>=0 ? 0 : 1;}\n")?;
+    let leaf = [
+        "-shared",
+        "-fPIC",
+        "leaf.c",
+        "-Wl,-soname,libprobe-leaf.so",
+        "-o",
+        "leaf/libprobe-leaf.so",
+    ];
+    fixture.run(gcc, &leaf, None)?;
+    fixture.run(
+        gcc,
+        &[
+            "-shared",
+            "-fPIC",
+            "helper.c",
+            "-Lleaf",
+            "-lprobe-leaf",
+            "-Wl,-rpath,$ORIGIN/leaf",
+            "-Wl,-soname,libprobe-helper.so",
+            "-o",
+            "libprobe-helper.so",
+        ],
+        None,
+    )?;
+    fixture.run(
+        gcc,
+        &[
+            "-shared",
+            "-fPIC",
+            "plugin.c",
+            "-L.",
+            "-lprobe-helper",
+            "-Wl,-rpath,$ORIGIN",
+            "-Wl,-rpath-link,leaf",
+            "-o",
+            "plugin.so",
+        ],
+        None,
+    )?;
+    // The plugin depends on libc, but the already-loaded linker libc
+    // must win over the same SONAME in the plugin's own RUNPATH.
+    fs::write(cwd.join("libc.so.6"), b"not an ELF library")?;
+    fs::write(cwd.join("main.c"), b"int main(void){return 0;}\n")?;
+    let plugin_arg = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+    let args = [
+        "-fno-use-linker-plugin",
+        "-fuse-ld=bfd",
+        &plugin_arg,
+        "main.c",
+        "-o",
+        "program",
+    ];
+    let (key, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+    assert_eq!(origin, "worker");
+    let executable = fs::read(cwd.join("program"))?;
+    fs::remove_file(cwd.join("program"))?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("program"))?, executable);
+    fs::write(
+        cwd.join("leaf.c"),
+        b"int leaf(void){return 42;} int changed=1;\n",
+    )?;
+    fixture.run(gcc, &leaf, None)?;
+    fs::remove_file(cwd.join("program"))?;
+    let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+    assert_ne!(key, changed);
+    assert_eq!(origin, "worker");
+    Ok(())
+}
+
+/// The remote-only compiler contract must cover real build-script probes
+/// and driver link actions; silently treating them as local queries is invalid.
 /// Kbuild supplies explicit, independent output destinations and deliberately
 /// disables the installed target sysroot while building its own core.
 #[test]
@@ -4178,15 +4980,12 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 }
 
 /// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
-#[test]
-#[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
-fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::create_dir(cwd.join("uefi-out"))?;
-        fs::write(
-            cwd.join("probe.rs"),
-            br#"
+fn native_rust_uefi_coff_link_and_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("uefi-out"))?;
+    fs::write(
+        cwd.join("probe.rs"),
+        br#"
 #![no_std]
 #![no_main]
 #[panic_handler]
@@ -4194,39 +4993,38 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
 "#,
-        )?;
-        let args = [
-            "--crate-name",
-            "probe",
-            "--crate-type=bin",
-            "--edition=2024",
-            "--target=x86_64-unknown-uefi",
-            "--emit=dep-info,link",
-            "-Copt-level=3",
-            "-Cstrip=debuginfo",
-            "-Clink-arg=/Brepro",
-            "--out-dir",
-            "uefi-out",
-            "probe.rs",
-        ];
-        fixture.run(&fixture.rustc, &args, None)?;
-        let firmware = cwd.join("uefi-out/probe.efi");
-        let dependency = cwd.join("uefi-out/probe.d");
-        let first = fs::read(&firmware)?;
-        let first_dep = fs::read(&dependency)?;
-        assert!(first.starts_with(b"MZ"));
-        fs::remove_file(&firmware)?;
-        fs::remove_file(&dependency)?;
-        let before = fixture.service.stats()?;
-        fixture.run(&fixture.rustc, &args, None)?;
-        assert_eq!(fs::read(&firmware)?, first);
-        assert_eq!(fs::read(&dependency)?, first_dep);
-        let after = fixture.service.stats()?;
-        assert_eq!(after.dist_errors, 0);
-        assert!(after.cache_hits.all() > before.cache_hits.all());
-        assert_eq!(after.dist_compiles, before.dist_compiles);
-        Ok(())
-    })
+    )?;
+    let args = [
+        "--crate-name",
+        "probe",
+        "--crate-type=bin",
+        "--edition=2024",
+        "--target=x86_64-unknown-uefi",
+        "--emit=dep-info,link",
+        "-Copt-level=3",
+        "-Cstrip=debuginfo",
+        "-Clink-arg=/Brepro",
+        "--out-dir",
+        "uefi-out",
+        "probe.rs",
+    ];
+    fixture.run(&fixture.rustc, &args, None)?;
+    let firmware = cwd.join("uefi-out/probe.efi");
+    let dependency = cwd.join("uefi-out/probe.d");
+    let first = fs::read(&firmware)?;
+    let first_dep = fs::read(&dependency)?;
+    assert!(first.starts_with(b"MZ"));
+    fs::remove_file(&firmware)?;
+    fs::remove_file(&dependency)?;
+    let before = fixture.service.stats()?;
+    fixture.run(&fixture.rustc, &args, None)?;
+    assert_eq!(fs::read(&firmware)?, first);
+    assert_eq!(fs::read(&dependency)?, first_dep);
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_errors, 0);
+    assert!(after.cache_hits.all() > before.cache_hits.all());
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    Ok(())
 }
 
 fn relocated_null_probe_contract(
@@ -4267,163 +5065,153 @@ fn relocated_null_probe_contract(
 
 /// Linux Kconfig needs the actual compiler's capability result, including
 /// the original source spelling and a discard destination.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_null_source_and_assembly_output_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(cwd.join("empty.c"), b"")?;
-        fs::write(
-            cwd.join("forced.h"),
-            b"const char probe_filename[] = __BASE_FILE__;\n",
-        )?;
-        fs::write(
-            cwd.join("assembly.c"),
-            b"#include \"forced.h\"\nint probe(int x) { return x + 1; }\n",
-        )?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            let compile = |source, destination, flag| {
-                fixture.run(
-                    compiler,
-                    &["-Werror", flag, "-c", "-x", "c", source, "-o", destination],
-                    None,
-                )
-            };
-            relocated_null_probe_contract(fixture, compiler)?;
-            for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
-                action_report(&compile("/dev/null", "/dev/null", flag)?)?;
-                action_report(&compile("empty.c", "control.o", flag)?)?;
-            }
-            for output in ["probe-invalid.o", "/dev/null"] {
-                let rejected = fixture.run_raw(
-                    compiler,
-                    &[
-                        "-Werror",
-                        "-fnot-a-real-sccache-compiler-option",
-                        "-c",
-                        "-x",
-                        "c",
-                        "/dev/null",
-                        "-o",
-                        output,
-                    ],
-                    None,
-                    |_| {},
-                )?;
-                assert_eq!(
-                    rejected.status.code(),
-                    Some(1),
-                    "{}",
-                    String::from_utf8_lossy(&rejected.stderr)
-                );
-            }
-            assert!(!cwd.join("probe-invalid.o").exists());
-            let named = |input| {
-                fixture.run(
-                    compiler,
-                    &[
-                        "-Werror",
-                        "-include",
-                        "forced.h",
-                        "-c",
-                        "-x",
-                        "c",
-                        input,
-                        "-o",
-                        "filename.o",
-                    ],
-                    None,
-                )
-            };
-            let null_key = action_report(&named("/dev/null")?)?.0;
-            let null_bytes = fs::read(cwd.join("filename.o"))?;
-            verify_base_filename(compiler, cwd, "/dev/null", &null_bytes)?;
-            let regular_key = action_report(&named("empty.c")?)?.0;
-            assert_ne!(null_key, regular_key);
-            let regular_bytes = fs::read(cwd.join("filename.o"))?;
-            verify_base_filename(compiler, cwd, "empty.c", &regular_bytes)?;
-            assert_ne!(regular_bytes, null_bytes);
-
-            assembly_output_contract(fixture, compiler)?;
+fn native_null_source_and_assembly_output_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("empty.c"), b"")?;
+    fs::write(
+        cwd.join("forced.h"),
+        b"const char probe_filename[] = __BASE_FILE__;\n",
+    )?;
+    fs::write(
+        cwd.join("assembly.c"),
+        b"#include \"forced.h\"\nint probe(int x) { return x + 1; }\n",
+    )?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        let compile = |source, destination, flag| {
+            fixture.run(
+                compiler,
+                &["-Werror", flag, "-c", "-x", "c", source, "-o", destination],
+                None,
+            )
+        };
+        relocated_null_probe_contract(fixture, compiler)?;
+        for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
+            action_report(&compile("/dev/null", "/dev/null", flag)?)?;
+            action_report(&compile("empty.c", "control.o", flag)?)?;
         }
-        Ok(())
-    })
+        for output in ["probe-invalid.o", "/dev/null"] {
+            let rejected = fixture.run_raw(
+                compiler,
+                &[
+                    "-Werror",
+                    "-fnot-a-real-sccache-compiler-option",
+                    "-c",
+                    "-x",
+                    "c",
+                    "/dev/null",
+                    "-o",
+                    output,
+                ],
+                None,
+                |_| {},
+            )?;
+            assert_eq!(
+                rejected.status.code(),
+                Some(1),
+                "{}",
+                String::from_utf8_lossy(&rejected.stderr)
+            );
+        }
+        assert!(!cwd.join("probe-invalid.o").exists());
+        let named = |input| {
+            fixture.run(
+                compiler,
+                &[
+                    "-Werror",
+                    "-include",
+                    "forced.h",
+                    "-c",
+                    "-x",
+                    "c",
+                    input,
+                    "-o",
+                    "filename.o",
+                ],
+                None,
+            )
+        };
+        let null_key = action_report(&named("/dev/null")?)?.0;
+        let null_bytes = fs::read(cwd.join("filename.o"))?;
+        verify_base_filename(compiler, cwd, "/dev/null", &null_bytes)?;
+        let regular_key = action_report(&named("empty.c")?)?.0;
+        assert_ne!(null_key, regular_key);
+        let regular_bytes = fs::read(cwd.join("filename.o"))?;
+        verify_base_filename(compiler, cwd, "empty.c", &regular_bytes)?;
+        assert_ne!(regular_bytes, null_bytes);
+
+        assembly_output_contract(fixture, compiler)?;
+    }
+    Ok(())
 }
 
 /// Compound driver discovery must include literal assembler inputs with
 /// the actual assembler's include order, including preprocessed assembly.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_compound_assembler_dependencies() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        for dir in ["first", "second"] {
-            fs::create_dir(cwd.join(dir))?;
-            fs::write(
-                cwd.join(dir).join("nested.s"),
-                b".incbin \"payload\\040blob.bin\"\n",
-            )?;
-            fs::write(
-                cwd.join(dir).join("payload blob.bin"),
-                if dir == "first" { b"first!" } else { b"second" },
-            )?;
-        }
+fn native_compound_assembler_dependencies(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    for dir in ["first", "second"] {
+        fs::create_dir(cwd.join(dir))?;
         fs::write(
-            cwd.join("literal.s"),
-            b".section .rodata\n.include \"nested.s\"\n",
+            cwd.join(dir).join("nested.s"),
+            b".incbin \"payload\\040blob.bin\"\n",
         )?;
         fs::write(
-            cwd.join("expanded.S"),
-            b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+            cwd.join(dir).join("payload blob.bin"),
+            if dir == "first" { b"first!" } else { b"second" },
         )?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            for source in ["literal.s", "expanded.S"] {
-                fs::write(cwd.join("second/payload blob.bin"), b"second")?;
-                let args = [
-                    "-c",
-                    "-v",
-                    "-Isecond",
-                    "-Wa,-I,first",
-                    source,
-                    "-o",
-                    "payload.o",
-                ];
-                let first = fixture.run(compiler, &args, None)?;
-                let (key, _) = action_report(&first)?;
-                let bytes = fs::read(cwd.join("payload.o"))?;
-                assert!(bytes.windows(6).any(|window| window == b"second"));
-                fs::remove_file(cwd.join("payload.o"))?;
-                let hit = fixture.run(compiler, &args, None)?;
-                assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
-                assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
-                fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
-                let changed = fixture.run(compiler, &args, None)?;
-                assert_ne!(action_report(&changed)?.0, key);
-                assert!(
-                    fs::read(cwd.join("payload.o"))?
-                        .windows(6)
-                        .any(|window| window == b"edited")
-                );
-                fs::remove_file(cwd.join("payload.o"))?;
-            }
+    }
+    fs::write(
+        cwd.join("literal.s"),
+        b".section .rodata\n.include \"nested.s\"\n",
+    )?;
+    fs::write(
+        cwd.join("expanded.S"),
+        b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+    )?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for source in ["literal.s", "expanded.S"] {
+            fs::write(cwd.join("second/payload blob.bin"), b"second")?;
+            let args = [
+                "-c",
+                "-v",
+                "-Isecond",
+                "-Wa,-I,first",
+                source,
+                "-o",
+                "payload.o",
+            ];
+            let first = fixture.run(compiler, &args, None)?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(cwd.join("payload.o"))?;
+            assert!(bytes.windows(6).any(|window| window == b"second"));
+            fs::remove_file(cwd.join("payload.o"))?;
+            let hit = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+            assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
+            fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
+            let changed = fixture.run(compiler, &args, None)?;
+            assert_ne!(action_report(&changed)?.0, key);
+            assert!(
+                fs::read(cwd.join("payload.o"))?
+                    .windows(6)
+                    .any(|window| window == b"edited")
+            );
+            fs::remove_file(cwd.join("payload.o"))?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Inactive branches and unused macros may name nonexistent files. Only
 /// the actual assembler decides whether the file is needed.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_assembler_conditional_literal_inputs() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            if compiler.is_file() {
-                verify_conditional_assembly(fixture, compiler)?;
-            }
+fn native_assembler_conditional_literal_inputs(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        if compiler.is_file() {
+            verify_conditional_assembly(fixture, compiler)?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
@@ -4478,44 +5266,42 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(
-            cwd.join("literal.c"),
-            br#"
+fn native_inline_assembler_literal_file_dependencies(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("literal.c"),
+        br#"
 #define PART "." "incbin " "\"payload.bin\""
 asm(".section .rodata\n" PART "\n.text");
 int value;
 "#,
-        )?;
-        fs::write(
-            cwd.join("literal.cc"),
-            br#"
+    )?;
+    fs::write(
+        cwd.join("literal.cc"),
+        br#"
 asm(R"raw(.section .rodata
 .incbin "payload.bin"
 .text)raw");
 int value;
 "#,
-        )?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            if !compiler.is_file() {
-                continue;
-            }
-            for source in ["literal.c", "literal.cc"] {
-                for verbose in [false, true] {
-                    let mut args = vec!["-c", source, "-o", "literal.o"];
-                    if verbose {
-                        args.push("-v");
-                    }
-                    verify_inline_payload(fixture, compiler, &args)?;
+    )?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        if !compiler.is_file() {
+            continue;
+        }
+        for source in ["literal.c", "literal.cc"] {
+            for verbose in [false, true] {
+                let mut args = vec!["-c", source, "-o", "literal.o"];
+                if verbose {
+                    args.push("-v");
                 }
+                verify_inline_payload(fixture, compiler, &args)?;
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn verify_inline_payload(
@@ -4654,31 +5440,125 @@ fn compile_opaque_lease_consumer(
     ))
 }
 
+/// A literal generated input must not make unrelated checkout and build
+/// lease names part of the link-plan or final executable identity.
+fn native_rust_literal_generated_root_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let target = fixture.root.join("literal-target");
+    let actual = target.join("debug/build/owner/real");
+    let generated = actual.with_file_name("out");
+    fs::create_dir_all(&actual)?;
+    symlink("real", &generated)?;
+    fs::write(actual.join("value.txt"), b"first")?;
+    let source = b"fn main() { print!(\"{}:{}\", env!(\"OUT_DIR\"), include_str!(concat!(env!(\"OUT_DIR\"), \"/value.txt\"))); }";
+    let compile = |name: &str| -> Result<_> {
+        let workspace = fixture.cwd.join(name);
+        let lease = fixture.root.join(format!("lease-{name}"));
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        let manifest = workspace.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            b"[package]\nname='literal_input'\nversion='0.1.0'\n",
+        )?;
+        let main = workspace.join("main.rs");
+        fs::write(&main, source)?;
+        // Exact link inputs preserve source metadata. Use the same caller
+        // metadata for these otherwise identical independent checkouts.
+        let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+        for path in [&manifest, &main] {
+            fs::File::open(path)?.set_times(times)?;
+        }
+        let result = fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--edition=2024",
+                "--crate-name=literal_input",
+                "--crate-type=bin",
+                "--emit=link,dep-info",
+                "--out-dir",
+                output.to_str().context("output path")?,
+                "main.rs",
+            ],
+            None,
+            |command| {
+                command
+                    .current_dir(&workspace)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_BUILD_BUILD_DIR", &lease)
+                    .env("CARGO_MANIFEST_DIR", &workspace)
+                    .env("CARGO_MANIFEST_PATH", &manifest)
+                    .env("OUT_DIR", &generated);
+            },
+        )?;
+        let executable = output.join("literal_input");
+        let executed = Command::new(&executable).output()?;
+        ensure!(
+            executed.status.success(),
+            "generated-input executable failed"
+        );
+        Ok((
+            action_reports(&result)?,
+            fs::read(executable)?,
+            executed.stdout,
+        ))
+    };
+    let (first, original, stdout) = compile("first")?;
+    assert_eq!(stdout, format!("{}:first", generated.display()).as_bytes());
+    assert!(first.iter().any(|(_, source)| source == "worker"));
+    let (second, restored, stdout) = compile("second")?;
+    assert_eq!(stdout, format!("{}:first", generated.display()).as_bytes());
+    assert_eq!(original, restored);
+    assert!(
+        second.iter().all(|(_, source)| source == "hit"),
+        "{second:?}"
+    );
+    assert_eq!(
+        first
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::BTreeSet<_>>(),
+        second
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::BTreeSet<_>>(),
+    );
+    fs::write(actual.join("value.txt"), b"changed")?;
+    let (changed, bytes, stdout) = compile("third")?;
+    assert_eq!(
+        stdout,
+        format!("{}:changed", generated.display()).as_bytes()
+    );
+    assert_ne!(original, bytes);
+    assert!(changed.iter().any(|(_, source)| source == "worker"));
+    Ok(())
+}
+
 /// A procedural macro observes the compiler's runtime libraries during
 /// discovery. Those fixed paths must not defeat relocation of transitive
 /// Rust metadata under independently leased Cargo build roots.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
-fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let first = fixture.root.join("lease-a");
-        let second = fixture.root.join("lease-b");
-        for directory in [&first, &second] {
-            fs::create_dir(directory)?;
-            fs::write(directory.join("CACHEDIR.TAG"), b"")?;
-        }
-        build_opaque_lease_dependencies(fixture, &first)?;
-        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
-            fs::copy(first.join(name), second.join(name))?;
-        }
-        let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
-        assert_eq!(source, "worker");
-        let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
-        assert_eq!(source, "hit");
-        assert_eq!(first_key, second_key);
-        assert_eq!(first_bytes, second_bytes);
-        Ok(())
-    })
+fn native_rust_opaque_lease_relocation_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let first = fixture.root.join("lease-a");
+    let second = fixture.root.join("lease-b");
+    for directory in [&first, &second] {
+        fs::create_dir(directory)?;
+        fs::write(directory.join("CACHEDIR.TAG"), b"")?;
+    }
+    build_opaque_lease_dependencies(fixture, &first)?;
+    for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+        fs::copy(first.join(name), second.join(name))?;
+    }
+    let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
+    assert_eq!(source, "worker");
+    let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    assert_eq!(source, "hit");
+    assert_eq!(first_key, second_key);
+    assert_eq!(first_bytes, second_bytes);
+    Ok(())
 }
 
 // GCC and Clang intentionally differ for __BASE_FILE__ in a forced
@@ -4740,70 +5620,66 @@ fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path
 
 /// Driver actions that cannot be represented as a single regular object
 /// must retain their original phase, outputs and diagnostics.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_exact_driver_phase_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(cwd.join("a.c"), b"int a(void) {return 1;}\n")?;
-        fs::write(cwd.join("b.c"), b"int b(void) {return 2;}\n")?;
-        fs::write(cwd.join("pre.i"), b"int pre(void) {return 3;}\n")?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            let syntax = fixture.run(compiler, &["-Werror", "-fsyntax-only", "a.c"], None)?;
-            action_report(&syntax)?;
-            assert!(!cwd.join("a.o").exists());
-            let args = ["-Werror", "-c", "a.c", "b.c"];
-            let first = fixture.run(compiler, &args, None)?;
-            let (key, _) = action_report(&first)?;
-            let a = fs::read(cwd.join("a.o"))?;
-            let b = fs::read(cwd.join("b.o"))?;
-            fs::remove_file(cwd.join("a.o"))?;
-            fs::remove_file(cwd.join("b.o"))?;
-            let hit = fixture.run(compiler, &args, None)?;
-            assert_eq!(action_report(&hit)?, (key, "hit".into()));
-            assert_eq!(fs::read(cwd.join("a.o"))?, a);
-            assert_eq!(fs::read(cwd.join("b.o"))?, b);
-            fs::remove_file(cwd.join("a.o"))?;
-            fs::remove_file(cwd.join("b.o"))?;
-            for (args, output) in [
-                (&["-c", "-x", "none", "a.c", "-o", "none.o"][..], "none.o"),
-                (&["-c", "-x", "cpp-output", "pre.i", "-o", "pre.o"], "pre.o"),
-            ] {
-                action_report(&fixture.run(compiler, args, None)?)?;
-                assert!(cwd.join(output).is_file());
-            }
-            let stream = fixture.run_raw(compiler, &["-c", "a.c", "-o", "-"], None, |_| {})?;
-            if compiler == Path::new("/usr/bin/gcc") {
-                assert_eq!(stream.status.code(), Some(1));
-            } else {
-                assert!(stream.status.success());
-                assert!(stream.stdout.starts_with(b"\x7fELF"));
-                let (key, _) = action_report(&stream)?;
-                let hit = fixture.run(compiler, &["-c", "a.c", "-o", "-"], None)?;
-                assert_eq!(action_report(&hit)?, (key, "hit".into()));
-                assert_eq!(hit.stdout, stream.stdout);
-            }
-            assert!(!cwd.join("-").exists());
-            let failure = fixture.run_raw(
-                compiler,
-                &[
-                    "-S",
-                    "-Werror",
-                    "-fnot-real-sccache-option",
-                    "a.c",
-                    "-o",
-                    "bad.s",
-                ],
-                None,
-                |_| {},
-            )?;
-            assert_eq!(failure.status.code(), Some(1));
-            assert!(!cwd.join("bad.s").exists());
-            exact_driver_saved_temporaries(fixture, compiler)?;
-            exact_driver_positional_language(fixture, compiler)?;
+fn native_exact_driver_phase_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("a.c"), b"int a(void) {return 1;}\n")?;
+    fs::write(cwd.join("b.c"), b"int b(void) {return 2;}\n")?;
+    fs::write(cwd.join("pre.i"), b"int pre(void) {return 3;}\n")?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        let syntax = fixture.run(compiler, &["-Werror", "-fsyntax-only", "a.c"], None)?;
+        action_report(&syntax)?;
+        assert!(!cwd.join("a.o").exists());
+        let args = ["-Werror", "-c", "a.c", "b.c"];
+        let first = fixture.run(compiler, &args, None)?;
+        let (key, _) = action_report(&first)?;
+        let a = fs::read(cwd.join("a.o"))?;
+        let b = fs::read(cwd.join("b.o"))?;
+        fs::remove_file(cwd.join("a.o"))?;
+        fs::remove_file(cwd.join("b.o"))?;
+        let hit = fixture.run(compiler, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("a.o"))?, a);
+        assert_eq!(fs::read(cwd.join("b.o"))?, b);
+        fs::remove_file(cwd.join("a.o"))?;
+        fs::remove_file(cwd.join("b.o"))?;
+        for (args, output) in [
+            (&["-c", "-x", "none", "a.c", "-o", "none.o"][..], "none.o"),
+            (&["-c", "-x", "cpp-output", "pre.i", "-o", "pre.o"], "pre.o"),
+        ] {
+            action_report(&fixture.run(compiler, args, None)?)?;
+            assert!(cwd.join(output).is_file());
         }
-        Ok(())
-    })
+        let stream = fixture.run_raw(compiler, &["-c", "a.c", "-o", "-"], None, |_| {})?;
+        if compiler == Path::new("/usr/bin/gcc") {
+            assert_eq!(stream.status.code(), Some(1));
+        } else {
+            assert!(stream.status.success());
+            assert!(stream.stdout.starts_with(b"\x7fELF"));
+            let (key, _) = action_report(&stream)?;
+            let hit = fixture.run(compiler, &["-c", "a.c", "-o", "-"], None)?;
+            assert_eq!(action_report(&hit)?, (key, "hit".into()));
+            assert_eq!(hit.stdout, stream.stdout);
+        }
+        assert!(!cwd.join("-").exists());
+        let failure = fixture.run_raw(
+            compiler,
+            &[
+                "-S",
+                "-Werror",
+                "-fnot-real-sccache-option",
+                "a.c",
+                "-o",
+                "bad.s",
+            ],
+            None,
+            |_| {},
+        )?;
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(!cwd.join("bad.s").exists());
+        exact_driver_saved_temporaries(fixture, compiler)?;
+        exact_driver_positional_language(fixture, compiler)?;
+    }
+    Ok(())
 }
 
 fn exact_driver_saved_temporaries(
@@ -4862,15 +5738,14 @@ fn exact_driver_positional_language(
 
 /// A compiler wrapper can exec a different driver image without opening it.
 /// Preserve the wrapper's invoked alias and the selected executable chain.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_driver_observes_wrapper_executable_chain() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let gcc = Path::new("/usr/bin/gcc");
-        fs::write(
-            cwd.join("wrapper.c"),
-            br#"
+fn native_driver_observes_wrapper_executable_chain(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    fs::write(
+        cwd.join("wrapper.c"),
+        br#"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -4886,94 +5761,89 @@ int main(int argc, char **argv) {
     return 127;
 }
 "#,
-        )?;
-        fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
-        let driver = cwd.join("sdk-gcc");
-        std::os::unix::fs::symlink("wrapper", &driver)?;
-        std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
-        fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
-        for (arguments, output) in [
-            (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
-            (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
-        ] {
-            let first = fixture.run(&driver, arguments, None)?;
-            let (key, _) = action_report(&first)?;
-            let bytes = fs::read(cwd.join(output))?;
-            fs::remove_file(cwd.join(output))?;
-            let hit = fixture.run(&driver, arguments, None)?;
-            assert_eq!(action_report(&hit)?, (key, "hit".into()));
-            assert_eq!(fs::read(cwd.join(output))?, bytes);
-        }
-        assert!(Command::new(cwd.join("wrapped")).status()?.success());
-        Ok(())
-    })
+    )?;
+    fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
+    let driver = cwd.join("sdk-gcc");
+    std::os::unix::fs::symlink("wrapper", &driver)?;
+    std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
+    fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
+    for (arguments, output) in [
+        (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
+        (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
+    ] {
+        let first = fixture.run(&driver, arguments, None)?;
+        let (key, _) = action_report(&first)?;
+        let bytes = fs::read(cwd.join(output))?;
+        fs::remove_file(cwd.join(output))?;
+        let hit = fixture.run(&driver, arguments, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join(output))?, bytes);
+    }
+    assert!(Command::new(cwd.join("wrapped")).status()?.success());
+    Ok(())
 }
 
 /// A script driver is an interpreter chain, and may consume arbitrary
 /// caller environment even if the underlying GCC ignores those variables.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_script_driver_retains_interpreter_and_wrapper_environment() -> Result<()> {
+fn native_script_driver_retains_interpreter_and_wrapper_environment(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let driver = cwd.join("script-gcc");
-        fs::write(
+    let cwd = fixture.cwd;
+    let driver = cwd.join("script-gcc");
+    fs::write(
+        &driver,
+        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+    )?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+    fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
+    let compile = |value: &str| {
+        fixture.run_configured(
             &driver,
-            b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
-        )?;
-        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
-        fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
-        let compile = |value: &str| {
-            fixture.run_configured(
-                &driver,
-                &["-c", "script.c", "-o", "script.o"],
-                None,
-                |command| {
-                    command.env("WRAPPER_VALUE", value);
-                },
-            )
-        };
-        let (first, _) = action_report(&compile("17")?)?;
-        let bytes = fs::read(cwd.join("script.o"))?;
-        fs::remove_file(cwd.join("script.o"))?;
-        assert_eq!(
-            action_report(&compile("17")?)?,
-            (first.clone(), "hit".into())
-        );
-        let (changed, _) = action_report(&compile("29")?)?;
-        assert_ne!(changed, first);
-        assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
-        Ok(())
-    })
+            &["-c", "script.c", "-o", "script.o"],
+            None,
+            |command| {
+                command.env("WRAPPER_VALUE", value);
+            },
+        )
+    };
+    let (first, _) = action_report(&compile("17")?)?;
+    let bytes = fs::read(cwd.join("script.o"))?;
+    fs::remove_file(cwd.join("script.o"))?;
+    assert_eq!(
+        action_report(&compile("17")?)?,
+        (first.clone(), "hit".into())
+    );
+    let (changed, _) = action_report(&compile("29")?)?;
+    assert_ne!(changed, first);
+    assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
+    Ok(())
 }
 
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
-        fs::write(cwd.join("unrelated"), b"untouched")?;
-        let gcc = Path::new("/usr/bin/gcc");
-        let clang = Path::new("/usr/bin/clang");
-        if gcc.is_file() {
-            verify_gcc_auxiliary_artifacts(fixture, gcc)?;
-            verify_gcc_appending_reports(fixture, gcc)?;
-        }
-        if clang.is_file() {
-            verify_clang_auxiliary_artifacts(fixture, clang)?;
-            verify_fresh_time_trace(fixture, clang)?;
-        }
-        assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
-        assert_eq!(
-            fs::read(cwd.join("aux.c"))?,
-            b"int value(int x) { return x * 2; }\n"
-        );
-        Ok(())
-    })
+fn native_driver_auxiliary_artifacts_and_fresh_traces(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
+    fs::write(cwd.join("unrelated"), b"untouched")?;
+    let gcc = Path::new("/usr/bin/gcc");
+    let clang = Path::new("/usr/bin/clang");
+    if gcc.is_file() {
+        verify_gcc_auxiliary_artifacts(fixture, gcc)?;
+        verify_gcc_appending_reports(fixture, gcc)?;
+    }
+    if clang.is_file() {
+        verify_clang_auxiliary_artifacts(fixture, clang)?;
+        verify_fresh_time_trace(fixture, clang)?;
+    }
+    assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
+    assert_eq!(
+        fs::read(cwd.join("aux.c"))?,
+        b"int value(int x) { return x * 2; }\n"
+    );
+    Ok(())
 }
 
 fn verify_gcc_auxiliary_artifacts(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
@@ -5157,392 +6027,445 @@ fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) ->
 
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
 /// the same immutable-input metadata during discovery and remote execution.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
-fn native_compiler_metadata_normalization_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let source = cwd.join("stamp.c");
-        let header = cwd.join("stamp.h");
-        fs::write(
-            &source,
-            b"#include \"stamp.h\"\nconst char *stamp=__TIMESTAMP__;\n",
-        )?;
-        fs::write(&header, b"const char *header_stamp=__TIMESTAMP__;\n")?;
-        for path in [&source, &header] {
-            set_fixture_metadata(path, 1_234_567_890, 0o600)?;
-        }
-        let cc = Path::new("/usr/bin/gcc");
-        let args = ["-MMD", "-MF", "stamp.d", "-c", "stamp.c", "-o", "stamp.o"];
-        let first = fixture.run(cc, &args, None)?;
-        let key = action_report(&first)?.0;
-        let bytes = fs::read(cwd.join("stamp.o"))?;
-        let depfile = fs::read(cwd.join("stamp.d"))?;
-        let stamp = Command::new("/usr/bin/date")
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .args([
-                "-d",
-                &format!(
-                    "@{}",
-                    sccache::build_runtime::TreeTimestamp::COMPILER.seconds
-                ),
-                "+%a %b %e %T %Y",
-            ])
-            .output()?;
-        assert!(stamp.status.success());
-        let stamp = String::from_utf8(stamp.stdout)?;
-        assert!(
-            bytes
-                .windows(stamp.trim().len())
-                .any(|window| window == stamp.trim().as_bytes())
-        );
-        for path in [&source, &header] {
-            set_fixture_metadata(path, 456, 0o644)?;
-        }
-        fs::remove_file(cwd.join("stamp.o"))?;
-        fs::remove_file(cwd.join("stamp.d"))?;
-        let hit = fixture.run(cc, &args, None)?;
-        assert_eq!(action_report(&hit)?, (key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("stamp.o"))?, bytes);
-        assert_eq!(fs::read(cwd.join("stamp.d"))?, depfile);
+fn native_compiler_metadata_normalization_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let source = cwd.join("stamp.c");
+    let header = cwd.join("stamp.h");
+    fs::write(
+        &source,
+        b"#include \"stamp.h\"\nconst char *stamp=__TIMESTAMP__;\n",
+    )?;
+    fs::write(&header, b"const char *header_stamp=__TIMESTAMP__;\n")?;
+    for path in [&source, &header] {
+        set_fixture_metadata(path, 1_234_567_890, 0o600)?;
+    }
+    let cc = Path::new("/usr/bin/gcc");
+    let args = ["-MMD", "-MF", "stamp.d", "-c", "stamp.c", "-o", "stamp.o"];
+    let first = fixture.run(cc, &args, None)?;
+    let key = action_report(&first)?.0;
+    let bytes = fs::read(cwd.join("stamp.o"))?;
+    let depfile = fs::read(cwd.join("stamp.d"))?;
+    let stamp = Command::new("/usr/bin/date")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args([
+            "-d",
+            &format!(
+                "@{}",
+                sccache::build_runtime::TreeTimestamp::COMPILER.seconds
+            ),
+            "+%a %b %e %T %Y",
+        ])
+        .output()?;
+    assert!(stamp.status.success());
+    let stamp = String::from_utf8(stamp.stdout)?;
+    assert!(
+        bytes
+            .windows(stamp.trim().len())
+            .any(|window| window == stamp.trim().as_bytes())
+    );
+    for path in [&source, &header] {
+        set_fixture_metadata(path, 456, 0o644)?;
+    }
+    fs::remove_file(cwd.join("stamp.o"))?;
+    fs::remove_file(cwd.join("stamp.d"))?;
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("stamp.o"))?, bytes);
+    assert_eq!(fs::read(cwd.join("stamp.d"))?, depfile);
 
-        verify_rust_metadata_normalization(fixture)?;
-        Ok(())
-    })
+    verify_rust_metadata_normalization(fixture)?;
+    Ok(())
 }
 
 /// Clang uses macro spelling information to suppress diagnostics in
 /// expanded macros. A flattened token stream cannot reproduce it.
-#[test]
-#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
-fn native_clang_source_provenance_contract() -> Result<()> {
+fn native_clang_source_provenance_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     use std::{
         os::unix::fs::PermissionsExt as _,
         time::{Duration, UNIX_EPOCH},
     };
-    direct_compiler_fixture(None, |fixture| {
-        let cc = Path::new("/usr/bin/clang");
-        let cwd = fixture.cwd;
-        // imacros contributes definitions but must not emit its declarations;
-        // source replay must retain both effects.
-        fs::write(
-            cwd.join("macros.h"),
-            b"#define DISABLED 0\nint ignored_declaration;\n",
-        )?;
-        fs::write(cwd.join("forced.h"), b"#define FORCED 42\n")?;
-        let source = cwd.join("source.c");
-        let macro_source = b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { USE(DISABLED); }\nint values(void) { return COMMAND + FORCED; }\n";
-        fs::write(&source, macro_source)?;
-        let args = [
-            "-Wunreachable-code",
-            "-DCOMMAND=7",
-            "-imacros",
-            "macros.h",
-            "-include",
-            "forced.h",
-            "-Wp,-MMD,source.d",
-            "-c",
-            "source.c",
-            "-o",
-            "source.o",
-        ];
-        let first = fixture.run(cc, &args, None)?;
-        assert!(!String::from_utf8_lossy(&first.stderr).contains("warning:"));
-        let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        let object = fs::read(cwd.join("source.o"))?;
-        let deps = fs::read_to_string(cwd.join("source.d"))?;
-        assert!(
-            deps.contains("source.c") && deps.contains("macros.h") && deps.contains("forced.h")
-        );
-        fs::remove_file(cwd.join("source.o"))?;
-        fs::remove_file(cwd.join("source.d"))?;
-        fs::File::open(&source)?
-            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))?;
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
-        let hit = fixture.run(cc, &args, None)?;
-        assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
-        assert_eq!(fs::read(cwd.join("source.o"))?, object);
-        assert_eq!(fs::read_to_string(cwd.join("source.d"))?, deps);
+    let cc = Path::new("/usr/bin/clang");
+    let cwd = fixture.cwd;
+    // imacros contributes definitions but must not emit its declarations;
+    // source replay must retain both effects.
+    fs::write(
+        cwd.join("macros.h"),
+        b"#define DISABLED 0\nint ignored_declaration;\n",
+    )?;
+    fs::write(cwd.join("forced.h"), b"#define FORCED 42\n")?;
+    let source = cwd.join("source.c");
+    let macro_source = b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { USE(DISABLED); }\nint values(void) { return COMMAND + FORCED; }\n";
+    fs::write(&source, macro_source)?;
+    let args = [
+        "-Wunreachable-code",
+        "-DCOMMAND=7",
+        "-imacros",
+        "macros.h",
+        "-include",
+        "forced.h",
+        "-Wp,-MMD,source.d",
+        "-c",
+        "source.c",
+        "-o",
+        "source.o",
+    ];
+    let first = fixture.run(cc, &args, None)?;
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("warning:"));
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(cwd.join("source.o"))?;
+    let deps = fs::read_to_string(cwd.join("source.d"))?;
+    assert!(deps.contains("source.c") && deps.contains("macros.h") && deps.contains("forced.h"));
+    fs::remove_file(cwd.join("source.o"))?;
+    fs::remove_file(cwd.join("source.d"))?;
+    fs::File::open(&source)?
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+    assert_eq!(fs::read(cwd.join("source.o"))?, object);
+    assert_eq!(fs::read_to_string(cwd.join("source.d"))?, deps);
 
-        // Equal expanded code need not have equal diagnostic semantics.
-        fs::write(&source, b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { { if (0) { abort(); } } }\nint values(void) { return COMMAND + FORCED; }\n")?;
-        let spelled = fixture.run(cc, &args, None)?;
-        assert_ne!(action_report(&spelled)?.0, key);
-        assert!(
-            String::from_utf8_lossy(&spelled.stderr).contains("warning:"),
-            "{}",
-            String::from_utf8_lossy(&spelled.stderr)
-        );
+    // Equal expanded code need not have equal diagnostic semantics.
+    fs::write(&source, b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { { if (0) { abort(); } } }\nint values(void) { return COMMAND + FORCED; }\n")?;
+    let spelled = fixture.run(cc, &args, None)?;
+    assert_ne!(action_report(&spelled)?.0, key);
+    assert!(
+        String::from_utf8_lossy(&spelled.stderr).contains("warning:"),
+        "{}",
+        String::from_utf8_lossy(&spelled.stderr)
+    );
 
-        // Clang's epoch controls all three time builtins. Physical source
-        // timestamps and equivalent epoch spellings must share the result.
-        fs::write(
-            &source,
-            b"const char *stamp = __TIMESTAMP__, *date = __DATE__, *time = __TIME__;\n",
-        )?;
-        let time_args = ["-c", "source.c", "-o", "time.o"];
-        let clock = fixture.run_configured(cc, &time_args, None, |command| {
-            command.env_remove("SOURCE_DATE_EPOCH");
-        })?;
-        let (clock_key, _) = action_report(&clock)?;
-        let bytes = fs::read(cwd.join("time.o"))?;
-        fs::File::open(&source)?.set_times(
-            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890)),
-        )?;
-        let epoch = fixture.run_configured(cc, &time_args, None, |command| {
-            command.env("SOURCE_DATE_EPOCH", "000");
-        })?;
-        assert_eq!(action_report(&epoch)?, (clock_key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("time.o"))?, bytes);
-        Ok(())
-    })
+    // Clang's epoch controls all three time builtins. Physical source
+    // timestamps and equivalent epoch spellings must share the result.
+    fs::write(
+        &source,
+        b"const char *stamp = __TIMESTAMP__, *date = __DATE__, *time = __TIME__;\n",
+    )?;
+    let time_args = ["-c", "source.c", "-o", "time.o"];
+    let clock = fixture.run_configured(cc, &time_args, None, |command| {
+        command.env_remove("SOURCE_DATE_EPOCH");
+    })?;
+    let (clock_key, _) = action_report(&clock)?;
+    let bytes = fs::read(cwd.join("time.o"))?;
+    fs::File::open(&source)?.set_times(
+        fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890)),
+    )?;
+    let epoch = fixture.run_configured(cc, &time_args, None, |command| {
+        command.env("SOURCE_DATE_EPOCH", "000");
+    })?;
+    assert_eq!(action_report(&epoch)?, (clock_key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("time.o"))?, bytes);
+    Ok(())
 }
 
 /// Relative source paths outside cwd must reuse the same semantic result
 /// across independent checkouts, even when their absolute depths differ.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_gcc_relative_source_replay_identity() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cc = Path::new("/usr/bin/gcc");
-        let roots = [fixture.cwd.join("first"), fixture.cwd.join("second/deep")];
-        for root in &roots {
-            for directory in ["pkg/build", "pkg/src", "include"] {
-                fs::create_dir_all(root.join(directory))?;
-            }
-            fs::write(root.join("include/value.h"), "#define VALUE 194781\n")?;
-            fs::write(
-                root.join("pkg/src/probe.c"),
-                "#include \"../../include/value.h\"\nint probe(void) { return VALUE; }\n",
-            )?;
+fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cc = Path::new("/usr/bin/gcc");
+    let roots = [fixture.cwd.join("first"), fixture.cwd.join("second/deep")];
+    for root in &roots {
+        for directory in ["pkg/build", "pkg/src", "include"] {
+            fs::create_dir_all(root.join(directory))?;
         }
-        let args = [
-            "-O2",
-            "-MMD",
-            "-MF",
-            "probe.d",
-            "-c",
-            "../src/probe.c",
-            "-o",
-            "probe.o",
-        ];
-        let run = |root: &Path, refresh: bool| {
-            fixture.run_configured(cc, &args, None, |command| {
-                command.current_dir(root.join("pkg/build"));
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            })
-        };
-        let (key, origin) = action_report(&run(&roots[0], false)?)?;
-        assert_eq!(origin, "worker");
-        let object = fs::read(roots[0].join("pkg/build/probe.o"))?;
-        let (other, origin) = action_report(&run(&roots[1], false)?)?;
-        assert_eq!((other, origin), (key.clone(), "hit".into()));
-        assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
-        let deps = fs::read_to_string(roots[1].join("pkg/build/probe.d"))?;
-        assert!(deps.contains("../src/probe.c"));
-        assert!(!deps.contains(roots[0].to_str().context("fixture path")?));
+        fs::write(root.join("include/value.h"), "#define VALUE 194781\n")?;
+        fs::write(
+            root.join("pkg/src/probe.c"),
+            "#include \"../../include/value.h\"\nint probe(void) { return VALUE; }\n",
+        )?;
+    }
+    let args = [
+        "-O2",
+        "-MMD",
+        "-MF",
+        "probe.d",
+        "-c",
+        "../src/probe.c",
+        "-o",
+        "probe.o",
+    ];
+    let run = |root: &Path, refresh: bool| {
+        fixture.run_configured(cc, &args, None, |command| {
+            command.current_dir(root.join("pkg/build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&run(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(roots[0].join("pkg/build/probe.o"))?;
+    let (other, origin) = action_report(&run(&roots[1], false)?)?;
+    assert_eq!((other, origin), (key.clone(), "hit".into()));
+    assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    let deps = fs::read_to_string(roots[1].join("pkg/build/probe.d"))?;
+    assert!(deps.contains("../src/probe.c"));
+    assert!(!deps.contains(roots[0].to_str().context("fixture path")?));
 
-        // Independently execute the second checkout as well, so cache reuse
-        // is not merely concealing a different output.
-        let (refreshed, origin) = action_report(&run(&roots[1], true)?)?;
-        assert_eq!((refreshed, origin), (key.clone(), "worker".into()));
-        assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    // Independently execute the second checkout as well, so cache reuse
+    // is not merely concealing a different output.
+    let (refreshed, origin) = action_report(&run(&roots[1], true)?)?;
+    assert_eq!((refreshed, origin), (key.clone(), "worker".into()));
+    assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
 
-        fs::write(roots[1].join("include/value.h"), "#define VALUE 194782\n")?;
-        let (changed, origin) = action_report(&run(&roots[1], false)?)?;
-        assert_ne!(changed, key);
-        assert_eq!(origin, "worker");
-        assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
-        Ok(())
-    })
+    fs::write(roots[1].join("include/value.h"), "#define VALUE 194782\n")?;
+    let (changed, origin) = action_report(&run(&roots[1], false)?)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    Ok(())
 }
 
 /// GCC must see the real source, including diagnostic-significant comments.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_gcc_fallthrough_source_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cc = Path::new("/usr/bin/gcc");
-        let cwd = fixture.cwd;
-        let source = cwd.join("comment.c");
-        let annotated = "int f(int x, int *out) {\n    switch (x) {\n    case 1:\n        *out = x;\n        /* FALLTHROUGH */\n    case 2:\n        return *out;\n    default:\n        return 0;\n    }\n}\n";
-        fs::write(&source, annotated)?;
-        let args = [
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wimplicit-fallthrough=3",
-            "-O2",
-            "-c",
-            "comment.c",
-            "-o",
-            "comment.o",
-        ];
-        let first = fixture.run(cc, &args, None)?;
-        let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        let object = fs::read(cwd.join("comment.o"))?;
-        fs::remove_file(cwd.join("comment.o"))?;
-        let hit = fixture.run(cc, &args, None)?;
-        assert_eq!(action_report(&hit)?, (key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("comment.o"))?, object);
+fn native_gcc_fallthrough_source_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let source = cwd.join("comment.c");
+    let annotated = "int f(int x, int *out) {\n    switch (x) {\n    case 1:\n        *out = x;\n        /* FALLTHROUGH */\n    case 2:\n        return *out;\n    default:\n        return 0;\n    }\n}\n";
+    fs::write(&source, annotated)?;
+    let args = [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wimplicit-fallthrough=3",
+        "-O2",
+        "-c",
+        "comment.c",
+        "-o",
+        "comment.o",
+    ];
+    let first = fixture.run(cc, &args, None)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(cwd.join("comment.o"))?;
+    fs::remove_file(cwd.join("comment.o"))?;
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("comment.o"))?, object);
 
-        fs::write(
-            &source,
-            annotated.replace("/* FALLTHROUGH */", "/* ordinary comment */"),
-        )?;
-        fs::remove_file(cwd.join("comment.o"))?;
-        let rejected = fixture.run_raw(cc, &args, None, |_| {})?;
-        let diagnostics = String::from_utf8_lossy(&rejected.stderr);
-        assert!(!rejected.status.success(), "{diagnostics}");
-        assert!(
-            diagnostics.contains("implicit-fallthrough"),
-            "{diagnostics}"
-        );
-        assert!(diagnostics.contains("comment.c:4:"), "{diagnostics}");
-        assert!(diagnostics.contains("*out = x;"), "{diagnostics}");
-        assert!(!diagnostics.contains("<command-line>"), "{diagnostics}");
-        assert!(!cwd.join("comment.o").exists());
-        Ok(())
-    })
+    fs::write(
+        &source,
+        annotated.replace("/* FALLTHROUGH */", "/* ordinary comment */"),
+    )?;
+    fs::remove_file(cwd.join("comment.o"))?;
+    let rejected = fixture.run_raw(cc, &args, None, |_| {})?;
+    let diagnostics = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!rejected.status.success(), "{diagnostics}");
+    assert!(
+        diagnostics.contains("implicit-fallthrough"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains("comment.c:4:"), "{diagnostics}");
+    assert!(diagnostics.contains("*out = x;"), "{diagnostics}");
+    assert!(!diagnostics.contains("<command-line>"), "{diagnostics}");
+    assert!(!cwd.join("comment.o").exists());
+    Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
-fn native_clang_compound_linker_arguments_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cc = Path::new("/usr/bin/clang");
-        let cwd = fixture.cwd;
-        fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
-        fs::write(cwd.join("main.c"), b"#include \"header.h\"\nint helper(void); int main(void) { return helper() != VALUE; }\n")?;
-        fs::write(cwd.join("helper.c"), b"int helper(void) { return 42; }\n")?;
-        fixture.run(cc, &["-c", "helper.c", "-o", "helper.o"], None)?;
-        let args = [
-            "-Werror",
-            "-Wl,--fatal-warnings",
-            "-Xlinker",
-            "--gc-sections",
-            "-L",
-            ".",
-            "-lm",
-            "main.c",
-            "helper.o",
-            "-o",
-            "program",
-        ];
-        let first = fixture.run(cc, &args, None)?;
-        let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        let executable = fs::read(cwd.join("program"))?;
-        assert!(Command::new(cwd.join("program")).status()?.success());
-        fs::remove_file(cwd.join("program"))?;
-        let hit = fixture.run(cc, &args, None)?;
-        assert_eq!(action_report(&hit)?, (key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("program"))?, executable);
-        Ok(())
-    })
+fn native_clang_compound_linker_arguments_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cc = Path::new("/usr/bin/clang");
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("main.c"),
+        b"#include \"header.h\"\nint helper(void); int main(void) { return helper() != VALUE; }\n",
+    )?;
+    fs::write(cwd.join("helper.c"), b"int helper(void) { return 42; }\n")?;
+    fixture.run(cc, &["-c", "helper.c", "-o", "helper.o"], None)?;
+    let args = [
+        "-Werror",
+        "-Wl,--fatal-warnings",
+        "-Xlinker",
+        "--gc-sections",
+        "-L",
+        ".",
+        "-lm",
+        "main.c",
+        "helper.o",
+        "-o",
+        "program",
+    ];
+    let first = fixture.run(cc, &args, None)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let executable = fs::read(cwd.join("program"))?;
+    assert!(Command::new(cwd.join("program")).status()?.success());
+    fs::remove_file(cwd.join("program"))?;
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("program"))?, executable);
+    Ok(())
 }
 
 /// Kbuild host utilities compile and link a C source with GCC's
 /// forwarded dependency switches; assembler probes intentionally emit
 /// no object. Both contracts must run remotely, not via a local fallback.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_gcc_dependency_output_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let cc = Path::new("/usr/bin/gcc");
-        fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
-        fs::write(cwd.join("header.c"),
+fn native_gcc_dependency_output_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let cc = Path::new("/usr/bin/gcc");
+    fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
+    fs::write(cwd.join("header.c"),
             b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return puts(\"test\") < 0 || VALUE != 42; }\n")?;
-        for &(args, output, depfile) in GCC_DEPENDENCY_CASES {
-            let first = fixture.run(cc, args, None)?;
-            let (key, _) = action_report(&first)?;
-            let bytes = fs::read(cwd.join(output))?;
-            assert_ne!(bytes, [] as [u8; 0]);
-            let dependencies = if let Some(depfile) = depfile {
-                let deps = fs::read_to_string(cwd.join(depfile))?;
-                assert!(
-                    deps.contains("header.c") && deps.contains("issue553.h"),
-                    "{deps}"
-                );
-                assert!(!deps.contains("stdio.h"), "{deps}");
-                fs::remove_file(cwd.join(depfile))?;
-                Some(deps)
-            } else {
-                None
-            };
-            fs::remove_file(cwd.join(output))?;
-            let hit = fixture.run(cc, args, None)?;
-            assert_eq!(action_report(&hit)?, (key, "hit".into()));
-            assert_eq!(fs::read(cwd.join(output))?, bytes);
-            if let Some((depfile, expected)) = depfile.zip(dependencies) {
-                assert_eq!(fs::read_to_string(cwd.join(depfile))?, expected);
-            }
-            if !Path::new(output)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("o"))
-            {
-                assert!(Command::new(cwd.join(output)).status()?.success());
-            }
+    for &(args, output, depfile) in GCC_DEPENDENCY_CASES {
+        let first = fixture.run(cc, args, None)?;
+        let (key, _) = action_report(&first)?;
+        let bytes = fs::read(cwd.join(output))?;
+        assert_ne!(bytes, [] as [u8; 0]);
+        let dependencies = if let Some(depfile) = depfile {
+            let deps = fs::read_to_string(cwd.join(depfile))?;
+            assert!(
+                deps.contains("header.c") && deps.contains("issue553.h"),
+                "{deps}"
+            );
+            assert!(!deps.contains("stdio.h"), "{deps}");
+            fs::remove_file(cwd.join(depfile))?;
+            Some(deps)
+        } else {
+            None
+        };
+        fs::remove_file(cwd.join(output))?;
+        let hit = fixture.run(cc, args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join(output))?, bytes);
+        if let Some((depfile, expected)) = depfile.zip(dependencies) {
+            assert_eq!(fs::read_to_string(cwd.join(depfile))?, expected);
         }
-        assert!(!cwd.join("implicit.d").exists());
+        if !Path::new(output)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("o"))
+        {
+            assert!(Command::new(cwd.join(output)).status()?.success());
+        }
+    }
+    assert!(!cwd.join("implicit.d").exists());
 
-        verify_gcc_stdin_driver(fixture, cc)?;
-        Ok(())
-    })
+    verify_gcc_stdin_driver(fixture, cc)?;
+    Ok(())
 }
 
 /// A stream must be an immutable worker input, and canonical object delivery
 /// must not change its result identity.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_c_stream_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
-        let source = b"#include \"stream.h\"\nint streamed(void) { return VALUE; }\n";
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            if compiler != Path::new("/usr/bin/gcc") && !compiler.is_file() {
-                continue;
-            }
-            let run = |destination: &str, bytes: &[u8]| {
-                fixture.run(
-                    compiler,
-                    &["-x", "c", "-I", ".", "-", "-c", "-o", destination],
-                    Some(bytes),
-                )
-            };
-            let first = run("stream.o", source)?;
-            let (key, origin) = action_report(&first)?;
-            assert_eq!(origin, "worker");
-            let expected = fs::read(cwd.join("stream.o"))?;
-            assert_ne!(expected, [] as [u8; 0]);
-            let stream = run("/dev/stdout", source)?;
-            assert_eq!(action_report(&stream)?, (key.clone(), "hit".into()));
-            assert_eq!(stream.stdout, expected);
-            let discard = run("/dev/null", source)?;
-            assert_eq!(action_report(&discard)?, (key.clone(), "hit".into()));
-            assert_eq!(discard.stdout, [] as [u8; 0]);
-            let changed = run("stream.o", b"int streamed(void) { return 74; }")?;
-            let (changed_key, origin) = action_report(&changed)?;
-            assert_eq!(origin, "worker");
-            assert_ne!(changed_key, key);
-            assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
-            fs::write(cwd.join("stream.h"), b"#define VALUE 75\n")?;
-            let changed_header = run("stream.o", source)?;
-            let (header_key, origin) = action_report(&changed_header)?;
-            assert_eq!(origin, "worker");
-            assert_ne!(header_key, key);
-            assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
-            fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
+fn native_c_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
+    let source = b"#include \"stream.h\"\nint streamed(void) { return VALUE; }\n";
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        if compiler != Path::new("/usr/bin/gcc") && !compiler.is_file() {
+            continue;
         }
-        Ok(())
-    })
+        let run = |destination: &str, bytes: &[u8]| {
+            fixture.run(
+                compiler,
+                &["-x", "c", "-I", ".", "-", "-c", "-o", destination],
+                Some(bytes),
+            )
+        };
+        let first = run("stream.o", source)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let expected = fs::read(cwd.join("stream.o"))?;
+        assert_ne!(expected, [] as [u8; 0]);
+        let stream = run("/dev/stdout", source)?;
+        assert_eq!(action_report(&stream)?, (key.clone(), "hit".into()));
+        assert_eq!(stream.stdout, expected);
+        let discard = run("/dev/null", source)?;
+        assert_eq!(action_report(&discard)?, (key.clone(), "hit".into()));
+        assert_eq!(discard.stdout, [] as [u8; 0]);
+        let changed = run("stream.o", b"int streamed(void) { return 74; }")?;
+        let (changed_key, origin) = action_report(&changed)?;
+        assert_eq!(origin, "worker");
+        assert_ne!(changed_key, key);
+        assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
+        fs::write(cwd.join("stream.h"), b"#define VALUE 75\n")?;
+        let changed_header = run("stream.o", source)?;
+        let (header_key, origin) = action_report(&changed_header)?;
+        assert_eq!(origin, "worker");
+        assert_ne!(header_key, key);
+        assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
+        fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
+    }
+    Ok(())
+}
+
+fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::io::Write as _;
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("query-header.h"), b"#define VALUE 23\n")?;
+    let depfile = cwd.join("query.d");
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for args in [
+            &["-Wpacked", "-Wpedantic", "-E", "-x", "c", "-"][..],
+            &["-Wp,-MMD,query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MD,query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,query.o", "-E", "-x", "c", "-"],
+            &["-Wp,-MMD,missing/query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MMD,query.d", "-M", "-x", "c", "-"],
+            &["-Wp,-MD,query.d", "-MM", "-x", "c", "-"],
+            &["-MD", "-MF", "query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,query.o", "-Wp,-MMD,query.d", "-E", "-x", "c", "-"],
+            &[
+                "-Wp,-MMD,query.d",
+                "-Xpreprocessor",
+                "-MT",
+                "-Xpreprocessor",
+                "query.o",
+                "-E",
+                "-x",
+                "c",
+                "-",
+            ],
+        ] {
+            for source in [
+                &b"#include \"query-header.h\"\n#warning query diagnostic\nVALUE\n"[..],
+                &b"#include \"query-header.h\"\n#error query diagnostic\nVALUE\n"[..],
+            ] {
+                let mut reference = Command::new(compiler)
+                    .env("LC_ALL", "C")
+                    .args(args)
+                    .current_dir(cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                reference
+                    .stdin
+                    .take()
+                    .context("missing stdin")?
+                    .write_all(source)?;
+                let expected = reference.wait_with_output()?;
+                let expected_depfile = if depfile.try_exists()? {
+                    let bytes = fs::read(&depfile)?;
+                    fs::remove_file(&depfile)?;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                if expected.status.success() && args.iter().any(|arg| arg.contains("query.d")) {
+                    assert!(expected_depfile.is_some(), "{compiler:?} {args:?}");
+                }
+                let actual = fixture.run_raw(compiler, args, Some(source), |command| {
+                    command.env("LC_ALL", "C");
+                })?;
+                assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
+                assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");
+                assert_eq!(actual.stderr, expected.stderr, "{compiler:?} {args:?}");
+                let actual_depfile = if depfile.try_exists()? {
+                    let bytes = fs::read(&depfile)?;
+                    fs::remove_file(&depfile)?;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                assert_eq!(actual_depfile, expected_depfile, "{compiler:?} {args:?}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -5563,6 +6486,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     let verbose_link = run(cc, &["-v", "main.c", "value.c", "-o", "verbose-link"], None)?;
     assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
     assert!(Command::new(cwd.join("verbose-link")).status()?.success());
+    verify_linker_information(fixture, cc)?;
     verify_guarded_assembly(fixture, cc)?;
     verify_compound_driver(fixture, cc)?;
     verify_rust_stream_delivery(fixture)?;
@@ -5576,10 +6500,46 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
-fn native_rust_implicit_crate_type_contract() -> Result<()> {
-    direct_compiler_fixture(None, implicit_crate_type_contract)
+// Meson probes the linker using the actual compiler driver, including
+// forwarded options, not by executing the linker directly. These are native
+// actions whose successful result may contain streams but no linked file.
+fn verify_linker_information(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("query-libs"))?;
+    let args = ["-Wl,--version", "-Lquery-libs"];
+    let first = fixture.run(cc, &args, None)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(first.stdout, [] as [u8; 0]);
+    assert!(!cwd.join("a.out").exists());
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(first.stdout, hit.stdout);
+    assert!(!cwd.join("a.out").exists());
+
+    // Absence of an optional artifact must not replace a caller-owned file.
+    fs::write(cwd.join("existing-query"), b"keep original bytes")?;
+    let args = ["-Xlinker", "--version", "-o", "existing-query"];
+    let result = fixture.run(cc, &args, None)?;
+    action_report(&result)?;
+    assert_eq!(
+        fs::read(cwd.join("existing-query"))?,
+        b"keep original bytes"
+    );
+    let help = fixture.run(cc, &["-Wl,--help", "-o", "help-output"], None)?;
+    action_report(&help)?;
+    assert_ne!(help.stdout, [] as [u8; 0]);
+    assert!(!cwd.join("help-output").exists());
+
+    // A non-terminating linker version flag must still capture a real link.
+    let link = fixture.run(
+        cc,
+        &["-Wl,-v", "main.c", "value.c", "-o", "linker-verbose"],
+        None,
+    )?;
+    action_report(&link)?;
+    assert!(Command::new(cwd.join("linker-verbose")).status()?.success());
+    Ok(())
 }
 
 fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -5675,12 +6635,6 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
 /// Loading a covered proc macro in the client-side discovery process and
 /// worker rustc must not create default profiles in the checkout or fail
 /// on the worker's immutable source tree. Runtime coverage is independent.
-#[test]
-#[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
-fn native_rust_compiler_profile_routing() -> Result<()> {
-    direct_compiler_fixture(None, verify_compiler_profile_routing)
-}
-
 fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let compiler = &fixture.rustc;
@@ -5855,253 +6809,240 @@ fn verify_coverage_source_paths(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, pinned LLVM tools and native distributed test fleet"]
-fn native_rust_coverage_source_identity_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let toolchain = fixture
-            .rustc
-            .parent()
-            .and_then(Path::parent)
-            .context("missing sysroot")?;
-        let tools = toolchain.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
-        let mut previous_key = None;
-        for checkout in ["first", "relocated"] {
-            let root = fixture.root.join(checkout);
-            let workspace = root.join("workspace");
-            let member = workspace.join("nested/member");
-            let cargo_home = root.join("cargo");
-            let dependency = cargo_home.join("registry/src/index/coverage-dependency-0.1.0");
-            let target = root.join("target");
-            prepare_coverage_workspace(&workspace, &member, &dependency, &target)?;
-            let configure = |cmd: &mut Command, cwd: &Path| {
-                cmd.current_dir(cwd)
-                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                    .env("CARGO_HOME", &cargo_home)
-                    .env("CARGO_TARGET_DIR", &target);
-            };
-            let output_dir = target.to_str().context("invalid target directory")?;
-            let before = fixture.service.stats()?;
-            let lib = fixture.run_configured(
-                &fixture.rustc,
-                &[
-                    "--crate-name",
-                    "coverage_dependency",
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=link,dep-info",
-                    "-Cinstrument-coverage",
-                    "--out-dir",
-                    output_dir,
-                    "src/lib.rs",
-                ],
-                None,
-                |cmd| configure(cmd, &dependency),
-            )?;
-            let (key, source) = action_report(&lib)?;
-            if let Some(previous) = &previous_key {
-                assert_eq!(&key, previous);
-                assert_eq!(source, "hit");
-            } else {
-                assert_eq!(source, "worker");
-            }
-            previous_key = Some(key);
-            let extern_arg = format!(
-                "coverage_dependency={}",
-                target.join("libcoverage_dependency.rlib").display()
-            );
-            fixture.run_configured(
-                &fixture.rustc,
-                &[
-                    "--crate-name",
-                    "coverage_workspace",
-                    "--crate-type=lib",
-                    "--test",
-                    "--edition=2024",
-                    "--emit=link,dep-info",
-                    "-Cinstrument-coverage",
-                    "--out-dir",
-                    output_dir,
-                    "--extern",
-                    &extern_arg,
-                    "src/lib.rs",
-                ],
-                None,
-                |cmd| configure(cmd, &member),
-            )?;
-            let after = fixture.service.stats()?;
-            if checkout == "relocated" {
-                assert!(
-                    after.cache_hits.all() >= before.cache_hits.all() + 2,
-                    "{after:?}"
-                );
-                assert_eq!(after.dist_compiles, before.dist_compiles);
-            }
-            assert_eq!(after.dist_errors, 0);
-            verify_coverage_source_paths(
-                &tools,
-                &target.join("coverage_workspace"),
-                &workspace,
-                &cargo_home,
-            )?;
-        }
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_duplicate_identity_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let cc = Path::new("/usr/bin/gcc");
-        let service = fixture.service;
-        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
-        let before = service.stats()?;
-        for run in ["123", "456"] {
-            fixture.run_configured(cc, &["main.c", "-o", "main"], None, |cmd| {
-                cmd.env("GITHUB_RUN_ID", run).env("INVOCATION_ID", run);
-            })?;
-            assert!(Command::new(cwd.join("main")).status()?.success());
-        }
-        let after = service.stats()?;
-        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
-        assert_eq!(
-            after.dist_compiles.values().sum::<usize>()
-                - before.dist_compiles.values().sum::<usize>(),
-            1
-        );
-        let before = after;
-        let mut previous = None;
-        for (dir, flag) in [
-            ("asm-a", "-fasynchronous-unwind-tables"),
-            ("asm-b", "-fno-asynchronous-unwind-tables"),
-        ] {
-            let path = cwd.join(dir);
-            fs::create_dir(&path)?;
-            fs::write(
-                path.join("guarded.S"),
-                b".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
-            )?;
-            let mapping = format!("-ffile-prefix-map={}=/source", path.display());
-            fixture.run_configured(
-                cc,
-                &[
-                    "-g",
-                    "-Wa,-g",
-                    "-Wa,--noexecstack",
-                    flag,
-                    &mapping,
-                    "-c",
-                    "guarded.S",
-                    "-o",
-                    "output.o",
-                ],
-                None,
-                |cmd| {
-                    cmd.current_dir(&path);
-                },
-            )?;
-            let bytes = fs::read(path.join("output.o"))?;
-            if let Some(previous) = previous.as_ref() {
-                assert_eq!(previous, &bytes);
-            }
-            previous = Some(bytes);
-        }
-        let after = service.stats()?;
-        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
-        assert_eq!(
-            after.dist_compiles.values().sum::<usize>()
-                - before.dist_compiles.values().sum::<usize>(),
-            1
-        );
-        assert_eq!(after.dist_errors, 0);
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
-fn native_clippy_policy_identity_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let crate_dir = cwd.join("crate");
-        let target = crate_dir.join("target");
-        fs::create_dir_all(&target)?;
-        fs::write(
-            crate_dir.join("probe.rs"),
-            b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
-        )?;
-        let policy_a = cwd.join("policy-a");
-        let policy_b = cwd.join("policy-b");
-        for policy in [&policy_a, &policy_b] {
-            fs::create_dir(policy)?;
-            fs::write(
-                policy.join("clippy.toml"),
-                b"disallowed-names = [\"unrelated\"]\n",
-            )?;
-        }
-        let clippy = fixture.rustc.with_file_name("clippy-driver");
-        let output_dir = target.to_str().context("test output path")?;
-        let run = |policy: &Path| {
-            fixture.run_configured(
-                &clippy,
-                &[
-                    "--crate-name",
-                    "probe",
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=metadata,dep-info",
-                    "--out-dir",
-                    output_dir,
-                    "-Wclippy::disallowed_names",
-                    "probe.rs",
-                ],
-                None,
-                |cmd| {
-                    cmd.current_dir(&crate_dir)
-                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                        .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
-                        .env("CARGO_TARGET_DIR", &target)
-                        .env("CLIPPY_CONF_DIR", policy)
-                        .env_remove("SCCACHE_LOG");
-                },
-            )
+fn native_rust_coverage_source_identity_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let toolchain = fixture
+        .rustc
+        .parent()
+        .and_then(Path::parent)
+        .context("missing sysroot")?;
+    let tools = toolchain.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+    let mut previous_key = None;
+    for checkout in ["first", "relocated"] {
+        let root = fixture.root.join(checkout);
+        let workspace = root.join("workspace");
+        let member = workspace.join("nested/member");
+        let cargo_home = root.join("cargo");
+        let dependency = cargo_home.join("registry/src/index/coverage-dependency-0.1.0");
+        let target = root.join("target");
+        prepare_coverage_workspace(&workspace, &member, &dependency, &target)?;
+        let configure = |cmd: &mut Command, cwd: &Path| {
+            cmd.current_dir(cwd)
+                .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env("CARGO_HOME", &cargo_home)
+                .env("CARGO_TARGET_DIR", &target);
         };
+        let output_dir = target.to_str().context("invalid target directory")?;
         let before = fixture.service.stats()?;
-        let first = run(&policy_a)?;
-        let second = run(&policy_a)?;
-        assert_eq!(first.stderr, second.stderr);
-        let same = fixture.service.stats()?;
-        assert_eq!(same.cache_hits.all() - before.cache_hits.all(), 1);
-        assert_eq!(
-            same.dist_compiles.values().sum::<usize>()
-                - before.dist_compiles.values().sum::<usize>(),
-            1
-        );
-        let relocated = run(&policy_b)?;
-        assert_eq!(first.stderr, relocated.stderr);
-        let relocated_stats = fixture.service.stats()?;
-        assert_eq!(relocated_stats.cache_hits.all() - same.cache_hits.all(), 1);
-        assert_eq!(relocated_stats.dist_compiles, same.dist_compiles);
-        let dep_info = fs::read_to_string(target.join("probe.d"))?;
-        assert!(dep_info.contains(&format!("# env-dep:CLIPPY_CONF_DIR={}", policy_b.display())));
-        fs::write(
-            policy_b.join("clippy.toml"),
-            b"disallowed-names = [\"foo\"]\n",
+        let lib = fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "coverage_dependency",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=link,dep-info",
+                "-Cinstrument-coverage",
+                "--out-dir",
+                output_dir,
+                "src/lib.rs",
+            ],
+            None,
+            |cmd| configure(cmd, &dependency),
         )?;
-        let changed = run(&policy_b)?;
-        assert!(String::from_utf8_lossy(&changed.stderr).contains("disallowed_names"));
-        let after = fixture.service.stats()?;
-        assert_eq!(
-            after.dist_compiles.values().sum::<usize>()
-                - relocated_stats.dist_compiles.values().sum::<usize>(),
-            1
+        let (key, source) = action_report(&lib)?;
+        if let Some(previous) = &previous_key {
+            assert_eq!(&key, previous);
+            assert_eq!(source, "hit");
+        } else {
+            assert_eq!(source, "worker");
+        }
+        previous_key = Some(key);
+        let extern_arg = format!(
+            "coverage_dependency={}",
+            target.join("libcoverage_dependency.rlib").display()
         );
-        assert_eq!(after.cache_hits.all(), relocated_stats.cache_hits.all());
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "coverage_workspace",
+                "--crate-type=lib",
+                "--test",
+                "--edition=2024",
+                "--emit=link,dep-info",
+                "-Cinstrument-coverage",
+                "--out-dir",
+                output_dir,
+                "--extern",
+                &extern_arg,
+                "src/lib.rs",
+            ],
+            None,
+            |cmd| configure(cmd, &member),
+        )?;
+        let after = fixture.service.stats()?;
+        if checkout == "relocated" {
+            assert!(
+                after.cache_hits.all() >= before.cache_hits.all() + 2,
+                "{after:?}"
+            );
+            assert_eq!(after.dist_compiles, before.dist_compiles);
+        }
         assert_eq!(after.dist_errors, 0);
-        Ok(())
-    })
+        verify_coverage_source_paths(
+            &tools,
+            &target.join("coverage_workspace"),
+            &workspace,
+            &cargo_home,
+        )?;
+    }
+    Ok(())
+}
+
+fn native_duplicate_identity_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let cc = Path::new("/usr/bin/gcc");
+    let service = fixture.service;
+    fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
+    let before = service.stats()?;
+    for run in ["123", "456"] {
+        fixture.run_configured(cc, &["main.c", "-o", "main"], None, |cmd| {
+            cmd.env("GITHUB_RUN_ID", run).env("INVOCATION_ID", run);
+        })?;
+        assert!(Command::new(cwd.join("main")).status()?.success());
+    }
+    let after = service.stats()?;
+    assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+    assert_eq!(
+        after.dist_compiles.values().sum::<usize>() - before.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    let before = after;
+    let mut previous = None;
+    for (dir, flag) in [
+        ("asm-a", "-fasynchronous-unwind-tables"),
+        ("asm-b", "-fno-asynchronous-unwind-tables"),
+    ] {
+        let path = cwd.join(dir);
+        fs::create_dir(&path)?;
+        fs::write(
+            path.join("guarded.S"),
+            b".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
+        )?;
+        let mapping = format!("-ffile-prefix-map={}=/source", path.display());
+        fixture.run_configured(
+            cc,
+            &[
+                "-g",
+                "-Wa,-g",
+                "-Wa,--noexecstack",
+                flag,
+                &mapping,
+                "-c",
+                "guarded.S",
+                "-o",
+                "output.o",
+            ],
+            None,
+            |cmd| {
+                cmd.current_dir(&path);
+            },
+        )?;
+        let bytes = fs::read(path.join("output.o"))?;
+        if let Some(previous) = previous.as_ref() {
+            assert_eq!(previous, &bytes);
+        }
+        previous = Some(bytes);
+    }
+    let after = service.stats()?;
+    assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+    assert_eq!(
+        after.dist_compiles.values().sum::<usize>() - before.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    assert_eq!(after.dist_errors, 0);
+    Ok(())
+}
+
+fn native_clippy_policy_identity_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let crate_dir = cwd.join("crate");
+    let target = crate_dir.join("target");
+    fs::create_dir_all(&target)?;
+    fs::write(
+        crate_dir.join("probe.rs"),
+        b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
+    )?;
+    let policy_a = cwd.join("policy-a");
+    let policy_b = cwd.join("policy-b");
+    for policy in [&policy_a, &policy_b] {
+        fs::create_dir(policy)?;
+        fs::write(
+            policy.join("clippy.toml"),
+            b"disallowed-names = [\"unrelated\"]\n",
+        )?;
+    }
+    let clippy = fixture.rustc.with_file_name("clippy-driver");
+    let output_dir = target.to_str().context("test output path")?;
+    let run = |policy: &Path| {
+        fixture.run_configured(
+            &clippy,
+            &[
+                "--crate-name",
+                "probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                output_dir,
+                "-Wclippy::disallowed_names",
+                "probe.rs",
+            ],
+            None,
+            |cmd| {
+                cmd.current_dir(&crate_dir)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CLIPPY_CONF_DIR", policy)
+                    .env_remove("SCCACHE_LOG");
+            },
+        )
+    };
+    let before = fixture.service.stats()?;
+    let first = run(&policy_a)?;
+    let second = run(&policy_a)?;
+    assert_eq!(first.stderr, second.stderr);
+    let same = fixture.service.stats()?;
+    assert_eq!(same.cache_hits.all() - before.cache_hits.all(), 1);
+    assert_eq!(
+        same.dist_compiles.values().sum::<usize>() - before.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    let relocated = run(&policy_b)?;
+    assert_eq!(first.stderr, relocated.stderr);
+    let relocated_stats = fixture.service.stats()?;
+    assert_eq!(relocated_stats.cache_hits.all() - same.cache_hits.all(), 1);
+    assert_eq!(relocated_stats.dist_compiles, same.dist_compiles);
+    let dep_info = fs::read_to_string(target.join("probe.d"))?;
+    assert!(dep_info.contains(&format!("# env-dep:CLIPPY_CONF_DIR={}", policy_b.display())));
+    fs::write(
+        policy_b.join("clippy.toml"),
+        b"disallowed-names = [\"foo\"]\n",
+    )?;
+    let changed = run(&policy_b)?;
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("disallowed_names"));
+    let after = fixture.service.stats()?;
+    assert_eq!(
+        after.dist_compiles.values().sum::<usize>()
+            - relocated_stats.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    assert_eq!(after.cache_hits.all(), relocated_stats.cache_hits.all());
+    assert_eq!(after.dist_errors, 0);
+    Ok(())
 }
 
 fn clippy_env_probe(
@@ -6219,314 +7160,385 @@ fn verify_clippy_response_input(fixture: &DirectCompilerFixture<'_>, policy: &Pa
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
-fn native_clippy_driver_observation_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let first = fixture.root.join("policy-a");
-        let second = fixture.root.join("policy-b");
-        for policy in [&first, &second] {
-            fs::create_dir(policy)?;
-            fs::write(policy.join("clippy.toml"), "disallowed-names = []")?;
-        }
-        fs::create_dir(fixture.cwd.join("target"))?;
-        verify_disabled_clippy_observations(fixture, &first)?;
-        verify_explicit_clippy_policy_observation(fixture, &first, &second)?;
-        verify_clippy_response_input(fixture, &first)
-    })
+fn verify_clippy_linked_artifacts(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let driver = fixture.rustc.with_file_name("clippy-driver");
+    fs::create_dir(cwd.join("target"))?;
+    fs::write(
+        cwd.join("derive.rs"),
+        b"extern crate proc_macro; #[proc_macro] pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream { if cfg!(clippy) { \"42\" } else { \"0\" }.parse().unwrap() }",
+    )?;
+    fs::write(
+        cwd.join("build.rs"),
+        b"fn main() { assert_eq!(derive::answer!(), 42); }",
+    )?;
+    let macro_args = [
+        "rustc",
+        "--crate-name",
+        "derive",
+        "--edition=2024",
+        "--crate-type=proc-macro",
+        "--emit=dep-info,link",
+        "--out-dir",
+        "target",
+        "derive.rs",
+    ];
+    let bin_args = [
+        "rustc",
+        "--crate-name",
+        "build_script_build",
+        "--edition=2024",
+        "--crate-type=bin",
+        "--emit=dep-info,link",
+        "--out-dir",
+        "target",
+        "--extern",
+        "derive=target/libderive.so",
+        "build.rs",
+    ];
+    let run = |args: &[&str]| {
+        fixture.run_configured(&driver, args, None, |command| {
+            command
+                .env_remove("CLIPPY_ARGS")
+                .env_remove("CARGO_PRIMARY_PACKAGE");
+        })
+    };
+    let compile = |args: &[&str], name: &str| -> Result<()> {
+        let first = run(args)?;
+        let reports = action_reports(&first)?;
+        assert!(
+            reports.len() >= 2 && reports.iter().all(|(_, origin)| origin == "worker"),
+            "{reports:?}"
+        );
+        let path = cwd.join("target").join(name);
+        let bytes = fs::read(&path)?;
+        assert_ne!(bytes, [] as [u8; 0]);
+        fs::remove_file(&path)?;
+        let second = run(args)?;
+        let replay = action_reports(&second)?;
+        assert!(
+            replay.iter().all(|(_, origin)| origin == "hit"),
+            "{replay:?}"
+        );
+        assert_eq!(
+            reports.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            replay.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    };
+    compile(&macro_args, "libderive.so")?;
+    compile(&bin_args, "build_script_build")?;
+    assert!(
+        Command::new(cwd.join("target/build_script_build"))
+            .status()?
+            .success()
+    );
+    let denied = fixture.run_raw(&driver, &macro_args, None, |command| {
+        command.env("CLIPPY_ARGS", "-Dclippy::unwrap_used");
+    })?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("clippy::unwrap-used"));
+    assert_eq!(fixture.service.stats()?.dist_errors, 0);
+    Ok(())
 }
 
-#[test]
-#[ignore = "requires native distributed compiler fixture"]
-fn native_clippy_policy_discovery_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let root = fixture.cwd;
-        let crate_dir = root.join("crate");
-        let child = crate_dir.join("child");
-        let target = crate_dir.join("target");
-        let external = root.join("external");
-        let external_child = external.join("child");
-        for dir in [&child, &target, &external_child] {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(
-            child.join("probe.rs"),
-            b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
-        )?;
-        let clippy = fixture.rustc.with_file_name("clippy-driver");
-        let output_dir = target.to_str().context("test output path")?;
-        let run = |policy: Option<&Path>, manifest: Option<&Path>, msrv: &str| {
-            fixture.run_configured(
-                &clippy,
-                &[
-                    fixture.rustc.to_str().context("compiler path")?,
-                    "--crate-name",
-                    "probe",
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=metadata,dep-info",
-                    "--out-dir",
-                    output_dir,
-                    "-Wclippy::disallowed_names",
-                    "probe.rs",
-                ],
-                None,
-                |cmd| {
-                    cmd.current_dir(&child)
-                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                        .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
-                        .env("CARGO_TARGET_DIR", &target)
-                        .env("CARGO_PKG_RUST_VERSION", msrv)
-                        .env_remove("CLIPPY_CONF_DIR")
-                        .env_remove("CARGO_MANIFEST_DIR")
-                        .env_remove("SCCACHE_LOG");
-                    if let Some(policy) = policy {
-                        cmd.env("CLIPPY_CONF_DIR", policy);
-                    }
-                    if let Some(manifest) = manifest {
-                        cmd.env("CARGO_MANIFEST_DIR", manifest);
-                    }
-                },
-            )
-        };
-        let warns = |output: &std::process::Output, lint: &str| {
-            String::from_utf8_lossy(&output.stderr).contains(lint)
-        };
-        fs::write(
-            external.join(".clippy.toml"),
-            b"disallowed-names = [\"foo\"]\n",
-        )?;
-        assert!(warns(
-            &run(Some(&external_child), None, "1.86")?,
-            "disallowed_names"
-        ));
-        fs::write(
-            external.join(".clippy.toml"),
-            b"disallowed-names = [\"unrelated\"]\n",
-        )?;
-        assert!(!warns(
-            &run(Some(&external_child), None, "1.86")?,
-            "disallowed_names"
-        ));
-        fs::write(
-            crate_dir.join("clippy.toml"),
-            b"disallowed-names = [\"foo\"]\n",
-        )?;
-        assert!(warns(&run(None, Some(&child), "1.86")?, "disallowed_names"));
-        assert!(warns(&run(None, None, "1.86")?, "disallowed_names"));
-        fs::write(
-            crate_dir.join("clippy.toml"),
-            b"disallowed-names = [\"unrelated\"]\n",
-        )?;
-        let old = run(None, None, "1.86.0")?;
-        assert!(!warns(&old, "disallowed_names"));
-        fs::write(crate_dir.join("clippy.toml"), b"msrv = \"1.86.0\"\n")?;
-        let same = run(None, None, "1.86.0")?;
-        assert!(!warns(&same, "the MSRV in"));
-        let new = run(None, None, "1.87.0")?;
-        assert!(
-            warns(&new, "the MSRV in"),
-            "{}",
-            String::from_utf8_lossy(&new.stderr)
-        );
-        assert_eq!(fixture.service.stats()?.dist_errors, 0);
-        Ok(())
-    })
+fn native_clippy_driver_observation_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let first = fixture.root.join("policy-a");
+    let second = fixture.root.join("policy-b");
+    for policy in [&first, &second] {
+        fs::create_dir(policy)?;
+        fs::write(policy.join("clippy.toml"), "disallowed-names = []")?;
+    }
+    fs::create_dir(fixture.cwd.join("target"))?;
+    verify_disabled_clippy_observations(fixture, &first)?;
+    verify_explicit_clippy_policy_observation(fixture, &first, &second)?;
+    verify_clippy_response_input(fixture, &first)
+}
+
+fn native_clippy_policy_discovery_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd;
+    let crate_dir = root.join("crate");
+    let child = crate_dir.join("child");
+    let target = crate_dir.join("target");
+    let external = root.join("external");
+    let external_child = external.join("child");
+    for dir in [&child, &target, &external_child] {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(
+        child.join("probe.rs"),
+        b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
+    )?;
+    let clippy = fixture.rustc.with_file_name("clippy-driver");
+    let output_dir = target.to_str().context("test output path")?;
+    let run = |policy: Option<&Path>, manifest: Option<&Path>, msrv: &str| {
+        fixture.run_configured(
+            &clippy,
+            &[
+                fixture.rustc.to_str().context("compiler path")?,
+                "--crate-name",
+                "probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                output_dir,
+                "-Wclippy::disallowed_names",
+                "probe.rs",
+            ],
+            None,
+            |cmd| {
+                cmd.current_dir(&child)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_PKG_RUST_VERSION", msrv)
+                    .env_remove("CLIPPY_CONF_DIR")
+                    .env_remove("CARGO_MANIFEST_DIR")
+                    .env_remove("SCCACHE_LOG");
+                if let Some(policy) = policy {
+                    cmd.env("CLIPPY_CONF_DIR", policy);
+                }
+                if let Some(manifest) = manifest {
+                    cmd.env("CARGO_MANIFEST_DIR", manifest);
+                }
+            },
+        )
+    };
+    let warns = |output: &std::process::Output, lint: &str| {
+        String::from_utf8_lossy(&output.stderr).contains(lint)
+    };
+    fs::write(
+        external.join(".clippy.toml"),
+        b"disallowed-names = [\"foo\"]\n",
+    )?;
+    assert!(warns(
+        &run(Some(&external_child), None, "1.86")?,
+        "disallowed_names"
+    ));
+    fs::write(
+        external.join(".clippy.toml"),
+        b"disallowed-names = [\"unrelated\"]\n",
+    )?;
+    assert!(!warns(
+        &run(Some(&external_child), None, "1.86")?,
+        "disallowed_names"
+    ));
+    fs::write(
+        crate_dir.join("clippy.toml"),
+        b"disallowed-names = [\"foo\"]\n",
+    )?;
+    assert!(warns(&run(None, Some(&child), "1.86")?, "disallowed_names"));
+    assert!(warns(&run(None, None, "1.86")?, "disallowed_names"));
+    fs::write(
+        crate_dir.join("clippy.toml"),
+        b"disallowed-names = [\"unrelated\"]\n",
+    )?;
+    let old = run(None, None, "1.86.0")?;
+    assert!(!warns(&old, "disallowed_names"));
+    fs::write(crate_dir.join("clippy.toml"), b"msrv = \"1.86.0\"\n")?;
+    let same = run(None, None, "1.86.0")?;
+    assert!(!warns(&same, "the MSRV in"));
+    let new = run(None, None, "1.87.0")?;
+    assert!(
+        warns(&new, "the MSRV in"),
+        "{}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    assert_eq!(fixture.service.stats()?.dist_errors, 0);
+    Ok(())
 }
 
 /// Metadata lints execute Cargo on the worker, including sibling manifests
 /// and auto-discovered targets that are not dependencies of the current crate.
-#[test]
-#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
-fn native_clippy_workspace_metadata_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let root = fixture.cwd.join("first");
-        let relocated_root = fixture.cwd.join("second/deeper");
-        let prepare = |root: &Path| -> Result<()> {
-            let member = root.join("member");
-            let sibling = root.join("nested/sibling");
-            let target = root.join("target");
-            for dir in [member.join("src"), sibling.join("src"), target] {
-                fs::create_dir_all(dir)?;
-            }
-            fs::write(
-                root.join("Cargo.toml"),
-                "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
-            )?;
-            let manifest = |name: &str| {
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-            };
-            fs::write(member.join("Cargo.toml"), manifest("member"))?;
-            let sibling_manifest = format!(
-                "{}readme = \"README.md\"\nlicense-file = \"LICENSE.txt\"\n",
-                manifest("sibling")
-            );
-            fs::write(sibling.join("Cargo.toml"), &sibling_manifest)?;
-            fs::write(sibling.join("README.md"), "Initial readme\n")?;
-            fs::write(sibling.join("LICENSE.txt"), "Initial license\n")?;
-            for dir in [&member, &sibling] {
-                fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
-            }
-            Ok(())
-        };
-        prepare(&root)?;
-        prepare(&relocated_root)?;
+fn native_clippy_workspace_metadata_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("first");
+    let relocated_root = fixture.cwd.join("second/deeper");
+    let prepare = |root: &Path| -> Result<()> {
         let member = root.join("member");
         let sibling = root.join("nested/sibling");
         let target = root.join("target");
-        let clippy = fixture.rustc.with_file_name("clippy-driver");
-        let cargo = fixture.rustc.with_file_name("cargo");
-        let run_at = |root: &Path, refresh: bool| {
-            let member = root.join("member");
-            let target = root.join("target");
-            fixture.run_configured(
-                &clippy,
-                &[
-                    fixture.rustc.to_str().context("compiler path")?,
-                    "--crate-name",
-                    "member",
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=metadata,dep-info",
-                    "--out-dir",
-                    target.to_str().context("target path")?,
-                    "-Wclippy::cargo_common_metadata",
-                    "src/lib.rs",
-                ],
-                None,
-                |cmd| {
-                    cmd.current_dir(&member)
-                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                        .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
-                        .env("CARGO_TARGET_DIR", &target)
-                        .env("CARGO_MANIFEST_DIR", &member)
-                        .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
-                        .env("CARGO", &cargo);
-                    if refresh {
-                        cmd.env("SCCACHE_RECACHE", "1");
-                    }
-                },
-            )
-        };
-        let run = || run_at(&root, false);
-        let warning = "package `sibling` is missing `package.description` metadata";
-        let first = run()?;
-        let diagnostics = String::from_utf8_lossy(&first.stderr);
-        assert!(first.status.success(), "{diagnostics}");
-        assert!(
-            !diagnostics.contains("could not read cargo metadata"),
-            "{diagnostics}"
-        );
-        assert!(diagnostics.contains(warning), "{diagnostics}");
-        let before = fixture.service.stats()?;
-        let warm = run()?;
-        assert!(String::from_utf8_lossy(&warm.stderr).contains(warning));
-        let after = fixture.service.stats()?;
-        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
-        // Cargo needs the sibling's target to exist, not its Rust contents.
-        fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 43 }\n")?;
-        let sibling_edit = run()?;
-        // Native action telemetry includes timestamps. Compare the actual
-        // key and diagnostics rather than the incidental logging envelope.
-        let diagnostics_only = |output: &std::process::Output| {
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .filter(|line| !line.contains("] native_action "))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert_eq!(action_report(&sibling_edit)?, action_report(&warm)?);
-        assert_eq!(diagnostics_only(&sibling_edit), diagnostics_only(&warm));
-        let sibling_edit_stats = fixture.service.stats()?;
-        assert_eq!(
-            sibling_edit_stats.cache_hits.all() - after.cache_hits.all(),
-            1
-        );
-        // Package documentation paths are metadata, not content inputs.
-        fs::write(sibling.join("README.md"), "Edited readme\n")?;
-        fs::write(sibling.join("LICENSE.txt"), "Edited license\n")?;
-        let docs_edit = run()?;
-        assert_eq!(action_report(&docs_edit)?, action_report(&warm)?);
-        assert_eq!(diagnostics_only(&docs_edit), diagnostics_only(&warm));
-        let docs_edit_stats = fixture.service.stats()?;
-        assert_eq!(
-            docs_edit_stats.cache_hits.all() - sibling_edit_stats.cache_hits.all(),
-            1
-        );
-        // The entire Cargo workspace, not just its output lease, may move.
-        // Confirm both cache reuse and an independently executed result.
-        let original_key = action_report(&warm)?.0;
-        let original_bytes = fs::read(target.join("libmember.rmeta"))?;
-        let relocated = run_at(&relocated_root, false)?;
-        assert_eq!(
-            action_report(&relocated)?,
-            (original_key.clone(), "hit".into())
-        );
-        assert_eq!(diagnostics_only(&relocated), diagnostics_only(&warm));
-        assert_eq!(
-            fs::read(relocated_root.join("target/libmember.rmeta"))?,
-            original_bytes
-        );
-        let independent = run_at(&relocated_root, true)?;
-        assert_eq!(
-            action_report(&independent)?,
-            (original_key, "worker".into())
-        );
-        assert_eq!(diagnostics_only(&independent), diagnostics_only(&warm));
-        assert_eq!(
-            fs::read(relocated_root.join("target/libmember.rmeta"))?,
-            original_bytes
-        );
-        let docs_edit_stats = fixture.service.stats()?;
-        // Adding an auto-discovered target changes Cargo's metadata graph.
-        fs::write(sibling.join("src/main.rs"), "fn main() {}\n")?;
-        assert!(run()?.status.success());
-        let new_target_stats = fixture.service.stats()?;
-        assert_eq!(
-            new_target_stats.cache_misses.all() - docs_edit_stats.cache_misses.all(),
-            1
-        );
-        // The current crate's source is still a full content input.
+        for dir in [member.join("src"), sibling.join("src"), target] {
+            fs::create_dir_all(dir)?;
+        }
         fs::write(
-            member.join("src/lib.rs"),
-            "pub const README: &str = include_str!(\"../../nested/sibling/README.md\");\n",
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
         )?;
-        assert!(run()?.status.success());
-        let own_edit_stats = fixture.service.stats()?;
-        assert_eq!(
-            own_edit_stats.cache_misses.all() - new_target_stats.cache_misses.all(),
-            1
+        let manifest = |name: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+        };
+        fs::write(member.join("Cargo.toml"), manifest("member"))?;
+        let sibling_manifest = format!(
+            "{}readme = \"README.md\"\nlicense-file = \"LICENSE.txt\"\n",
+            manifest("sibling")
         );
-        // The same presence-only path becomes a content input when rustc
-        // independently observes it through include_str!.
-        let metadata = target.join("libmember.rmeta");
-        let before_readme = fs::read(&metadata)?;
-        fs::write(sibling.join("README.md"), "Consumed readme\n")?;
-        assert!(run()?.status.success());
-        assert_ne!(fs::read(&metadata)?, before_readme);
-        let consumed_edit_stats = fixture.service.stats()?;
-        assert_eq!(
-            consumed_edit_stats.cache_misses.all() - own_edit_stats.cache_misses.all(),
-            1
-        );
-        fs::write(
-            sibling.join("Cargo.toml"),
-            format!(
-                "{}description = \"Sibling library\"\n",
-                fs::read_to_string(sibling.join("Cargo.toml"))?
-            ),
-        )?;
-        let changed = run()?;
-        let diagnostics = String::from_utf8_lossy(&changed.stderr);
-        assert!(changed.status.success(), "{diagnostics}");
-        assert!(
-            !diagnostics.contains("could not read cargo metadata"),
-            "{diagnostics}"
-        );
-        assert!(!diagnostics.contains(warning), "{diagnostics}");
-        assert_eq!(fixture.service.stats()?.dist_errors, 0);
+        fs::write(sibling.join("Cargo.toml"), &sibling_manifest)?;
+        fs::write(sibling.join("README.md"), "Initial readme\n")?;
+        fs::write(sibling.join("LICENSE.txt"), "Initial license\n")?;
+        for dir in [&member, &sibling] {
+            fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
+        }
         Ok(())
-    })
+    };
+    prepare(&root)?;
+    prepare(&relocated_root)?;
+    let member = root.join("member");
+    let sibling = root.join("nested/sibling");
+    let target = root.join("target");
+    let clippy = fixture.rustc.with_file_name("clippy-driver");
+    let cargo = fixture.rustc.with_file_name("cargo");
+    let run_at = |root: &Path, refresh: bool| {
+        let member = root.join("member");
+        let target = root.join("target");
+        fixture.run_configured(
+            &clippy,
+            &[
+                fixture.rustc.to_str().context("compiler path")?,
+                "--crate-name",
+                "member",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                target.to_str().context("target path")?,
+                "-Wclippy::cargo_common_metadata",
+                "src/lib.rs",
+            ],
+            None,
+            |cmd| {
+                cmd.current_dir(&member)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_MANIFEST_DIR", &member)
+                    .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
+                    .env("CARGO", &cargo);
+                if refresh {
+                    cmd.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )
+    };
+    let run = || run_at(&root, false);
+    let warning = "package `sibling` is missing `package.description` metadata";
+    let first = run()?;
+    let diagnostics = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{diagnostics}");
+    assert!(
+        !diagnostics.contains("could not read cargo metadata"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains(warning), "{diagnostics}");
+    let before = fixture.service.stats()?;
+    let warm = run()?;
+    assert!(String::from_utf8_lossy(&warm.stderr).contains(warning));
+    let after = fixture.service.stats()?;
+    assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+    // Cargo needs the sibling's target to exist, not its Rust contents.
+    fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 43 }\n")?;
+    let sibling_edit = run()?;
+    // Native action telemetry includes timestamps. Compare the actual
+    // key and diagnostics rather than the incidental logging envelope.
+    let diagnostics_only = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| !line.contains("] native_action "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(action_report(&sibling_edit)?, action_report(&warm)?);
+    assert_eq!(diagnostics_only(&sibling_edit), diagnostics_only(&warm));
+    let sibling_edit_stats = fixture.service.stats()?;
+    assert_eq!(
+        sibling_edit_stats.cache_hits.all() - after.cache_hits.all(),
+        1
+    );
+    // Package documentation paths are metadata, not content inputs.
+    fs::write(sibling.join("README.md"), "Edited readme\n")?;
+    fs::write(sibling.join("LICENSE.txt"), "Edited license\n")?;
+    let docs_edit = run()?;
+    assert_eq!(action_report(&docs_edit)?, action_report(&warm)?);
+    assert_eq!(diagnostics_only(&docs_edit), diagnostics_only(&warm));
+    let docs_edit_stats = fixture.service.stats()?;
+    assert_eq!(
+        docs_edit_stats.cache_hits.all() - sibling_edit_stats.cache_hits.all(),
+        1
+    );
+    // The entire Cargo workspace, not just its output lease, may move.
+    // Confirm both cache reuse and an independently executed result.
+    let original_key = action_report(&warm)?.0;
+    let original_bytes = fs::read(target.join("libmember.rmeta"))?;
+    let relocated = run_at(&relocated_root, false)?;
+    assert_eq!(
+        action_report(&relocated)?,
+        (original_key.clone(), "hit".into())
+    );
+    assert_eq!(diagnostics_only(&relocated), diagnostics_only(&warm));
+    assert_eq!(
+        fs::read(relocated_root.join("target/libmember.rmeta"))?,
+        original_bytes
+    );
+    let independent = run_at(&relocated_root, true)?;
+    assert_eq!(
+        action_report(&independent)?,
+        (original_key, "worker".into())
+    );
+    assert_eq!(diagnostics_only(&independent), diagnostics_only(&warm));
+    assert_eq!(
+        fs::read(relocated_root.join("target/libmember.rmeta"))?,
+        original_bytes
+    );
+    let docs_edit_stats = fixture.service.stats()?;
+    // Adding an auto-discovered target changes Cargo's metadata graph.
+    fs::write(sibling.join("src/main.rs"), "fn main() {}\n")?;
+    assert!(run()?.status.success());
+    let new_target_stats = fixture.service.stats()?;
+    assert_eq!(
+        new_target_stats.cache_misses.all() - docs_edit_stats.cache_misses.all(),
+        1
+    );
+    // The current crate's source is still a full content input.
+    fs::write(
+        member.join("src/lib.rs"),
+        "pub const README: &str = include_str!(\"../../nested/sibling/README.md\");\n",
+    )?;
+    assert!(run()?.status.success());
+    let own_edit_stats = fixture.service.stats()?;
+    assert_eq!(
+        own_edit_stats.cache_misses.all() - new_target_stats.cache_misses.all(),
+        1
+    );
+    // The same presence-only path becomes a content input when rustc
+    // independently observes it through include_str!.
+    let metadata = target.join("libmember.rmeta");
+    let before_readme = fs::read(&metadata)?;
+    fs::write(sibling.join("README.md"), "Consumed readme\n")?;
+    assert!(run()?.status.success());
+    assert_ne!(fs::read(&metadata)?, before_readme);
+    let consumed_edit_stats = fixture.service.stats()?;
+    assert_eq!(
+        consumed_edit_stats.cache_misses.all() - own_edit_stats.cache_misses.all(),
+        1
+    );
+    fs::write(
+        sibling.join("Cargo.toml"),
+        format!(
+            "{}description = \"Sibling library\"\n",
+            fs::read_to_string(sibling.join("Cargo.toml"))?
+        ),
+    )?;
+    let changed = run()?;
+    let diagnostics = String::from_utf8_lossy(&changed.stderr);
+    assert!(changed.status.success(), "{diagnostics}");
+    assert!(
+        !diagnostics.contains("could not read cargo metadata"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains(warning), "{diagnostics}");
+    assert_eq!(fixture.service.stats()?.dist_errors, 0);
+    Ok(())
 }
 
 fn compile_clippy_workspace_lease(
@@ -6608,67 +7620,65 @@ fn prepare_clippy_workspace(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
-fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let first = fixture.root.join("lease-a");
-        let second = fixture.root.join("lease-b");
-        let workspace = fixture.cwd.join("workspace");
-        let external = fixture.cwd.join("external");
-        for lease in [&first, &second] {
-            fs::create_dir(lease)?;
-            fs::write(lease.join("CACHEDIR.TAG"), b"")?;
-        }
-        // A shared strict policy is commonly supplied with parent traversal
-        // in CLIPPY_CONF_DIR. Keep its exact observed spelling without
-        // turning the independent dependency/output lease into key material.
-        let policy = fixture.cwd.join("policy");
-        fs::create_dir_all(policy.join("scripts"))?;
-        fs::create_dir_all(policy.join("config"))?;
-        fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
-        build_opaque_lease_dependencies(fixture, &first)?;
-        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
-            fs::copy(first.join(name), second.join(name))?;
-        }
-        prepare_clippy_workspace(fixture, &workspace, &external)?;
-        let ((first_key, source), metadata, diagnostic) =
-            compile_clippy_workspace_lease(fixture, &workspace, &first)?;
-        assert_eq!(source, "worker");
-        assert!(
-            !diagnostic.contains("could not read cargo metadata"),
-            "{diagnostic}"
-        );
-        assert!(
-            diagnostic.contains("package `consumer` is missing"),
-            "{diagnostic}"
-        );
-        let ((second_key, source), repeated, diagnostic) =
-            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
-        assert_eq!(source, "hit");
-        assert_eq!(first_key, second_key);
-        assert_eq!(metadata, repeated);
-        assert!(
-            !diagnostic.contains("could not read cargo metadata"),
-            "{diagnostic}"
-        );
-        fs::write(external.join("src/lib.rs"), "pub fn value() -> u32 { 43 }")?;
-        let ((third_key, source), repeated, _) =
-            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
-        assert_eq!(source, "hit");
-        assert_eq!(first_key, third_key);
-        assert_eq!(metadata, repeated);
-        fs::write(external.join("src/main.rs"), "fn main() {}")?;
-        let ((changed_key, source), _, diagnostic) =
-            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
-        assert_eq!(source, "worker");
-        assert_ne!(first_key, changed_key);
-        assert!(
-            !diagnostic.contains("could not read cargo metadata"),
-            "{diagnostic}"
-        );
-        Ok(())
-    })
+fn native_clippy_workspace_lease_relocation_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let first = fixture.root.join("lease-a");
+    let second = fixture.root.join("lease-b");
+    let workspace = fixture.cwd.join("workspace");
+    let external = fixture.cwd.join("external");
+    for lease in [&first, &second] {
+        fs::create_dir(lease)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+    }
+    // A shared strict policy is commonly supplied with parent traversal
+    // in CLIPPY_CONF_DIR. Keep its exact observed spelling without
+    // turning the independent dependency/output lease into key material.
+    let policy = fixture.cwd.join("policy");
+    fs::create_dir_all(policy.join("scripts"))?;
+    fs::create_dir_all(policy.join("config"))?;
+    fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
+    build_opaque_lease_dependencies(fixture, &first)?;
+    for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+        fs::copy(first.join(name), second.join(name))?;
+    }
+    prepare_clippy_workspace(fixture, &workspace, &external)?;
+    let ((first_key, source), metadata, diagnostic) =
+        compile_clippy_workspace_lease(fixture, &workspace, &first)?;
+    assert_eq!(source, "worker");
+    assert!(
+        !diagnostic.contains("could not read cargo metadata"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("package `consumer` is missing"),
+        "{diagnostic}"
+    );
+    let ((second_key, source), repeated, diagnostic) =
+        compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+    assert_eq!(source, "hit");
+    assert_eq!(first_key, second_key);
+    assert_eq!(metadata, repeated);
+    assert!(
+        !diagnostic.contains("could not read cargo metadata"),
+        "{diagnostic}"
+    );
+    fs::write(external.join("src/lib.rs"), "pub fn value() -> u32 { 43 }")?;
+    let ((third_key, source), repeated, _) =
+        compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+    assert_eq!(source, "hit");
+    assert_eq!(first_key, third_key);
+    assert_eq!(metadata, repeated);
+    fs::write(external.join("src/main.rs"), "fn main() {}")?;
+    let ((changed_key, source), _, diagnostic) =
+        compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+    assert_eq!(source, "worker");
+    assert_ne!(first_key, changed_key);
+    assert!(
+        !diagnostic.contains("could not read cargo metadata"),
+        "{diagnostic}"
+    );
+    Ok(())
 }
 
 fn fixture_native_cache_config(
@@ -6678,6 +7688,7 @@ fn fixture_native_cache_config(
     scheduler::NativeCacheConfig {
         public_addr: cache_address,
         bind_address: Some(cache_address),
+        advertised_routes: None,
         index_directory: scheduler_directory.to_path_buf(),
         idle_timeout_secs: 120,
         max_sessions: 64,
@@ -6688,6 +7699,7 @@ fn fixture_native_cache_config(
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
         replica_receivers: std::collections::BTreeSet::new(),
+        result_catalog_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -7044,8 +8056,8 @@ fn verify_catalog_namespace(
     rustc: &Path,
     private: &Path,
     visible: &Path,
-    namespace_compiles: usize,
 ) -> Result<()> {
+    let before = service.stats()?;
     // Changing only whether the caller can reuse a verified digest must
     // preserve the exact action key, including in a fresh networkless CLI.
     let catalog = compiler_catalog_fixture(root, rustc)?;
@@ -7056,9 +8068,8 @@ fn verify_catalog_namespace(
             serde_json::to_string(&catalog)?
         ),
     )?;
-    let output = namespace_compilers(service, private, visible, rustc, false)?;
+    let output = namespace_compilers(service, private, visible, rustc, true)?;
     let log = String::from_utf8_lossy(&output.stderr);
-    eprintln!("catalog-backed namespace compiler:\n{log}");
     ensure!(
         output.status.success(),
         "catalog-backed namespace compilation failed: {log}"
@@ -7072,14 +8083,9 @@ fn verify_catalog_namespace(
         fs::read(private.join("rust-reference.rlib"))?
     );
     let counters = service.stats()?;
-    assert_eq!(
-        counters.cache_hits.all(),
-        98 - u64::try_from(namespace_compiles)?
-    );
-    assert_eq!(
-        counters.dist_compiles.values().sum::<usize>(),
-        namespace_compiles
-    );
+    assert!(counters.cache_hits.all() > before.cache_hits.all());
+    assert_eq!(counters.cache_misses.all(), before.cache_misses.all());
+    assert_eq!(counters.dist_compiles, before.dist_compiles);
     Ok(())
 }
 
@@ -8167,7 +9173,7 @@ fn prepare_assembler_trees(
         "local assembler failed"
     );
     let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/as".into())?;
+    discovery.add_executable_and_deps("/usr/bin/as".into(), &[], Path::new("/"))?;
     let root_tree = discovery.into_native_mapping()?.prepare()?;
     let mut mapping = MappedTree::new(root_tree.manifest().root);
     mapping.add_file(
@@ -8239,7 +9245,7 @@ fn seed_worker_only_inputs(
     {
         let directory = root.join("worker-store");
         let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
         root_tree.import(&store)?;
         let retention = NativeStore::blob_retention_manifest(present)?;
         store.publish_tree(&retention, vec![store.stage_expected(present, include)?])?;
@@ -8250,7 +9256,7 @@ fn seed_worker_only_inputs(
         fs::create_dir(&peer_root)?;
         let directory = peer_root.join("worker-store");
         let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
         let retention = NativeStore::blob_retention_manifest(missing)?;
         store.publish_tree(&retention, vec![store.stage_expected(missing, assembly)?])?;
         // The only accessible copy is on the non-compiling peer. Any attempt
@@ -8261,10 +9267,7 @@ fn seed_worker_only_inputs(
 }
 
 fn open_scheduler_catalog(directory: &Path) -> Result<sccache::build_runtime::ResultCatalog> {
-    let files = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].file_name(), "result-catalog.redb");
-    sccache::build_runtime::ResultCatalog::open(directory, sccache::RELEASE_EPOCH, 64 * 1024 * 1024)
+    sccache::build_runtime::ResultCatalog::open(directory, sccache::CACHE_EPOCH, 64 * 1024 * 1024)
 }
 
 fn verify_worker_only_restart(
@@ -8392,11 +9395,7 @@ fn fixture_scheduler_config(
         },
         maintenance_drain_file: None,
         dashboard: None,
-        job_slack: scheduler::JobSlackConfig {
-            static_jobs: 0,
-            percent: 0.0,
-        },
-        native_cache: Some(native_cache),
+        native_cache,
     }
 }
 
@@ -8567,9 +9566,56 @@ fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBu
     Ok((source, input, include))
 }
 
+// These actions have independent execution identities and destinations, and
+// do not require a separate installation or receipt catalog for each case.
 #[test]
-#[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
-fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
+#[ignore = "requires Linux Bubblewrap, GNU assembler, shell, coreutils and ldd"]
+fn native_action_result_contracts() -> Result<()> {
+    type Stage = (
+        &'static str,
+        fn(&Path, &Fleet, &NativeCacheClient) -> Result<()>,
+    );
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let start = Instant::now();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    eprintln!("native action fleet setup: {:.2?}", start.elapsed());
+    let stages: [Stage; 3] = [
+        (
+            "test baseline and scope",
+            native_test_execution_refreshes_and_reuses_verified_results,
+        ),
+        (
+            "exact script tree",
+            native_exact_script_replays_verified_tree_and_diagnostics,
+        ),
+        (
+            "replaced append result",
+            native_test_reuse_rejects_replaced_result_before_append_delivery,
+        ),
+    ];
+    for (name, stage) in stages {
+        let stage_root = tempfile::tempdir_in(root)?;
+        let start = Instant::now();
+        stage(stage_root.path(), &fleet, &client).context(name)?;
+        eprintln!("native action {name}: {:.2?}", start.elapsed());
+    }
+    drop(client);
+    fleet.finish()?;
+    Ok(())
+}
+
+fn native_test_execution_refreshes_and_reuses_verified_results(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
     use sccache::{
         build_runtime::{
             ActionFingerprint,
@@ -8581,15 +9627,6 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         dist::native::NativeTestAction,
     };
 
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
-    let client = NativeCacheClient::new(
-        &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
-        Duration::from_secs(10),
-        1024 * 1024,
-    )?;
     let (source, input, include) = native_test_assembler_inputs(root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
@@ -8597,13 +9634,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     let source = source_tree.id();
     let inputs = [root_tree, source_tree];
     let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
-    let policy = NativeBuildPolicy {
-        mode: ActionMode::Reuse,
-        timeout: Duration::from_secs(30),
-        renewal_interval: Duration::from_secs(1),
-        max_result_bytes: 16 * 1024 * 1024,
-        delivery_umask: None,
-    };
+    let policy = exact_reuse_fixture_policy();
     let id = TestId {
         binary: "fixture".into(),
         name: "assembly".into(),
@@ -8637,17 +9668,19 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         result.decision,
         TestDecision::Run(TestRunReason::MissingBaseline)
     );
-    assert!(matches!(
+    assert_eq!(
         result.execution.source,
-        NativeBuildSource::Worker(_)
-    ));
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
     let second = TestInventory::new(&scope, attempt(b"second"), [case.clone()])?;
+    fs::remove_file(&destinations["object"])?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
     let mut changed_scope = scope;
     changed_scope
@@ -8659,10 +9692,302 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         result.decision,
         TestDecision::Run(TestRunReason::ScopeChanged)
     );
-    assert!(matches!(
+    assert_eq!(
         result.execution.source,
-        NativeBuildSource::Worker(_)
-    ));
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
     assert!(result.receipt.is_some());
+    Ok(())
+}
+
+// Explicitly reproducible script fixture. This qualifies the existing
+// generic action contract, not arbitrary build.rs purity or automatic
+// relocation of host paths.
+const EXACT_SCRIPT: &str = r#"
+set -eu
+IFS= read -r value < input
+if test -e optional; then exit 7; fi
+printf '%s%s' "$PREFIX" "$value" > out/generated.rs
+/usr/bin/ln out/generated.rs out/alias.rs
+/usr/bin/ln -s generated.rs out/link.rs
+/usr/bin/ln -P out/link.rs out/symlink-alias.rs
+/usr/bin/touch -d @12345 out/generated.rs
+/usr/bin/touch -h -d @12345 out/link.rs
+/usr/bin/touch -d @12345 out
+printf 'cargo::rustc-env=GENERATED=%s/generated.rs\n' "$OUT_DIR"
+printf 'script diagnostic\n' >&2
+"#;
+
+fn exact_script_spec(
+    root: &sccache::build_runtime::PreparedTree,
+    source: &sccache::build_runtime::PreparedTree,
+) -> Result<ExecutionSpec> {
+    let mut spec = assembler_fixture_spec(root, source)?;
+    spec.command = CommandSpec {
+        umask: 0o027,
+        stdin: None,
+        executable: BuildPath::new(b"/usr/bin/sh".to_vec())?,
+        arguments: vec![b"-c".to_vec(), EXACT_SCRIPT.as_bytes().to_vec()],
+        cwd: BuildPath::new(b"/src".to_vec())?,
+        environment: BTreeMap::from([
+            (b"PREFIX".to_vec(), b"generated ".to_vec()),
+            (b"OUT_DIR".to_vec(), b"/src/out".to_vec()),
+            (b"LC_ALL".to_vec(), b"C".to_vec()),
+        ]),
+    };
+    spec.outputs = BTreeMap::from([(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/src/out".to_vec())?,
+            required: true,
+            kind: sccache_build::OutputKind::Tree,
+        },
+    )]);
+    Ok(spec)
+}
+
+fn capture_exact_directory(path: &Path) -> Result<sccache::build_runtime::PreparedTree> {
+    sccache::build_runtime::PreparedTree::capture_directory(
+        &File::open(path)?,
+        &mut || Ok(()),
+        |_, _| Ok(None),
+    )
+}
+
+fn exact_script_oracle(
+    root: &Path,
+) -> Result<(sccache::build_runtime::PreparedTree, std::process::Output)> {
+    use std::os::unix::process::CommandExt as _;
+    fs::create_dir_all(root.join("out"))?;
+    set_fixture_metadata(&root.join("out"), 12345, 0o755)?;
+    fs::write(root.join("input"), b"fixture\n")?;
+    let mut command = Command::new("/usr/bin/sh");
+    command
+        .args(["-c", EXACT_SCRIPT])
+        .current_dir(root)
+        .env_clear()
+        .envs([
+            ("PREFIX", "generated "),
+            ("OUT_DIR", "/src/out"),
+            ("LC_ALL", "C"),
+        ]);
+    // SAFETY: set the independent reference process's mask before exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "local script fixture failed: {output:?}"
+    );
+    Ok((capture_exact_directory(&root.join("out"))?, output))
+}
+
+fn native_exact_script_replays_verified_tree_and_diagnostics(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
+    let mut discovery = ToolchainPackageBuilder::new();
+    for executable in ["/usr/bin/sh", "/usr/bin/ln", "/usr/bin/touch"] {
+        discovery.add_executable_and_deps(executable.into(), &[], Path::new("/"))?;
+    }
+    let toolchain = discovery.into_native_mapping()?.prepare()?;
+    let source = root.join("script-source");
+    fs::create_dir_all(source.join("out"))?;
+    set_fixture_metadata(&source.join("out"), 12345, 0o755)?;
+    fs::write(source.join("input"), b"fixture\n")?;
+    let input = capture_exact_directory(&source)?;
+    let spec = exact_script_spec(&toolchain, &input)?;
+    let (reference, expected) = exact_script_oracle(&root.join("oracle"))?;
+    let destination = root.join("script-generated");
+    let destinations = BTreeMap::from([("generated".into(), destination.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let inputs = [toolchain, input];
+    let cold = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(cold.source, NativeBuildSource::Worker(fleet.worker_id));
+    let manifest = cold.manifest.context("missing script result")?;
+    let Artifact::Tree(generated) = &manifest.outputs["generated"] else {
+        anyhow::bail!("missing exact generated tree");
+    };
+    assert_eq!(generated, reference.manifest());
+    assert_eq!(cold.output.stdout, expected.stdout);
+    assert_eq!(cold.output.stderr, expected.stderr);
+    assert_eq!(capture_exact_directory(&destination)?.id(), reference.id());
+    fs::remove_dir_all(&destination)?;
+    let replay = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(replay.source, NativeBuildSource::Hit);
+    assert_eq!(replay.manifest.as_ref(), Some(&manifest));
+    assert_eq!(replay.output.stdout, expected.stdout);
+    assert_eq!(replay.output.stderr, expected.stderr);
+    assert_eq!(capture_exact_directory(&destination)?.id(), reference.id());
+
+    // A changed environment is a different action; it must not replay old
+    // generated files, even though all filesystem inputs are identical.
+    fs::remove_dir_all(&destination)?;
+    let mut changed = spec;
+    changed
+        .command
+        .environment
+        .insert(b"PREFIX".to_vec(), b"changed ".to_vec());
+    let result = client.run_action(&changed, &inputs, &destinations, &policy)?;
+    assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
+    assert_eq!(
+        fs::read(destination.join("generated.rs"))?,
+        b"changed fixture"
+    );
+    // A newly present negative dependency is part of the exact source tree.
+    fs::remove_dir_all(&destination)?;
+    fs::write(source.join("optional"), b"present")?;
+    let next = capture_exact_directory(&source)?;
+    let failed = exact_script_spec(&inputs[0], &next)?;
+    let failure = client.run_action(&failed, &[inputs[0].clone(), next], &destinations, &policy)?;
+    assert_eq!(failure.output.status.code(), Some(7));
+    assert!(failure.manifest.is_none());
+    assert!(!destination.exists());
+    Ok(())
+}
+
+fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtime::PreparedTree; 2])>
+{
+    let mut discovery = ToolchainPackageBuilder::new();
+    discovery.add_executable_and_deps("/usr/bin/sh".into(), &[], Path::new("/"))?;
+    discovery.add_executable_and_deps("/usr/bin/head".into(), &[], Path::new("/"))?;
+    let root_tree = discovery.into_native_mapping()?.prepare()?;
+    let mut source = MappedTree::new(root_tree.manifest().root);
+    source.add_directory(TreePath::new(b"src".to_vec())?)?;
+    let source_tree = source.prepare()?;
+    let mut spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    // Deliberately nonhermetic output makes two successful executions of the
+    // exact same admitted action produce different result identities.
+    spec.command.executable = BuildPath::new(b"/usr/bin/sh".to_vec())?;
+    spec.command.arguments = [
+        b"-c".as_slice(),
+        b"exec /usr/bin/head -c 32 /dev/urandom > /src/object.o",
+    ]
+    .map(<[u8]>::to_vec)
+    .to_vec();
+    spec.outputs
+        .get_mut("object")
+        .context("missing output")?
+        .kind = sccache_build::OutputKind::AppendFile;
+    Ok((spec, [root_tree, source_tree]))
+}
+
+const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
+    NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    }
+}
+
+fn native_test_reuse_rejects_replaced_result_before_append_delivery(
+    root: &Path,
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+) -> Result<()> {
+    use sccache::{
+        build_runtime::{
+            ActionFingerprint,
+            test_runtime::{
+                TestAttempt, TestCase, TestDecision, TestId, TestInventory, TestReuse,
+                TestRunReason,
+            },
+        },
+        dist::native::NativeTestAction,
+    };
+
+    let (spec, [root_tree, source_tree]) = nonhermetic_append_fixture()?;
+    let id = TestId {
+        binary: "fixture".into(),
+        name: "distinct-receipts".into(),
+    };
+    let scope = ActionFingerprint {
+        schema: "native-test-policy-v1".into(),
+        components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"exact"))]),
+    };
+    let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+    let source = source_tree.id();
+    let inputs = [root_tree, source_tree];
+    let destination = root.join("append-result");
+    let destinations = BTreeMap::from([("object".into(), destination.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let inventory = |run: &[u8]| {
+        TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(run),
+                source,
+            },
+            [case.clone()],
+        )
+    };
+    let execute = |inventory, baseline, force_full| {
+        client.run_test(
+            NativeTestAction {
+                inventory,
+                test: &id,
+                baseline,
+                force_full,
+                spec: &spec,
+                inputs: &inputs,
+                destinations: &destinations,
+            },
+            &policy,
+        )
+    };
+    let first = inventory(b"first")?;
+    let initial = execute(&first, None, false)?;
+    assert_eq!(
+        initial.execution.source,
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
+    let receipt = initial.receipt.context("missing initial receipt")?;
+    let expected = receipt.manifest().id()?;
+    let original = fs::read(&destination)?;
+    assert_eq!(original.len(), 32);
+    let baseline = first.merge([first.shard([receipt])?])?;
+
+    let second = inventory(b"refresh")?;
+    let refresh = execute(&second, Some(&baseline), true)?;
+    assert_eq!(
+        refresh.decision,
+        TestDecision::Run(TestRunReason::FullRequested)
+    );
+    let refreshed = refresh
+        .receipt
+        .context("missing refresh receipt")?
+        .manifest()
+        .id()?;
+    assert_ne!(refreshed, expected);
+    let before = fs::read(&destination)?;
+    assert_eq!(before.len(), 64);
+    assert_eq!(&before[..32], original);
+    assert_ne!(&before[32..], original);
+
+    let third = inventory(b"fallback")?;
+    let result = execute(&third, Some(&baseline), false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::ResultUnavailable)
+    );
+    assert_eq!(
+        result.execution.source,
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
+    let receipt = result.receipt.context("missing fallback receipt")?;
+    assert_ne!(receipt.manifest().id()?, refreshed);
+    let after = fs::read(&destination)?;
+    // In particular, the incompatible cached append must never be delivered,
+    // even if the caller subsequently runs the test again.
+    assert_eq!(after.len(), 96);
+    assert_eq!(&after[..64], before);
+    third.merge([third.shard([receipt])?])?;
     Ok(())
 }

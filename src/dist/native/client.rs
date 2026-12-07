@@ -10,23 +10,23 @@ use std::{
     path::{Path, PathBuf},
     process::{ExitStatus, Output},
     sync::{Arc, Mutex},
-    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tempfile::NamedTempFile;
+mod staged_file;
+use staged_file::{StageDirectories, StagedFile};
 
 #[cfg(test)]
 use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
-    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
-    OutputKind, PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
+    ActionMode, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob, OutputKind,
+    PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
-        RecomputeReserveReply, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
+        RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
     },
 };
 
@@ -38,6 +38,46 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
+}
+
+// Exact test reuse is deliberately separate from ordinary compiler cache
+// policy: a cached action key alone is not sufficient to authorize delivery.
+#[derive(Clone, Copy)]
+struct ActionSelection<'a> {
+    build: &'a NativeBuildPolicy,
+    expected: Option<ResultId>,
+}
+
+impl<'a> ActionSelection<'a> {
+    const fn ordinary(build: &'a NativeBuildPolicy) -> Self {
+        Self {
+            build,
+            expected: None,
+        }
+    }
+
+    fn accepts(self, manifest: &ResultManifest) -> Result<bool> {
+        match self.expected {
+            Some(expected) => Ok(manifest.id()? == expected),
+            None => Ok(true),
+        }
+    }
+    fn refresh_after_failure(
+        self,
+        started: Instant,
+        error: anyhow::Error,
+    ) -> Result<NativeBuildPolicy> {
+        let remaining = self.build.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(error).context("exact test result unavailable before action deadline");
+        }
+        debug!("exact test result delivery failed; executing test: {error:#}");
+        Ok(NativeBuildPolicy {
+            mode: ActionMode::Refresh,
+            timeout: remaining,
+            ..*self.build
+        })
+    }
 }
 
 use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
@@ -64,6 +104,17 @@ impl InputBlob {
             reader: Arc::new(Mutex::new(reader.take(size))),
             framed,
         }
+    }
+
+    /// Complete the caller's payload frame regardless of the remote upload
+    /// outcome. A verified `AlreadyStaged` reply may arrive before the HTTP
+    /// body is consumed; the bounded IPC producer is still sending bytes.
+    /// A framing failure is terminal, whereas an upload failure may be
+    /// retryable after the stream has been realigned.
+    fn upload_and_align(&self, upload: impl FnOnce(Self) -> Result<()>) -> Result<Result<()>> {
+        let outcome = upload(self.clone());
+        self.discard_unread()?;
+        Ok(outcome)
     }
 
     fn discard_unread(&self) -> Result<()> {
@@ -129,12 +180,13 @@ pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>);
 
 impl<'a> LocalInputs<'a> {
     pub(super) fn new(spec: &ExecutionSpec, inputs: &'a [PreparedTree]) -> Result<Self> {
+        spec.validate()?;
         let inputs = inputs
             .iter()
             .map(|tree| (tree.id(), tree))
             .collect::<BTreeMap<_, _>>();
         ensure!(
-            inputs.keys().copied().collect::<BTreeSet<_>>() == spec.action_request()?.input_trees,
+            inputs.keys().copied().collect::<BTreeSet<_>>() == spec.input_trees(),
             "prepared native inputs differ from the action declaration"
         );
         Ok(Self(inputs))
@@ -177,8 +229,8 @@ impl InputProvider for LocalInputs<'_> {
 }
 
 enum StagedOutput {
-    File(NamedTempFile),
-    Append(NamedTempFile, u32),
+    File(StagedFile),
+    Append(StagedFile, u32),
     Tree(MaterializedTree),
 }
 
@@ -188,8 +240,10 @@ impl StagedOutput {
             Self::File(file) => {
                 file.persist(path)?;
             }
-            Self::Append(mut file, mode) => {
+            Self::Append(file, mode) => {
                 use std::os::unix::fs::OpenOptionsExt as _;
+                let mut file = file.open()?;
+                file.rewind()?;
                 let mut options = fs::OpenOptions::new();
                 options
                     .append(true)
@@ -208,8 +262,7 @@ impl StagedOutput {
                     destination.metadata()?.is_file(),
                     "append output destination is not a regular file"
                 );
-                file.as_file_mut().rewind()?;
-                io::copy(file.as_file_mut(), &mut destination)?;
+                io::copy(&mut file, &mut destination)?;
             }
             Self::Tree(tree) => tree.publish(path)?,
         }
@@ -313,6 +366,7 @@ impl<'a> Delivery<'a> {
         }
         let client = self.pin.client;
         let start = Instant::now();
+        client.check_action()?;
         let Some((retrieval, rtt)) = self.retrieval_comparison(&missing, policy.timeout)? else {
             return Ok(None);
         };
@@ -344,14 +398,9 @@ impl<'a> Delivery<'a> {
             max_cost,
             trace: self.pin.trace,
         };
-        let reply: Result<RecomputeReserveReply> = client.control_with_timeout(
-            "reserve_recompute",
-            &reservation,
-            max_cost.saturating_sub(quote.cost),
-        );
-        let ticket = match reply {
-            Ok(RecomputeReserveReply::Reserved(ticket)) => ticket,
-            Ok(_) => return Ok(None),
+        let ticket = match client.reserve_alternate(reservation) {
+            Ok(Some(ticket)) => ticket,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 debug!("optional alternate reservation unavailable: {error:#}");
                 return Ok(None);
@@ -365,6 +414,7 @@ impl<'a> Delivery<'a> {
             selected: self.pin.selected.clone(),
             delivery: None,
         };
+        client.check_action()?;
         let Some(timeout) = comparison_budget(budget, start.elapsed(), quote.cost, 1) else {
             return Ok(None);
         };
@@ -447,6 +497,7 @@ impl<'a> Delivery<'a> {
             &blobs,
             Some(deadline),
         ));
+        client.check_action()?;
         let cost = client.measured_result_cost(missing, &plans);
         self.plans = Some((obtained, plans));
         Ok(cost.map(|cost| (cost, rtt)))
@@ -466,7 +517,7 @@ impl<'a> Delivery<'a> {
             if let Some(pending) = publication.take() {
                 pending.confirm(pin)?;
             }
-            session.retain(pin.ticket, manifest)
+            session.retain(pin.client, pin.ticket, manifest)
         })
     }
 
@@ -521,7 +572,8 @@ fn request_recompute_quote(
     start: Instant,
     rtt: Duration,
 ) -> Result<Option<RecomputeQuote>> {
-    let request = comparison.spec.action_request()?;
+    comparison.spec.validate()?;
+    let input_trees = comparison.spec.input_trees();
     loop {
         let Some(timeout) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
             return Ok(None);
@@ -533,10 +585,7 @@ fn request_recompute_quote(
             Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
                 ensure!(!trees.is_empty(), "empty recompute manifest request");
                 for id in trees {
-                    ensure!(
-                        request.input_trees.contains(&id),
-                        "undeclared recompute input tree"
-                    );
+                    ensure!(input_trees.contains(&id), "undeclared recompute input tree");
                     let manifest = inputs.manifest(id)?;
                     ensure!(manifest.id()? == id, "incorrect recompute input manifest");
                     ensure!(
@@ -584,7 +633,39 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         policy: &NativeBuildPolicy,
     ) -> Result<NativeBuildResult> {
-        self.run_action_inner(spec, inputs, destinations, policy, None, BTreeSet::new())
+        self.run_action_inner(
+            spec,
+            inputs,
+            destinations,
+            ActionSelection::ordinary(policy),
+            None,
+            BTreeSet::new(),
+        )
+    }
+
+    pub(super) fn run_action_exact(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &[PreparedTree],
+        destinations: &BTreeMap<String, PathBuf>,
+        policy: &NativeBuildPolicy,
+        expected: ResultId,
+    ) -> Result<NativeBuildResult> {
+        ensure!(
+            policy.mode == ActionMode::Reuse,
+            "exact result selection requires reuse"
+        );
+        self.run_action_inner(
+            spec,
+            inputs,
+            destinations,
+            ActionSelection {
+                build: policy,
+                expected: Some(expected),
+            },
+            None,
+            BTreeSet::new(),
+        )
     }
 
     pub(crate) fn run_action_retained(
@@ -600,7 +681,7 @@ impl NativeCacheClient {
             spec,
             inputs,
             destinations,
-            policy,
+            ActionSelection::ordinary(policy),
             Some(retention),
             retained,
         )
@@ -611,10 +692,31 @@ impl NativeCacheClient {
         spec: &ExecutionSpec,
         inputs: &[PreparedTree],
         destinations: &BTreeMap<String, PathBuf>,
-        policy: &NativeBuildPolicy,
+        selection: ActionSelection<'_>,
+        retention: Option<(&super::result_session::Registry, u32)>,
+        retained: BTreeSet<Ticket>,
+    ) -> Result<NativeBuildResult> {
+        let client = if self.action.is_some() {
+            self.clone()
+        } else {
+            self.clone()
+                .for_action(super::action::ActionControl::new(selection.build.timeout)?)
+        };
+        client.run_action_scoped(spec, inputs, destinations, selection, retention, retained)
+    }
+
+    fn run_action_scoped(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &[PreparedTree],
+        destinations: &BTreeMap<String, PathBuf>,
+        selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
         mut retained: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
+        self.check_action()?;
+        let policy = selection.build;
+        let started = Instant::now();
         let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
         let destinations = super::intermediate::Destinations::new(spec, destinations)?;
@@ -627,8 +729,9 @@ impl NativeCacheClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let selected = destinations.eager.keys().cloned().collect();
-        let mut outcome = self.acquire_action(spec, &mut inputs, policy, &selected)?;
+        let mut outcome = self.acquire_action_checked(spec, &mut inputs, selection, &selected)?;
         loop {
+            self.check_action()?;
             match outcome {
                 Outcome::Ready {
                     mut delivery,
@@ -636,10 +739,8 @@ impl NativeCacheClient {
                     manifest,
                 } => {
                     inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
-                    validate_manifest(spec, &manifest, policy.max_result_bytes)?;
-                    let declared = manifest.selected_blobs(&selected)?;
                     let renewal = delivery.renewal(policy.renewal_interval)?;
-                    let prepared = prepare_result(
+                    let (prepared, declared) = prepare_result(
                         spec,
                         &manifest,
                         &destinations.eager,
@@ -647,7 +748,7 @@ impl NativeCacheClient {
                         policy.max_result_bytes,
                         policy.delivery_umask,
                     )?;
-                    if source == NativeBuildSource::Hit {
+                    if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                         if let Some(replacement) = delivery.consider_recompute(
                             spec,
@@ -661,11 +762,26 @@ impl NativeCacheClient {
                             continue;
                         }
                     }
-                    renewal.finish()?;
-                    let staged =
+                    let staged = renewal.finish().and_then(|()| {
                         delivery.with_download(policy.renewal_interval, &declared, |download| {
                             prepared.download(download)
-                        })?;
+                        })
+                    });
+                    let staged = match staged {
+                        Ok(staged) => staged,
+                        Err(error)
+                            if source == NativeBuildSource::Hit && selection.expected.is_some() =>
+                        {
+                            // No destination or retention group has been changed.
+                            // The trusted payload could not be verified and delivered.
+                            drop(delivery);
+                            let refresh = selection.refresh_after_failure(started, error)?;
+                            outcome =
+                                self.acquire_action(spec, &mut inputs, &refresh, &selected)?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
                         for group in groups {
@@ -673,9 +789,14 @@ impl NativeCacheClient {
                         }
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
-                    let references = destinations.stage(&manifest, policy.delivery_umask)?;
-                    let output = staged.install()?;
-                    references.install()?;
+                    let output = staged.install_action(
+                        self.action
+                            .as_ref()
+                            .context("missing native action lifetime")?,
+                        &destinations,
+                        &manifest,
+                        policy.delivery_umask,
+                    )?;
                     return Ok(NativeBuildResult {
                         source,
                         output,
@@ -700,33 +821,58 @@ impl NativeCacheClient {
         policy: &NativeBuildPolicy,
         selected: &BTreeSet<String>,
     ) -> Result<Outcome<'_>> {
+        self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
+    }
+
+    fn acquire_action_checked(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &mut impl InputProvider,
+        selection: ActionSelection<'_>,
+        selected: &BTreeSet<String>,
+    ) -> Result<Outcome<'_>> {
+        let policy = selection.build;
         validate_policy(policy)?;
-        let request = spec.action_request()?;
+        let mut mode = policy.mode;
+        spec.validate()?;
+        let input_trees = spec.input_trees();
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
         let trace = inputs.trace_context();
         let mut waiting = None;
+        let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
 
         loop {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native admission timed out"
             );
-            let admission = self.admit(trace, spec, policy.mode, &declared)?;
-            if !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some() {
-                inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
-            }
+            let admission = reservation.admit(trace, spec, mode, &declared)?;
+            let resumed =
+                !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    let pin = Pin {
-                        client: self,
+                    let pin = self.admission_pin(
+                        &mut reservation,
                         ticket,
                         trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
+                        selected,
+                        resumed,
+                        inputs,
+                    )?;
+                    ensure!(
+                        mode == ActionMode::Reuse,
+                        "forced execution returned a cache hit"
+                    );
+                    if !selection.accepts(&manifest)? {
+                        // Reject the receipt before any output staging or transfer.
+                        drop(pin);
+                        mode = ActionMode::Refresh;
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
+                        continue;
+                    }
                     return Ok(Outcome::Ready {
                         delivery: Box::new(Delivery {
                             pin,
@@ -738,6 +884,7 @@ impl NativeCacheClient {
                     });
                 }
                 NativeAdmission::InFlight { producer } => {
+                    self.check_action()?;
                     let producer = producer.filter(|producer| {
                         trace.is_none_or(|own| own.trace_id != producer.trace_id)
                     });
@@ -746,43 +893,102 @@ impl NativeCacheClient {
                         waiting = Some(producer);
                     }
                     // No speculative duplicate compilation.
-                    thread::sleep(
+                    self.action_sleep(
                         Duration::from_millis(50)
                             .min(policy.timeout.saturating_sub(start.elapsed())),
-                    );
+                    )?;
                 }
                 NativeAdmission::MissingInputs { trees } => {
-                    ensure!(!trees.is_empty(), "empty native missing-input response");
-                    for id in trees {
-                        ensure!(
-                            start.elapsed() < policy.timeout,
-                            "native input preparation timed out"
-                        );
-                        ensure!(
-                            request.input_trees.contains(&id),
-                            "scheduler requested undeclared input tree"
-                        );
-                        let manifest = inputs.manifest(id)?;
-                        ensure!(manifest.id()? == id, "input provider supplied wrong tree");
-                        ensure!(
-                            declared.insert(id, manifest).is_none(),
-                            "scheduler did not accept declared input"
-                        );
+                    self.check_action()?;
+                    if resumed {
+                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
                     }
+                    self.declare_missing_inputs(
+                        &mut declared,
+                        &input_trees,
+                        trees,
+                        inputs,
+                        start,
+                        policy.timeout,
+                    )?;
                 }
                 NativeAdmission::Compile { ticket } => {
-                    let pin = Pin {
-                        client: self,
+                    let pin = self.admission_pin(
+                        &mut reservation,
                         ticket,
                         trace,
-                        assigned: false,
-                        selected: selected.clone(),
-                        delivery: None,
-                    };
-                    return self.run_admitted(pin, spec, inputs, policy, start);
+                        selected,
+                        resumed,
+                        inputs,
+                    )?;
+                    if selection.expected.is_some() && mode == ActionMode::Reuse {
+                        // The expected receipt has no live owner. Release the
+                        // ordinary reuse reservation before mandatory refresh.
+                        drop(pin);
+                        mode = ActionMode::Refresh;
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
+                        continue;
+                    }
+                    let effective = NativeBuildPolicy { mode, ..*policy };
+                    return self.run_admitted(pin, spec, inputs, &effective, start);
                 }
             }
         }
+    }
+
+    fn declare_missing_inputs(
+        &self,
+        declared: &mut BTreeMap<TreeId, TreeManifest>,
+        input_trees: &BTreeSet<TreeId>,
+        trees: BTreeSet<TreeId>,
+        inputs: &mut impl InputProvider,
+        start: Instant,
+        timeout: Duration,
+    ) -> Result<()> {
+        ensure!(!trees.is_empty(), "empty native missing-input response");
+        for id in trees {
+            self.check_action()?;
+            ensure!(
+                start.elapsed() < timeout,
+                "native input preparation timed out"
+            );
+            ensure!(
+                input_trees.contains(&id),
+                "scheduler requested undeclared input tree"
+            );
+            let manifest = inputs.manifest(id)?;
+            ensure!(manifest.id()? == id, "input provider supplied wrong tree");
+            ensure!(
+                declared.insert(id, manifest).is_none(),
+                "scheduler did not accept declared input"
+            );
+        }
+        Ok(())
+    }
+
+    fn admission_pin(
+        &self,
+        reservation: &mut super::admission::Reservation<'_>,
+        ticket: Ticket,
+        trace: Option<TraceContext>,
+        selected: &BTreeSet<String>,
+        resumed: bool,
+        inputs: &mut impl InputProvider,
+    ) -> Result<Pin<'_>> {
+        reservation.transfer(ticket)?;
+        let pin = Pin {
+            client: self,
+            ticket,
+            trace,
+            assigned: false,
+            selected: selected.clone(),
+            delivery: None,
+        };
+        self.check_action()?;
+        if resumed {
+            inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+        }
+        Ok(pin)
     }
 
     fn schedule_with_retry(
@@ -794,6 +1000,7 @@ impl NativeCacheClient {
     ) -> Result<ScheduleReply> {
         let mut delay = Duration::from_millis(10);
         loop {
+            self.check_action()?;
             let remaining = timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native allocation deadline exceeded");
             match self.schedule_selected(
@@ -806,7 +1013,7 @@ impl NativeCacheClient {
                 Ok(reply) => return Ok(reply),
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native allocation: {error:#}");
-                    thread::sleep(delay.min(remaining));
+                    self.action_sleep(delay.min(remaining))?;
                     delay = (delay * 2).min(Duration::from_millis(200));
                 }
                 Err(error) => return Err(error),
@@ -843,26 +1050,28 @@ impl NativeCacheClient {
         start: Instant,
     ) -> Result<Outcome<'a>> {
         pin.assigned = true;
+        self.check_action()?;
         inputs.progress(NativeProgress::Assigned {
             job: allocation.job,
             worker: allocation.peer,
         })?;
         let source = NativeBuildSource::Worker(allocation.peer);
-        let request = spec.action_request()?;
+        spec.validate()?;
+        let input_trees = spec.input_trees();
         let deadline = start
             .checked_add(policy.timeout)
             .context("native worker deadline overflow")?;
         let result = self.observe_while_supplying(
             &pin,
             &allocation,
-            &request.input_trees,
+            &input_trees,
             inputs,
             (start, deadline),
             policy,
         );
         let result = match result {
             Ok(std::ops::ControlFlow::Break(manifest)) => {
-                validate_manifest(spec, &manifest, policy.max_result_bytes)?;
+                validate_manifest(spec, &manifest, policy.max_result_bytes, None)?;
                 let publication = Publication {
                     allocation,
                     manifest: manifest.clone(),
@@ -909,24 +1118,25 @@ impl NativeCacheClient {
         let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, || {
             worker.is_finished()
         });
+        // A cancelled caller must not resume observation or wait for a
+        // worker result. Dropping the observer aborts its asynchronous task;
+        // the owning Pin releases the ticket exactly once.
+        self.check_action()?;
         // An origin request may race a terminal result from another provider.
-        // Preserve that result rather than cancelling the completed action.
         let terminal = supply.is_err()
             && (worker.is_finished()
                 || matches!(
                     self.preview_status(ticket),
                     Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
                 ));
-        if supply.is_err() && !terminal {
-            let _ = self.close(ticket);
-        }
-        let result = runtime
-            .block_on(worker)
-            .context("native worker observation task failed")?;
         if !terminal {
             supply?;
         }
-        result
+        runtime.block_on(self.action_wait(async {
+            worker
+                .await
+                .context("native worker observation task failed")?
+        }))
     }
 
     fn finish_remote<'a>(
@@ -935,6 +1145,7 @@ impl NativeCacheClient {
         source: NativeBuildSource,
         result: Result<NativeRunResult>,
     ) -> Result<Outcome<'a>> {
+        self.check_action()?;
         let error = match result {
             Ok(NativeRunResult::Stored) => None,
             Ok(failure @ NativeRunResult::Failed { .. }) => {
@@ -978,6 +1189,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let mut idle = Duration::from_millis(10);
         while !worker_finished() {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native worker deadline exceeded"
@@ -986,7 +1198,7 @@ impl NativeCacheClient {
                 Ok(poll) => poll,
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native input demand poll: {error:#}");
-                    thread::sleep(idle);
+                    self.action_sleep(idle)?;
                     idle = (idle * 2).min(Duration::from_millis(200));
                     continue;
                 }
@@ -998,7 +1210,7 @@ impl NativeCacheClient {
                     break;
                 }
                 InputPoll::Waiting => {
-                    thread::sleep(idle);
+                    self.action_sleep(idle)?;
                     idle = (idle * 2).min(Duration::from_millis(200));
                 }
                 InputPoll::Demand {
@@ -1026,6 +1238,7 @@ impl NativeCacheClient {
         start: Instant,
         policy: &NativeBuildPolicy,
     ) -> Result<()> {
+        self.check_action()?;
         let expected =
             crate::build_runtime::NativeStore::blob_retention_manifest(demand.blob)?.id()?;
         ensure!(
@@ -1045,14 +1258,12 @@ impl NativeCacheClient {
                 offer.ticket,
                 policy.renewal_interval,
             )?;
-            let result = self.upload_origin_input(offer, demand.blob, reader.clone());
+            let result = reader
+                .upload_and_align(|source| self.upload_origin_input(offer, demand.blob, source))?;
             drop(renewal);
             match result {
                 Ok(()) => return self.commit_demand(ticket, demand, offer.ticket),
                 Err(error) => {
-                    // An interrupted body may have consumed only a prefix
-                    // of the IPC frame. Realign before replaying the offer.
-                    reader.discard_unread()?;
                     let status = error
                         .downcast_ref::<wreq::Error>()
                         .and_then(wreq::Error::status);
@@ -1063,7 +1274,7 @@ impl NativeCacheClient {
                         )
                     {
                         debug!("retrying direct native input upload after polling: {error:#}");
-                        thread::sleep(Duration::from_millis(50));
+                        self.action_sleep(Duration::from_millis(50))?;
                         return Ok(());
                     }
                     if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY) {
@@ -1074,6 +1285,7 @@ impl NativeCacheClient {
             }
         }
         loop {
+            self.check_action()?;
             ensure!(
                 start.elapsed() < policy.timeout,
                 "native source decline deadline exceeded"
@@ -1081,7 +1293,7 @@ impl NativeCacheClient {
             match self.input_unavailable(ticket, demand) {
                 Ok(()) => return Ok(()),
                 Err(error) if retryable_transport_error(&error) => {
-                    thread::sleep(Duration::from_millis(50));
+                    self.action_sleep(Duration::from_millis(50))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1103,7 +1315,7 @@ impl NativeCacheClient {
                 // A repeated poll returns the actual missing stages, so a
                 // lost commit acknowledgement never reopens a staged source.
                 debug!("retrying native worker input commit: {error:#}");
-                thread::sleep(Duration::from_millis(50));
+                self.action_sleep(Duration::from_millis(50))?;
                 Ok(())
             }
             Err(error) => Err(error),
@@ -1148,25 +1360,13 @@ pub(super) fn validate_manifest(
     spec: &ExecutionSpec,
     manifest: &ResultManifest,
     max_result_bytes: u64,
-) -> Result<()> {
-    spec.action_request()?.validate_result(manifest)?;
-    for (name, artifact) in &manifest.outputs {
-        if let Artifact::GeneratedFiles(tree) = artifact {
-            let directory = &spec.outputs[name];
-            ensure!(
-                spec.outputs
-                    .values()
-                    .filter_map(|child| directory.generated_file_child(child))
-                    .all(|child| !tree.entries.contains_key(child)),
-                "generated files overlap independently declared outputs"
-            );
-        }
-    }
+    selected: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<ContentId, u64>> {
     ensure!(
         manifest.logical_bytes()? <= max_result_bytes,
         "native result exceeds client limits"
     );
-    Ok(())
+    spec.validate_result(manifest, selected)
 }
 
 mod result_staging;
@@ -1225,42 +1425,37 @@ pub(super) fn generated_file_destination(directory: &Path, relative: &TreePath) 
     Ok(path)
 }
 
-pub(super) fn stage_generated_files(
-    tree: &TreeManifest,
-    directory: &Path,
-    delivery_umask: Option<u32>,
-    mut write: impl FnMut(BlobRef, &Path, &mut fs::File) -> Result<()>,
-) -> Result<Vec<(NamedTempFile, PathBuf)>> {
-    let mut staged = Vec::new();
-    for (relative, entry) in &tree.entries {
-        let TreeEntry::File { blob, metadata } = entry else {
-            bail!("generated result contains a nonregular file");
-        };
-        let destination = generated_file_destination(directory, relative)?;
-        let mut file = NamedTempFile::new_in(directory)?;
-        write(*blob, &destination, file.as_file_mut())?;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(delivery_mode(
-                metadata.mode,
-                delivery_umask,
-            )))?;
-        staged.push((file, destination));
-    }
-    Ok(staged)
+#[derive(Default)]
+pub(super) struct StagedIntermediates {
+    files: Vec<(StagedOutput, PathBuf)>,
+    directories: StageDirectories,
 }
 
-#[derive(Default)]
-pub(super) struct StagedIntermediates(Vec<(StagedOutput, PathBuf)>);
-
 impl StagedIntermediates {
-    pub(super) fn file(&mut self, file: NamedTempFile, destination: PathBuf) {
-        self.0.push((StagedOutput::File(file), destination));
+    pub(super) fn reference(
+        &mut self,
+        destination: PathBuf,
+        mode: Option<u32>,
+        attach: impl FnOnce(&fs::File) -> Result<()>,
+    ) -> Result<()> {
+        let parent = destination
+            .parent()
+            .context("missing intermediate output parent")?;
+        let (staged, file) = self.directories.create_reference(parent)?;
+        attach(&file)?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        self.files.push((StagedOutput::File(staged), destination));
+        Ok(())
     }
+
     pub(super) fn tree(&mut self, tree: MaterializedTree, destination: PathBuf) {
-        self.0.push((StagedOutput::Tree(tree), destination));
+        self.files.push((StagedOutput::Tree(tree), destination));
     }
+
     pub(super) fn install(self) -> Result<()> {
-        for (file, path) in self.0 {
+        for (file, path) in self.files {
             file.publish(&path)?;
         }
         Ok(())
@@ -1274,6 +1469,21 @@ pub(super) struct StagedResult {
 }
 
 impl StagedResult {
+    pub(super) fn install_action(
+        self,
+        action: &super::action::ActionControl,
+        destinations: &super::intermediate::Destinations,
+        manifest: &ResultManifest,
+        umask: Option<u32>,
+    ) -> Result<Output> {
+        let references = destinations.stage(manifest, umask)?;
+        action.install(|| {
+            let output = self.install()?;
+            references.install()?;
+            Ok(output)
+        })
+    }
+
     pub(super) fn install(self) -> Result<Output> {
         // File-wise atomic publication, not an atomic multi-file rename.
         for (temp, path) in self.files {
@@ -1366,19 +1576,42 @@ mod input_blob_tests {
     use std::io::Cursor;
 
     #[test]
-    fn aborted_framed_input_drains_exactly_the_remaining_payload() -> Result<()> {
-        let source = InputBlob::new(Box::new(Cursor::new(b"firstnext")), 5, true);
-        let mut uploader = source.clone();
-        let mut prefix = [0; 2];
-        uploader.read_exact(&mut prefix)?;
-        assert_eq!(&prefix, b"fi");
-        source.discard_unread()?;
-        assert_eq!(uploader.read(&mut prefix)?, 0);
-        let mut reader = source.reader.lock().unwrap();
-        let mut next = Vec::new();
-        reader.get_mut().read_to_end(&mut next)?;
-        drop(reader);
-        assert_eq!(next, b"next");
+    fn upload_completion_drains_frame_on_early_success_and_failure() -> Result<()> {
+        for failed in [false, true] {
+            for consumed in [0, 2, 5] {
+                let source = InputBlob::new(Box::new(Cursor::new(b"firstnext")), 5, true);
+                let outcome = source.upload_and_align(|mut uploader| {
+                    let mut prefix = vec![0; consumed];
+                    uploader.read_exact(&mut prefix)?;
+                    assert_eq!(prefix, b"first"[..consumed]);
+                    if failed {
+                        anyhow::bail!("interrupted upload");
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(outcome.is_err(), failed);
+                let mut reader = source.reader.lock().unwrap();
+                assert_eq!(reader.limit(), 0);
+                let mut next = Vec::new();
+                reader.get_mut().read_to_end(&mut next)?;
+                drop(reader);
+                assert_eq!(next, b"next");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_frame_is_terminal_even_after_successful_upload() {
+        let source = InputBlob::new(Box::new(Cursor::new(b"short")), 6, true);
+        assert!(source.upload_and_align(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn direct_input_is_not_read_to_satisfy_an_early_ack() -> Result<()> {
+        let source = InputBlob::new(Box::new(Cursor::new(b"payload")), 7, false);
+        source.upload_and_align(|_| Ok(()))??;
+        assert_eq!(source.reader.lock().unwrap().limit(), 7);
         Ok(())
     }
 }
@@ -1386,6 +1619,8 @@ mod input_blob_tests {
 #[cfg(test)]
 mod result_tests {
     use super::*;
+    use crate::build_runtime::Artifact;
+    use crate::build_runtime::TreeEntry;
     use crate::build_runtime::{
         BuildPath, CommandSpec, ExecutionRoot, MappedTree, OutputKind, OutputSpec, TreeMetadata,
         TreePath, TreeRecipe, TreeTimestamp,
@@ -1646,7 +1881,132 @@ mod result_tests {
                 metadata: metadata(0o644),
             },
         );
-        assert!(validate_manifest(&spec, &manifest, 1024).is_err());
+        assert!(validate_manifest(&spec, &manifest, 1024, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn large_generated_output_sets_use_bounded_descriptors() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        let mut entries = BTreeMap::new();
+        let data = |index: u32| -> &'static [u8] {
+            match index % 3 {
+                0 => b"",
+                1 => b"x",
+                _ => b"y",
+            }
+        };
+        for index in 0..384 {
+            entries.insert(
+                TreePath::new(format!("generated-{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: blob(data(index)),
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        manifest.outputs.insert(
+            "intermediate".into(),
+            Artifact::GeneratedFiles(TreeManifest {
+                root: metadata(0o755),
+                entries,
+            }),
+        );
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("generated");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("unrelated"), b"keep")?;
+        let destinations = verify_destinations(
+            &spec,
+            &BTreeMap::from([("intermediate".into(), directory.clone())]),
+        )?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        let fetch = |fail: bool| {
+            fetch_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                4096,
+                None,
+                |reference, file| {
+                    let bytes = [b"".as_slice(), b"x", b"y"]
+                        .into_iter()
+                        .find(|bytes| blob(bytes) == reference)
+                        .context("unknown generated blob")?;
+                    if fail && bytes == b"y" {
+                        bail!("injected generated-output transfer failure");
+                    }
+                    copy_verified(bytes, reference, file)
+                },
+            )
+        };
+        assert!(fetch(true).is_err());
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        fetch(false)?.install()?;
+        assert_eq!(fs::read_dir(&directory)?.count(), 385);
+        for index in 0..384 {
+            assert_eq!(
+                fs::read(directory.join(format!("generated-{index}")))?,
+                data(index)
+            );
+        }
+        assert_eq!(fs::read(directory.join("unrelated"))?, b"keep");
+        // The lazy publication path uses the same descriptor-free staging.
+        let mut lazy = StagedIntermediates::default();
+        for index in 0..384 {
+            lazy.reference(
+                directory.join(format!("lazy-{index}")),
+                Some(0o644),
+                |file| {
+                    let access = rustix::fs::fcntl_getfl(file)? & rustix::fs::OFlags::ACCMODE;
+                    assert_eq!(access, rustix::fs::OFlags::RDONLY);
+                    Ok(())
+                },
+            )?;
+        }
+        lazy.install()?;
+        assert_eq!(fs::read_dir(&directory)?.count(), 769);
+        for index in 0..384 {
+            assert_eq!(
+                fs::metadata(directory.join(format!("lazy-{index}")))?.len(),
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_output_delivery_succeeds_under_low_fd_limit() -> Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.args(["--exact", "dist::native::client::result_tests::large_generated_output_sets_use_bounded_descriptors"]);
+        // SAFETY: Linux setrlimit is a synchronous syscall on a stack-local
+        // rlimit. The child changes only its own descriptor limit before exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64,
+                    rlim_max: 64,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
@@ -1809,7 +2169,7 @@ mod result_tests {
         let inputs = [input];
         let inputs = LocalInputs::new(&spec, &inputs)?;
         let restore = |fail_last: bool, batches: &mut Vec<Vec<ContentId>>| {
-            let prepared = super::result_staging::prepare_result(
+            let (prepared, _) = super::result_staging::prepare_result(
                 &spec,
                 &manifest,
                 &destinations,
@@ -1915,7 +2275,7 @@ mod result_tests {
                 .selected_blobs(&BTreeSet::from(["final".to_owned()]))
                 .is_ok()
         );
-        assert!(validate_manifest(&spec, &inconsistent, 1024).is_err());
+        assert!(validate_manifest(&spec, &inconsistent, 1024, None).is_err());
         manifest.outputs.remove("intermediate");
         assert!(
             fetch_result(&spec, &manifest, &selected, &inputs, 1024, None, |_, _| {

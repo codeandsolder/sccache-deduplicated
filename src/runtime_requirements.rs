@@ -1,0 +1,347 @@
+//! Runtime package requirements independent of the build frontend.
+use anyhow::{Context, Result, ensure};
+#[cfg(feature = "dist-client")]
+use std::ffi::{OsStr, OsString};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[cfg(feature = "dist-client")]
+pub mod profile;
+
+pub const DECLARATION: &str = ".sccache-runtime-packages";
+
+fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
+    match fs::read_to_string(path) {
+        Ok(content) => {
+            declarations.extend(content.lines().map(str::to_owned));
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("read runtime declaration {}", path.display()))
+        }
+    }
+}
+
+pub fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(directory)
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)?;
+    Ok(Some(PathBuf::from(path.trim_end_matches('\n'))))
+}
+
+// Every active compilation domain must support dlopen before the lighter
+// runtime library can replace the development package.
+pub fn active_packages<K: Ord>(units: impl IntoIterator<Item = (K, bool)>) -> BTreeMap<K, bool> {
+    let mut active = BTreeMap::<K, bool>::new();
+    for (id, dlopen) in units {
+        active
+            .entry(id)
+            .and_modify(|all| *all &= dlopen)
+            .or_insert(dlopen);
+    }
+    active
+}
+
+#[derive(Default)]
+pub struct Requirements {
+    paths: BTreeSet<PathBuf>,
+    packages: BTreeSet<String>,
+}
+
+impl Requirements {
+    pub fn add_paths(&mut self, directory: &Path, repository: Option<&Path>) {
+        self.paths.insert(directory.join(DECLARATION));
+        if let Some(root) = repository {
+            self.paths.insert(root.join(DECLARATION));
+        }
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn add_pinned_paths(&mut self, directory: &Path, root: &Path) -> Result<()> {
+        ensure!(
+            directory.starts_with(root),
+            "package directory escapes pinned Git source"
+        );
+        self.add_paths(directory, Some(root));
+        // A pinned checkout may contain Git submodules. Their declarations
+        // are additional inputs, without searching beyond the pinned source.
+        for ancestor in directory
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+        {
+            match fs::symlink_metadata(ancestor.join(".git")) {
+                Ok(metadata) if metadata.is_file() || metadata.is_dir() => {
+                    self.paths.insert(ancestor.join(DECLARATION));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect Git marker in {}", ancestor.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_metadata<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<()> {
+        for entry in entries {
+            let entry = entry.context("runtime package declaration must be a string")?;
+            ensure!(
+                !entry.contains(['\n', '\r']),
+                "runtime package declaration must be one line"
+            );
+            self.packages.insert(entry.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn add_fontconfig(&mut self, name: &str, source: Option<&str>, major: u64, dlopen: bool) {
+        // Reviewed mapping for the published fontconfig sys crate. Its
+        // Linux build script queries pkg-config rather than vendoring it.
+        if name == "yeslogic-fontconfig-sys"
+            && source == Some("registry+https://github.com/rust-lang/crates.io-index")
+            && major == 6
+        {
+            self.packages.insert(
+                if dlopen {
+                    "libfontconfig1"
+                } else {
+                    "libfontconfig-dev"
+                }
+                .to_owned(),
+            );
+        }
+    }
+
+    pub fn finish(mut self) -> Result<BTreeSet<String>> {
+        for path in self.paths {
+            read_declaration(&path, &mut self.packages)?;
+        }
+        Ok(self.packages)
+    }
+}
+
+#[cfg(feature = "dist-client")]
+fn native_declarations(
+    graph: &sccache_rust_build::Graph,
+    units: impl IntoIterator<Item = usize>,
+    environment: &BTreeMap<OsString, OsString>,
+    workspace_root: &Path,
+) -> Result<BTreeSet<String>> {
+    let active = active_packages(units.into_iter().map(|index| {
+        let unit = &graph.units[index];
+        (unit.package, unit.features.contains("dlopen"))
+    }));
+    let force_dlopen = environment.contains_key(OsStr::new("RUST_FONTCONFIG_DLOPEN"));
+    let mut requirements = Requirements::default();
+    requirements.add_paths(workspace_root, None);
+    for (index, dlopen) in active {
+        let manifest = &graph.packages[index];
+        let source = graph.sources[index].as_deref();
+        match source {
+            None => {
+                requirements.add_paths(&manifest.root, repository_root(&manifest.root)?.as_deref());
+            }
+            Some(source) if source.starts_with("git+") => {
+                requirements.add_pinned_paths(&manifest.root, &graph.source_roots[index])?;
+            }
+            Some(_) => requirements.add_paths(&manifest.root, None),
+        }
+        if let Some(value) = manifest
+            .metadata
+            .as_ref()
+            .and_then(|value| value.get("sccache-runtime"))
+        {
+            let entries = value
+                .get("packages")
+                .and_then(toml::Value::as_array)
+                .context("package.metadata.sccache-runtime.packages must be an array")?;
+            requirements.add_metadata(entries.iter().map(toml::Value::as_str))?;
+        }
+        requirements.add_fontconfig(
+            &manifest.package.name,
+            source,
+            manifest.package.version.major,
+            force_dlopen || dlopen,
+        );
+    }
+    requirements.finish()
+}
+
+#[cfg(feature = "dist-client")]
+pub fn native_request(
+    graph: &sccache_rust_build::Graph,
+    units: impl IntoIterator<Item = usize>,
+    environment: &BTreeMap<OsString, OsString>,
+    workspace_root: &Path,
+) -> Result<profile::ProfileRequest> {
+    let declarations = native_declarations(graph, units, environment, workspace_root)?;
+    profile::ProfileRequest::parse(declarations.iter().map(String::as_str))
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+mod tests {
+    use super::*;
+
+    fn native_manifest(
+        root: &Path,
+        name: &str,
+        metadata: &str,
+    ) -> Result<sccache_rust_build::Manifest> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"6.0.0\"\nedition = \"2024\"\n{metadata}\n"
+            ),
+        )?;
+        sccache_rust_build::Manifest::load(root, None)
+    }
+
+    #[test]
+    fn native_execution_rejects_changed_workspace_profile_requirements() -> Result<()> {
+        use sccache_rust_build::{BuildDomain, Graph, Unit};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let manifest = native_manifest(&root.join("member"), "member", "")?;
+        let graph = Graph {
+            packages: vec![manifest.into()],
+            sources: vec![None],
+            source_roots: vec![root.clone()],
+            units: vec![Unit {
+                package: 0,
+                domain: BuildDomain::Target,
+                features: BTreeSet::new(),
+                edges: vec![],
+                root: true,
+            }],
+            roots: vec![0],
+        };
+        let declaration = root.join(DECLARATION);
+        fs::write(&declaration, "pkg-config\n")?;
+        let environment = BTreeMap::new();
+        let provisioned = native_request(&graph, [0], &environment, &root)?;
+        assert_eq!(
+            provisioned.declarations().collect::<Vec<_>>(),
+            ["pkg-config"]
+        );
+        fs::write(&declaration, "pkg-config\nlibfontconfig-dev\n")?;
+        let actual = native_request(&graph, [0], &environment, &root)?;
+        let error = provisioned
+            .require(&actual)
+            .err()
+            .context("changed profile requirement accepted")?;
+        assert!(error.to_string().contains("libfontconfig-dev"));
+        Ok(())
+    }
+
+    #[test]
+    fn native_requirements_use_active_units_pinned_roots_and_effective_environment() -> Result<()> {
+        use sccache_rust_build::{BuildDomain, Graph as NativeGraph, Unit as NativeUnit};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let pinned = root.join("pinned");
+        let git = native_manifest(
+            &pinned.join("submodule/nested"),
+            "pinned-dependency",
+            "[package.metadata.sccache-runtime]\npackages=['pkg-config']",
+        )?;
+        let font = native_manifest(
+            &root.join("registry/fontconfig"),
+            "yeslogic-fontconfig-sys",
+            "",
+        )?;
+        let inactive = native_manifest(
+            &root.join("inactive"),
+            "inactive",
+            "[package.metadata.sccache-runtime]\npackages=[1]",
+        )?;
+        fs::write(pinned.join(DECLARATION), "libpinned-dev\n")?;
+        fs::write(
+            pinned.join("submodule/.git"),
+            "gitdir: ../.git/modules/submodule\n",
+        )?;
+        fs::write(
+            pinned.join("submodule").join(DECLARATION),
+            "libsubmodule-dev\n",
+        )?;
+        fs::write(git.root.join(DECLARATION), "libnested-dev\n")?;
+        fs::write(
+            root.join("registry").join(DECLARATION),
+            "libunrelated-dev\n",
+        )?;
+        let unit = |package, domain, features: BTreeSet<String>| NativeUnit {
+            package,
+            domain,
+            features,
+            edges: Vec::new(),
+            root: false,
+        };
+        let graph = NativeGraph {
+            source_roots: vec![pinned, font.root.clone(), inactive.root.clone()],
+            packages: vec![git.into(), font.into(), inactive.into()],
+            sources: vec![
+                Some("git+https://example.invalid/repository#0123456789012345678901234567890123456789".into()),
+                Some("registry+https://github.com/rust-lang/crates.io-index".into()),
+                None,
+            ],
+            units: vec![
+                unit(0, BuildDomain::Target, BTreeSet::new()),
+                unit(1, BuildDomain::Host, BTreeSet::from(["dlopen".into()])),
+                unit(1, BuildDomain::Target, BTreeSet::new()),
+                unit(2, BuildDomain::Target, BTreeSet::new()),
+            ],
+            roots: vec![0],
+        };
+        let expected = |font: &str| {
+            [
+                "libpinned-dev",
+                "libnested-dev",
+                "libsubmodule-dev",
+                "pkg-config",
+                font,
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            native_declarations(&graph, [0, 1, 2], &BTreeMap::new(), &root)?,
+            expected("libfontconfig-dev")
+        );
+        assert_eq!(
+            native_declarations(&graph, [0, 1], &BTreeMap::new(), &root)?,
+            expected("libfontconfig1")
+        );
+        let env = BTreeMap::from([(OsString::from("RUST_FONTCONFIG_DLOPEN"), OsString::new())]);
+        assert_eq!(
+            native_declarations(&graph, [2, 0, 1], &env, &root)?,
+            expected("libfontconfig1")
+        );
+        assert!(native_declarations(&graph, [], &env, &root)?.is_empty());
+        let error = native_declarations(&graph, [3], &env, &root)
+            .err()
+            .context("invalid active declaration accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("runtime package declaration must be a string")
+        );
+        Ok(())
+    }
+}

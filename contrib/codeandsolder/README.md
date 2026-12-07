@@ -19,12 +19,14 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - The updater connects to the primary managed daemon over the default `SCCACHE_AUTOUPDATE_CLIENT_UDS` or, for TCP-managed nodes, `SCCACHE_AUTOUPDATE_CLIENT_PORT`; the selected endpoint is used consistently for restart readiness, stats, and smoke tests.
 - Verified same-protocol releases are applied immediately, including when local compiler clients or remote jobs are active. Existing requests may be interrupted and restarted. The local admission marker covers the client replacement only; once endpoints are ready it is removed before telemetry and distributed smoke checks. Worker-only updates do not gate clients. A stopped worker stays stopped.
 - Scheduler socket activation is stopped before the scheduler and restored afterward, including on rollback. The updater does not query distributed queue occupancy before restarting. A different or unknown installed protocol requires a coordinated migration even when the queue is empty. `sccache-release-update --plan-only` verifies the candidate and displays the restart decision without changing services.
-- Canonical bundles also carry a `rollout_epoch`. The updater requires it to match `SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH` (default `2`) before touching live binaries. Increment the release epoch for any change that needs coordinated host-side migration; old hosts then refuse the release until the migration is performed and their expected epoch is advanced.
+- The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v2` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
+- Peer logging uses the existing stderr/journal logger, with an explicit optional `--log-filter FILTER` argument. The ineffective `--syslog` flag is removed. Before installing a candidate advertising `peer-log-filter-v1`, remove `--syslog info` from managed peer ExecStart arguments and reload the unit definitions. This can be done without restarting the old process; it never successfully installed a second logger. The updater refuses obsolete arguments before stopping services.
+- Canonical bundles also carry a `rollout_epoch`. The updater requires it to match `SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH` (default `2`) before touching live binaries. Increment the release epoch for any change that needs coordinated host-side migration; old hosts then refuse the release until the migration is performed and their expected epoch is advanced. The separate `cache_epoch` records the persistent storage/identity generation and changes only for incompatible stored data; wire-only upgrades preserve the CAS and result catalog.
 
 ## Fleet release promotion
 
 Ordinary commits to `main` and pull requests are tested but **never published
-as fleet releases**. After the CI, Strict Rust, duplicate-code and distributed-runtime push checks pass for
+as fleet releases**. After the routine CI, Strict Rust and duplicate-code push checks pass for
 current `main`, explicitly run:
 
 ```sh
@@ -34,13 +36,17 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow rechecks every required push gate on the exact selected commit
-in main's history, then builds and verifies the matching Linux peer and
-dashboard bundle. A successful build creates an immutable
+in main's history, builds the optimized test archive and final LTO peer and
+dashboard bundle from one shared compilation directory, then executes the
+archived tests with the production dashboard assets on the test runner.
+After both pass, publication creates an immutable
 `sccache-ci-<full source SHA>` GitHub Release. Explicitly selecting a previously
 verified main ancestor is supported; if main advances during packaging, the
 artifact is still published as an explicit-tag-only prerelease rather than
-discarded. Only current main receives automatic release promotion. Publication
-runs are serialized so an older build cannot supersede a newer publication.
+discarded. Only current main receives automatic release promotion. Only the
+publication jobs are serialized, with all pending candidates queued; tests
+and builds can proceed independently. Older candidates cannot supersede a
+newer publication.
 The existing updater excludes prereleases and refuses non-forward updates;
 an operator can select a verified historical bundle by its exact tag subject
 to the same protocol, rollout epoch, ABI, health and host-native bundle checks.
@@ -164,7 +170,10 @@ against the published release before using its immediate restart/rollback logic.
 The scheduler bundle must be readable by the scheduler service account; all
 files and directories must be root-owned and non-group/world-writable.
 On the managed fleet, `[dashboard]` uses loopback port 10604 and
-`/var/lib/sccache-dashboard/current`. Activation and automatic update verify
+`/var/lib/sccache-dashboard/current`. The fleet metrics source is
+`https://liberta.onhir.eu`, with ingress metrics scoped to
+`sccache.onhir.eu`; both are part of the managed scheduler configuration.
+Activation and automatic update verify
 the role-specific feature set and complete asset manifest, including the
 generation identity embedded in the candidate executable and optimized WASM,
 before stopping the scheduler. They select that immutable generation atomically
@@ -336,7 +345,7 @@ automatic updates across all hosts. Stop clients before workers and scheduler.
 Install the unified executable at
 `/usr/local/libexec/sccache-bin/sccache`, switch service commands to:
 
-- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf --syslog info`
+- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf`
 - Scheduler: `/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf`
 
 Replace the worker's old executable existence check as well. Preserve its

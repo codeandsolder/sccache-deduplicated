@@ -7,8 +7,10 @@
 
 use super::Language;
 use super::c::{CCompilerKind, ParsedArguments, inline_assembly_matches};
+use super::c_tokens::word_len;
 use super::canonical_paths::{env_value, target_root_from_out_dir_path};
-use crate::util::Digest;
+use crate::build_runtime::ContentId;
+use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
@@ -165,28 +167,15 @@ impl NativeCargoPaths {
         cwd: &Path,
         input: &Path,
         observations: &super::discovery::DiscoveryPaths,
-        preprocessed: &[u8],
+        marker_parents: usize,
     ) -> crate::dist::pkg::SourcePrefixMaps {
-        use std::{os::unix::ffi::OsStrExt as _, path::Component};
+        use std::os::unix::ffi::OsStrExt as _;
 
-        fn parent_depth(path: &Path) -> usize {
-            let (mut depth, mut parents) = (0_usize, 0_usize);
-            for part in path.components() {
-                match part {
-                    Component::Normal(_) => depth += 1,
-                    Component::ParentDir if depth == 0 => parents += 1,
-                    Component::ParentDir => depth -= 1,
-                    _ => {}
-                }
-            }
-            parents
-        }
-
-        let mut parents = if input.is_relative() {
+        let mut parents = marker_parents.max(if input.is_relative() {
             parent_depth(input)
         } else {
             0
-        };
+        });
         // The syscall observer can retain a lexical ../ traversal or return
         // a resolved descriptor path. Include actual relative linemarkers
         // as well, so descriptor-relative header reads are not missed.
@@ -194,22 +183,6 @@ impl NativeCargoPaths {
             if let Ok(relative) = path.strip_prefix(cwd) {
                 parents = parents.max(parent_depth(relative));
             }
-        }
-        let mut lexer = LineContext::Code;
-        let mut continued = false;
-        for line in preprocessed.split_inclusive(|&byte| byte == b'\n') {
-            if lexer == LineContext::Code
-                && !continued
-                && let Some((start, end)) = linemarker_filename(line)
-            {
-                let path = Path::new(std::ffi::OsStr::from_bytes(&line[start..end]));
-                if path.is_relative() {
-                    parents = parents.max(parent_depth(path));
-                }
-            } else {
-                lexer.scan(line);
-            }
-            continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
         }
         // Never translate the entire machine filesystem. The actual
         // compiler's Cargo prefix maps take precedence over these relative
@@ -255,86 +228,12 @@ impl NativeCargoPaths {
         Cow::Borrowed(path)
     }
 
-    pub(super) fn preprocessed_key_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if self.preserve_preprocessed_identity {
-            return Cow::Borrowed(bytes);
-        }
-        let mut lexer = LineContext::Code;
-        let mut continued = false;
-        let mut result = None::<Vec<u8>>;
-        let mut offset = 0;
-        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-            let marker = if lexer == LineContext::Code && !continued {
-                linemarker_filename(line)
-            } else {
-                None
-            };
-            if let Some((start, end)) = marker {
-                let mapped = self.map_bytes(&line[start..end]);
-                if let Cow::Owned(mapped) = mapped {
-                    let output = result.get_or_insert_with(|| {
-                        let mut output = Vec::with_capacity(bytes.len());
-                        output.extend_from_slice(&bytes[..offset]);
-                        output
-                    });
-                    output.extend_from_slice(&line[..start]);
-                    output.extend_from_slice(&mapped);
-                    output.extend_from_slice(&line[end..]);
-                } else if let Some(output) = result.as_mut() {
-                    output.extend_from_slice(line);
-                }
-            } else {
-                lexer.scan(line);
-                if let Some(output) = result.as_mut() {
-                    output.extend_from_slice(line);
-                }
-            }
-            continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
-            offset += line.len();
-        }
-        result.map_or(Cow::Borrowed(bytes), Cow::Owned)
-    }
-
     /// Compiler line-marker directory spelling is diagnostic/debug metadata;
     /// actual string literals (including expanded __FILE__) are untouched.
     pub(super) fn native_line_marker_identity(bytes: &[u8]) -> Cow<'_, [u8]> {
-        let mut lexer = LineContext::Code;
-        let mut continued = false;
-        let mut result = None::<Vec<u8>>;
-        let mut offset = 0;
-        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-            let marker = if lexer == LineContext::Code && !continued {
-                linemarker_filename(line)
-            } else {
-                None
-            };
-            let replacement = marker.and_then(|(start, end)| {
-                let name = &line[start..end];
-                name.iter()
-                    .rposition(|&b| b == b'/')
-                    .map(|slash| (start, end, &name[slash + 1..]))
-            });
-            if let Some((start, end, name)) = replacement {
-                let output = result.get_or_insert_with(|| {
-                    let mut output = Vec::with_capacity(bytes.len());
-                    output.extend_from_slice(&bytes[..offset]);
-                    output
-                });
-                output.extend_from_slice(&line[..start]);
-                output.extend_from_slice(name);
-                output.extend_from_slice(&line[end..]);
-            } else {
-                if marker.is_none() {
-                    lexer.scan(line);
-                }
-                if let Some(output) = result.as_mut() {
-                    output.extend_from_slice(line);
-                }
-            }
-            continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
-            offset += line.len();
-        }
-        result.map_or(Cow::Borrowed(bytes), Cow::Owned)
+        rewrite_linemarkers(bytes, |name| {
+            memchr::memrchr(b'/', name).map(|slash| Cow::Borrowed(&name[slash + 1..]))
+        })
     }
 
     pub(super) fn context_digest(
@@ -343,8 +242,8 @@ impl NativeCargoPaths {
         cwd: &Path,
         preprocessed: &[u8],
         relocatable_output: bool,
-    ) -> String {
-        let mut digest = Digest::audited("c-path-context");
+    ) -> ContentId {
+        let mut digest = CompilerKeyHasher::audited("c-path-context");
         digest.audit_field("sccache.key.schema");
         digest.update(b"sccache-cargo-native-paths-v1\0");
         digest.audit_field("sccache.key.output_paths");
@@ -404,7 +303,7 @@ impl NativeCargoPaths {
         digest.finish()
     }
 
-    fn hash_path(&self, digest: &mut Digest, path: &Path) {
+    fn hash_path(&self, digest: &mut CompilerKeyHasher, path: &Path) {
         // Use the lexical spelling the driver receives, not realpath:
         // symlinks and relative spellings can affect the debug filename.
         digest.update(&self.map_bytes(path.as_os_str().as_encoded_bytes()));
@@ -573,6 +472,100 @@ fn plain_empty_section(operands: &[u8]) -> bool {
     }
 }
 
+/// Derive source coordinates and the semantic stream in one lexical pass.
+pub(super) struct PreprocessedAnalysis<'a> {
+    pub key_bytes: Cow<'a, [u8]>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub relative_parents: usize,
+}
+
+impl<'a> PreprocessedAnalysis<'a> {
+    pub(super) fn new(bytes: &'a [u8], maps: Option<&NativeCargoPaths>, relative: bool) -> Self {
+        let maps = maps.filter(|paths| !paths.preserve_preprocessed_identity);
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let mut relative_parents = 0;
+        let key_bytes = if maps.is_some() || relative {
+            rewrite_linemarkers(bytes, |name| {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                if relative {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    let path = Path::new(std::ffi::OsStr::from_bytes(name));
+                    if path.is_relative() {
+                        relative_parents = relative_parents.max(parent_depth(path));
+                    }
+                }
+                maps.and_then(|paths| match paths.map_bytes(name) {
+                    Cow::Borrowed(_) => None,
+                    mapped @ Cow::Owned(_) => Some(mapped),
+                })
+            })
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        Self {
+            key_bytes,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            relative_parents,
+        }
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn parent_depth(path: &Path) -> usize {
+    use std::path::Component;
+    let (mut depth, mut parents) = (0_usize, 0_usize);
+    for part in path.components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth == 0 => parents += 1,
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+    }
+    parents
+}
+
+/// Visit each genuine marker in source order. Copy unchanged spans in bulk
+/// only if a replacement is needed; no per-line allocation or marker index.
+fn rewrite_linemarkers<'a>(
+    bytes: &'a [u8],
+    mut replace: impl FnMut(&'a [u8]) -> Option<Cow<'a, [u8]>>,
+) -> Cow<'a, [u8]> {
+    let mut lexer = LineContext::Code;
+    let mut continued = false;
+    let mut output = None::<Vec<u8>>;
+    let mut offset = 0;
+    let mut copied = 0;
+    for end in memchr::memchr_iter(b'\n', bytes)
+        .map(|pos| pos + 1)
+        .chain(std::iter::once(bytes.len()))
+    {
+        if offset == end {
+            break;
+        }
+        let line = &bytes[offset..end];
+        if lexer == LineContext::Code
+            && !continued
+            && let Some((start, end)) = linemarker_filename(line)
+        {
+            if let Some(mapped) = replace(&bytes[offset + start..offset + end]) {
+                let output = output.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                output.extend_from_slice(&bytes[copied..offset + start]);
+                output.extend_from_slice(&mapped);
+                copied = offset + end;
+            }
+        } else {
+            lexer.scan(line);
+        }
+        continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
+        offset = end;
+    }
+    output.map_or(Cow::Borrowed(bytes), |mut output| {
+        output.extend_from_slice(&bytes[copied..]);
+        Cow::Owned(output)
+    })
+}
+
 fn linemarker_filename(line: &[u8]) -> Option<(usize, usize)> {
     let mut at = usize::from(line.first() == Some(&b'#'));
     if at == 0 {
@@ -661,26 +654,11 @@ impl LineContext {
                         at += 1;
                     }
                 }
-                Self::Code if tail[0].is_ascii_alphabetic() || tail[0] == b'_' => {
-                    at += tail
-                        .iter()
-                        .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                        .count();
-                }
-                Self::Code if tail[0].is_ascii_digit() => {
-                    // A preprocessing number may contain C++ digit separators.
-                    at += tail
-                        .iter()
-                        .take_while(|&&byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'\'')
-                        })
-                        .count();
-                }
                 Self::Code if matches!(tail[0], b'"' | b'\'') => {
                     *self = Self::Quoted(tail[0]);
                     at += 1;
                 }
-                Self::Code => at += 1,
+                Self::Code => at += word_len(tail).max(1),
             }
         }
     }
@@ -751,7 +729,137 @@ const char *other = u8R"(
 )";
 # 9 "/stable/source.cc" 2
 "#;
-        assert_eq!(paths.preprocessed_key_bytes(input).as_ref(), expected);
+        assert_eq!(
+            PreprocessedAnalysis::new(input, Some(&paths), false)
+                .key_bytes
+                .as_ref(),
+            expected
+        );
+    }
+
+    #[test]
+    fn preprocessing_numbers_preserve_following_line_markers() {
+        let input = br#"# 1 "/physical/main.cc"
+auto fraction = .5e-1'0;
+auto hex = 0x1.fp+1'0;
+auto raw = R"(
+# 9 "/physical/not-a-marker"
+)";
+char ch = 'a';
+# 8 "/physical/next.h" 1
+"#;
+        let expected = br#"# 1 "main.cc"
+auto fraction = .5e-1'0;
+auto hex = 0x1.fp+1'0;
+auto raw = R"(
+# 9 "/physical/not-a-marker"
+)";
+char ch = 'a';
+# 8 "next.h" 1
+"#;
+        assert_eq!(
+            NativeCargoPaths::native_line_marker_identity(input).as_ref(),
+            expected,
+        );
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn combined_source_analysis_preserves_original_marker_coordinates() {
+        let paths = NativeCargoPaths {
+            preserve_preprocessed_identity: false,
+            maps: vec![PrefixMap {
+                physical: "/physical".into(),
+                canonical: "/stable",
+            }],
+        };
+        let input = br#"# 1 "/physical/main.cc"
+const char *literal = "/physical/main.cc";
+const char *raw = u8R"raw(
+# 9 "../../../../not-a-marker"
+)raw";
+/*
+# 2 "../../../../also-not-a-marker"
+*/
+#define example \
+# 7 "../../../../continued"
+# 4 "../../include/header.h" 1
+# 8 "/physical/last.h""#;
+        let relative = PreprocessedAnalysis::new(input, None, true);
+        let rewritten = PreprocessedAnalysis::new(input, Some(&paths), false);
+        let combined = PreprocessedAnalysis::new(input, Some(&paths), true);
+        assert!(matches!(relative.key_bytes, Cow::Borrowed(_)));
+        assert_eq!(combined.relative_parents, 2);
+        assert_eq!(combined.relative_parents, relative.relative_parents);
+        assert_eq!(combined.key_bytes, rewritten.key_bytes);
+        let expected = br#"# 1 "/stable/main.cc"
+const char *literal = "/physical/main.cc";
+const char *raw = u8R"raw(
+# 9 "../../../../not-a-marker"
+)raw";
+/*
+# 2 "../../../../also-not-a-marker"
+*/
+#define example \
+# 7 "../../../../continued"
+# 4 "../../include/header.h" 1
+# 8 "/stable/last.h""#;
+        assert_eq!(combined.key_bytes.as_ref(), expected);
+        let preserved = NativeCargoPaths {
+            preserve_preprocessed_identity: true,
+            ..paths
+        };
+        let analysis = PreprocessedAnalysis::new(input, Some(&preserved), true);
+        assert_eq!(analysis.relative_parents, 2);
+        assert!(matches!(analysis.key_bytes, Cow::Borrowed(_)));
+        assert_eq!(analysis.key_bytes.as_ref(), input);
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    #[ignore = "controlled preprocessor marker traversal benchmark"]
+    fn combined_source_analysis_benchmark() {
+        use std::{hint::black_box, time::Instant};
+
+        let paths = NativeCargoPaths {
+            preserve_preprocessed_identity: false,
+            maps: vec![PrefixMap {
+                physical: "/physical".into(),
+                canonical: "/stable",
+            }],
+        };
+        let bytes = br#"# 1 "/physical/main.cc"
+namespace fixture { template<class T> struct example { T payload; constexpr T value() const { return payload; } }; }
+const char *raw = u8R"raw(
+# 7 "../../../../not-a-marker"
+)raw";
+# 4 "../../include/header.h" 1
+# 8 "/physical/main.cc" 2
+"#.repeat(32_768);
+        let separate = || {
+            let relative = PreprocessedAnalysis::new(&bytes, None, true);
+            let rewritten = PreprocessedAnalysis::new(&bytes, Some(&paths), false);
+            (relative.relative_parents, rewritten.key_bytes)
+        };
+        let combined = || {
+            let analysis = PreprocessedAnalysis::new(&bytes, Some(&paths), true);
+            (analysis.relative_parents, analysis.key_bytes)
+        };
+        assert_eq!(separate(), combined());
+        let start = Instant::now();
+        for _ in 0..4 {
+            black_box(separate());
+        }
+        let separate_time = start.elapsed() / 4;
+        let start = Instant::now();
+        for _ in 0..4 {
+            black_box(combined());
+        }
+        let combined_time = start.elapsed() / 4;
+        println!(
+            "{} bytes: separate passes {separate_time:?}, combined {combined_time:?}",
+            bytes.len()
+        );
     }
 
     #[test]
@@ -802,7 +910,12 @@ const char *other = u8R"(
             cwd,
             Path::new("../src/input.c"),
             &observations,
-            b"# 1 \"../src/input.c\"\n# 1 \"../../include/dep.h\" 1\n",
+            PreprocessedAnalysis::new(
+                b"# 1 \"../src/input.c\"\n# 1 \"../../include/dep.h\" 1\n",
+                None,
+                true,
+            )
+            .relative_parents,
         );
         let normalize = |path: &[u8]| {
             maps.iter()
@@ -927,7 +1040,8 @@ const char *other = u8R"(
             )
             .expect("Cargo context is sufficient");
             let marker = format!("# 1 \"{}\"\n", source.display());
-            let content = paths.preprocessed_key_bytes(marker.as_bytes());
+            let content =
+                PreprocessedAnalysis::new(marker.as_bytes(), Some(&paths), false).key_bytes;
             assert_eq!(
                 content.as_ref(),
                 b"# 1 \"/__sccache/cargo/out/src/file.cc\"\n"

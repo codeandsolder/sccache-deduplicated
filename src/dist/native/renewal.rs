@@ -157,7 +157,11 @@ fn retryable_renewal_error(error: &anyhow::Error) -> bool {
         .downcast_ref::<wreq::Error>()
         .and_then(wreq::Error::status)
     {
-        return status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS;
+        return status.is_server_error()
+            || matches!(
+                status,
+                http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
+            );
     }
     retryable_transport_error(error)
 }

@@ -49,12 +49,11 @@
 use crate::errors::anyhow;
 use crate::errors::{Context, Result, bail};
 use crate::jobserver::{Acquired, Client};
-use async_trait::async_trait;
-use std::boxed::Box;
 use std::ffi::OsStr;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -63,8 +62,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 /// A trait that provides a subset of the methods of `std::process::Child`.
-#[async_trait]
-pub trait CommandChild {
+pub trait CommandChild: Send {
     /// The type of the process' standard input.
     type I: AsyncWrite + Unpin + Sync + Send + 'static;
     /// The type of the process' standard output.
@@ -79,16 +77,15 @@ pub trait CommandChild {
     /// Take the stderr object from the process, if available.
     fn take_stderr(&mut self) -> Option<Self::E>;
     /// Wait for the process to complete and return its exit status.
-    async fn wait(self) -> io::Result<ExitStatus>;
+    fn wait(self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
     /// Wait for the process to complete and return its output.
-    async fn wait_with_output(self) -> io::Result<Output>;
+    fn wait_with_output(self) -> impl Future<Output = io::Result<Output>> + Send;
 }
 
 /// A trait that provides a subset of the methods of `std::process::Command`.
-#[async_trait]
 pub trait RunCommand: fmt::Debug + Send {
     /// The type returned by `spawn`.
-    type C: CommandChild + Send + 'static;
+    type C: CommandChild + 'static;
 
     /// Append `arg` to the process commandline.
     fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self;
@@ -125,7 +122,7 @@ pub trait RunCommand: fmt::Debug + Send {
         self
     }
     /// Execute the process and return a process object.
-    async fn spawn(&mut self) -> Result<Self::C>;
+    fn spawn(&mut self) -> impl Future<Output = Result<Self::C>> + Send;
 }
 
 /// A trait that provides a means to create objects implementing `RunCommand`.
@@ -160,7 +157,6 @@ pub struct Child {
 }
 
 /// Trivial implementation of `CommandChild` for `std::process::Child`.
-#[async_trait]
 impl CommandChild for Child {
     type I = ChildStdin;
     type O = ChildStdout;
@@ -222,7 +218,6 @@ impl AsyncCommand {
 }
 
 /// Trivial implementation of `RunCommand` for `std::process::Command`.
-#[async_trait]
 impl RunCommand for AsyncCommand {
     type C = Child;
 
@@ -301,10 +296,12 @@ impl RunCommand for AsyncCommand {
         let mut activity = crate::server::activity::ChildActivity::waiting();
         let token = self.jobserver.acquire().await?;
         let mut inner = tokio::process::Command::from(inner);
-        let child = inner
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("failed to spawn {inner:?}"))?;
+        let child = inner.kill_on_drop(true).spawn().with_context(|| {
+            format!(
+                "failed to spawn {}",
+                crate::util::debug_display(inner.as_std().get_program())
+            )
+        })?;
 
         activity.started();
         Ok(Child {
@@ -317,7 +314,12 @@ impl RunCommand for AsyncCommand {
 
 impl fmt::Debug for AsyncCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        f.debug_struct("AsyncCommand")
+            .field("program", &self.inner.get_program())
+            .field("cwd", &self.inner.get_current_dir())
+            .field("argument_count", &self.inner.get_args().len())
+            .field("environment_override_count", &self.inner.get_envs().count())
+            .finish_non_exhaustive()
     }
 }
 
@@ -371,13 +373,78 @@ pub fn exit_status(v: ExitStatusValue) -> ExitStatus {
     ExitStatus::from_raw(v)
 }
 
+/// A shareable test stdin that can simulate a partial write and broken pipe.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct MockInput {
+    written: Arc<Mutex<Vec<u8>>>,
+    limit: Option<usize>,
+}
+
+#[cfg(test)]
+impl MockInput {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::default()
+        }
+    }
+
+    pub fn written(&self) -> io::Result<Vec<u8>> {
+        self.written
+            .lock()
+            .map(|bytes| bytes.clone())
+            .map_err(|_| io::Error::other("mock stdin poisoned"))
+    }
+}
+
+#[cfg(test)]
+impl AsyncWrite for MockInput {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
+        let Ok(mut written) = self.written.lock() else {
+            return Poll::Ready(Err(io::Error::other("mock stdin poisoned")));
+        };
+        let count = self.limit.map_or(bytes.len(), |limit| {
+            limit.saturating_sub(written.len()).min(bytes.len())
+        });
+        if count == 0 && !bytes.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mock child closed stdin",
+            )));
+        }
+        written.extend_from_slice(&bytes[..count]);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// A struct that mocks `std::process::Child`.
 #[cfg(test)]
 #[derive(Debug)]
 pub struct MockChild {
-    //TODO: this doesn't work to actually track writes...
-    /// A `Cursor` to hand out as stdin.
-    pub stdin: Option<io::Cursor<Vec<u8>>>,
+    /// Optional mock stdin.
+    pub stdin: Option<MockInput>,
+    /// Records whether the child was reaped.
+    pub waited: Arc<std::sync::atomic::AtomicBool>,
     /// A `Cursor` to hand out as stdout.
     pub stdout: Option<io::Cursor<Vec<u8>>>,
     /// A `Cursor` to hand out as stderr.
@@ -392,7 +459,8 @@ impl MockChild {
     /// Create a `MockChild` that will return the specified `status`, `stdout`, and `stderr` when waited upon.
     pub fn new<T: AsRef<[u8]>, U: AsRef<[u8]>>(status: ExitStatus, stdout: T, stderr: U) -> Self {
         Self {
-            stdin: Some(io::Cursor::new(vec![])),
+            stdin: Some(MockInput::default()),
+            waited: Arc::default(),
             stdout: Some(io::Cursor::new(stdout.as_ref().to_vec())),
             stderr: Some(io::Cursor::new(stderr.as_ref().to_vec())),
             wait_result: Ok(status),
@@ -400,9 +468,10 @@ impl MockChild {
     }
 
     /// Create a `MockChild` that will return the specified `err` when waited upon.
-    pub const fn with_error(err: io::Error) -> Self {
+    pub fn with_error(err: io::Error) -> Self {
         Self {
             stdin: None,
+            waited: Arc::default(),
             stdout: None,
             stderr: None,
             wait_result: Err(err),
@@ -411,13 +480,12 @@ impl MockChild {
 }
 
 #[cfg(test)]
-#[async_trait]
 impl CommandChild for MockChild {
-    type I = io::Cursor<Vec<u8>>;
+    type I = MockInput;
     type O = io::Cursor<Vec<u8>>;
     type E = io::Cursor<Vec<u8>>;
 
-    fn take_stdin(&mut self) -> Option<io::Cursor<Vec<u8>>> {
+    fn take_stdin(&mut self) -> Option<MockInput> {
         self.stdin.take()
     }
     fn take_stdout(&mut self) -> Option<io::Cursor<Vec<u8>>> {
@@ -427,11 +495,15 @@ impl CommandChild for MockChild {
         self.stderr.take()
     }
 
-    async fn wait(self) -> io::Result<ExitStatus> {
-        self.wait_result
+    fn wait(self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.waited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        std::future::ready(self.wait_result)
     }
 
-    async fn wait_with_output(self) -> io::Result<Output> {
+    fn wait_with_output(self) -> impl Future<Output = io::Result<Output>> + Send {
+        self.waited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let Self {
             stdout,
             stderr,
@@ -439,11 +511,11 @@ impl CommandChild for MockChild {
             ..
         } = self;
 
-        wait_result.map(|status| Output {
+        std::future::ready(wait_result.map(|status| Output {
             status,
             stdout: stdout.map_or_else(Vec::new, std::io::Cursor::into_inner),
             stderr: stderr.map_or_else(Vec::new, std::io::Cursor::into_inner),
-        })
+        }))
     }
 }
 
@@ -475,7 +547,6 @@ pub struct MockCommand {
 }
 
 #[cfg(test)]
-#[async_trait]
 impl RunCommand for MockCommand {
     type C = MockChild;
 
@@ -518,15 +589,16 @@ impl RunCommand for MockCommand {
     fn stderr(&mut self, _cfg: Stdio) -> &mut Self {
         self
     }
-    async fn spawn(&mut self) -> Result<MockChild> {
-        match self
-            .child
-            .take()
-            .context("mock command was already spawned")?
-        {
-            ChildOrCall::Child(c) => c,
-            ChildOrCall::Call(f) => f(&self.args),
-        }
+    fn spawn(&mut self) -> impl Future<Output = Result<MockChild>> + Send {
+        std::future::ready(
+            self.child
+                .take()
+                .context("mock command was already spawned")
+                .and_then(|child| match child {
+                    ChildOrCall::Child(c) => c,
+                    ChildOrCall::Call(f) => f(&self.args),
+                }),
+        )
     }
 }
 
@@ -604,6 +676,24 @@ mod test {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    #[tokio::test]
+    async fn command_diagnostics_exclude_raw_arguments_and_environment() -> Result<()> {
+        let mut command =
+            AsyncCommand::new("/nonexistent-sccache-test-compiler", Client::new_num(1));
+        command
+            .arg("argument-sentinel")
+            .env("variable-sentinel", "value-sentinel");
+        let diagnostic = format!("{command:?}");
+        assert!(!diagnostic.contains("sentinel"));
+        let error = command
+            .spawn()
+            .await
+            .err()
+            .context("missing spawn failure")?;
+        assert!(!format!("{error:#}").contains("sentinel"));
+        Ok(())
+    }
+
     fn spawn_command<T: CommandCreator, S: AsRef<OsStr>>(
         creator: &mut T,
         program: S,
@@ -671,25 +761,30 @@ mod test {
     }
 
     #[test]
-    fn test_mock_command_output() {
+    fn mock_command_returns_configured_output_and_calls_observer() {
         let client = Client::new_num(1);
         let mut creator = MockCommandCreator::new(&client);
         creator.next_command_spawns(Ok(MockChild::new(exit_status(0), "hello", "error")));
+        creator.next_command_calls(|args| {
+            assert_eq!(args, [OsString::from("marker")]);
+            Ok(MockChild::new(exit_status(1), "different", "failure"))
+        });
         let output = spawn_output_command(&mut creator, "foo").unwrap();
         assert_eq!(0, output.status.code().unwrap());
         assert_eq!(b"hello".to_vec(), output.stdout);
         assert_eq!(b"error".to_vec(), output.stderr);
-    }
-
-    #[test]
-    fn test_mock_command_calls() {
-        let client = Client::new_num(1);
-        let mut creator = MockCommandCreator::new(&client);
-        creator.next_command_calls(|_| Ok(MockChild::new(exit_status(0), "hello", "error")));
-        let output = spawn_output_command(&mut creator, "foo").unwrap();
-        assert_eq!(0, output.status.code().unwrap());
-        assert_eq!(b"hello".to_vec(), output.stdout);
-        assert_eq!(b"error".to_vec(), output.stderr);
+        let output = creator
+            .new_command("foo")
+            .arg("marker")
+            .spawn()
+            .wait()
+            .unwrap()
+            .wait_with_output()
+            .wait()
+            .unwrap();
+        assert_eq!(exit_status(1), output.status);
+        assert_eq!(b"different".to_vec(), output.stdout);
+        assert_eq!(b"failure".to_vec(), output.stderr);
     }
 
     #[test]

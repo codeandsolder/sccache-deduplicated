@@ -8,7 +8,30 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 
 use super::{Kind, NativeSessions, Phase};
-use crate::{ActionMode, wire::NativeAdmission};
+use crate::CompileReason;
+
+/// The actual scheduler decision, independent of the client request outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionReason {
+    Hit,
+    Compile(CompileReason),
+    InFlight,
+    MissingInputs,
+}
+
+impl AdmissionReason {
+    #[must_use = "Stable admission reason for trace classification"]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Compile(CompileReason::MissingReceipt) => "missing_receipt",
+            Self::Compile(CompileReason::OwnerUnavailable) => "owner_unavailable",
+            Self::Compile(CompileReason::Refresh) => "refresh",
+            Self::InFlight => "in_flight",
+            Self::MissingInputs => "missing_inputs",
+        }
+    }
+}
 
 /// Counts completed admission decisions, not compiler completions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,13 +57,15 @@ pub(super) struct AdmissionCounters {
 }
 
 impl AdmissionCounters {
-    pub(super) fn record(&self, mode: ActionMode, result: &Result<NativeAdmission>) {
+    pub(super) fn record(&self, result: std::result::Result<AdmissionReason, &anyhow::Error>) {
         let counter = match result {
-            Ok(NativeAdmission::Hit { .. }) => &self.hits,
-            Ok(NativeAdmission::Compile { .. }) if mode == ActionMode::Refresh => &self.refreshes,
-            Ok(NativeAdmission::Compile { .. }) => &self.misses,
-            Ok(NativeAdmission::InFlight { .. }) => &self.in_flight,
-            Ok(NativeAdmission::MissingInputs { .. }) => &self.missing_inputs,
+            Ok(AdmissionReason::Hit) => &self.hits,
+            Ok(AdmissionReason::Compile(CompileReason::Refresh)) => &self.refreshes,
+            Ok(AdmissionReason::Compile(
+                CompileReason::MissingReceipt | CompileReason::OwnerUnavailable,
+            )) => &self.misses,
+            Ok(AdmissionReason::InFlight) => &self.in_flight,
+            Ok(AdmissionReason::MissingInputs) => &self.missing_inputs,
             Err(error) if error.is::<super::NativeServiceBusy>() => &self.busy,
             Err(_) => &self.errors,
         };
@@ -75,6 +100,7 @@ pub struct TicketStatus {
     pub registered: usize,
     pub action: usize,
     pub tree: usize,
+    pub admitting: usize,
     pub pending: usize,
     pub publishing: usize,
     pub ready: usize,
@@ -114,11 +140,25 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for a poisoned resource lock.
     pub fn telemetry(&self) -> Result<SessionStatus> {
-        let tickets = observe(&self.sessions)?.map(|sessions| {
+        let tickets = self.ticket_telemetry()?;
+        let manifests = observe(&self.manifests)?.map(|catalog| ManifestStatus {
+            entries: catalog.entries.len(),
+            bytes: catalog.bytes,
+        });
+        Ok(SessionStatus {
+            max_sessions: self.limits.max_sessions,
+            manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
+            tickets,
+            manifests,
+        })
+    }
+
+    fn ticket_telemetry(&self) -> Result<Option<TicketStatus>> {
+        let snapshot = observe(&self.sessions)?.map(|sessions| {
             // Keep map lock duration independent of individual ticket locks.
             sessions.values().map(Arc::clone).collect::<Vec<_>>()
         });
-        let tickets = tickets
+        snapshot
             .map(|tickets| -> Result<_> {
                 let now = Instant::now();
                 let mut status = TicketStatus {
@@ -135,6 +175,7 @@ impl NativeSessions {
                         Kind::Tree => status.tree += 1,
                     }
                     match session.phase {
+                        Phase::Admitting(_) => status.admitting += 1,
                         Phase::Pending(_) => status.pending += 1,
                         Phase::Publishing(_) => status.publishing += 1,
                         Phase::Ready(_) => status.ready += 1,
@@ -146,56 +187,36 @@ impl NativeSessions {
                 }
                 Ok(status)
             })
-            .transpose()?;
-        let manifests = observe(&self.manifests)?.map(|catalog| ManifestStatus {
-            entries: catalog.entries.len(),
-            bytes: catalog.bytes,
-        });
-        Ok(SessionStatus {
-            max_sessions: self.limits.max_sessions,
-            manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
-            tickets,
-            manifests,
-        })
+            .transpose()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Ticket;
 
     #[test]
     fn retries_and_forced_refresh_are_not_cache_misses() {
         let counters = AdmissionCounters::default();
-        for mode in [ActionMode::Reuse, ActionMode::Refresh] {
-            counters.record(
-                mode,
-                &Ok(NativeAdmission::Compile {
-                    ticket: Ticket([0; 32]),
-                }),
-            );
-            counters.record(mode, &Ok(NativeAdmission::InFlight { producer: None }));
-            counters.record(
-                mode,
-                &Ok(NativeAdmission::MissingInputs {
-                    trees: std::collections::BTreeSet::new(),
-                }),
-            );
+        for reason in [
+            CompileReason::MissingReceipt,
+            CompileReason::OwnerUnavailable,
+            CompileReason::Refresh,
+        ] {
+            counters.record(Ok(AdmissionReason::Compile(reason)));
+            counters.record(Ok(AdmissionReason::InFlight));
+            counters.record(Ok(AdmissionReason::MissingInputs));
         }
-        counters.record(
-            ActionMode::Reuse,
-            &Err(super::super::NativeServiceBusy.into()),
-        );
-        counters.record(ActionMode::Reuse, &Err(anyhow!("failed")));
+        counters.record(Err(&super::super::NativeServiceBusy.into()));
+        counters.record(Err(&anyhow!("failed")));
         assert_eq!(
             counters.snapshot(),
             AdmissionStats {
                 hits: 0,
-                misses: 1,
+                misses: 2,
                 refreshes: 1,
-                in_flight: 2,
-                missing_inputs: 2,
+                in_flight: 3,
+                missing_inputs: 3,
                 busy: 1,
                 errors: 1,
             }

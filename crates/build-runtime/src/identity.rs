@@ -14,6 +14,17 @@ impl ContentId {
     pub fn of(data: &[u8]) -> Self {
         Self(*blake3::hash(data).as_bytes())
     }
+    /// The fixed-width binary digest, suitable for hashing into another identity.
+    #[must_use = "the digest bytes identify the content"]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Canonical lowercase hexadecimal for textual presentation only.
+    #[must_use = "the text represents the digest"]
+    pub fn to_hex(self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
 }
 
 /// Identifies an action's semantic inputs, not its resulting bytes.
@@ -126,22 +137,50 @@ impl Artifact {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Iterate over the logical regular-file references, retaining duplicate
+    /// contents at independently materialized paths.
+    pub(crate) fn file_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
+        let (file, tree) = match self {
+            Self::File { blob, .. } | Self::AppendFile { blob, .. } => (Some(*blob), None),
+            Self::Tree(tree) | Self::GeneratedTree(tree) | Self::GeneratedFiles(tree) => {
+                (None, Some(tree))
+            }
+        };
+        file.into_iter().chain(tree.into_iter().flat_map(|tree| {
+            tree.entries.values().filter_map(|entry| match entry {
+                crate::TreeEntry::File { blob, .. } => Some(*blob),
+                _ => None,
+            })
+        }))
+    }
+
+    fn collect_validated_blobs(
+        &self,
+        mut insert: impl FnMut(ContentId, u64) -> Result<()>,
+    ) -> Result<()> {
         match self {
-            Self::File { mode, .. } | Self::AppendFile { mode, .. } => ensure!(
-                mode.is_none_or(|mode| mode & !0o777 == 0),
-                "unsupported output mode"
-            ),
-            Self::Tree(tree) | Self::GeneratedTree(tree) => tree.validate()?,
-            Self::GeneratedFiles(tree) => {
-                tree.validate()?;
+            Self::File { blob, mode } | Self::AppendFile { blob, mode } => {
                 ensure!(
-                    tree.entries
-                        .iter()
-                        .all(|(path, entry)| !path.as_bytes().contains(&b'/')
-                            && matches!(entry, crate::TreeEntry::File { .. })),
-                    "generated files must be flat regular files"
+                    mode.is_none_or(|mode| mode & !0o777 == 0),
+                    "unsupported output mode"
                 );
+                insert(blob.id, blob.size)?;
+            }
+            Self::Tree(tree) | Self::GeneratedTree(tree) | Self::GeneratedFiles(tree) => {
+                if matches!(self, Self::GeneratedFiles(_)) {
+                    ensure!(
+                        tree.entries
+                            .iter()
+                            .all(|(path, entry)| !path.as_bytes().contains(&b'/')
+                                && matches!(entry, crate::TreeEntry::File { .. })),
+                        "generated files must be flat regular files"
+                    );
+                }
+                // Topology validation already builds the unique blob map.
+                // Reuse it instead of discarding it and traversing again.
+                for (id, size) in tree.validate_and_blobs()? {
+                    insert(id, size)?;
+                }
             }
         }
         Ok(())
@@ -191,21 +230,13 @@ impl ResultManifest {
                 .context("native result logical size overflow")?;
             Ok(())
         };
-        for artifact in self.outputs.values() {
-            match artifact {
-                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob)?,
-                Artifact::Tree(tree)
-                | Artifact::GeneratedTree(tree)
-                | Artifact::GeneratedFiles(tree) => {
-                    for entry in tree.entries.values() {
-                        if let crate::TreeEntry::File { blob, .. } = entry {
-                            count(*blob)?;
-                        }
-                    }
-                }
-            }
-        }
-        for blob in self.stdout.into_iter().chain(self.stderr) {
+        for blob in self
+            .outputs
+            .values()
+            .flat_map(Artifact::file_blobs)
+            .chain(self.stdout)
+            .chain(self.stderr)
+        {
             count(blob)?;
         }
         Ok(total)
@@ -236,37 +267,72 @@ impl ResultManifest {
         )
     }
 
+    /// Validate every artifact while returning only the requested content.
+    /// Unselected outputs must still agree with selected content lengths.
+    ///
+    /// # Errors
+    /// Invalid artifact metadata or inconsistent content lengths.
+    pub(crate) fn validated_selection(
+        &self,
+        selected: &BTreeSet<String>,
+    ) -> Result<BTreeMap<ContentId, u64>> {
+        let blobs = self.selected_blobs(selected)?;
+        let mut unselected = BTreeMap::new();
+        for (name, artifact) in &self.outputs {
+            if selected.contains(name) {
+                continue;
+            }
+            artifact.collect_validated_blobs(|id, size| {
+                if let Some(previous) = blobs.get(&id) {
+                    ensure!(*previous == size, "inconsistent lengths for content {id:?}");
+                    Ok(())
+                } else {
+                    insert_blob(&mut unselected, id, size)
+                }
+            })?;
+        }
+        Ok(blobs)
+    }
+
+    pub(crate) fn validate_output_contract<'a>(
+        &self,
+        mut required: impl Iterator<Item = &'a String>,
+        expected: impl Fn(&str) -> Option<OutputKind>,
+    ) -> Result<()> {
+        ensure!(
+            required.all(|name| self.outputs.contains_key(name)),
+            "missing required output"
+        );
+        for (name, artifact) in &self.outputs {
+            ensure!(
+                expected(name) == Some(artifact.kind()),
+                "unexpected output name or kind"
+            );
+        }
+        Ok(())
+    }
+
     fn collect_blobs<'a>(
         &self,
         outputs: impl Iterator<Item = &'a Artifact>,
     ) -> Result<BTreeMap<ContentId, u64>> {
         let mut blobs = BTreeMap::new();
-        let mut insert = |id, size| -> Result<()> {
-            if let Some(previous) = blobs.insert(id, size) {
-                ensure!(previous == size, "inconsistent lengths for content {id:?}");
-            }
-            Ok(())
-        };
+        let mut insert = |id, size| insert_blob(&mut blobs, id, size);
         for artifact in outputs {
-            artifact.validate()?;
-            match artifact {
-                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => {
-                    insert(blob.id, blob.size)?;
-                }
-                Artifact::Tree(tree)
-                | Artifact::GeneratedTree(tree)
-                | Artifact::GeneratedFiles(tree) => {
-                    for (id, size) in tree.blobs()? {
-                        insert(id, size)?;
-                    }
-                }
-            }
+            artifact.collect_validated_blobs(&mut insert)?;
         }
         for blob in self.stdout.into_iter().chain(self.stderr) {
             insert(blob.id, blob.size)?;
         }
         Ok(blobs)
     }
+}
+
+fn insert_blob(blobs: &mut BTreeMap<ContentId, u64>, id: ContentId, size: u64) -> Result<()> {
+    if let Some(previous) = blobs.insert(id, size) {
+        ensure!(previous == size, "inconsistent lengths for content {id:?}");
+    }
+    Ok(())
 }
 
 pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {

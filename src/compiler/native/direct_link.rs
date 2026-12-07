@@ -3,17 +3,15 @@
 
 pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
-    CompilerPackagingPolicy,
     link_capture::CapturedInvocation,
     link_inputs::{DirectDriverPlan, LinkInputs},
 };
 use crate::{
     build_runtime::MappedTree,
-    cache::FileObjectSource,
+    compiler::FileObjectSource,
     compiler::{
-        CCompileCommand, CCompilerKind, CacheControl, Cacheable, ColorMode, Compilation,
-        CompileTransport, CompilerHasher, DistPackagers, GenerateCompileCommandsResult,
-        GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
+        CCompilerKind, ColorMode, Compilation, CompilerHasher, GenerateHashKeyContext, HashResult,
+        Language, NativePackaging,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -55,17 +53,14 @@ impl LinkHasher {
         // names, quoting, whitespace and nesting are transport syntax,
         // not an additional compiler dependency or cache-key input.
         let arguments = gcc::ExpandIncludeFile::new(cwd, arguments).collect::<Vec<_>>();
-        let requires_stdin = ArgsIter::new(
-            arguments.iter().cloned(),
-            (&gcc::ARGS[..], &clang::ARGS[..]),
-        )
-        .with_double_dashes()
-        .any(|arg| {
-            arg.is_ok_and(|arg| {
-                matches!(arg.get_data(), Some(ArgData::StdinInput))
-                    || matches!(arg, Argument::Raw(ref path) if path == "-")
-            })
-        });
+        let requires_stdin = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+            .with_double_dashes()
+            .any(|arg| {
+                arg.is_ok_and(|arg| {
+                    matches!(arg.get_data(), Some(ArgData::StdinInput))
+                        || matches!(arg, Argument::Raw(ref path) if path == "-")
+                })
+            });
         Self {
             executable,
             arguments,
@@ -91,23 +86,6 @@ struct LinkCompilation {
     links: bool,
     relative_root: Option<PathBuf>,
     stdin: Option<Arc<[u8]>>,
-}
-
-struct LinkToolchain(pkg::NativeToolchain);
-impl pkg::ToolchainPackager for LinkToolchain {
-    fn native_mapping(self: Box<Self>, _: pkg::ToolchainScope) -> Result<pkg::NativeToolchain> {
-        Ok(self.0)
-    }
-}
-struct LinkInputTree(MappedTree);
-impl pkg::InputsPackager for LinkInputTree {
-    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        Ok(pkg::NativeInputPlan {
-            mapping: self.0,
-            codegen_only: BTreeSet::new(),
-            source_prefix_maps: None,
-        })
-    }
 }
 
 impl LinkCompilation {
@@ -170,6 +148,7 @@ impl LinkCompilation {
             links,
             relative_root,
             environment,
+            ..
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let append_files = outputs
             .files
@@ -210,9 +189,9 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>> {
+    ) -> Result<HashResult> {
         ensure!(
-            context.native.is_some(),
+            matches!(context.intent, crate::compiler::DiscoveryIntent::Native(_)),
             "native scheduler is required for linking"
         );
         let executable = self.executable.clone();
@@ -232,19 +211,11 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
                 )
             })
             .await??;
-        let cache_control =
-            if compilation.fresh && context.cache_control != CacheControl::ForceNoCache {
-                CacheControl::ForceRecache
-            } else {
-                context.cache_control
-            };
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
-            key: String::new(),
+            key: crate::build_runtime::ContentId::of(b"native-direct-link-v1"),
             compilation: Box::new(compilation),
-            weak_toolchain_key: String::new(),
-            cache_control,
         })
     }
 
@@ -279,7 +250,11 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
     }
 }
 
-impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+impl Compilation for LinkCompilation {
+    fn native_requires_refresh(&self) -> bool {
+        self.fresh
+    }
+
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
         self.append_files.clone()
     }
@@ -292,23 +267,14 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
         self.stdin.clone()
     }
 
-    fn native_packaging_policy(&self) -> CompilerPackagingPolicy {
-        if self.links {
-            CompilerPackagingPolicy::Link
-        } else {
-            CompilerPackagingPolicy::CDriverCompile
-        }
-    }
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         paths: &mut dist::PathTransformer,
-        _: CompileTransport,
-    ) -> GenerateCompileCommandsResult<T> {
+    ) -> Result<crate::compiler::NativeCommand> {
         if let Some(root) = &self.relative_root {
             paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
         }
-        let remote = dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Ok(crate::compiler::NativeCommand {
             executable: paths
                 .as_dist_abs(&self.executable)
                 .context("link driver path")?,
@@ -339,24 +305,22 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
                     Ok((key, value))
                 })
                 .collect::<Result<_>>()?,
-        };
-        Ok((
-            CCompileCommand::boxed(SingleCompileCommand {
-                executable: self.executable.clone(),
-                arguments: self.arguments.clone(),
-                cwd: self.cwd.clone(),
-                env_vars: self.environment.clone(),
-            }),
-            Some(remote),
-            Cacheable::Yes,
-        ))
+        })
     }
-    fn into_dist_packagers(self: Box<Self>, _: dist::PathTransformer) -> Result<DistPackagers> {
-        let Self { tools, inputs, .. } = *self;
-        Ok((
-            Box::new(LinkInputTree(inputs)),
-            Box::new(LinkToolchain(tools)),
-        ))
+    fn into_native_packaging(self: Box<Self>, _: dist::PathTransformer) -> Result<NativePackaging> {
+        use crate::compiler::packaging::DirectDriverStage;
+        let Self {
+            tools,
+            inputs,
+            links,
+            ..
+        } = *self;
+        let stage = if links {
+            DirectDriverStage::Link
+        } else {
+            DirectDriverStage::Compile
+        };
+        Ok(NativePackaging::direct_driver(inputs, tools, stage))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())

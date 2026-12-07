@@ -68,6 +68,29 @@ mod common {
         pub worker_name: Option<String>,
     }
 
+    // Heartbeats have always required a native store at admission. Keep the
+    // existing bincode Option tag, but reject None during decoding rather
+    // than allowing an invalid request to reach the worker registry.
+    #[cfg(feature = "dist-server")]
+    mod heartbeat_placement {
+        use super::dist::NativePlacement;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+        pub(super) fn serialize<S: Serializer>(
+            placement: &NativePlacement,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            Some(placement).serialize(serializer)
+        }
+
+        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<NativePlacement, D::Error> {
+            Option::<NativePlacement>::deserialize(deserializer)?
+                .ok_or_else(|| D::Error::custom("peer advertises no native store"))
+        }
+    }
+
     #[cfg(feature = "dist-server")]
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -76,7 +99,8 @@ mod common {
         pub cpu_capacity: f64,
         // Executing jobs and pending jobs receiving bytes from a client.
         pub active_job_ids: Vec<dist::JobId>,
-        pub native_placement: Option<dist::NativePlacement>,
+        #[serde(with = "heartbeat_placement")]
+        pub native_placement: dist::NativePlacement,
         pub server_nonce: dist::ServerNonce,
         pub routes: sccache_peer_identity::RouteSet,
     }
@@ -94,7 +118,6 @@ mod common {
             f.debug_struct("HeartbeatServerHttpRequest")
                 .field("cpu_capacity", &self.cpu_capacity)
                 .field("active_job_ids", &self.active_job_ids)
-                .field("native_placement_present", &self.native_placement.is_some())
                 .field("server_nonce", &self.server_nonce)
                 .field("routes", &self.routes)
                 // JWT signing key is deliberately not logged.
@@ -106,6 +129,46 @@ mod common {
         use super::*;
 
         #[test]
+        fn heartbeat_requires_placement_without_changing_wire_encoding() -> Result<()> {
+            let heartbeat = HeartbeatServerHttpRequest {
+                jwt_key: vec![0x5a; 32],
+                cpu_capacity: 0.0,
+                active_job_ids: Vec::new(),
+                native_placement: dist::NativePlacement {
+                    queue: dist::NativeQueueSnapshot::storage_only(),
+                    ..Default::default()
+                },
+                server_nonce: dist::ServerNonce::new(),
+                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+            };
+            // Bincode encodes a struct's fields in order; reproduce the
+            // original request with its optional placement field verbatim.
+            let legacy_wire = |placement: Option<&dist::NativePlacement>| {
+                bincode::serialize(&(
+                    &heartbeat.jwt_key,
+                    heartbeat.cpu_capacity,
+                    &heartbeat.active_job_ids,
+                    placement,
+                    &heartbeat.server_nonce,
+                    &heartbeat.routes,
+                ))
+            };
+            let encoded = bincode::serialize(&heartbeat)?;
+            assert_eq!(encoded, legacy_wire(Some(&heartbeat.native_placement))?);
+            let decoded: HeartbeatServerHttpRequest = bincode::deserialize(&encoded)?;
+            assert_eq!(decoded.native_placement, heartbeat.native_placement);
+            let absent = legacy_wire(None)?;
+            let error = bincode::deserialize::<HeartbeatServerHttpRequest>(&absent)
+                .expect_err("missing native placement must not decode");
+            assert!(
+                error
+                    .to_string()
+                    .contains("peer advertises no native store")
+            );
+            Ok(())
+        }
+
+        #[test]
         fn heartbeat_debug_redacts_jwt_signing_key() {
             let jwt_key = b"jwt-signing-secret".to_vec();
             let encoded_secret = BASE64_URL_SAFE_ENGINE.encode(&jwt_key);
@@ -113,7 +176,7 @@ mod common {
                 jwt_key,
                 cpu_capacity: 4.0,
                 active_job_ids: Vec::new(),
-                native_placement: None,
+                native_placement: dist::NativePlacement::default(),
                 server_nonce: dist::ServerNonce::new(),
                 routes: sccache_peer_identity::RouteSet::new(
                     "127.0.0.1:10501".parse().unwrap(),
@@ -136,6 +199,7 @@ pub mod paths {
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
     pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
+    pub const WORKER_ARCHIVE_PROJECTION: &str = "/api/v1/distserver/archive_projection";
 
     #[must_use = "the path identifies the cluster RPC"]
     pub fn scheduler_job_state(job_id: JobId) -> String {
@@ -476,10 +540,14 @@ mod server {
             match $result {
                 Ok(value) => value,
                 Err(error) => {
-                    let status = if matches!(error, BincodeInputError::BodyTooLarge) {
-                        StatusCode::PAYLOAD_TOO_LARGE
-                    } else {
-                        StatusCode::BAD_REQUEST
+                    let status = match &error {
+                        BincodeInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                        BincodeInputError::BodyReadError(source)
+                            if source.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            StatusCode::REQUEST_TIMEOUT
+                        }
+                        _ => StatusCode::BAD_REQUEST,
                     };
                     warn!("Res {} error: {}", $reqid, error);
                     return (status, Json(ErrJson::from_err(&error))).into_response();
@@ -822,7 +890,11 @@ mod server {
         handler: Arc<S>,
         requester: Arc<SchedulerRequester>,
         registry: Arc<SchedulerEnrollment>,
-        native_endpoint: Option<(SocketAddr, SocketAddr)>,
+        native_endpoint: (
+            SocketAddr,
+            SocketAddr,
+            Option<sccache_peer_identity::RouteSet>,
+        ),
         request_count: atomic::AtomicUsize,
     }
 
@@ -856,14 +928,14 @@ mod server {
                     AdmissionClass::Metadata,
                     |_| None,
                     |state: &SchedulerHttp<S>, request| {
-                        let native_endpoint = &state.native_endpoint;
                         logged(&state.request_count, request, |_req_id| {
-                            if let Some((primary, bind)) = *native_endpoint {
-                                let routes = crate::dist::cluster_routes::discover(primary, bind);
-                                prepare_response(request, &WorkerRouteHttpResponse { routes })
-                            } else {
-                                StatusCode::NOT_FOUND.into_response()
-                            }
+                            let (primary, bind, explicit) = &state.native_endpoint;
+                            let routes = crate::dist::cluster_routes::advertise(
+                                *primary,
+                                *bind,
+                                explicit.as_ref(),
+                            );
+                            prepare_response(request, &WorkerRouteHttpResponse { routes })
                         })
                     },
                 ),
@@ -999,7 +1071,7 @@ mod server {
             path_route(
                 MethodFilter::POST,
                 |_| AdmissionClass::Dispatch,
-                |state: &WorkerHttp<S>, _| Some(state.handler.native_metadata_limit().unwrap_or(0)),
+                |state: &WorkerHttp<S>, _| Some(state.handler.native_metadata_limit()),
                 |state: &WorkerHttp<S>, request, job_id: JobId| {
                     let handler = &state.handler;
                     let requester = &state.requester;
@@ -1009,12 +1081,7 @@ mod server {
                             return response;
                         }
                         job_auth_or_401!(request, job_authorizer, job_id);
-                        let limit = try_or_400_log!(
-                            req_id,
-                            handler
-                                .native_metadata_limit()
-                                .context("native worker disabled")
-                        );
+                        let limit = handler.native_metadata_limit();
                         let assignment: NativeAssignment =
                             try_or_400_log!(req_id, native::metadata(request, limit));
                         let result = handler.handle_assign_native_job(
@@ -1042,9 +1109,7 @@ mod server {
                 MethodFilter::POST,
                 AdmissionClass::Metadata,
                 |state: Arc<WorkerHttp<S>>, request| async move {
-                    let Some(limit) = state.handler.native_metadata_limit() else {
-                        return StatusCode::NOT_FOUND.into_response();
-                    };
+                    let limit = state.handler.native_metadata_limit();
                     native::package_catalog_response(request, Arc::clone(&state.handler), limit)
                         .await
                 },
@@ -1098,9 +1163,7 @@ mod server {
                     MethodFilter::POST,
                     class,
                     move |state: Arc<WorkerHttp<S>>, request| async move {
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
+                        let limit = state.handler.native_metadata_limit();
                         let Some(service) = state.handler.package_service() else {
                             return StatusCode::NOT_FOUND.into_response();
                         };
@@ -1162,28 +1225,36 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Metadata,
-                    |state: &WorkerHttp<S>| {
-                        Some(state.handler.native_metadata_limit().unwrap_or(0))
-                    },
+                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit()),
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |req_id| {
                             if let Some(response) = role_error(request, Role::Scheduler) {
                                 return response;
                             }
-                            let limit = try_or_400_log!(
-                                req_id,
-                                state
-                                    .handler
-                                    .native_metadata_limit()
-                                    .context("native worker disabled")
-                            );
+                            let limit = state.handler.native_metadata_limit();
                             let operation: crate::build_runtime::wire::OwnerLeaseRequest =
                                 try_or_400_log!(req_id, native::metadata(request, limit));
+                            if matches!(operation, crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
                             let reply = try_or_500_log!(
                                 req_id,
                                 state.handler.handle_owner_lease(operation)
                             );
                             prepare_response(request, &reply)
+                        })
+                    },
+                ),
+            )
+            .route(
+                paths::WORKER_ARCHIVE_PROJECTION,
+                route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit().min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40)),
+                    |state: &WorkerHttp<S>, request| {
+                        logged(&state.request_count, request, |_| {
+                            native::owner_projection_response(request, state.handler.native_metadata_limit(), |operation| state.handler.handle_owner_lease(operation))
                         })
                     },
                 ),
@@ -1201,18 +1272,14 @@ mod server {
                         if let Some(response) = role_error(&request, Role::Scheduler) {
                             return response;
                         }
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_control(request, service, limit, false).await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        let limit = state.handler.native_metadata_limit();
+                        native::worker_ingress_control(
+                            request,
+                            state.handler.tree_ingress(),
+                            limit,
+                            false,
+                        )
+                        .await
                     },
                 ),
             )
@@ -1225,18 +1292,14 @@ mod server {
                         if let Some(response) = role_error(&request, Role::Scheduler) {
                             return response;
                         }
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_control(request, service, limit, true).await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        let limit = state.handler.native_metadata_limit();
+                        native::worker_ingress_control(
+                            request,
+                            state.handler.tree_ingress(),
+                            limit,
+                            true,
+                        )
+                        .await
                     },
                 ),
             )
@@ -1246,20 +1309,12 @@ mod server {
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
                     |state: Arc<WorkerHttp<S>>, request| async move {
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_upload(
-                                    request,
-                                    service,
-                                    state.network.as_ref(),
-                                )
-                                .await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        native::worker_ingress_upload(
+                            request,
+                            state.handler.tree_ingress(),
+                            state.network.as_ref(),
+                        )
+                        .await
                     },
                 ),
             )
@@ -1306,13 +1361,15 @@ mod server {
                     if let Some(response) = role_error(&request, Role::Scheduler) {
                         return response;
                     }
-                    let (Some(limit), Some(receiver)) = (
-                        state.handler.native_metadata_limit(),
-                        state.handler.replica_receiver(),
-                    ) else {
+                    let Some(receiver) = state.handler.replica_receiver() else {
                         return StatusCode::NOT_FOUND.into_response();
                     };
-                    native::replica_response(&mut request, receiver, limit).await
+                    native::replica_response(
+                        &mut request,
+                        receiver,
+                        state.handler.native_metadata_limit(),
+                    )
+                    .await
                 },
             ),
         )
@@ -1343,7 +1400,7 @@ mod server {
         check_client_auth: Box<dyn ClientAuthCheck>,
         // Do we believe the server is who they appear to be?
         check_server_auth: ServerAuthCheck,
-        native_cache: Option<crate::config::scheduler::NativeCacheConfig>,
+        native_cache: crate::config::scheduler::NativeCacheConfig,
         dashboard: Option<crate::config::scheduler::DashboardConfig>,
     }
 
@@ -1354,7 +1411,7 @@ mod server {
             handler: S,
             check_client_auth: Box<dyn ClientAuthCheck>,
             check_server_auth: ServerAuthCheck,
-            native_cache: Option<crate::config::scheduler::NativeCacheConfig>,
+            native_cache: crate::config::scheduler::NativeCacheConfig,
             dashboard: Option<crate::config::scheduler::DashboardConfig>,
         ) -> Self {
             Self {
@@ -1368,7 +1425,7 @@ mod server {
             }
         }
 
-        /// Start the authenticated scheduler and its optional native services.
+        /// Start the authenticated scheduler and its required native metadata service.
         ///
         /// # Errors
         /// Returns an error when persistent identity, listener or service initialization fails.
@@ -1390,9 +1447,8 @@ mod server {
                 dashboard,
             } = self;
             let control_socket = activation.take(public_addr);
-            let cache_socket = native_cache
-                .as_ref()
-                .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
+            let cache_socket =
+                activation.take_data(native_cache.public_addr, native_cache.bind_address);
             activation.finish()?;
             anyhow::ensure!(
                 cluster_directory.is_absolute(),
@@ -1424,10 +1480,7 @@ mod server {
                 Role::Scheduler,
             )?);
             let tls = Arc::new(ClusterListener::new(&credential)?);
-            let native_tls = native_cache
-                .as_ref()
-                .map(|_| ClusterListener::new_data(&credential).map(Arc::new))
-                .transpose()?;
+            let native_tls = Arc::new(ClusterListener::new_data(&credential)?);
             let current = Arc::new(Mutex::new(credential));
             let outbound = Arc::clone(&current);
             let requester = Arc::new(SchedulerRequester {
@@ -1450,7 +1503,7 @@ mod server {
             ));
             let renewal_enrollment = Arc::clone(&enrollment);
             let renewal_tls = Arc::clone(&tls);
-            let renewal_native_tls = native_tls.clone();
+            let renewal_native_tls = Arc::clone(&native_tls);
             thread::Builder::new()
                 .name("scheduler-certificate-renewal".into())
                 .spawn(move || {
@@ -1471,9 +1524,7 @@ mod server {
                                     Role::Scheduler,
                                 )?);
                                 renewal_tls.reload(&next)?;
-                                if let Some(tls) = &renewal_native_tls {
-                                    tls.reload(&next)?;
-                                }
+                                renewal_native_tls.reload(&next)?;
                                 *active = next;
                             }
                             drop(active);
@@ -1484,16 +1535,15 @@ mod server {
                         }
                     }
                 })?;
-            #[cfg(feature = "scheduler-dashboard")]
-            let mut dashboard_native = None;
-            let native_endpoint = if let Some(config) = native_cache {
+            let (native_endpoint, sessions, network) = {
+                let config = native_cache;
                 let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
                     requester.clone();
                 let results = crate::build_runtime::OwnerResults::new(
                     crate::build_runtime::ResultCatalog::open(
                         &config.index_directory,
-                        crate::RELEASE_EPOCH,
-                        u64::try_from(config.max_metadata_bytes)?,
+                        crate::CACHE_EPOCH,
+                        config.result_catalog_bytes,
                     )?,
                     result_transport,
                     config.session_limits()?.peer_discovery_timeout,
@@ -1586,28 +1636,24 @@ mod server {
                                 result_handler.observe_native_lifecycle(server, job, event);
                             },
                     },
-                    native_tls.context("missing native data TLS listener")?,
+                    native_tls,
                     Arc::clone(&enrollment),
                     &network,
                 )?;
-                #[cfg(feature = "scheduler-dashboard")]
-                {
-                    dashboard_native = Some((sessions, network));
-                }
-                #[cfg(not(feature = "scheduler-dashboard"))]
-                drop(sessions);
-                Some((config.public_addr, bound))
-            } else {
-                None
+                let explicit = crate::config::explicit_routes(
+                    config.public_addr,
+                    config.advertised_routes.as_deref(),
+                )?;
+                ((config.public_addr, bound, explicit), sessions, network)
             };
+            #[cfg(not(feature = "scheduler-dashboard"))]
+            drop((sessions, network));
             #[cfg(feature = "scheduler-dashboard")]
             if let Some(config) = dashboard {
                 let handler = Arc::clone(&handler);
                 let topology_enrollment = Arc::clone(&enrollment);
                 let topology_requester = Arc::clone(&requester);
-                let topology_network = dashboard_native
-                    .as_ref()
-                    .map(|(_, network)| Arc::clone(network));
+                let topology_network = Arc::clone(&network);
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 handler.install_dashboard_waker(sender)?;
                 sccache_dashboard::server::spawn(
@@ -1627,15 +1673,11 @@ mod server {
                             public_addr,
                             &topology_enrollment,
                             &topology_requester,
-                            topology_network.as_deref(),
+                            &topology_network,
                         )?;
                         Ok(snapshot)
                     },
-                    move || {
-                        dashboard_native
-                            .as_ref()
-                            .map(|(sessions, network)| dashboard::snapshot(sessions, network))
-                    },
+                    move || Some(dashboard::snapshot(&sessions, &network)),
                     receiver,
                 )?;
             }
@@ -1962,6 +2004,14 @@ mod server {
                 // replayable on the exact same group and immutable object.
                 // A lost response must not create another group or change
                 // the worker whose content the caller is retaining.
+                let path = if matches!(
+                    request,
+                    crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
+                ) {
+                    paths::WORKER_ARCHIVE_PROJECTION
+                } else {
+                    paths::WORKER_OWNER_LEASE
+                };
                 let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
                 drop(request);
                 let addresses = self.endpoints(server_id)?;
@@ -1975,7 +2025,7 @@ mod server {
                         let client = self.endpoint(server_id, address)?;
                         let result = async {
                             let response = client
-                                .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                                .request(http::Method::POST, path)?
                                 .timeout(timeout)
                                 .header("Content-Type", "application/octet-stream")
                                 .body(data)
@@ -2059,6 +2109,7 @@ mod server {
     pub struct Server<S> {
         public_addr: SocketAddr,
         bind_address: Option<SocketAddr>,
+        advertised_routes: Option<sccache_peer_identity::RouteSet>,
         peer: Arc<PeerCredentials>,
         jwt_key: Vec<u8>,
         nonce: ServerNonce,
@@ -2074,6 +2125,7 @@ mod server {
         pub fn new(
             public_addr: SocketAddr,
             bind_address: Option<SocketAddr>,
+            advertised_routes: Option<&[SocketAddr]>,
             peer: Arc<PeerCredentials>,
             worker_name: Option<String>,
             handler: S,
@@ -2088,6 +2140,7 @@ mod server {
             Ok(Self {
                 public_addr,
                 bind_address,
+                advertised_routes: crate::config::explicit_routes(public_addr, advertised_routes)?,
                 peer,
                 jwt_key,
                 nonce: server_nonce,
@@ -2108,6 +2161,7 @@ mod server {
             let Self {
                 public_addr,
                 bind_address,
+                advertised_routes,
                 peer,
                 jwt_key,
                 nonce: server_nonce,
@@ -2150,23 +2204,24 @@ mod server {
                     } else {
                         0.0
                     };
-                    let active_job_ids =
-                        capabilities
-                            .native_placement
-                            .iter()
-                            .flat_map(|placement| {
-                                placement.queue.jobs.iter().filter_map(|(&id, progress)| {
-                                    progress.phase.active().then_some(id)
-                                })
-                            })
-                            .collect();
+                    let active_job_ids = capabilities
+                        .native_placement
+                        .queue
+                        .jobs
+                        .iter()
+                        .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
+                        .collect();
                     let heartbeat_req = HeartbeatServerHttpRequest {
                         cpu_capacity: advertised_cpus,
                         active_job_ids,
                         native_placement: capabilities.native_placement,
                         jwt_key: heartbeat_jwt_key.clone(),
                         server_nonce: server_nonce.clone(),
-                        routes: crate::dist::cluster_routes::discover(public_addr, bind_address),
+                        routes: crate::dist::cluster_routes::advertise(
+                            public_addr,
+                            bind_address,
+                            advertised_routes.as_ref(),
+                        ),
                     };
                     if last_renewal.elapsed() >= Duration::from_hours(1) {
                         last_renewal = Instant::now();

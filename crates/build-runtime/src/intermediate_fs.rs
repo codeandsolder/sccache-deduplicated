@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -21,6 +21,8 @@ use std::{
 };
 
 mod operations;
+mod spool;
+use spool::Spool;
 
 const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
@@ -69,7 +71,7 @@ pub trait IntermediateContent: Send + Sync + 'static {
     /// Retrieve content into the caller-owned staging file.
     /// # Errors
     /// Returns an error if the content cannot be retrieved.
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()>;
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()>;
 }
 
 fn fs_error(error: &anyhow::Error) -> Errno {
@@ -95,17 +97,29 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 
 struct Node {
     fd: File,
+    // These describe the pinned descriptor, not mutable pathname metadata.
+    path: PathBuf,
+    kind: fs::FileType,
     mutation: Mutex<()>,
 }
 impl Node {
-    fn path(&self) -> PathBuf {
-        crate::source::descriptor_path(&self.fd)
+    fn new(fd: File, kind: fs::FileType) -> Self {
+        Self {
+            path: crate::source::descriptor_path(&fd),
+            fd,
+            kind,
+            mutation: Mutex::new(()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
     }
     fn open(&self, flags: OFlags) -> Result<File> {
         Ok(rfs::open(self.path(), flags | OFlags::CLOEXEC, Mode::empty())?.into())
     }
     fn reference(&self) -> Result<Option<IntermediateReference>> {
-        if !self.fd.metadata()?.is_file() {
+        if !self.kind.is_file() {
             return Ok(None);
         }
         let mut bytes = [0; 72];
@@ -116,7 +130,10 @@ impl Node {
         }
     }
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
-        let metadata = self.fd.metadata()?;
+        Self::observed_attr(ino, &self.fd.metadata()?)
+    }
+
+    fn observed_attr(ino: INodeNo, metadata: &fs::Metadata) -> Result<FileAttr> {
         Ok(FileAttr {
             ino,
             size: metadata.len(),
@@ -155,6 +172,7 @@ enum Handle {
     File {
         ino: INodeNo,
         file: Arc<File>,
+        spool: Option<Arc<Spool>>,
     },
     Directory {
         ino: INodeNo,
@@ -169,21 +187,19 @@ struct Namespace {
 }
 impl Namespace {
     fn inode(&self, metadata: &fs::Metadata) -> Result<INodeNo> {
-        if metadata.ino() == self.root_inode {
+        Self::inode_number(self.root_inode, metadata.ino())
+    }
+    fn inode_number(root_inode: u64, inode: u64) -> Result<INodeNo> {
+        if inode == root_inode {
             Ok(INodeNo::ROOT)
         } else {
-            Ok(INodeNo(
-                metadata.ino().checked_add(2).context("inode overflow")?,
-            ))
+            Ok(INodeNo(inode.checked_add(2).context("inode overflow")?))
         }
     }
-    fn register(&mut self, fd: File) -> Result<(INodeNo, Arc<Node>)> {
-        let ino = self.inode(&fd.metadata()?)?;
+    fn register(&mut self, fd: File, metadata: &fs::Metadata) -> Result<(INodeNo, Arc<Node>)> {
+        let ino = self.inode(metadata)?;
         let entry = self.nodes.entry(ino).or_insert_with(|| Entry {
-            node: Arc::new(Node {
-                fd,
-                mutation: Mutex::new(()),
-            }),
+            node: Arc::new(Node::new(fd, metadata.file_type())),
             lookups: 0,
             opens: 0,
         });
@@ -211,10 +227,47 @@ impl Namespace {
     }
     fn handle(&mut self, ino: INodeNo, handle: Handle) -> Result<FileHandle> {
         let id = FileHandle(self.next);
-        self.next = self.next.checked_add(1).context("handle overflow")?;
-        self.nodes.get_mut(&ino).context("unknown inode")?.opens += 1;
+        let next = self.next.checked_add(1).context("handle overflow")?;
+        let entry = self.nodes.get_mut(&ino).context("unknown inode")?;
+        entry.opens = entry.opens.checked_add(1).context("open count overflow")?;
+        self.next = next;
         self.handles.insert(id, handle);
         Ok(id)
+    }
+    fn directory_handle(
+        &mut self,
+        ino: INodeNo,
+        node: Arc<Node>,
+        entries: Vec<(INodeNo, FileType, OsString)>,
+    ) -> Result<FileHandle> {
+        self.handle_with_node(
+            ino,
+            node,
+            Handle::Directory {
+                ino,
+                entries: Arc::new(entries),
+            },
+        )
+    }
+
+    fn handle_with_node(
+        &mut self,
+        ino: INodeNo,
+        node: Arc<Node>,
+        handle: Handle,
+    ) -> Result<FileHandle> {
+        // A pinned descriptor keeps the backing inode alive even if its
+        // final lookup is forgotten while opening or enumerating.
+        self.nodes.entry(ino).or_insert(Entry {
+            node,
+            lookups: 0,
+            opens: 0,
+        });
+        let result = self.handle(ino, handle);
+        if result.is_err() {
+            self.prune(ino);
+        }
+        result
     }
     fn release(&mut self, handle: FileHandle) {
         if let Some(handle) = self.handles.remove(&handle) {
@@ -228,14 +281,61 @@ impl Namespace {
         }
     }
 }
-type Spool = Arc<Mutex<Option<Arc<File>>>>;
+// Only the bytes successfully written into the private staging file enter
+// the verifier. The content provider cannot seek or modify earlier bytes.
+struct VerifiedSpool<W> {
+    writer: W,
+    expected: BlobRef,
+    remaining: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write> VerifiedSpool<W> {
+    fn new(writer: W, expected: BlobRef) -> Self {
+        Self {
+            writer,
+            expected,
+            remaining: expected.size,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(self.remaining == 0, "intermediate length mismatch");
+        ensure!(
+            self.hasher.finalize().as_bytes() == &self.expected.id.0,
+            "intermediate digest mismatch"
+        );
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for VerifiedSpool<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intermediate length mismatch",
+            ));
+        }
+        let count = self.writer.write(bytes)?;
+        self.hasher.update(&bytes[..count]);
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 struct IntermediateFs {
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     namespace: Mutex<Namespace>,
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
-    spools: Mutex<BTreeMap<(ContentId, u64), Spool>>,
+    spools: spool::Cache,
     scratch: PathBuf,
 }
 impl IntermediateFs {
@@ -246,7 +346,7 @@ impl IntermediateFs {
             .map(|e| Arc::clone(&e.node))
             .ok_or_else(missing)
     }
-    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>)> {
+    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>, fs::Metadata)> {
         let parent = self.node(parent)?;
         let file: File = rfs::openat(
             &parent.fd,
@@ -255,7 +355,9 @@ impl IntermediateFs {
             Mode::empty(),
         )?
         .into();
-        lock(&self.namespace)?.register(file)
+        let metadata = file.metadata()?;
+        let (ino, node) = lock(&self.namespace)?.register(file, &metadata)?;
+        Ok((ino, node, metadata))
     }
     fn file(&self, fh: FileHandle) -> Result<Arc<File>> {
         match lock(&self.namespace)?.handles.get(&fh) {
@@ -263,47 +365,42 @@ impl IntermediateFs {
             _ => Err(io::Error::from_raw_os_error(libc::EBADF).into()),
         }
     }
-    fn spool(&self, reference: IntermediateReference) -> Result<Arc<File>> {
+    fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate reference"
         );
-        let slot = {
-            let mut spools = lock(&self.spools)?;
-            Arc::clone(
-                spools
-                    .entry((reference.blob.id, reference.blob.size))
-                    .or_default(),
-            )
-        };
-        let mut file = lock(&slot)?;
-        if let Some(reader) = file.as_ref() {
-            return Ok(Arc::clone(reader));
-        }
-        let mut staged = tempfile::tempfile_in(&self.scratch)?;
-        self.content.fetch(reference, &mut staged)?;
-        ensure!(
-            staged.metadata()?.len() == reference.blob.size,
-            "intermediate length mismatch"
-        );
-        staged.seek(SeekFrom::Start(0))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0; 128 * 1024];
-        loop {
-            let count = staged.read(&mut buffer)?;
-            if count == 0 {
-                break;
+        self.spools.open(reference.blob, |writer| {
+            self.content.fetch(reference, writer)
+        })
+    }
+
+    fn pin_spool(
+        &self,
+        ino: INodeNo,
+        fh: FileHandle,
+        reference: IntermediateReference,
+    ) -> Result<Arc<Spool>> {
+        {
+            let namespace = lock(&self.namespace)?;
+            match namespace.handles.get(&fh) {
+                Some(Handle::File {
+                    ino: owner,
+                    spool: Some(pin),
+                    ..
+                }) if *owner == ino && pin.blob == reference.blob => return Ok(Arc::clone(pin)),
+                Some(Handle::File { ino: owner, .. }) if *owner == ino => {}
+                _ => return Err(rustix::io::Errno::BADF.into()),
             }
-            hasher.update(&buffer[..count]);
         }
-        ensure!(
-            hasher.finalize().as_bytes() == &reference.blob.id.0,
-            "intermediate digest mismatch"
-        );
-        let reader = Arc::new(staged);
-        *file = Some(Arc::clone(&reader));
-        drop(file);
-        Ok(reader)
+        let pin = self.spool(reference)?;
+        match lock(&self.namespace)?.handles.get_mut(&fh) {
+            Some(Handle::File {
+                ino: owner, spool, ..
+            }) if *owner == ino => *spool = Some(Arc::clone(&pin)),
+            _ => return Err(rustix::io::Errno::BADF.into()),
+        }
+        Ok(pin)
     }
     // Caller holds the inode mutation lock. A write-open detaches before
     // returning to the kernel, so pending mmap writes cannot advertise a
@@ -321,7 +418,7 @@ impl IntermediateFs {
             let mut offset = 0;
             let mut bytes = vec![0; 128 * 1024];
             while offset < reference.blob.size {
-                let n = source.read_at(&mut bytes, offset)?;
+                let n = source.reader()?.read_at(&mut bytes, offset)?;
                 ensure!(n != 0, "truncated intermediate spool");
                 destination.write_all_at(&bytes[..n], offset)?;
                 offset += n as u64;
@@ -350,11 +447,12 @@ impl IntermediateFs {
         // FUSE read errors during mmap page faults become SIGBUS. Finish
         // remote retrieval before reporting a successful data open. O_PATH
         // identity-only opens never invoke this callback.
-        if let Some(reference) = node.reference()? {
-            self.spool(reference)?;
-        }
+        let spool = node
+            .reference()?
+            .map(|reference| self.spool(reference))
+            .transpose()?;
         drop(guard);
-        lock(&self.namespace)?.handle(ino, Handle::File { ino, file })
+        lock(&self.namespace)?.handle_with_node(ino, node, Handle::File { ino, file, spool })
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
         ensure!(
@@ -388,6 +486,11 @@ impl IntermediateFs {
     }
 }
 
+/// Owns the background filesystem and unmounts it on drop.
+pub struct IntermediateMount {
+    _session: BackgroundSession,
+}
+
 /// Mount a build-scoped intermediate filesystem over a private empty directory.
 /// The returned session must outlive Cargo and its child processes.
 /// # Errors
@@ -398,6 +501,25 @@ pub fn mount_intermediates(
     scratch: &Path,
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
+) -> Result<IntermediateMount> {
+    let session = mount_with_limits(
+        mount,
+        backing,
+        scratch,
+        session,
+        content,
+        spool::Limits::for_scratch(scratch)?,
+    )?;
+    Ok(IntermediateMount { _session: session })
+}
+
+fn mount_with_limits(
+    mount: &Path,
+    backing: &Path,
+    scratch: &Path,
+    session: Ticket,
+    content: Arc<dyn IntermediateContent>,
+    limits: spool::Limits,
 ) -> Result<BackgroundSession> {
     let fd: File = rfs::open(
         backing,
@@ -405,21 +527,19 @@ pub fn mount_intermediates(
         Mode::empty(),
     )?
     .into();
-    let root_inode = fd.metadata()?.ino();
+    let metadata = fd.metadata()?;
+    let root_inode = metadata.ino();
     let fs = IntermediateFs {
         session,
         content,
         scratch: scratch.to_owned(),
-        spools: Mutex::default(),
+        spools: spool::Cache::new(scratch, limits)?,
         namespace: Mutex::new(Namespace {
             root_inode,
             nodes: BTreeMap::from([(
                 INodeNo::ROOT,
                 Entry {
-                    node: Arc::new(Node {
-                        fd,
-                        mutation: Mutex::new(()),
-                    }),
+                    node: Arc::new(Node::new(fd, metadata.file_type())),
                     lookups: 1,
                     opens: 0,
                 },
@@ -442,8 +562,15 @@ pub fn mount_intermediates(
         .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))
 }
 
-fn is_fuse(file: &File) -> Result<bool> {
-    Ok(rfs::fstatfs(file)?.f_type == 0x6573_5546)
+/// Identify a FUSE inode without reopening its pathname or reading its data.
+///
+/// A FUSE mount can restrict operations on an already-open descriptor to
+/// the mounting credentials, so callers must not assume `SCM_RIGHTS` makes
+/// those operations available to a differently credentialed receiver.
+/// # Errors
+/// Returns an error if filesystem metadata cannot be obtained.
+pub fn is_fuse(file: &File) -> Result<bool> {
+    Ok(rfs::fstatfs(file)?.f_type == libc::FUSE_SUPER_MAGIC)
 }
 
 /// Read the filesystem-provided session token without reading file data.
@@ -469,14 +596,14 @@ pub fn intermediate_session(directory: &Path) -> Result<Option<Ticket>> {
 /// authenticates the token with its daemon before using the content identity.
 /// # Errors
 /// Returns an error on malformed attributes or failed filesystem access.
-pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReference>> {
-    if !file.metadata()?.is_file() || !is_fuse(file)? {
+pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<IntermediateReference>> {
+    if !is_fuse(input.file())? {
         return Ok(None);
     }
     let mut bytes = [0; 72];
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
-    let path = crate::source::descriptor_path(file);
+    let path = crate::source::descriptor_path(input.file());
     match rfs::getxattr(&path, REFERENCE_XATTR, &mut bytes[..]) {
         Ok(n) => {
             // Access through the same pinned procfd, without opening data.
@@ -485,9 +612,10 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
                 .context("check read access to retained intermediate descriptor")?;
             let reference = IntermediateReference::decode(&bytes[..n])?;
             ensure!(
-                reference.blob.size == file.metadata()?.len(),
+                reference.blob.size == input.size()?,
                 "intermediate inode length changed"
             );
+            input.verify()?;
             Ok(Some(reference))
         }
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
@@ -504,15 +632,12 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
 /// closure for the lifetime of the mount.
 ///
 /// # Errors
-/// Invalid provenance, unauthorized content, existing destination or I/O error.
+/// Unauthorized content, existing destination or I/O error.
 pub fn project_registry_package(
-    package: &crate::RetainedPackage,
-    identity: crate::PackageIdentity,
-    stem: &str,
+    package: &crate::VerifiedRegistryPackage<'_>,
     session: Ticket,
     destination: &Path,
 ) -> Result<()> {
-    package.validate_registry(identity, stem)?;
     let parent = destination
         .parent()
         .context("missing package destination parent")?;
@@ -520,19 +645,37 @@ pub fn project_registry_package(
         intermediate_session(parent)? == Some(session),
         "package destination is outside its retained build session"
     );
-    let tree = crate::materialize_tree(&package.manifest, parent, |blob, path| {
-        let file = File::create_new(path)?;
-        attach_intermediate(&file, IntermediateReference { session, blob })
-    })?;
+    let tree = crate::tree_fs::materialize_registry_tree(
+        package,
+        parent,
+        &mut || Ok(()),
+        |blob, path, _| create_intermediate(path, IntermediateReference { session, blob }),
+    )?;
     tree.publish(destination)
 }
 
-/// Install a reference on a fresh staging file. The FUSE server authenticates
+/// Create a retained reference without acquiring a writable data descriptor.
+/// # Errors
+/// Returns an error if exclusive creation or reference attachment fails.
+pub fn create_intermediate(path: &Path, reference: IntermediateReference) -> Result<()> {
+    let file = File::from(rfs::open(
+        path,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    attach_intermediate(&file, reference)
+}
+
+/// Install a reference on a fresh read-only staging descriptor. The FUSE server authenticates
 /// it and supplies its exact size without downloading content.
 /// # Errors
 /// Returns an error for unknown leases, existing data or non-intermediate files.
 pub fn attach_intermediate(file: &File, reference: IntermediateReference) -> Result<()> {
     ensure!(is_fuse(file)?, "intermediate output is not on a FUSE mount");
+    ensure!(
+        rfs::fcntl_getfl(file)? & OFlags::ACCMODE == OFlags::RDONLY,
+        "retained publication must not acquire a writable data descriptor"
+    );
     rfs::fsetxattr(
         file,
         REFERENCE_XATTR,

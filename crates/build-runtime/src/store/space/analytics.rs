@@ -3,7 +3,8 @@
 use super::{
     ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, NativeStore, Options, PACKAGES,
     PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    Result, Root, TREES, TreeId, UsageRecord, anyhow, encoding, ensure, now_ms, reuse_utility,
+    Result, Root, TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms,
+    reuse_utility,
 };
 use crate::analytics::CacheDistribution;
 use anyhow::Context as _;
@@ -23,15 +24,15 @@ struct RootSummary {
 // and aliases for each of those blobs needlessly rereads the same index pages.
 #[derive(Default)]
 struct OwnerRoots {
-    roots: BTreeMap<ContentId, Vec<Root>>,
+    roots: BTreeMap<ContentId, Vec<(UsageRoot, Root)>>,
 }
 
 impl OwnerRoots {
     fn extend(
         &mut self,
         owner: ContentId,
-        roots: &mut Vec<Root>,
-        resolve: impl FnOnce() -> Result<Vec<Root>>,
+        roots: &mut Vec<(UsageRoot, Root)>,
+        resolve: impl FnOnce() -> Result<Vec<(UsageRoot, Root)>>,
     ) -> Result<()> {
         use std::collections::btree_map::Entry;
         let resolved = match self.roots.entry(owner) {
@@ -62,11 +63,51 @@ fn record_eviction_summary(
     }
 }
 
+fn observe_roots(
+    pins: &super::super::Pins,
+    roots: &[(UsageRoot, Root)],
+    root_summaries: &mut BTreeMap<Root, RootSummary>,
+    id: ContentId,
+    logical: u64,
+    physical: Option<(u64, u64)>,
+) -> UsageRecord {
+    let mut usage = UsageRecord::default();
+    let reclaimable = roots.len() == 1 && !pins.blobs.contains_key(&id);
+    let mut previous_usage = None;
+    for (usage_root, root) in roots {
+        let summary = root_summaries.entry(*root).or_insert_with(|| RootSummary {
+            usage: pins.usage.get(usage_root).copied(),
+            pinned: match root {
+                Root::Action(action) => pins.actions.contains_key(action),
+                Root::Tree(tree) => pins.trees.contains_key(tree),
+            },
+            ..Default::default()
+        });
+        summary.bytes = summary.bytes.saturating_add(logical);
+        if reclaimable {
+            summary.logical = summary.logical.saturating_add(logical);
+            if let Some((_, allocated)) = physical {
+                summary.allocated = summary.allocated.saturating_add(allocated);
+            } else {
+                summary.unmeasured = true;
+            }
+        }
+        if previous_usage != Some(*usage_root)
+            && let Some(record) = summary.usage
+        {
+            usage.hits = usage.hits.saturating_add(record.hits);
+            usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
+        }
+        previous_usage = Some(*usage_root);
+    }
+    usage
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
     /// A blob shared by multiple roots occupies storage once. Its observed
-    /// reuse is the sum of distinct referencing root touches, not network
+    /// reuse is the sum of distinct immutable owner touches, not network
     /// traffic. Publications also touch roots; these are not cache-hit counts.
     /// Filesystem metadata is sampled best-effort because GC can race the read.
     ///
@@ -100,15 +141,26 @@ impl NativeStore {
                     if results.get(&owner.0)?.is_some() {
                         return aliases
                             .get(&owner.0)?
-                            .map(|action| Ok(Root::Action(ActionKey(*action?.value()))))
+                            .map(|action| {
+                                Ok((
+                                    UsageRoot::Result(crate::ResultId(owner.0)),
+                                    Root::Action(ActionKey(*action?.value())),
+                                ))
+                            })
                             .collect();
                     }
                     if trees.get(&owner.0)?.is_some() {
-                        return Ok(vec![Root::Tree(TreeId(owner.0))]);
+                        return Ok(vec![(
+                            UsageRoot::Tree(TreeId(owner.0)),
+                            Root::Tree(TreeId(owner.0)),
+                        )]);
                     }
                     if let Some(package) = packages.get(&owner.0)? {
                         let package: PackageRecord = encoding().deserialize(package.value())?;
-                        return Ok(vec![Root::Tree(package.tree)]);
+                        return Ok(vec![(
+                            UsageRoot::Tree(package.tree),
+                            Root::Tree(package.tree),
+                        )]);
                     }
                     Err(anyhow!("unknown native blob owner"))
                 })?;
@@ -126,35 +178,13 @@ impl NativeStore {
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));
-            let mut usage = UsageRecord::default();
-            {
+            let usage = {
                 let pins = self.inner.lock_pins()?;
-                let reclaimable = roots.len() == 1 && !pins.blobs.contains_key(&id);
-                for root in &roots {
-                    let summary = root_summaries.entry(*root).or_insert_with(|| RootSummary {
-                        usage: pins.usage.get(root).copied(),
-                        pinned: match root {
-                            Root::Action(action) => pins.actions.contains_key(action),
-                            Root::Tree(tree) => pins.trees.contains_key(tree),
-                        },
-                        ..Default::default()
-                    });
-                    summary.bytes = summary.bytes.saturating_add(logical);
-                    if reclaimable {
-                        summary.logical = summary.logical.saturating_add(logical);
-                        if let Some((_, allocated)) = physical {
-                            summary.allocated = summary.allocated.saturating_add(allocated);
-                        } else {
-                            summary.unmeasured = true;
-                        }
-                    }
-                    if let Some(record) = summary.usage {
-                        usage.hits = usage.hits.saturating_add(record.hits);
-                        usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
-                    }
-                }
+                let usage =
+                    observe_roots(&pins, &roots, &mut root_summaries, id, logical, physical);
                 drop(pins);
-            }
+                usage
+            };
             let age = (usage.last_used_ms != 0)
                 .then(|| observed.saturating_sub(usage.last_used_ms) / 1000);
             report.record(
@@ -250,8 +280,12 @@ mod tests {
     fn owner_root_resolution_is_shared_across_blobs_and_deduplicated() -> Result<()> {
         let owner = ContentId::of(b"result");
         let alias = ContentId::of(b"another owner");
-        let root = Root::Action(ActionKey(ContentId::of(b"action").0));
-        let other = Root::Action(ActionKey(ContentId::of(b"other action").0));
+        let usage = UsageRoot::Result(crate::ResultId(owner.0));
+        let root = (usage, Root::Action(ActionKey(ContentId::of(b"action").0)));
+        let other = (
+            usage,
+            Root::Action(ActionKey(ContentId::of(b"other action").0)),
+        );
         let mut cache = OwnerRoots::default();
         let mut roots = Vec::new();
         cache.extend(owner, &mut roots, || Ok(vec![root, other]))?;

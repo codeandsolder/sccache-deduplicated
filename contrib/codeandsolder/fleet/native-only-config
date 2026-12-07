@@ -33,11 +33,7 @@ case "$mode" in
     awk -v limit="$limit" -v target="$target" '
       /^[[:space:]]*\[/ {
         section=$0
-        if (section ~ /^[[:space:]]*\[builder\][[:space:]]*$/) {
-          print "[builder]"
-          print "type = \"native\""
-          next
-        }
+
       }
       section == "" &&
         /^[[:space:]]*(cache_dir|toolchain_cache_size|toolchain_archive_sources)[[:space:]]*=/ { next }

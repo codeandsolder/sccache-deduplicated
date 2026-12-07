@@ -47,6 +47,24 @@ fn main() {
     assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/nested"));
     assert_ne!(nested_output, output);
     assert!(nested_output.join("witness").is_file());
+
+    // A separate managed launcher may deliberately discard the inherited
+    // build-directory selection, e.g. an integration test owning its own
+    // scheduler and retention group. It must not claim the primary slot or
+    // send its children back into the outer lease.
+    let independent = Command::new("sccache")
+        .args(["--cargo-final", "--", "check", "--locked", "--offline",
+               "--target-dir", "target-independent"])
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .current_dir("../nested")
+        .output().unwrap();
+    assert!(independent.status.success(), "{}", String::from_utf8_lossy(&independent.stderr));
+    let independent_output = PathBuf::from(fs::read_to_string("../nested/observed-out-dir").unwrap());
+    assert!(!independent_output.starts_with("/tmp/sccache-cargo/lease-primary"));
+    assert_ne!(independent_output, nested_output);
+    assert!(!independent_output.exists(), "independent lease was not reclaimed");
+    assert!(nested_output.join("witness").is_file(), "outer lease was lost");
+    assert!(output.join("generated.rs").is_file(), "primary lease was lost");
 }
 RUST
     cat > "$workspace/nested/build.rs" <<'RUST'
@@ -133,7 +151,7 @@ use std::{env, fs, path::{Path, PathBuf}};
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert!(output.starts_with(env::var_os("CARGO_BUILD_BUILD_DIR").unwrap()));
-    assert!(!Path::new("/run/sccache-runtime-primary-cargo").exists());
+    assert!(!Path::new("/.cargo/config.toml").exists());
     fs::write(output.join("generated.rs"), "pub const GENERATED: u64 = 705;").unwrap();
     fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
 }

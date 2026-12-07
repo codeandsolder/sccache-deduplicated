@@ -61,6 +61,15 @@ bind_dir "$workspace"
 bind_dir "$cargo_home"
 network=()
 leased=()
+enable_leased_intermediates() {
+    # The trusted managed runtime must support both setuid fusermount3 and
+    # nested native worker isolation. Docker's default seccomp profile blocks
+    # pivot_root; masked procfs paths prevent a fresh procfs in a nested
+    # user namespace. Keep the existing nonroot UID and read-only image.
+    [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
+    leased=(--device /dev/fuse --cap-add SYS_ADMIN
+        --security-opt seccomp=unconfined --security-opt systempaths=unconfined)
+}
 report=()
 separator=false
 host_toolchain=false
@@ -89,8 +98,7 @@ while (($#)); do
             # fusermount3 is setuid in the image. A nonroot build receives
             # no effective CAP_SYS_ADMIN, but the mount helper requires
             # the capability in its bounding set and access to /dev/fuse.
-            [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
-            leased=(--device /dev/fuse --cap-add SYS_ADMIN)
+            enable_leased_intermediates
             shift ;;
         --)
             separator=true
@@ -100,6 +108,46 @@ while (($#)); do
     esac
 done
 if [[ $separator != true ]] || (($# == 0)); then usage; fi
+
+# Private session scratch, not a second cache or image overlay. Use the
+# host's configured scratch filesystem rather than forcing large builds into RAM.
+scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
+[[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
+session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
+session_label=${session##*/}
+engine_probe_pid=
+cleanup() {
+    local status=$?
+    if [[ -n $engine_probe_pid ]]; then
+        # Only signal the shell's still-running probe, never a reused PID.
+        if [[ $(jobs -pr) == "$engine_probe_pid" ]]; then
+            kill "$engine_probe_pid" 2>/dev/null || :
+        fi
+        wait "$engine_probe_pid" 2>/dev/null || :
+    fi
+    if [[ -f $session/container.cid ]]; then
+        local cid
+        read -r cid < "$session/container.cid" || true
+        if [[ $cid =~ ^[0-9a-f]{64}$ ]] &&
+            [[ $(docker container inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.session"}}' "$cid" 2>/dev/null || true) == "$session_label" ]]; then
+            if ! docker container rm -f "$cid" >/dev/null; then
+                printf 'Runtime container %s still exists; retaining session %s\n' "$cid" "$session" >&2
+                exit 1
+            fi
+        fi
+    fi
+    rm -rf -- "$session"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir "$session/tmp"
+# Engine qualification is independent of workspace/profile resolution. Own
+# the probe until it has completed, including on an early planning failure.
+docker info --format '{{json .SecurityOptions}}' > "$session/engine-security" &
+engine_probe_pid=$!
 
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker
@@ -116,8 +164,7 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
     if [[ $1 == native-rust ]]; then
         native_rust=true
         profile_request=native-request
-        [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
-        leased=(--device /dev/fuse --cap-add SYS_ADMIN)
+        enable_leased_intermediates
     fi
     cargo_args=("${@:2}")
     if (("${#network[@]}")); then
@@ -139,21 +186,37 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
             fi
         fi
     fi
-    request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
+    profile_args=("$project_dir")
+    if [[ $native_rust == true ]]; then
+        profile_args=("$manifest" "$session/native-resolution")
+    fi
+    request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "${profile_args[@]}" "${cargo_args[@]}")
 elif [[ -e $manifest || -L $manifest ]]; then
     request=$("$profile_tool" canonical "$manifest")
 fi
-image=$(
-    request_file=$(mktemp)
-    trap 'rm -f -- "$request_file"' EXIT
-    printf '%s\n' "$request" > "$request_file"
-    if [[ $explicit_image == true ]]; then
-        "$profile_tool" verify "$image" "$request_file"
-        printf '%s\n' "$image"
-    else
-        "$profile_tool" ensure "$image" "$request_file" /etc/sccache/runtime-profiles /run/sccache-runtime-profile.sock
-    fi
-)
+# A rootless engine cannot preserve the host user namespace required by
+# the daemon. Do not select/provision an image until the probe has succeeded.
+engine_status=0
+wait "$engine_probe_pid" || engine_status=$?
+engine_probe_pid=
+((engine_status == 0)) || exit "$engine_status"
+security=$(<"$session/engine-security")
+if [[ $security == *name=rootless* ]]; then
+    echo 'Rootful Docker is required by the managed shared daemon' >&2
+    exit 69
+fi
+printf '%s\n' "$request" > "$session/profile-request"
+if [[ $explicit_image == true ]]; then
+    selection=$("$profile_tool" verify "$image" "$session/profile-request")
+else
+    selection=$("$profile_tool" ensure "$image" "$session/profile-request" /etc/sccache/runtime-profiles /run/sccache-runtime-profile.sock)
+fi
+image=${selection%%|*}
+profile_key=${selection#*|}
+[[ $image =~ ^sha256:[0-9a-f]{64}$ && ( -z $profile_key || $profile_key =~ ^[0-9a-f]{64}$ ) && $selection == "$image|$profile_key" ]] || {
+    echo 'Invalid validated runtime selection' >&2
+    exit 65
+}
 
 # Managed Cargo retains the exact installed host Rustup selection,
 # but compiler processes see the common immutable system runtime. The host
@@ -193,21 +256,6 @@ if [[ $host_toolchain == true ]]; then
     build_env+=(--env "PATH=$runtime_path")
 fi
 
-# Refuse mutable tags, remote pulls and incompatible images. A rootless
-# engine cannot preserve the host user namespace required by the daemon.
-security=$(docker info --format '{{json .SecurityOptions}}')
-if [[ $security == *name=rootless* ]]; then
-    echo 'Rootful Docker is required by the managed shared daemon' >&2
-    exit 69
-fi
-[[ $(docker image inspect --format '{{.Id}}' "$image") == "$image" ]] || {
-    echo 'Runtime image ID mismatch' >&2
-    exit 65
-}
-[[ $(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.version"}}' "$image") == 1 ]] || {
-    echo 'Incompatible runtime image' >&2
-    exit 65
-}
 [[ -S /run/sccache-shared/sccache.sock ]] || {
     echo 'Managed shared sccache socket is unavailable' >&2
     exit 69
@@ -225,49 +273,9 @@ done
 mounts+=(--mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
-# Private session scratch, not a second cache or image overlay. Use the
-# host's configured scratch filesystem rather than forcing large builds into RAM.
-scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
-[[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
-session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
-mkdir "$session/tmp"
-session_label=${session##*/}
-cleanup() {
-    local status=$?
-    if [[ -f $session/container.cid ]]; then
-        local cid
-        read -r cid < "$session/container.cid" || true
-        if [[ $cid =~ ^[0-9a-f]{64}$ ]] &&
-            [[ $(docker container inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.session"}}' "$cid" 2>/dev/null || true) == "$session_label" ]]; then
-            if ! docker container rm -f "$cid" >/dev/null; then
-                printf 'Runtime container %s still exists; retaining session %s\n' "$cid" "$session" >&2
-                exit 1
-            fi
-        fi
-    fi
-    rm -rf -- "$session"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
-profile_key=$(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request"}}' "$image")
-if [[ $profile_key == '<no value>' ]]; then profile_key=; fi
-[[ -z $profile_key || $profile_key =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid runtime profile label' >&2; exit 65; }
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
-# This container runs exactly one top-level managed Cargo invocation, so
-# its private /tmp can use a fixed FUSE mount path. Cargo's own child-env
-# configuration partitions recursive stock Cargo by workspace, including
-# callers using the absolute $CARGO binary instead of the site wrapper.
-# Explicit caller-owned intermediate directories keep their existing policy.
-if [[ $managed_cargo == true && $native_rust == false && ! -v CARGO_BUILD_BUILD_DIR ]]; then
-    /usr/local/bin/sccache --cargo-runtime-config > "$session/cargo-primary.toml"
-    mounts+=(--mount "type=bind,src=$session/cargo-primary.toml,dst=/.cargo/config.toml,readonly"
-             --mount "type=bind,src=$session/cargo-primary.toml,dst=/run/sccache-runtime-primary-cargo,readonly")
-fi
 # FUSE resolves the authenticated UID through NSS. Do not mount the
 # host's account database or invent a different effective identity.
 uid=$(id -u)
@@ -302,9 +310,19 @@ if [[ -t 0 && -t 1 ]]; then terminal=(--tty); fi
 # Cargo again inside the immutable image for this same invocation.
 if [[ $managed_cargo == true ]]; then
     if [[ $native_rust == true ]]; then
-        set -- /usr/local/bin/sccache --native-rust -- "${cargo_args[@]}"
+        handoff_args=()
+        if [[ -f $session/native-resolution/resolution ]]; then
+            mounts+=(--mount "type=bind,src=$session/native-resolution,dst=/run/sccache-native-resolution,readonly")
+            handoff_args=(--snapshot /run/sccache-native-resolution)
+        fi
+        set -- /usr/local/bin/sccache --native-rust "${handoff_args[@]}" -- "${cargo_args[@]}"
     else
-        set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+        # Only the owning invocation selects the stable primary layout.
+        if [[ -v CARGO_BUILD_BUILD_DIR ]]; then
+            set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+        else
+            set -- /usr/local/bin/sccache --cargo-primary -- "${cargo_args[@]}"
+        fi
     fi
 fi
 

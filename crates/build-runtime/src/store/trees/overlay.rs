@@ -79,22 +79,18 @@ fn covering_directory(
     base: &TreeManifest,
     target: &TreeManifest,
 ) -> Option<TreePath> {
-    let is_directory = |path: &TreePath| {
-        matches!(base.entries.get(path), Some(TreeEntry::Directory(_)))
-            && matches!(target.entries.get(path), Some(TreeEntry::Directory(_)))
-    };
-    let mut candidate = if is_directory(path) {
-        Some(path.clone())
-    } else {
-        path.parent()
-    };
-    while let Some(dir) = candidate {
-        if is_directory(&dir) {
-            return Some(dir);
-        }
-        candidate = dir.parent();
-    }
-    None
+    std::iter::once(path.as_bytes())
+        .chain(path.ancestors())
+        .find_map(|candidate| {
+            let (path, entry) = base.entries.get_key_value(candidate)?;
+            if matches!(entry, TreeEntry::Directory(_))
+                && matches!(target.entries.get(candidate), Some(TreeEntry::Directory(_)))
+            {
+                Some(path.clone())
+            } else {
+                None
+            }
+        })
 }
 
 /// Plan file overlays first, then minimal disjoint existing directory

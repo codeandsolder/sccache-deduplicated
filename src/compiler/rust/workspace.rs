@@ -15,7 +15,7 @@ use super::super::canonical_paths::CanonicalRustPaths;
 
 use crate::{
     compiler::{c::hash_length_prefixed, discovery::DiscoveryPaths},
-    util::Digest,
+    util::CompilerKeyHasher,
 };
 
 #[derive(Deserialize)]
@@ -85,7 +85,7 @@ impl Inputs {
 
     pub fn hash_identity(
         &self,
-        digest: &mut Digest,
+        digest: &mut CompilerKeyHasher,
         canonical: Option<&CanonicalRustPaths>,
         verified: Option<&[u8]>,
     ) {
@@ -146,7 +146,10 @@ impl Inputs {
         paths: &CanonicalRustPaths,
     ) -> Result<Vec<u8>> {
         use crate::build_runtime::sandbox::SandboxInvocation;
-        use crate::dist::{PathTransformer, pkg::CompilerInputs};
+        use crate::dist::{
+            PathTransformer,
+            pkg::{CompilerInputs, InputRole},
+        };
 
         let original = self
             .metadata
@@ -174,7 +177,11 @@ impl Inputs {
         let mut generated = BTreeMap::new();
         self.add_presence_files(&mut generated, &self.files)?;
         for path in &self.presence_paths {
-            plan.file(path, generated.get(&path.canonicalize()?).cloned())?;
+            plan.file_with_role(
+                path,
+                |resolved| generated.get(resolved).cloned(),
+                InputRole::Shared,
+            )?;
         }
         for path in self
             .projected_directories(paths)
@@ -183,10 +190,10 @@ impl Inputs {
         {
             plan.directory(path)?;
         }
-        // execve's interpreter is not an ordinary userspace open observed
-        // by strace. Include it through the actual dynamic loader selection.
+        // Include the actual dynamic loader selection in addition to
+        // successful userspace filesystem observations.
         for path in
-            crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(environment))?
+            crate::compiler::dynamic_dependencies::selected_runtime_files(cargo, environment, cwd)?
         {
             plan.file(&path, None)?;
         }
@@ -547,7 +554,7 @@ mod tests {
             ..Inputs::default()
         };
         let key = |inputs: &Inputs| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             inputs.hash_identity(&mut digest, None, None);
             digest.finish()
         };
@@ -711,6 +718,7 @@ mod tests {
             directories: BTreeSet::from([dependency.clone(), config]),
             executed_files: BTreeSet::new(),
             interpreter_files: BTreeSet::new(),
+            first_followup_exec: None,
         };
         let inputs = collect_inputs(
             &cargo,

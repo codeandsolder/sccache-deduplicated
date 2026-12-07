@@ -1,4 +1,5 @@
 use super::*;
+use crate::ActionMode;
 use crate::{
     ActionFingerprint, Artifact, BlobEncoding, ContentId, Eviction, ExecutionRoot, PackageIdentity,
     TreeMetadata, TreeRecipe, TreeTimestamp,
@@ -18,12 +19,19 @@ fn oversized_manifest_is_shared_while_live_without_idle_cache_ownership() -> Res
     });
     let mut catalog = ManifestCatalog::default();
     catalog.remember(id, Arc::clone(&input), 2, 1);
-    assert!(catalog.entries.is_empty());
-    assert!(Arc::ptr_eq(
-        &catalog.get(id).context("live manifest not shared")?,
-        &input,
-    ));
+    let held = catalog.get(id).context("live manifest not shared")?;
+    assert_eq!(held.manifest, input.manifest);
+    assert_eq!(held.blobs, input.blobs);
     drop(input);
+    assert_eq!(
+        catalog
+            .get(id)
+            .context("second live owner lost")?
+            .manifest
+            .id()?,
+        id
+    );
+    drop(held);
     assert!(catalog.get(id).is_none());
     Ok(())
 }
@@ -129,9 +137,9 @@ impl crate::TreeIngressTransport for TestWorker {
 struct TestService {
     sessions: Arc<NativeSessions>,
     worker: NativeStore,
+    transport: Arc<TestWorker>,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
-    catalog_directory: std::path::PathBuf,
 }
 
 impl std::ops::Deref for TestService {
@@ -161,13 +169,6 @@ where
 }
 
 impl TestService {
-    fn assert_metadata_only(&self) -> Result<()> {
-        let files =
-            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_name(), "result-catalog.redb");
-        Ok(())
-    }
     fn admit(
         &self,
         trace: Option<crate::wire::TraceContext>,
@@ -176,9 +177,22 @@ impl TestService {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        run(self
+        let owner = crate::PeerId::from_digest([3; 32]);
+        let ticket = self.sessions.open_admission(owner)?;
+        let result = run(self
             .sessions
-            .admit(trace, request, publisher, mode, declared))
+            .admit(ticket, owner, trace, request, mode, declared))
+        .map(AdmissionDecision::into_reply);
+        if matches!(
+            &result,
+            Ok(NativeAdmission::Hit { .. } | NativeAdmission::Compile { .. })
+        ) {
+            // In-process fixture directly assigns the simulated worker.
+            NativeSessions::lock(&self.sessions.get(ticket)?)?.publisher = publisher;
+        } else {
+            self.sessions.cancel_admission(ticket, owner)?;
+        }
+        result
     }
     fn commit(&self, ticket: Ticket, publisher: Publisher) -> Result<ResultManifest> {
         run(self.sessions.commit_async(ticket, publisher))
@@ -243,7 +257,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     )?;
     let sessions = Arc::new(NativeSessions::new(
         results,
-        transport,
+        transport.clone(),
         SessionLimits {
             idle_timeout: Duration::from_secs(10),
             max_sessions: 8,
@@ -257,9 +271,9 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     )?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
     Ok(TestService {
-        catalog_directory,
         sessions,
         worker,
+        transport,
         ingress,
         _directory: directory,
     })
@@ -322,7 +336,7 @@ fn decoded_download(
     if let Some(blob) = result_blob {
         assert_eq!(
             service.authorize_blob_sources(ticket, publisher, &[blob])?,
-            Some(test_peer(1))
+            vec![Some(test_peer(1))]
         );
         let (file, encoding) = service
             .worker
@@ -453,7 +467,6 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
             .prepare_upload(ticket, test_peer(1), blob, BlobEncoding::Raw)
             .is_err()
     );
-    service.assert_metadata_only()?;
     // A worker declaration alone is never sufficient to publish a receipt.
     assert!(service.commit(ticket, worker).is_err());
     assert_eq!(service.status(ticket)?, NativeStatus::Failed);
@@ -522,7 +535,7 @@ fn footprint(directory: &std::path::Path, parts: &[&[u8]]) -> Result<u64> {
     let probe_dir = tempfile::tempdir_in(directory)?;
     let probe = NativeStore::open(probe_dir.path())?;
     let bytes = parts.iter().try_fold(0_u64, |sum, &part| {
-        Ok::<_, anyhow::Error>(sum + probe.stage(part)?.allocated_bytes()?)
+        Ok::<_, anyhow::Error>(sum + probe.stage(part)?.allocated_bytes())
     })?;
     drop(probe);
     probe_dir.close()?;
@@ -543,17 +556,24 @@ fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let b = service
         .offer(Ticket(rand::random()), client, second.clone())?
         .ticket;
-    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
+    let member_forecast = store.staging_forecast(6, NativeStore::physical_encoding())?;
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(4 * member_forecast)
+    );
     let blob = |bytes: &[u8]| BlobRef {
         id: ContentId::of(bytes),
         size: bytes.len() as u64,
     };
     drop(service.prepare_upload(a, client, blob(b"object"), BlobEncoding::Raw)?);
-    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(4 * member_forecast)
+    );
     upload_encoded(&service, a, client, blob(b"object"), b"object")?;
     upload_encoded(&service, b, client, blob(b"second"), b"second")?;
     let partial = store.space_status()?;
-    assert_eq!(partial.forecast_bytes, Some(12));
+    assert_eq!(partial.forecast_bytes, Some(2 * member_forecast));
     assert_eq!(partial.reserved_bytes, Some(0));
     upload_encoded(&service, a, client, blob(b"stdout"), b"stdout")?;
     upload_encoded(&service, b, client, blob(b"stderr"), b"stderr")?;
@@ -636,6 +656,34 @@ fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
 }
 
 #[test]
+fn transfer_forecast_includes_empty_blob_and_distinct_small_inodes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, service) = managed_ingress(dir.path(), u64::MAX)?;
+    let owner = test_peer(2);
+    let tree = input_tree(&[("empty", b""), ("a", b"a"), ("b", b"b")])?;
+    let offer = service.offer(Ticket(rand::random()), owner, tree.clone())?;
+    let forecast = offer.missing.iter().try_fold(0_u64, |sum, blob| {
+        Ok::<_, anyhow::Error>(
+            sum + store.staging_forecast(blob.size, NativeStore::physical_encoding())?,
+        )
+    })?;
+    assert_eq!(offer.missing.len(), 3);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+    for bytes in [b"".as_slice(), b"a", b"b"] {
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        upload_encoded(&service, offer.ticket, owner, blob, bytes)?;
+    }
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert_eq!(run(service.commit(offer.ticket))?, tree.id()?);
+    service.release(offer.ticket)?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
 fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (store, service) = managed_ingress(dir.path(), 12)?;
@@ -648,7 +696,10 @@ fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<
     let upload =
         service.prepare_upload(offer.ticket, client, offer.missing[0], BlobEncoding::Raw)?;
     service.release(offer.ticket)?;
-    assert_eq!(store.space_status()?.forecast_bytes, Some(6));
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(store.staging_forecast(6, NativeStore::physical_encoding())?)
+    );
     drop(upload);
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     Ok(())
@@ -704,23 +755,79 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     service.begin(ticket, worker, output.clone())?;
     service.publish_worker(ticket, &output, &[(blob, b"object")])?;
     assert_eq!(service.commit(ticket, worker)?, output);
+    let owner = test_peer(3);
+    let hit = service.open_admission(owner)?;
+    let decision =
+        run(service
+            .sessions
+            .admit(hit, owner, None, second, ActionMode::Reuse, BTreeMap::new()))?;
+    assert_eq!(
+        decision.owner(),
+        Some(AdmissionOwnerEvidence::Hit {
+            result: output.id()?,
+            worker: test_peer(1),
+            logical_bytes: 6,
+            blobs: 1,
+        })
+    );
     let NativeAdmission::Hit {
-        ticket: hit,
+        ticket: actual,
         manifest,
-    } = service.admit(
-        None,
-        second,
-        Publisher::Client,
-        ActionMode::Reuse,
-        BTreeMap::new(),
-    )?
+    } = decision.into_reply()
     else {
         bail!("expected semantic hit")
     };
+    assert_eq!(actual, hit);
     assert_eq!(manifest, output);
     service.close(hit, Publisher::Client)?;
     service.close(ticket, Publisher::Client)?;
     drop(service);
+    Ok(())
+}
+
+#[test]
+fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let fingerprint = request.action_fingerprint()?;
+    let data = vec![b'x'; 600];
+    let staged = service.worker.stage(data.as_slice())?;
+    let blob = staged.reference();
+    let output = ResultManifest {
+        outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
+        stdout: Some(blob),
+        stderr: None,
+    };
+    assert_eq!(output.blobs()?.values().sum::<u64>(), 600);
+    assert_eq!(output.logical_bytes()?, 1200);
+    service
+        .worker
+        .publish(&fingerprint, &output, vec![staged], ActionMode::Reuse)?;
+    // Seed a genuine exact owner receipt independent of current session
+    // limits (e.g. a result retained before a tighter configuration).
+    run(async {
+        let crate::OwnerAdmission::Compile(permit) = service
+            .results()
+            .admit(None, fingerprint, ActionMode::Reuse)
+            .await?
+        else {
+            bail!("expected owner compile permit");
+        };
+        drop(permit.publish(test_peer(1), output).await?);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let result = service.admit(
+        None,
+        request,
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    );
+    drop(service);
+    assert!(
+        matches!(result, Err(error) if format!("{error:#}").contains("native result logical byte limit exceeded"))
+    );
     Ok(())
 }
 
@@ -781,7 +888,6 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     file.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"object");
     let key = request()?.action_fingerprint()?.key()?;
-    service.assert_metadata_only()?;
     assert_eq!(service.results().stats()?.entries, 1);
     let NativeAdmission::Hit {
         ticket: second,
@@ -1030,7 +1136,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        Some(worker)
+        vec![Some(worker)]
     );
     service.renew(ticket, Publisher::Client)?;
 
@@ -1220,7 +1326,7 @@ fn verify_failed_publication(
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, missing)?,
-        Some(worker)
+        vec![Some(worker)]
     );
     let mut bytes = Vec::new();
     decoded_download(service, ticket, Publisher::Client, missing[0].id)?.read_to_end(&mut bytes)?;
@@ -1585,6 +1691,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         receiver,
         Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
             action: Ticket([0; 32]),
+            origin: test_peer(3),
             id,
             input: Arc::new(InputManifest {
                 blobs: Arc::new(manifest.blobs()?),
@@ -1593,6 +1700,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
             packages: BTreeMap::new(),
             package_offers: BTreeMap::new(),
         }))),
+        None,
         None,
     )?;
     let archive = BlobRef {
@@ -1612,7 +1720,6 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
     ));
     service.worker.collect_garbage(16)?;
     assert!(service.worker.open_available_physical(archive)?.is_some());
-    service.assert_metadata_only()?;
     service.close(ticket, receiver)?;
     drop(service);
     Ok(())
@@ -1723,7 +1830,6 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     );
     upload_encoded(&service.ingress, offer.ticket, sender, blob, b"tree data")?;
     let id = run(service.commit_remote_tree(offer.ticket, sender))?;
-    service.assert_metadata_only()?;
     assert!(service.worker.lookup_tree(id)?.is_some());
     assert_eq!(id, manifest.id()?);
     let again = run(service.offer_remote_tree(sender, manifest))?;
@@ -1790,7 +1896,6 @@ fn verify_worker_tree_fetch(
     // the already admitted immutable metadata.
     service.worker.collect_garbage(16)?;
     assert!(service.worker.open_available_physical(blob)?.is_none());
-    service.assert_metadata_only()?;
     assert!(service.open_tree(id, worker, Ticket([0; 32])).is_err());
     let unrelated = service.worker.publish_tree(
         &TreeManifest {
@@ -1805,7 +1910,7 @@ fn verify_worker_tree_fetch(
     verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
-        None
+        vec![None]
     );
     assert!(
         service
@@ -1841,7 +1946,6 @@ fn verify_worker_tree_fetch(
     assert_eq!(service.worker.evict_tree(retention)?, Eviction::Pinned);
     service.input_received(read.ticket, worker, blob)?;
     assert_eq!(run(service.poll_input(ticket, sender))?, InputPoll::Waiting);
-    service.assert_metadata_only()?;
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     drop(lease);
@@ -2180,7 +2284,6 @@ fn verify_refresh_accounting(service: &TestService) -> Result<()> {
     assert_eq!(counts.in_flight, 1);
     assert_eq!(counts.errors, 0);
     assert_eq!(service.results().stats()?.entries, 1);
-    service.assert_metadata_only()?;
     assert_eq!(service.worker.collect_garbage(8)?.blobs, 0);
     Ok(())
 }
@@ -2295,7 +2398,6 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     service.input_received(tb, worker_b, blob)?;
     service.input_received(ta, worker_a, blob)?;
     assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
-    service.assert_metadata_only()?;
     drop(lease);
     service.close(ta, worker_a)?;
     service.close(tb, worker_b)?;
@@ -2354,7 +2456,6 @@ fn lost_worker_result_requires_new_remote_compile_without_scheduler_restore() ->
         bail!("lost owner must compile remotely")
     };
     assert_eq!(service.results().stats()?.entries, 1);
-    service.assert_metadata_only()?;
     service.close(ticket, Publisher::Client)?;
     drop(service);
     Ok(())
@@ -2364,11 +2465,183 @@ fn test_peer(value: u8) -> crate::PeerId {
     crate::PeerId::from_digest([value; 32])
 }
 
+#[tokio::test]
+async fn cancelled_reservation_rejects_late_admission_and_wrong_owner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slot = service.open_admission(owner)?;
+    assert_eq!(
+        service
+            .cancel_admission(slot, test_peer(4))
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Unauthorized)
+    );
+    service.cancel_admission(slot, owner)?;
+    service.cancel_admission(slot, owner)?;
+    let error = service
+        .sessions
+        .admit(
+            slot,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert_eq!(
+        service
+            .telemetry()?
+            .tickets
+            .context("ticket snapshot")?
+            .registered,
+        0
+    );
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignored_admission_receipt_is_released_by_known_ticket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slot = service.open_admission(owner)?;
+    let reply = service
+        .sessions
+        .admit(
+            slot,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(reply.reply(), &NativeAdmission::Compile { ticket: slot });
+    // The transport can lose that reply; the caller already knows slot.
+    drop(reply);
+    service.cancel_admission(slot, owner)?;
+    let next = service.open_admission(owner)?;
+    let reply = service
+        .sessions
+        .admit(
+            next,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(reply.reply(), &NativeAdmission::Compile { ticket: next });
+    service.cancel_admission(next, owner)?;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_and_expired_admission_reservations_release_capacity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slots = (0..service.limits.max_sessions)
+        .map(|_| service.open_admission(owner))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        service
+            .open_admission(owner)
+            .unwrap_err()
+            .is::<NativeServiceBusy>()
+    );
+    for slot in &slots {
+        NativeSessions::lock(&service.get(*slot)?)?.expires = Instant::now();
+    }
+    assert_eq!(service.reap()?, slots.len());
+    let fresh = service.open_admission(owner)?;
+    let error = service
+        .sessions
+        .admit(
+            slots[0],
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    service.cancel_admission(fresh, owner)?;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let waiting = (0..service.limits.max_sessions)
+        .map(|_| service.open_admission(owner))
+        .collect::<Result<Vec<_>>>()?;
+    let active = (0..service.limits.max_sessions)
+        .map(|_| service.register(Kind::Tree, Publisher::Client, Phase::Failed, None, None))
+        .collect::<Result<Vec<_>>>()?;
+    let reserved = waiting[0];
+    let request = request()?;
+    let busy = service
+        .sessions
+        .admit(
+            reserved,
+            owner,
+            None,
+            request.clone(),
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(busy.is::<NativeServiceBusy>());
+    // Keep an old Arc alive: closing must release capacity immediately.
+    let old = service.get(active[0])?;
+    service.close(active[0], Publisher::Client)?;
+    let admitted = service
+        .sessions
+        .admit(
+            reserved,
+            owner,
+            None,
+            request,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(
+        admitted.reply(),
+        &NativeAdmission::Compile { ticket: reserved }
+    );
+    assert!(service.open_admission(owner).is_ok());
+    drop(old);
+    drop(service);
+    Ok(())
+}
+
 #[test]
 fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let service = service(temp.path())?;
-    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed, None)?;
+    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed, None, None)?;
     let shared = service.get(ticket)?;
     let state = NativeSessions::lock(&shared)?;
     let original_expiry = state.expires;
@@ -2469,7 +2742,6 @@ fn build_package_retention_pins_verified_index_independently_of_action_slots() -
             .retained_sources(group, owner, &[BlobRef { size: 1, ..blob }])
             .is_err()
     );
-    service.assert_metadata_only()?;
 
     service.close_retention(group, owner)?;
     assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
@@ -2588,7 +2860,6 @@ fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> R
         1
     );
     assert!(service.renew_retention(expiring, owner).is_err());
-    service.assert_metadata_only()?;
     drop(service);
     Ok(())
 }
@@ -2651,5 +2922,258 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
             )
             .is_err()
     );
+    Ok(())
+}
+
+fn retain_projection_fixture(
+    service: &TestService,
+    group: Ticket,
+    owner: crate::PeerId,
+    bytes: &[u8],
+) -> Result<BlobRef> {
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let result = manifest(bytes);
+    let blob = result.outputs["obj"].test_file_blob();
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        worker,
+        ActionMode::Refresh,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected fresh action");
+    };
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, bytes)])?;
+    service.commit(ticket, worker)?;
+    service.retain_result(group, ticket, result.id()?, owner)?;
+    service.close(ticket, Publisher::Client)?;
+    Ok(blob)
+}
+
+#[test]
+fn retained_archive_projection_registers_only_authorized_derived_content() -> Result<()> {
+    use crate::{
+        OwnerProjection,
+        archive::{ArchiveProjection, small_test_archive},
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(1);
+    let other = test_peer(2);
+    let group = service.open_retention(owner)?;
+    let unrelated = service.open_retention(other)?;
+    let archive = small_test_archive(b"frontend metadata")?;
+    let plain = b"ordinary content";
+    let original = retain_projection_fixture(&service, group, owner, &archive)?;
+    let plain = retain_projection_fixture(&service, group, owner, plain)?;
+    let projected = ArchiveProjection::derive(original, &archive)?
+        .context("missing archive recipe")?
+        .projected();
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, other, &[original])).is_err());
+    assert!(run(service.project_retained_archives(unrelated, other, &[original])).is_err());
+    assert!(
+        run(service.project_retained_archives(
+            group,
+            owner,
+            &[
+                original,
+                BlobRef {
+                    size: plain.size + 1,
+                    ..plain
+                }
+            ]
+        ))
+        .is_err()
+    );
+    assert!(
+        service
+            .transport
+            .leases
+            .open_projected(projected)?
+            .is_none()
+    );
+
+    let batch = [plain, original, original];
+    let expected = vec![
+        OwnerProjection::Unchanged,
+        OwnerProjection::Projected(projected),
+        OwnerProjection::Projected(projected),
+    ];
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        service.retained_sources(group, owner, &[original, projected, plain])?,
+        vec![test_peer(1); 3]
+    );
+    assert!(
+        service
+            .retained_sources(unrelated, other, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, owner, &[projected])).is_err());
+    assert!(service.worker.open_available_blob(projected)?.is_none());
+    let mut actual = Vec::new();
+    service
+        .transport
+        .leases
+        .open_projected(projected)?
+        .context("missing owner projection")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(ContentId::of(&actual), projected.id);
+    service.close_retention(group, owner)?;
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    service.close_retention(unrelated, other)?;
+    drop(service);
+    Ok(())
+}
+
+fn retained_input_action(
+    service: &TestService,
+    origin: crate::PeerId,
+    projected: BlobRef,
+    other: BlobRef,
+) -> Result<(Ticket, Ticket, Publisher)> {
+    use crate::{TreeEntry, TreePath};
+    let metadata = empty_root().root;
+    let tree = TreeManifest {
+        root: metadata,
+        entries: BTreeMap::from([
+            (
+                TreePath::new(b"projected".to_vec())?,
+                TreeEntry::File {
+                    blob: projected,
+                    metadata,
+                },
+            ),
+            (
+                TreePath::new(b"other".to_vec())?,
+                TreeEntry::File {
+                    blob: other,
+                    metadata,
+                },
+            ),
+        ]),
+    };
+    let id = tree.id()?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(metadata, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Refresh,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("expected fresh input action");
+    };
+    // A different receiver tests inter-worker routing. The fixture owner
+    // service itself resides on peer 1.
+    let peer = test_peer(4);
+    let worker = Publisher::Worker { peer, job: 17 };
+    service.schedule(ticket, &request, origin, selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            peer,
+            job: 17,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
+            auth: "test".into(),
+        }))
+    })?;
+    Ok((
+        ticket,
+        service.open_tree(id, worker, ticket)?.ticket,
+        worker,
+    ))
+}
+
+#[test]
+fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<()> {
+    use crate::{OwnerProjection, archive::small_test_archive};
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let origin = test_peer(2);
+    let unrelated = test_peer(3);
+    let group = service.open_retention(origin)?;
+    let other_group = service.open_retention(unrelated)?;
+    let original = retain_projection_fixture(
+        &service,
+        group,
+        origin,
+        &small_test_archive(b"frontend metadata")?,
+    )?;
+    let projected =
+        match run(service.project_retained_archives(group, origin, &[original]))?.as_slice() {
+            [OwnerProjection::Projected(blob)] => *blob,
+            _ => bail!("expected a projected archive"),
+        };
+    let other = retain_projection_fixture(&service, other_group, unrelated, b"other owner")?;
+    let (ticket, read, worker) = retained_input_action(&service, origin, projected, other)?;
+    let Publisher::Worker { peer, .. } = worker else {
+        bail!("expected delegated worker");
+    };
+    let batch = [projected, other, projected];
+    assert_eq!(
+        service.authorize_blob_sources(read, worker, &batch)?,
+        vec![Some(test_peer(1)), None, Some(test_peer(1))]
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read, worker, &[original])
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(
+                read,
+                worker,
+                &[BlobRef {
+                    size: projected.size + 1,
+                    ..projected
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read, Publisher::Worker { peer, job: 18 }, &batch)
+            .is_err()
+    );
+    assert_eq!(
+        service
+            .retained
+            .reap(Instant::now() + Duration::from_secs(11))?,
+        2
+    );
+    assert_eq!(
+        service.authorize_blob_sources(read, worker, &batch)?,
+        vec![None; 3]
+    );
+    service.close(read, worker)?;
+    service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }

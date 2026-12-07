@@ -21,6 +21,8 @@ use crate::build_runtime::{
 };
 use crate::dist::JobId;
 
+pub(crate) mod action;
+pub(in crate::dist) mod admission;
 mod batch;
 #[cfg(any(
     feature = "dist-server",
@@ -213,6 +215,7 @@ pub struct NativeCacheClient {
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
+    action: Option<action::ActionControl>,
 }
 
 impl NativeCacheClient {
@@ -241,7 +244,65 @@ impl NativeCacheClient {
             role: Role::Client,
             metadata_limit,
             timeout,
+            action: None,
         })
+    }
+
+    #[must_use = "the returned client owns this action lifetime"]
+    pub(crate) fn for_action(mut self, action: action::ActionControl) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    fn unscoped(&self) -> Self {
+        let mut client = self.clone();
+        client.action = None;
+        client
+    }
+
+    fn check_action(&self) -> Result<()> {
+        self.action
+            .as_ref()
+            .map_or(Ok(()), action::ActionControl::check)
+    }
+
+    fn action_timeout(&self, timeout: Duration) -> Result<Duration> {
+        self.action
+            .as_ref()
+            .map_or(Ok(timeout), |action| Ok(timeout.min(action.remaining()?)))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn action_sleep(&self, duration: Duration) -> Result<()> {
+        crate::http_client::io_runtime()?.block_on(self.action_wait(async {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }))
+    }
+
+    async fn action_wait<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if let Some(action) = &self.action {
+            action.run(work).await
+        } else {
+            work.await
+        }
+    }
+
+    fn cleanup_control<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
+        let timeout = if self.action.is_some() {
+            self.timeout.min(Duration::from_secs(5))
+        } else {
+            self.timeout
+        };
+        self.unscoped()
+            .control_with_timeout(operation, value, timeout)
     }
 
     /// Reuse a configured HTTP client for one authenticated worker job.
@@ -283,7 +344,12 @@ impl NativeCacheClient {
         mode: ActionMode,
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        self.control("admit", &(trace, spec, mode, declared))
+        let mut reservation = admission::Reservation::open(self, self.timeout)?;
+        let reply = reservation.admit(trace, spec, mode, declared)?;
+        if let NativeAdmission::Hit { ticket, .. } | NativeAdmission::Compile { ticket } = &reply {
+            reservation.transfer(*ticket)?;
+        }
+        Ok(reply)
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -335,17 +401,6 @@ impl NativeCacheClient {
         request: &crate::build_runtime::wire::RecomputeQuoteRequest,
     ) -> Result<crate::build_runtime::wire::RecomputeQuoteReply> {
         self.control("quote_recompute", request)
-    }
-
-    /// Accept a specific comparison, subject to receipt and worker
-    /// revalidation. The original hit remains available to the caller.
-    /// # Errors
-    /// Invalid comparison or transport failure.
-    pub fn reserve_recompute(
-        &self,
-        request: &crate::build_runtime::wire::RecomputeReserveRequest,
-    ) -> Result<crate::build_runtime::wire::RecomputeReserveReply> {
-        self.control("reserve_recompute", request)
     }
 
     /// Allocate a compatible worker, replaying the same reservation on retry.
@@ -530,7 +585,6 @@ impl NativeCacheClient {
     ) -> Result<crate::build_runtime::TreeLease> {
         let (deadline, action_check) = staging;
         action_check()?;
-        let transport = delivery.transport;
         // A worker can start staging before the scheduler finishes
         // committing its assignment. An explicit busy reply has not
         // opened a tree lease; connection loss is not safe to replay.
@@ -576,31 +630,15 @@ impl NativeCacheClient {
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
             drop(reserved);
-            let mut raw_missing = updated.missing().to_vec();
-            raw_missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
-            let mut acquired = Vec::new();
-            let lookahead = transport.parallelism().get().saturating_mul(8).min(256);
-            for chunk in raw_missing.chunks(lookahead) {
-                let plans = self.source_plans_async("blob_sources", ticket, chunk).await;
-                let prefetch = self.plan_prefetch(&plans, chunk);
-                if !prefetch.is_empty() {
-                    self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
-                }
-                let leases = map_bounded(
-                    chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
-                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
-                    },
-                ).await?;
-                for lease in &leases { on_tree(lease); }
-                acquired.extend(leases);
-            }
-            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
+            let raw_missing = updated.missing();
+            let acquired = self.acquire_missing_inputs(ticket, raw_missing, store, delivery, (deadline, check), on_tree).await?;
             if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
                 log::trace!(target: "native_cas_replay", "{}", serde_json::json!({
                     "kind": "tree_transfer", "tree": id, "raw_missing_blobs": raw_missing.len(),
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
+            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
             renewals.finish_async().await?;
             Ok(tree)
         }.await;
@@ -615,6 +653,86 @@ impl NativeCacheClient {
             )
             .await;
         result
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn acquire_missing_inputs(
+        &self,
+        ticket: Ticket,
+        missing: &[BlobRef],
+        store: &crate::build_runtime::NativeStore,
+        delivery: worker::WorkerDelivery<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
+        on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
+    ) -> Result<Vec<std::sync::Arc<crate::build_runtime::TreeLease>>> {
+        let mut missing = missing.to_vec();
+        missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
+        let mut acquired = Vec::new();
+        let lookahead = delivery
+            .transport
+            .parallelism()
+            .get()
+            .saturating_mul(8)
+            .min(256);
+        for chunk in missing.chunks(lookahead) {
+            let local = delivery.owner_leases.available_projections(chunk)?;
+            let remote = chunk
+                .iter()
+                .copied()
+                .filter(|blob| !local.contains(&blob.id))
+                .collect::<Vec<_>>();
+            let plans = self
+                .source_plans_async("blob_sources", ticket, &remote)
+                .await;
+            let prefetch = self.plan_prefetch(&plans, &remote);
+            if !prefetch.is_empty() {
+                self.prefetch_inputs(ticket, prefetch, staging).await?;
+            }
+            let leases = map_bounded(
+                chunk.iter().copied(),
+                std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?,
+                |blob| {
+                    self.fetch_input_blob(
+                        ticket,
+                        blob,
+                        (plans.get(&blob.id), local.contains(&blob.id)),
+                        store,
+                        delivery,
+                        staging,
+                    )
+                },
+            )
+            .await?;
+            for lease in &leases {
+                on_tree(lease);
+            }
+            acquired.extend(leases);
+        }
+        Ok(acquired)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn stage_local_projection(
+        blob: BlobRef,
+        store: &crate::build_runtime::NativeStore,
+        delivery: worker::WorkerDelivery<'_>,
+        check: &LeaseCheck<'_>,
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
+        let permit = delivery.transport.raw_slot(check).await?;
+        let store = store.clone();
+        let owners = std::sync::Arc::clone(delivery.owner_leases);
+        let staged = tokio::task::spawn_blocking(move || {
+            // Cancellation must not release the transfer budget while the
+            // blocking decoder is still consuming the retained original.
+            let _permit = permit;
+            owners
+                .open_projected(blob)?
+                .map(|reader| store.stage_expected(blob, reader))
+                .transpose()
+        })
+        .await??;
+        check()?;
+        Ok(staged)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -638,12 +756,13 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         blob: BlobRef,
-        plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
+        (plan, local): (Option<&crate::build_runtime::wire::BlobSourcePlan>, bool),
         store: &crate::build_runtime::NativeStore,
-        transport: &worker::PackageTransportTracker,
+        delivery: worker::WorkerDelivery<'_>,
         staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
         let (deadline, check) = staging;
+        let transport = delivery.transport;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
@@ -665,6 +784,25 @@ impl NativeCacheClient {
                     .publish_tree_pinned_async(manifest, Vec::new(), reservation)
                     .await;
             }
+            let rediscovered;
+            let plan = if local {
+                if let Some(staged) =
+                    Self::stage_local_projection(blob, store, delivery, check).await?
+                {
+                    return store
+                        .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                        .await;
+                }
+                // The original owner lease may have closed between planning
+                // and staging. Rediscover ordinary exact sources before
+                // requesting any origin backfill.
+                rediscovered = self
+                    .source_plans_async("blob_sources", ticket, &[blob])
+                    .await;
+                rediscovered.get(&blob.id)
+            } else {
+                plan
+            };
             if let Some(staged) =
                 Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
             {
@@ -860,6 +998,28 @@ impl NativeCacheClient {
         self.control("retain_package", &(group, package))
     }
 
+    /// Derive link-facing identities from already retained exact originals.
+    ///
+    /// # Errors
+    /// Invalid batch, expired lease or invalid owner reply.
+    pub fn project_retained_archives(
+        &self,
+        group: Ticket,
+        originals: &[BlobRef],
+    ) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+        ensure!(
+            !originals.is_empty()
+                && originals.len() <= crate::build_runtime::wire::MAX_SOURCE_BATCH,
+            "invalid archive projection batch"
+        );
+        let outcomes: Vec<_> = self.replay_control("retain_projection", &(group, originals))?;
+        ensure!(
+            outcomes.len() == originals.len(),
+            "invalid archive projection response count"
+        );
+        Ok(outcomes)
+    }
+
     /// Renew a build lease in one RPC regardless of its artifact count.
     /// # Errors
     /// Returns an error for an expired or unauthorized lease.
@@ -899,9 +1059,13 @@ impl NativeCacheClient {
         interval: Duration,
         operation: impl FnOnce(&LeaseCheck<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.check_action()?;
         let renewals = renewal::Renewal::start(self.clone(), ticket, interval)?;
 
-        let result = operation(&|| renewals.check());
+        let result = operation(&|| {
+            self.check_action()?;
+            renewals.check()
+        });
         let renewed = renewals.finish();
         result.and_then(|value| renewed.map(|()| value))
     }
@@ -935,7 +1099,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the ticket cannot be closed.
     pub fn close(&self, ticket: Ticket) -> Result<()> {
-        self.control(
+        self.cleanup_control(
             "close",
             &CloseRequest {
                 ticket,
@@ -950,7 +1114,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         delivery: crate::build_runtime::wire::ClientDeliveryObservation,
     ) -> Result<()> {
-        self.control(
+        self.cleanup_control(
             "close",
             &CloseRequest {
                 ticket,
@@ -1011,7 +1175,11 @@ fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
         return interrupted_http(error)
             || error.status().is_some_and(|status| {
-                status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
+                status.is_server_error()
+                    || matches!(
+                        status,
+                        http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
+                    )
             });
     }
     error.downcast_ref::<io::Error>().is_some_and(|error| {

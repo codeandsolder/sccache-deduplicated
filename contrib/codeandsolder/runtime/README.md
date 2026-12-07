@@ -77,7 +77,19 @@ sccache-runtime --host-toolchain --leased-intermediates -- native-rust test --lo
 This mode resolves the dependency and action graph without launching Cargo,
 uses worker-owned verified registry source leases, and sends compiler
 actions through the managed executor. Its host-side runtime-package
-discovery uses the same native resolver. No global Cargo package-cache lock
+discovery uses the same native resolver and writes a private, versioned
+resolution directory. Its topology marker is published only after the
+preflight has captured the graph. The same private session retains fetched
+Git object databases and binds the directory read-only into the runtime.
+Execution reprojects checksum-verified registry sources and pinned Git
+checkouts into its own lease, without refetching objects already captured
+by preflight. Recursive submodule gitlinks use the same pinned object
+provider and retain their original resolved repository origins. Imported
+Git objects are also copied into the handoff so execution does not rely
+on the import cache remaining present. This directory is deleted with
+the runtime session, not a second persistent package cache. It reuses the resolved unit graph
+only when the lockfile, compiler cfg, dependency semantics and mutable
+workspace observations still match. No global Cargo package-cache lock
 is required. The ordinary Cargo launcher remains distinct during native
 frontend qualification; the native mode does not silently fall back to it.
 
@@ -96,17 +108,24 @@ mapping supports FUSE. Temporary session scratch resides on the host's
 existing temporary filesystem and is reclaimed on exit.
 
 `--leased-intermediates` supplies the FUSE device and SYS_ADMIN capability
-bounding set for the image's setuid fusermount3 helper. Use it for the
-normal Cargo launcher; omit it for full-export or ordinary C/C++ builds.
-The exclusive top-level managed Cargo command uses a stable primary
-intermediate path inside the private runtime. A runtime-owned read-only
-Cargo configuration assigns nested subprocess Cargo calls a distinct
-workspace-hashed directory in that same leased filesystem. Both primary and
-nested outputs remain leased and reclaimed together. Concurrent independent
-runtime invocations have separate physical /tmp mounts; they do not share
-locks or files. An explicit CARGO_BUILD_BUILD_DIR is caller-owned and does
-not install the runtime's default primary/nested policy. Arbitrary shell
-sessions and direct host invocations retain independent per-command leases.
+bounding set for the image's setuid fusermount3 helper. It also selects the
+namespace-capable Docker policy (`seccomp=unconfined` and
+`systempaths=unconfined`), allowing real native workers to create their own
+user/PID/mount namespaces, pivot_root and fresh procfs. The native Rust
+frontend selects the same policy automatically. The managed build still
+runs as the caller UID in a read-only image, with no Docker socket. This
+policy is for trusted managed builds only; ordinary sessions without leased
+intermediates retain Docker's default restrictions.
+The runtime explicitly selects the exclusive primary Cargo launcher. Its
+private /tmp has a stable primary intermediate directory for the outer
+stock Cargo invocation, selected by Cargo's own command-line configuration.
+Recursive stock Cargo and external Cargo subcommands inherit a
+workspace-hashed template inside the same lease. This avoids applying an
+ancestor-directory configuration to unrelated Cargo processes. An
+independent launcher that clears the inherited build-directory selection
+creates a separate unique lease, including inside the managed runtime.
+Concurrent runtimes own separate physical /tmp mounts; they do not share
+locks or files. Explicit caller-owned build directories remain unchanged.
 The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
 inside the container.
@@ -117,6 +136,25 @@ and the compiler execution environment are supplied by the immutable
 image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
 are not silently injected; additional system packages belong in an immutable package profile, not
 in the common base or host library mounts.
+
+## Native worker integration tests
+
+The leased-intermediate runtime supports nested worker namespaces. Run the
+actual integration test normally through the managed Cargo launcher:
+
+```sh
+cargo test --locked -p sccache --no-default-features --features dist-tests \
+    --test native_dist -- native_action_result_contracts --ignored --exact
+```
+
+This runs compilation and the fixture's isolated scheduler, worker and CAS
+inside the same immutable runtime. No host namespace-policy change or
+compiler-daemon replacement is required. Do not use the outer container as
+an isolation boundary for untrusted code; native workers still enforce their
+own Bubblewrap execution contract. Hosts must support unprivileged user
+namespaces and the installed FUSE helper. The runtime requires a Docker
+engine supporting both security options; a launch failure must not silently
+fall back to an incompatible policy.
 
 ## Acceptance
 

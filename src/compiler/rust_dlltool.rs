@@ -1,6 +1,7 @@
 //! The Windows GNU import-library generator is a Rust codegen dependency,
 //! even when the requested artifact is an rlib rather than a linked binary.
 
+use crate::build_runtime::ContentId;
 use crate::errors::{Context, Result};
 use std::{
     ffi::OsString,
@@ -12,7 +13,7 @@ pub(super) struct DlltoolPlan {
     pub files: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
     pub search_dirs: Vec<PathBuf>,
-    pub identity: String,
+    pub identity: ContentId,
 }
 
 impl DlltoolPlan {
@@ -75,9 +76,11 @@ pub(super) async fn discover(
         let explicit = explicit.map(str::to_owned);
         let environment = environment.to_owned();
         let cwd = cwd.to_owned();
-        pool.spawn_blocking(move || linux::discover(&arch, explicit.as_deref(), &environment, &cwd))
-            .await?
-            .map(Some)
+        crate::util::blocking_input_work(pool, move || {
+            linux::discover(&arch, explicit.as_deref(), &environment, &cwd)
+        })
+        .await?
+        .map(Some)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -91,7 +94,7 @@ mod linux {
     use super::{DlltoolPlan, OsString, Path, PathBuf};
     use crate::{
         errors::{Context, Result, bail},
-        util::Digest,
+        util::CompilerKeyHasher,
     };
     use anyhow::ensure;
     use std::{
@@ -204,13 +207,14 @@ mod linux {
                 "relative loader search path"
             );
         }
-        let version = process::Command::new(&dlltool)
+        let mut version = process::Command::new(&dlltool);
+        version
             .arg0(invocation.as_os_str())
             .arg("--version")
             .current_dir(cwd)
             .env_clear()
-            .envs(environment.iter().cloned())
-            .output()?;
+            .envs(environment.iter().cloned());
+        let version = super::super::dynamic_dependencies::capture(version, cwd)?;
         // Only GNU's proven assembler selection contract is modeled here.
         // Arbitrary wrappers/other implementations require a complete
         // execution dependency contract, not a guessed sibling executable.
@@ -227,12 +231,13 @@ mod linux {
         let mut files = BTreeSet::new();
         for executable in [&dlltool, &assembler] {
             files.insert(executable.clone());
-            files.extend(super::super::dynamic_dependencies::find_ldd_libraries(
+            files.extend(super::super::dynamic_dependencies::selected_runtime_files(
                 executable,
-                Some(environment),
+                environment,
+                cwd,
             )?);
         }
-        let mut identity = Digest::new();
+        let mut identity = CompilerKeyHasher::new();
         identity.delimiter(b"rust-dlltool-codegen-closure-v2");
         identity.delimiter(invocation.as_os_str().as_encoded_bytes());
         for (name, value) in environment
@@ -246,7 +251,8 @@ mod linux {
             identity.delimiter(file.as_os_str().as_encoded_bytes());
             identity.delimiter(file.canonicalize()?.as_os_str().as_encoded_bytes());
             identity.update(&[u8::from(file.metadata()?.mode() & 0o100 != 0)]);
-            identity.delimiter(Digest::reader_sync(fs_err::File::open(file)?)?.as_bytes());
+            identity
+                .delimiter(CompilerKeyHasher::reader_sync(fs_err::File::open(file)?)?.as_bytes());
         }
         #[cfg(feature = "dist-client")]
         let search_dirs = {

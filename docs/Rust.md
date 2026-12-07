@@ -11,6 +11,15 @@ static libraries and dynamic libraries. Incremental rustc is not supported.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
 
+The native planner validates the complete mutable path dependency closure
+against the lockfile before acquiring registry or Git package trees. It
+propagates workspace feature requests across path edges, includes inactive
+target declarations, excludes non-member dev dependencies, and rejects
+obsolete locked edges consistently with its exact workspace lock policy.
+For path patches reached through immutable packages, preflight validates
+required and declared edges without guessing the immutable parents' feature
+requests; the active graph resolves those requests after source acquisition.
+
 ## Inputs and result identity
 
 - The compiler's dependency information declares selected source and binary
@@ -39,6 +48,16 @@ and handles intermediate artifact leases.
   Other explicitly observed variables, including temporary paths,
   retain the original value, using a physical input layout where necessary. Without canonical
   execution, the original paths are retained.
+- Rust argument relocation is operand-aware: source paths, externs, search
+  directories, explicit targets and profile inputs use the same path mapping
+  for identity and execution. Literal cfg predicates, crate metadata, runtime
+  profile destinations and user remap destinations retain their exact bytes.
+  Only the source side of an absolute remap prefix is relocated. A prefix
+  crossing independently relocated roots or indistinguishable aliases retains
+  the physical namespace unless the substitution commutes with the layout.
+  Opaque linker and LLVM argument languages retain the exact physical
+  namespace rather than having embedded strings guessed to be file operands.
+  Compiler result identity follows this argument contract.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
   preserved. Worker service environment variables are not inherited.
@@ -65,7 +84,9 @@ and handles intermediate artifact leases.
   compiler identity; independently read files still contribute their bytes.
   Different selected extern contents remain distinct compiler inputs.
 - Dep-info and artifact notifications are delivery metadata constructed at
-  the caller for normalized Cargo invocations. Exact-output invocations instead
+  the caller for normalized Cargo invocations. A link-aware dependency query
+  also supplies the compiler-selected linked output basenames, avoiding a
+  separate filename query. Exact-output invocations instead
   retain the requested emit destinations, including dependency files, in the
   remote output contract. Explicit sysroots use exact physical path identity;
   compiler-selected binary dependencies are packaged by content, without

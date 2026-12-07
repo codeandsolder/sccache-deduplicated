@@ -3,10 +3,10 @@
 use crate::{
     build_runtime::{
         Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
-        RetainedPackage,
+        RetainedPackage, TreeEntry,
         intermediate_fs::{
-            IntermediateContent, IntermediateReference, attach_intermediate, intermediate_session,
-            project_registry_package,
+            IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
+            intermediate_session, project_registry_package,
         },
         materialize_tree,
         wire::Ticket,
@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -33,6 +32,28 @@ fn connection() -> Result<ServerConnection> {
 pub struct Content {
     session: Ticket,
     packages: Mutex<BTreeMap<ContentId, u64>>,
+}
+
+/// Request owner-derived identities through the existing authenticated daemon.
+/// The caller must establish the exact linker role of every original.
+///
+/// # Errors
+/// Invalid or expired local session, or invalid projection reply.
+pub fn project_archives(
+    session: Ticket,
+    originals: Vec<crate::build_runtime::BlobRef>,
+) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+    let count = originals.len();
+    let TransferReply::IntermediateProjected(outcomes) = connection()?
+        .transfer(TransferRequest::IntermediateProjectArchives { session, originals })?
+    else {
+        anyhow::bail!("unexpected archive projection reply");
+    };
+    ensure!(
+        outcomes.len() == count,
+        "invalid archive projection response count"
+    );
+    Ok(outcomes)
 }
 
 impl Content {
@@ -75,13 +96,13 @@ impl Content {
             file.stream_position()? == length,
             "trailing package tree metadata"
         );
-        package.validate_registry(locator.identity, stem)?;
         ensure!(
             locator
                 .expected_size
                 .is_none_or(|size| size == package.receipt.source.size),
             "incorrect original package length"
         );
+        let verified = package.verify_registry(locator.identity, stem)?;
         {
             // The daemon already authorized every member of this exact
             // package closure. No per-file IPC round trips during projection.
@@ -89,19 +110,20 @@ impl Content {
                 .packages
                 .lock()
                 .map_err(|_| anyhow::anyhow!("package authorization map poisoned"))?;
-            for (id, size) in package.manifest.blobs()? {
-                ensure!(
-                    retained.get(&id).is_none_or(|old| *old == size),
-                    "conflicting package content length"
-                );
-                retained.insert(id, size);
-            }
+            ensure!(
+                verified
+                    .blobs()
+                    .iter()
+                    .all(|(id, size)| retained.get(id).is_none_or(|old| old == size)),
+                "conflicting package content length"
+            );
+            retained.extend(verified.blobs().iter().map(|(&id, &size)| (id, size)));
         }
         let parent = destination
             .parent()
             .context("missing package destination parent")?;
         std::fs::create_dir_all(parent)?;
-        project_registry_package(&package, locator.identity, stem, self.session, destination)?;
+        project_registry_package(&verified, self.session, destination)?;
         Ok(true)
     }
 }
@@ -134,7 +156,7 @@ impl IntermediateContent for Content {
         Ok(())
     }
 
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()> {
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate session"
@@ -146,7 +168,7 @@ impl IntermediateContent for Content {
 fn read_stream(
     connection: &mut ServerConnection,
     mut remaining: u64,
-    destination: &mut File,
+    destination: &mut dyn Write,
 ) -> Result<()> {
     while remaining > 0 {
         let TransferReply::Chunk(chunk) =
@@ -164,7 +186,7 @@ fn read_stream(
     Ok(())
 }
 
-fn fetch_retained(reference: IntermediateReference, destination: &mut File) -> Result<()> {
+fn fetch_retained(reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
     let mut connection = connection()?;
     let TransferReply::ReadStarted(Some(remaining)) =
         connection.transfer(TransferRequest::IntermediateRead {
@@ -196,7 +218,7 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
 }
 
 pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider {
-    ReferenceBlobProvider::new(move |blob| {
+    ReferenceBlobProvider::retained(reference.session, move |blob| {
         ensure!(
             reference.blob == blob,
             "different requested retained content"
@@ -261,47 +283,47 @@ impl Destinations {
                     anyhow::bail!("append output requires eager delivery")
                 }
                 Artifact::File { blob, mode } => {
-                    let file = tempfile::NamedTempFile::new_in(parent)?;
-                    attach_intermediate(
-                        file.as_file(),
-                        IntermediateReference {
-                            session: *session,
-                            blob: *blob,
-                        },
-                    )?;
-                    if let Some(mode) = mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        file.as_file()
-                            .set_permissions(std::fs::Permissions::from_mode(
-                                super::client::delivery_mode(*mode, delivery_umask),
-                            ))?;
-                    }
-                    staged.file(file, path.clone());
-                }
-                Artifact::GeneratedFiles(tree) => {
-                    for (file, destination) in super::client::stage_generated_files(
-                        tree,
-                        path,
-                        delivery_umask,
-                        |blob, _, file| {
+                    staged.reference(
+                        path.clone(),
+                        mode.map(|mode| super::client::delivery_mode(mode, delivery_umask)),
+                        |file| {
                             attach_intermediate(
                                 file,
                                 IntermediateReference {
                                     session: *session,
-                                    blob,
+                                    blob: *blob,
                                 },
                             )
                         },
-                    )? {
-                        staged.file(file, destination);
+                    )?;
+                }
+                Artifact::GeneratedFiles(tree) => {
+                    for (relative, entry) in &tree.entries {
+                        let TreeEntry::File { blob, metadata } = entry else {
+                            anyhow::bail!("generated result contains a nonregular file");
+                        };
+                        let destination =
+                            super::client::generated_file_destination(path, relative)?;
+                        staged.reference(
+                            destination,
+                            Some(super::client::delivery_mode(metadata.mode, delivery_umask)),
+                            |file| {
+                                attach_intermediate(
+                                    file,
+                                    IntermediateReference {
+                                        session: *session,
+                                        blob: *blob,
+                                    },
+                                )
+                            },
+                        )?;
                     }
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
                     let tree = super::client::delivery_tree(tree, delivery_umask);
-                    let tree = materialize_tree(&tree, parent, |blob, path| {
-                        let file = File::create_new(path)?;
-                        attach_intermediate(
-                            &file,
+                    let tree = materialize_tree(&tree, parent, &mut || Ok(()), |blob, path, _| {
+                        create_intermediate(
+                            path,
                             IntermediateReference {
                                 session: *session,
                                 blob,
@@ -323,4 +345,127 @@ pub fn content(session: Ticket) -> Arc<Content> {
         session,
         packages: Mutex::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{
+        BlobRef, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
+        intermediate_fs::mount_intermediates,
+    };
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct RetainedContent {
+        reference: IntermediateReference,
+        fetches: AtomicUsize,
+    }
+
+    impl IntermediateContent for RetainedContent {
+        fn authorize(&self, reference: IntermediateReference) -> Result<()> {
+            ensure!(
+                reference.session == self.reference.session
+                    && reference.blob == self.reference.blob,
+                "unexpected retained reference"
+            );
+            Ok(())
+        }
+
+        fn fetch(
+            &self,
+            reference: IntermediateReference,
+            destination: &mut dyn Write,
+        ) -> Result<()> {
+            self.authorize(reference)?;
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            destination.write_all(b"leased output")?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real /dev/fuse mount and fusermount3"]
+    fn generated_result_staging_preserves_lazy_references_and_restrictive_modes() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let mount = scratch.path().join("mount");
+        let backing = scratch.path().join("backing");
+        let spool = scratch.path().join("spool");
+        for path in [&mount, &backing, &spool] {
+            fs::create_dir(path)?;
+        }
+        let session = Ticket([3; 32]);
+        let blob = BlobRef {
+            id: ContentId::of(b"leased output"),
+            size: 13,
+        };
+        let content = Arc::new(RetainedContent {
+            reference: IntermediateReference { session, blob },
+            fetches: AtomicUsize::new(0),
+        });
+        let _mount = mount_intermediates(
+            &mount,
+            &backing,
+            &spool,
+            session,
+            Arc::clone(&content) as Arc<dyn IntermediateContent>,
+        )?;
+        let metadata = TreeMetadata {
+            mode: 0o644,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let mut entries = BTreeMap::new();
+        for index in 0..64 {
+            let name = TreePath::new(format!("generated-{index}").into_bytes())?;
+            entries.insert(
+                name,
+                TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata {
+                        mode: if index == 0 { 0 } else { metadata.mode },
+                        ..metadata
+                    },
+                },
+            );
+        }
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "generated".into(),
+                Artifact::GeneratedFiles(TreeManifest {
+                    root: TreeMetadata {
+                        mode: 0o755,
+                        ..metadata
+                    },
+                    entries,
+                }),
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        let destinations = Destinations {
+            eager: BTreeMap::new(),
+            lazy: BTreeMap::from([("generated".into(), (mount.clone(), session))]),
+        };
+        let staged = destinations.stage(&manifest, None)?;
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 0);
+        staged.install()?;
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read_dir(&mount)?.count(), 64);
+        assert_eq!(
+            fs::metadata(mount.join("generated-0"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
+        assert_eq!(fs::read(mount.join("generated-1"))?, b"leased output");
+        assert_eq!(content.fetches.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 }

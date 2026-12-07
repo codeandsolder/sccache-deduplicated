@@ -47,6 +47,17 @@ pub struct PackageIdentity {
     pub compression: PackageCompression,
 }
 
+/// Standard lowercase SHA-256 text, independent of historical cache-key codecs.
+#[must_use = "use the standard checksum text"]
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
+
 impl PackageIdentity {
     /// Parse the upstream checksum and archive codec.
     /// # Errors
@@ -69,12 +80,7 @@ impl PackageIdentity {
     /// The standard lowercase hexadecimal checksum used by upstream tooling.
     #[must_use = "the checksum names the original package"]
     pub fn checksum_hex(self) -> String {
-        use std::fmt::Write as _;
-        let mut hash = String::with_capacity(64);
-        for byte in self.sha256 {
-            let _ = write!(hash, "{byte:02x}");
-        }
-        hash
+        sha256_hex(&self.sha256)
     }
 }
 
@@ -156,33 +162,68 @@ pub struct RetainedPackage {
     pub manifest: crate::TreeManifest,
 }
 
+/// A borrowed, verified registry archive tree and its unique content
+/// closure.
+///
+/// The proof cannot outlive or mutate the validated manifest and
+/// does not itself authorize a lease or grant access to retained content.
+pub struct VerifiedRegistryPackage<'a> {
+    manifest: &'a crate::TreeManifest,
+    blobs: std::collections::BTreeMap<crate::ContentId, u64>,
+}
+
+impl<'a> VerifiedRegistryPackage<'a> {
+    #[must_use = "use the verified tree"]
+    pub const fn manifest(&self) -> &'a crate::TreeManifest {
+        self.manifest
+    }
+
+    #[must_use = "use the verified content closure"]
+    pub const fn blobs(&self) -> &std::collections::BTreeMap<crate::ContentId, u64> {
+        &self.blobs
+    }
+}
+
 impl RetainedPackage {
+    fn verified_blobs(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<std::collections::BTreeMap<crate::ContentId, u64>> {
+        ensure!(
+            self.receipt.source.identity == identity,
+            "retained package provenance mismatch"
+        );
+        let (tree, blobs) = self.manifest.identity_and_blobs()?;
+        ensure!(tree == self.receipt.tree, "retained package tree mismatch");
+        Ok(blobs)
+    }
+
     /// Check the requested archive identity and its exact verified tree.
     /// This validates metadata, not possession of a live content lease.
     ///
     /// # Errors
     /// Invalid topology or mismatched provenance.
     pub fn validate(&self, identity: PackageIdentity) -> Result<()> {
-        ensure!(
-            self.receipt.source.identity == identity,
-            "retained package provenance mismatch"
-        );
-        ensure!(
-            self.manifest.id()? == self.receipt.tree,
-            "retained package tree mismatch"
-        );
+        self.verified_blobs(identity)?;
         Ok(())
     }
 
-    /// Check the package-specific constraints before exposing a Cargo source.
-    /// A generic archive tree may contain symlinks or several roots, but a
-    /// registry crate must be confined to its declared package directory.
+    /// Verify the package-specific constraints before exposing a Cargo source.
+    /// Carry the already validated manifest and blob inventory to publication.
     ///
     /// # Errors
-    /// Invalid package root, unsupported entry type or absent manifest.
-    pub fn validate_registry(&self, identity: PackageIdentity, stem: &str) -> Result<()> {
-        self.validate(identity)?;
-        validate_registry_tree(&self.manifest, stem)
+    /// Invalid provenance, tree, package root, unsupported entry type or absent manifest.
+    pub fn verify_registry(
+        &self,
+        identity: PackageIdentity,
+        stem: &str,
+    ) -> Result<VerifiedRegistryPackage<'_>> {
+        let blobs = self.verified_blobs(identity)?;
+        validate_registry_tree(&self.manifest, stem)?;
+        Ok(VerifiedRegistryPackage {
+            manifest: &self.manifest,
+            blobs,
+        })
     }
 }
 
@@ -546,12 +587,22 @@ mod retained_package_tests {
             ("crate-1.0.0/Cargo.toml", file(b"[package]")),
             ("crate-1.0.0/src", directory.clone()),
             ("crate-1.0.0/src/lib.rs", file(b"pub fn run() {}")),
+            ("crate-1.0.0/src/duplicate.rs", file(b"pub fn run() {}")),
         ];
         let valid = package(&entries)?;
         let identity = valid.receipt.source.identity;
-        valid.validate_registry(identity, "crate-1.0.0")?;
-        assert!(valid.validate_registry(identity, "crate-1.0.1").is_err());
-        assert!(valid.validate_registry(identity, "../crate-1.0.0").is_err());
+        let verified = valid.verify_registry(identity, "crate-1.0.0")?;
+        assert_eq!(verified.manifest(), &valid.manifest);
+        assert_eq!(
+            verified.blobs(),
+            &BTreeMap::from([
+                (ContentId::of(b"[package]"), 9),
+                (ContentId::of(b"pub fn run() {}"), 15)
+            ])
+        );
+        assert_eq!(verified.blobs(), &valid.manifest.blobs()?);
+        assert!(valid.verify_registry(identity, "crate-1.0.1").is_err());
+        assert!(valid.verify_registry(identity, "../crate-1.0.0").is_err());
         assert!(
             valid
                 .validate(PackageIdentity {
@@ -563,17 +614,17 @@ mod retained_package_tests {
 
         let mut modified = valid;
         modified.receipt.tree = crate::TreeId([0; 32]);
-        assert!(modified.validate_registry(identity, "crate-1.0.0").is_err());
+        assert!(modified.verify_registry(identity, "crate-1.0.0").is_err());
 
         let outside = package(&[
             entries[0].clone(),
             entries[1].clone(),
             ("crate-1.0.0-other", directory),
         ])?;
-        assert!(outside.validate_registry(identity, "crate-1.0.0").is_err());
+        assert!(outside.verify_registry(identity, "crate-1.0.0").is_err());
 
         let missing = package(&[entries[0].clone()])?;
-        assert!(missing.validate_registry(identity, "crate-1.0.0").is_err());
+        assert!(missing.verify_registry(identity, "crate-1.0.0").is_err());
 
         let link = package(&[
             entries[0].clone(),
@@ -586,7 +637,7 @@ mod retained_package_tests {
                 },
             ),
         ])?;
-        assert!(link.validate_registry(identity, "crate-1.0.0").is_err());
+        assert!(link.verify_registry(identity, "crate-1.0.0").is_err());
         Ok(())
     }
 }

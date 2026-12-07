@@ -19,6 +19,14 @@ use rustix::{
 
 use crate::build_runtime::BlobRef;
 
+/// A descriptor grants access to an open kernel file, not to the
+/// credential-restricted operations of a userspace filesystem. In particular
+/// Cargo's private FUSE mounts reject the root daemon's `fstat` and `setattr`
+/// even after `SCM_RIGHTS`. Keep those operations in the caller's namespace.
+pub(super) fn can_transfer(file: &File) -> Result<bool> {
+    Ok(!crate::build_runtime::intermediate_fs::is_fuse(file)?)
+}
+
 pub struct NativeDescriptors {
     socket: UnixDatagram,
     next: AtomicU64,
@@ -88,7 +96,13 @@ impl NativeDescriptors {
         use std::io::Seek;
         let mut files = self.receive_files(token, 1)?;
         let mut file = files.pop().context("missing input descriptor")?;
-        let metadata = file.metadata()?;
+        ensure!(
+            can_transfer(&file)?,
+            "private filesystem input requires caller-side streaming"
+        );
+        let metadata = file
+            .metadata()
+            .context("stat direct native transfer descriptor")?;
         let flags = fcntl_getfl(&file)?;
         ensure!(
             metadata.is_file()
@@ -107,7 +121,13 @@ impl NativeDescriptors {
         let files = self.receive_files(token, blobs.len())?;
         let mut inodes = BTreeSet::new();
         for file in &files {
-            let metadata = file.metadata()?;
+            ensure!(
+                can_transfer(file)?,
+                "private filesystem result requires caller-side streaming"
+            );
+            let metadata = file
+                .metadata()
+                .context("stat direct native transfer descriptor")?;
             let flags = fcntl_getfl(file)?;
             ensure!(
                 metadata.is_file()

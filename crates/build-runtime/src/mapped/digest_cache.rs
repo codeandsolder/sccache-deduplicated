@@ -13,11 +13,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rustix::fs::{FileType, Stat, fstat};
+use rustix::fs::{Stat, fstat};
 
 use super::{
-    hash_open_source,
+    PinnedInput, hash_open_source,
     installation::{self, AttestedFile},
+    regular_source_stat,
 };
 use crate::{
     BlobRef, ContentId,
@@ -31,11 +32,15 @@ pub const MAX_DESCRIPTOR_DIGEST_BATCH: usize = 64;
 /// Resolve a missing descriptor by its index within the current batch.
 pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
 /// Private executor memo for a bounded set of descriptors already opened
-/// with the caller's credentials. Results preserve descriptor order. Only
+/// with the caller's credentials.
+///
+/// Paths are lookup labels, never authority to
+/// open files in the supervisor. Results preserve descriptor order. Only
 /// missing entries invoke the caller's local resolver.
 pub type DescriptorDigestProvider =
-    Arc<dyn Fn(&[&File], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
+    Arc<dyn Fn(&[(&Path, &File)], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
 
+#[derive(Clone, Copy)]
 pub(super) struct DigestInput<'a> {
     pub path: &'a Path,
     pub file: &'a File,
@@ -46,6 +51,25 @@ pub(super) struct DigestInput<'a> {
 struct Entries {
     by_path: HashMap<PathBuf, Slot>,
     order: VecDeque<PathBuf>,
+}
+
+impl Entries {
+    fn slot(&mut self, path: &Path, capacity: NonZeroUsize) -> Result<Slot> {
+        if let Some(slot) = self.by_path.get(path) {
+            return Ok(Arc::clone(slot));
+        }
+        if self.by_path.len() >= capacity.get() {
+            let oldest = self
+                .order
+                .pop_front()
+                .context("source digest index out of sync")?;
+            self.by_path.remove(&oldest);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        self.order.push_back(path.to_owned());
+        self.by_path.insert(path.to_owned(), Arc::clone(&slot));
+        Ok(slot)
+    }
 }
 
 /// Cache file digests, not bytes, for quiescent, trusted installed tools.
@@ -83,12 +107,37 @@ impl SourceDigestCache {
         self
     }
 
-    /// Configure trusted local installation catalogs. A private executor only
-    /// decodes them on a local digest miss, never on a warm shared memo hit.
+    /// Configure trusted local installation catalogs. A supervisor must
+    /// resolve these paths in its own filesystem view, not the peer's.
     #[must_use = "the returned cache owns the installation catalog configuration"]
     pub fn with_catalogs(mut self, paths: Vec<PathBuf>) -> Self {
         self.catalog_paths = paths;
         self.attested = OnceLock::new();
+        self
+    }
+
+    /// Freeze installation attestations from already opened, trusted catalogs.
+    /// The caller validates their ownership and filesystem view. Never reopen
+    /// the labels, and reject catalogs changed in place during decoding.
+    #[must_use = "the returned cache owns the immutable installation snapshot"]
+    pub fn with_catalog_files(mut self, files: Vec<(PathBuf, File)>) -> Self {
+        let mut attested = BTreeMap::new();
+        for (path, file) in files {
+            let result = (|| {
+                let version = regular_source_stat(&file)?;
+                let incoming = installation::InstallationCatalog::load_reader(&file)?;
+                unchanged(&version, &fstat(&file)?)?;
+                merge_catalog(&mut attested, incoming, self.capacity.get())
+            })();
+            if let Err(error) = result {
+                log::warn!(
+                    "Native installation catalog {} unavailable: {error:#}",
+                    path.display()
+                );
+            }
+        }
+        self.catalog_paths.clear();
+        self.attested = OnceLock::from(attested);
         self
     }
 
@@ -115,11 +164,6 @@ impl SourceDigestCache {
             self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
         }
         Ok(blob)
-    }
-
-    fn resolve_local(&self, input: &DigestInput<'_>) -> Result<BlobRef> {
-        self.catalog_digest(input)?
-            .map_or_else(|| hash_open_source(input.file, input.version), Ok)
     }
 
     /// Count file hashes and bytes avoided by verified installation metadata.
@@ -168,59 +212,69 @@ impl SourceDigestCache {
                     version,
                 })
                 .collect::<Vec<_>>();
-            // Capture eligibility before digest resolution. A source
-            // observed while fresh must not become memoizable by aging
-            // during a catalog lookup or a large content read.
-            let observed = invocation.map(|_| {
-                inputs
-                    .iter()
-                    .map(|input| InvocationDigests::observe_installed(input.version))
-                    .collect::<Vec<_>>()
-            });
-            let digests = self.digest_many(&inputs)?;
-            if let Some((invocation, observed)) = invocation.zip(observed) {
-                for ((input, probe), blob) in inputs.iter().zip(&observed).zip(&digests) {
-                    invocation.memo.remember(probe, input.file, *blob)?;
-                }
-            }
-            result.extend(digests);
+            result.extend(self.digest_installed(&inputs, invocation)?);
         }
         Ok(result)
     }
 
-    fn slot(&self, path: &Path) -> Result<Slot> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
-        if let Some(slot) = entries.by_path.get(path) {
-            return Ok(Arc::clone(slot));
+    pub(super) fn digest_installed(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
+        let Some(invocation) = invocation else {
+            return self.digest_many(inputs, None);
+        };
+        // Reuse observations from identity discovery when preparing the
+        // actual installed tree. Each descriptor must still match its
+        // mature observed version; fresh files never seed this memo.
+        let mut output = vec![None; inputs.len()];
+        let mut pending = Vec::new();
+        let mut probes = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let (probe, previous) = invocation.memo.probe_version(
+                InvocationDigests::SCOPE,
+                input.version,
+                version_is_mature(input.version),
+            )?;
+            if let Some(blob) = previous {
+                unchanged(input.version, &fstat(input.file)?)?;
+                invocation.record_reuse(blob);
+                output[index] = Some(blob);
+            } else {
+                pending.push(*input);
+                probes.push((index, probe));
+            }
         }
-        if entries.by_path.len() >= self.capacity.get() {
-            let oldest = entries
-                .order
-                .pop_front()
-                .context("source digest index out of sync")?;
-            entries.by_path.remove(&oldest);
+        let digests = self.digest_many(&pending, Some(invocation))?;
+        for ((index, probe), blob) in probes.into_iter().zip(digests) {
+            invocation.memo.remember(&probe, inputs[index].file, blob)?;
+            output[index] = Some(blob);
         }
-        let slot = Arc::new(Mutex::new(None));
-        entries.order.push_back(path.to_owned());
-        entries.by_path.insert(path.to_owned(), Arc::clone(&slot));
-        drop(entries);
-        Ok(slot)
+        output
+            .into_iter()
+            .map(|blob| blob.context("missing installed digest"))
+            .collect()
     }
 
     pub(super) fn digest(&self, path: &Path, file: &File, version: &Stat) -> Result<BlobRef> {
-        self.digest_many(&[DigestInput {
-            path,
-            file,
-            version,
-        }])?
+        self.digest_many(
+            &[DigestInput {
+                path,
+                file,
+                version,
+            }],
+            None,
+        )?
         .pop()
         .context("missing descriptor digest")
     }
 
-    pub(super) fn digest_many(&self, inputs: &[DigestInput<'_>]) -> Result<Vec<BlobRef>> {
+    fn digest_many(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
         // Split repeated paths rather than recursively locking the same slot.
         // Every descriptor (including a duplicate) retains its own version
         // check, and immature duplicates are hashed independently.
@@ -229,32 +283,64 @@ impl SourceDigestCache {
         let mut paths = BTreeSet::new();
         for (index, input) in inputs.iter().enumerate() {
             if index - start == MAX_DESCRIPTOR_DIGEST_BATCH || !paths.insert(input.path) {
-                result.extend(self.digest_unique(&inputs[start..index])?);
+                result.extend(self.digest_unique(&inputs[start..index], invocation)?);
                 paths.clear();
                 paths.insert(input.path);
                 start = index;
             }
         }
-        result.extend(self.digest_unique(&inputs[start..])?);
+        result.extend(self.digest_unique(&inputs[start..], invocation)?);
         Ok(result)
     }
 
-    fn digest_unique(&self, inputs: &[DigestInput<'_>]) -> Result<Vec<BlobRef>> {
+    fn reserve_slots(
+        &self,
+        inputs: &[DigestInput<'_>],
+        indices: Vec<(usize, bool)>,
+    ) -> Result<Vec<(usize, Slot, bool)>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Reserve the complete batch under one index lock. Release it
+        // before waiting for a per-path slot or doing descriptor I/O.
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
+        indices
+            .into_iter()
+            .map(|(index, mature)| {
+                Ok((
+                    index,
+                    entries.slot(inputs[index].path, self.capacity)?,
+                    mature,
+                ))
+            })
+            .collect()
+    }
+
+    fn digest_unique(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
         let mut output = vec![None; inputs.len()];
-        let mut slots = Vec::new();
+        let mut indices = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
-            if self.descriptor_provider.is_none()
+            let mature = version_is_mature(input.version);
+            if mature
+                && self.descriptor_provider.is_none()
                 && let Some(blob) = self.catalog_digest(input)?
             {
+                if let Some(invocation) = invocation {
+                    invocation.record_catalog_reuse(blob);
+                }
                 output[index] = Some(blob);
             } else {
-                slots.push((
-                    index,
-                    self.slot(input.path)?,
-                    version_is_mature(input.version),
-                ));
+                indices.push((index, mature));
             }
         }
+        let mut slots = self.reserve_slots(inputs, indices)?;
         // Distinct paths are locked in the same order across every request.
         // Keep the existing per-path single-flight behavior for mature misses.
         slots.sort_unstable_by_key(|(index, _, _)| inputs[*index].path);
@@ -268,20 +354,19 @@ impl SourceDigestCache {
         let mut misses = Vec::new();
         for (position, ((index, _, mature), cached)) in slots.iter().zip(&mut guards).enumerate() {
             let input = &inputs[*index];
-            unchanged(input.version, &fstat(input.file)?)?;
             if !mature {
                 // A digest observed within a filesystem timestamp tick must
                 // never be published into the metadata-only memo. Discard a
                 // prior entry too (e.g. following a clock correction).
                 **cached = None;
-                output[*index] = Some(if self.descriptor_provider.is_some() {
-                    self.resolve_local(input)?
-                } else {
-                    hash_open_source(input.file, input.version)?
-                });
+                output[*index] = Some(hash_open_source(input.file, input.version)?);
             } else if let Some((old_version, blob)) = cached.as_ref()
                 && same_version(old_version, input.version)
             {
+                // Cached bytes have not been read in this invocation. Check
+                // the pinned descriptor at lookup; misses instead validate
+                // after the actual digest resolution.
+                unchanged(input.version, &fstat(input.file)?)?;
                 output[*index] = Some(*blob);
             } else {
                 misses.push(position);
@@ -293,13 +378,18 @@ impl SourceDigestCache {
                 .map(|position| &inputs[slots[*position].0])
                 .collect::<Vec<_>>();
             let blobs = if let Some(provider) = &self.descriptor_provider {
-                let files = pending.iter().map(|input| input.file).collect::<Vec<_>>();
+                let files = pending
+                    .iter()
+                    .map(|input| (input.path, input.file))
+                    .collect::<Vec<_>>();
                 provider(&files, &mut |index| {
-                    self.resolve_local(
-                        pending
-                            .get(index)
-                            .context("descriptor miss index out of bounds")?,
-                    )
+                    // A private executor cannot trust catalog paths in its
+                    // caller-controlled mount namespace. Only the supervisor
+                    // may supply attestations; misses read the actual bytes.
+                    let input = pending
+                        .get(index)
+                        .context("descriptor miss index out of bounds")?;
+                    hash_open_source(input.file, input.version)
                 })?
             } else {
                 pending
@@ -336,7 +426,18 @@ fn load_catalog(
     path: &Path,
     capacity: usize,
 ) -> Result<()> {
-    let incoming = installation::InstallationCatalog::load(path)?;
+    merge_catalog(
+        attested,
+        installation::InstallationCatalog::load(path)?,
+        capacity,
+    )
+}
+
+fn merge_catalog(
+    attested: &mut BTreeMap<PathBuf, AttestedFile>,
+    incoming: BTreeMap<PathBuf, AttestedFile>,
+    capacity: usize,
+) -> Result<()> {
     for (path, record) in &incoming {
         anyhow::ensure!(
             attested.get(path).is_none_or(|previous| previous == record),
@@ -365,17 +466,8 @@ impl Default for SourceDigestCache {
 /// # Errors
 /// Returns an error if the file is not regular or changes while being read.
 pub fn hash_descriptor(file: &File) -> Result<BlobRef> {
-    let version = regular_version(file)?;
+    let version = regular_source_stat(file)?;
     hash_open_source(file, &version)
-}
-
-fn regular_version(file: &File) -> Result<Stat> {
-    let version = fstat(file)?;
-    anyhow::ensure!(
-        FileType::from_raw_mode(version.st_mode) == FileType::RegularFile,
-        "digest descriptor is not a regular file"
-    );
-    Ok(version)
 }
 
 type DescriptorKey = (ContentId, FileVersion);
@@ -395,10 +487,59 @@ pub struct DescriptorMemo {
     entries: Mutex<DescriptorEntries>,
 }
 
+type ProbeResult = Result<(DescriptorProbe, Option<BlobRef>)>;
+
 pub struct DescriptorProbe {
     key: DescriptorKey,
     version: Stat,
     mature: bool,
+    conflicted: bool,
+}
+
+impl DescriptorProbe {
+    fn new(scope: ContentId, version: &Stat, mature: bool) -> Self {
+        Self {
+            key: (scope, FileVersion::from(version)),
+            version: *version,
+            mature,
+            conflicted: false,
+        }
+    }
+
+    /// Look up a supervisor-owned installation attestation for this pinned
+    /// descriptor. The path is only a catalog key, never opened. Reuse the
+    /// original admission version and maturity decision; a catalog hit also
+    /// verifies that the descriptor has not changed.
+    /// # Errors
+    /// Returns an error if the descriptor changes during lookup.
+    pub fn attested(
+        &self,
+        cache: &SourceDigestCache,
+        path: &Path,
+        file: &File,
+    ) -> Result<Option<BlobRef>> {
+        if !self.mature
+            || self.conflicted
+            || (cache.catalog_paths.is_empty()
+                && cache.attested.get().is_none_or(BTreeMap::is_empty))
+        {
+            return Ok(None);
+        }
+        cache.catalog_digest(&DigestInput {
+            path,
+            file,
+            version: &self.version,
+        })
+    }
+
+    fn lookup(&mut self, entries: &DescriptorEntries) -> Option<BlobRef> {
+        if !self.mature {
+            return None;
+        }
+        let value = entries.values.get(&self.key).copied();
+        self.conflicted = value == Some(None);
+        value.flatten()
+    }
 }
 
 impl DescriptorMemo {
@@ -418,28 +559,54 @@ impl DescriptorMemo {
         scope: ContentId,
         file: &File,
     ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
-        let version = regular_version(file)?;
-        let mature = version_is_mature(&version);
-        let key = (scope, FileVersion::from(&version));
+        let version = regular_source_stat(file)?;
+        self.probe_version(scope, &version, version_is_mature(&version))
+    }
+
+    /// Inspect a bounded batch of pinned descriptors before taking the shared
+    /// index lock. Preserve per-descriptor errors and input order.
+    /// # Errors
+    /// Returns an error for an oversized batch or poisoned memo.
+    pub fn probe_batch(&self, scope: ContentId, files: &[File]) -> Result<Vec<ProbeResult>> {
+        anyhow::ensure!(
+            files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
+            "descriptor probe batch too large"
+        );
+        let mut probes = files
+            .iter()
+            .map(|file| {
+                let version = regular_source_stat(file)?;
+                let probe = DescriptorProbe::new(scope, &version, version_is_mature(&version));
+                Ok((probe, None))
+            })
+            .collect::<Vec<ProbeResult>>();
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+        for (probe, value) in probes.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
+            *value = probe.lookup(&entries);
+        }
+        Ok(probes)
+    }
+
+    fn probe_version(
+        &self,
+        scope: ContentId,
+        version: &Stat,
+        mature: bool,
+    ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
+        let mut probe = DescriptorProbe::new(scope, version, mature);
         let value = if mature {
-            self.entries
+            let entries = self
+                .entries
                 .lock()
-                .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?
-                .values
-                .get(&key)
-                .copied()
-                .flatten()
+                .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+            probe.lookup(&entries)
         } else {
             None
         };
-        Ok((
-            DescriptorProbe {
-                key,
-                version,
-                mature,
-            },
-            value,
-        ))
+        Ok((probe, value))
     }
 
     /// Publish a digest computed by the private executor under its own
@@ -447,7 +614,13 @@ impl DescriptorMemo {
     /// # Errors
     /// Returns an error for changed versions, wrong size or conflicting digests.
     pub fn remember(&self, probe: &DescriptorProbe, file: &File, blob: BlobRef) -> Result<()> {
-        unchanged(&probe.version, &regular_version(file)?)?;
+        unchanged(&probe.version, &regular_source_stat(file)?)?;
+        self.remember_verified(probe, blob)
+    }
+
+    // Only called after validation of the version on the pinned inode or
+    // its verified readable descriptor.
+    fn remember_verified(&self, probe: &DescriptorProbe, blob: BlobRef) -> Result<()> {
         anyhow::ensure!(
             blob.size == u64::try_from(probe.version.st_size)?,
             "descriptor digest size mismatch"
@@ -494,6 +667,8 @@ pub struct InvocationDigests {
     memo: DescriptorMemo,
     hits: AtomicU64,
     reused_bytes: AtomicU64,
+    catalog_hits: AtomicU64,
+    catalog_bytes: AtomicU64,
 }
 
 impl InvocationDigests {
@@ -503,18 +678,20 @@ impl InvocationDigests {
     /// preparation. Fresh versions are always read, even on repeated calls.
     /// # Errors
     /// Returns an error for changed, inaccessible or nonregular sources.
-    pub fn digest_input(&self, identity: &File) -> Result<BlobRef> {
-        let (probe, previous) = self.memo.probe(Self::SCOPE, identity)?;
+    pub fn digest_input(&self, input: &PinnedInput) -> Result<BlobRef> {
+        let (probe, previous) =
+            self.memo
+                .probe_version(Self::SCOPE, &input.version, input.mature)?;
         if let Some(blob) = previous {
-            unchanged(&probe.version, &regular_version(identity)?)?;
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
+            input.verify()?;
+            self.record_reuse(blob);
             return Ok(blob);
         }
-        let data = super::open_input_data(identity)?;
-        unchanged(&probe.version, &regular_version(&data)?)?;
-        let blob = hash_descriptor(&data)?;
-        self.memo.remember(&probe, identity, blob)?;
+        let data = input.open_data()?;
+        let blob = hash_open_source(&data, &probe.version)?;
+        // open_data verified the same inode and hash_open_source checked
+        // its version after reading. No additional fstat is needed.
+        self.memo.remember_verified(&probe, blob)?;
         Ok(blob)
     }
 
@@ -528,12 +705,24 @@ impl InvocationDigests {
         )
     }
 
-    fn observe_installed(version: &Stat) -> DescriptorProbe {
-        DescriptorProbe {
-            key: (Self::SCOPE, FileVersion::from(version)),
-            version: *version,
-            mature: version_is_mature(version),
-        }
+    /// Installation attestations actually consulted during this invocation.
+    /// A subsequent descriptor-memo hit is counted separately by `reuse()`.
+    #[must_use = "reports invocation-local reuse of verified installation metadata"]
+    pub fn catalog_reuse(&self) -> (u64, u64) {
+        (
+            self.catalog_hits.load(Ordering::Relaxed),
+            self.catalog_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_catalog_reuse(&self, blob: BlobRef) {
+        self.catalog_hits.fetch_add(1, Ordering::Relaxed);
+        self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
+    }
+
+    fn record_reuse(&self, blob: BlobRef) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
     }
 }
 
@@ -546,11 +735,37 @@ mod tests {
         io::{Seek, SeekFrom},
     };
 
+    // Prepare all independent source trees before waiting for the real inode
+    // timestamp race window. Keep fresh-admission checks before that wait and
+    // mutation checks after it; no clock override or synthetic stat is needed.
     #[test]
-    fn shared_descriptor_memo_checks_scope_version_and_capacity() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
-        let other = dir.path().join("other");
+    fn mature_source_digest_contracts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope_version_capacity = prepare_scope_version_capacity(root.path())?;
+        let batch_isolation = prepare_batch_isolation(root.path())?;
+        let provider_mutation = prepare_provider_mutation(root.path())?;
+        let invocation_observations = prepare_invocation_observations(root.path())?;
+        let ordered_batches = prepare_ordered_batches(root.path())?;
+        let shared_observations = prepare_shared_observations(root.path())?;
+        let private_namespace = prepare_private_namespace(root.path())?;
+        let version_invalidation = prepare_version_invalidation(root.path())?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        scope_version_capacity().context("scope version capacity")?;
+        batch_isolation().context("batch isolation")?;
+        provider_mutation().context("provider mutation")?;
+        invocation_observations().context("invocation observations")?;
+        ordered_batches().context("ordered batches")?;
+        shared_observations().context("shared observations")?;
+        private_namespace().context("private namespace")?;
+        version_invalidation().context("version invalidation")?;
+        Ok(())
+    }
+
+    fn prepare_scope_version_capacity(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("scope_version_capacity");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        let other = dir.join("other");
         fs::write(&path, b"version1")?;
         fs::write(&other, b"version2")?;
         let memo = DescriptorMemo::new(NonZeroUsize::MIN);
@@ -560,285 +775,413 @@ mod tests {
         let (probe, hit) = memo.probe(scope, &fresh)?;
         assert!(hit.is_none());
         memo.remember(&probe, &fresh, hash_descriptor(&fresh)?)?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let (file, _) = open_source(&path)?;
-        let (probe, hit) = memo.probe(scope, &file)?;
-        assert!(hit.is_none(), "fresh versions never seed later hits");
-        let expected = hash_descriptor(&file)?;
-        memo.remember(&probe, &file, expected)?;
-        let (second, _) = open_source(&path)?;
-        assert_eq!(memo.probe(scope, &second)?.1, Some(expected));
-        assert!(memo.probe(unrelated, &second)?.1.is_none());
-        let (other, _) = open_source(&other)?;
-        let (probe, hit) = memo.probe(scope, &other)?;
-        assert!(hit.is_none());
-        memo.remember(&probe, &other, hash_descriptor(&other)?)?;
-        assert!(memo.probe(scope, &second)?.1.is_none());
-        let (probe, _) = memo.probe(scope, &second)?;
-        fs::write(&path, b"modified")?;
-        assert!(memo.remember(&probe, &second, expected).is_err());
-        assert!(memo.probe(scope, &second)?.1.is_none());
-        Ok(())
+        Ok(move || {
+            let (file, _) = open_source(&path)?;
+            let (probe, hit) = memo.probe(scope, &file)?;
+            assert!(hit.is_none(), "fresh versions never seed later hits");
+            let expected = hash_descriptor(&file)?;
+            memo.remember(&probe, &file, expected)?;
+            let (second, _) = open_source(&path)?;
+            assert_eq!(memo.probe(scope, &second)?.1, Some(expected));
+            assert!(memo.probe(unrelated, &second)?.1.is_none());
+            let (other, _) = open_source(&other)?;
+            let (probe, hit) = memo.probe(scope, &other)?;
+            assert!(hit.is_none());
+            memo.remember(&probe, &other, hash_descriptor(&other)?)?;
+            assert!(memo.probe(scope, &second)?.1.is_none());
+            let (probe, _) = memo.probe(scope, &second)?;
+            fs::write(&path, b"modified")?;
+            assert!(memo.remember(&probe, &second, expected).is_err());
+            assert!(memo.probe(scope, &second)?.1.is_none());
+            Ok(())
+        })
     }
 
-    #[test]
-    fn invocation_observations_reuse_only_mature_unchanged_sources() -> Result<()> {
+    fn prepare_batch_isolation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("batch_isolation");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        fs::write(&path, b"installed")?;
+        Ok(move || {
+            let fresh = dir.join("fresh");
+            fs::write(&fresh, b"new")?;
+            let memo = DescriptorMemo::default();
+            let scope = ContentId::of(b"scope");
+            let (file, _) = open_source(&path)?;
+            let (probe, _) = memo.probe(scope, &file)?;
+            let expected = hash_descriptor(&file)?;
+            memo.remember(&probe, &file, expected)?;
+            let files = [
+                File::open(&path)?,
+                File::open(dir)?,
+                File::open(&fresh)?,
+                File::open(&path)?,
+            ];
+            let mut batch = memo.probe_batch(scope, &files)?.into_iter();
+            assert_eq!(batch.next().context("missing hit")??.1, Some(expected));
+            assert!(batch.next().context("missing invalid descriptor")?.is_err());
+            assert_eq!(batch.next().context("missing fresh descriptor")??.1, None);
+            assert_eq!(
+                batch.next().context("missing repeated descriptor")??.1,
+                Some(expected)
+            );
+            assert!(batch.next().is_none());
+            let other = memo.probe_batch(ContentId::of(b"other"), &files[..1])?;
+            assert!(
+                other
+                    .into_iter()
+                    .next()
+                    .context("missing scoped result")??
+                    .1
+                    .is_none()
+            );
+            Ok(())
+        })
+    }
+
+    fn prepare_provider_mutation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("provider_mutation");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        fs::write(&path, b"before")?;
+        Ok(move || {
+            let changed = path.clone();
+            let provider: DescriptorDigestProvider = Arc::new(move |_, _| {
+                fs::write(&changed, b"after!")?;
+                Ok(vec![BlobRef {
+                    id: ContentId::of(b"before"),
+                    size: 6,
+                }])
+            });
+            let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            assert!(cache.file_digest(&path).is_err());
+            Ok(())
+        })
+    }
+
+    fn prepare_invocation_observations(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("source.rs");
+        let dir = root.join("invocation_observations");
+        fs::create_dir(&dir)?;
+        let path = dir.join("source.rs");
         fs::write(&path, b"before")?;
         let memo = InvocationDigests::default();
         let scope = InvocationDigests::SCOPE;
-        let identity = super::super::open_input_descriptor(&path, true)?;
+        let identity = PinnedInput::open(&path, true)?;
         let before = memo.digest_input(&identity)?;
         assert_eq!(before.id, ContentId::of(b"before"));
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        // A digest observed in the racy window cannot age into a valid hit.
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
-        assert_eq!(memo.digest_input(&identity)?, before);
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, Some(before));
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+        Ok(move || {
+            // A digest observed in the racy window cannot age into a valid hit.
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            let identity = PinnedInput::open(&path, true)?;
+            assert_eq!(memo.digest_input(&identity)?, before);
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, Some(before));
 
-        let map = || -> Result<MappedTree> {
-            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-            mapping.add_file(
-                TreePath::new(b"source.rs".to_vec())?,
-                path.clone(),
-                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
-            )?;
-            Ok(mapping)
-        };
-        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-        assert_eq!(observed.id(), map()?.prepare()?.id());
-        assert_eq!(memo.reuse(), (1, before.size));
-        let next = InvocationDigests::default();
-        assert_eq!(next.memo.probe(scope, &identity)?.1, None);
-        let installed = SourceDigestCache::default();
-        assert_eq!(
-            installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
-            [before]
-        );
-        assert_eq!(next.memo.probe(scope, &identity)?.1, Some(before));
-        assert_eq!(next.reuse(), (0, 0));
-        assert_eq!(
-            map()?
-                .prepare_with_references(&|_, _| Ok(None), Some(&next))?
-                .id(),
-            observed.id()
-        );
-        assert_eq!(next.reuse(), (1, before.size));
-        fs::write(&path, b"after!")?;
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
-        let after = memo.digest_input(&identity)?;
-        assert_eq!(after.id, ContentId::of(b"after!"));
-        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-        assert_eq!(observed.id(), map()?.prepare()?.id());
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
-        assert_eq!(memo.reuse(), (1, before.size));
-        Ok(())
+            let map = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+                mapping.add_file(
+                    TreePath::new(b"source.rs".to_vec())?,
+                    path.clone(),
+                    MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+                )?;
+                Ok(mapping)
+            };
+            let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+            assert_eq!(observed.id(), map()?.prepare()?.id());
+            assert_eq!(memo.reuse(), (1, before.size));
+            let next = InvocationDigests::default();
+            assert_eq!(next.memo.probe(scope, identity.file())?.1, None);
+            let installed = SourceDigestCache::default();
+            assert_eq!(
+                installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
+                [before]
+            );
+            assert_eq!(next.memo.probe(scope, identity.file())?.1, Some(before));
+            assert_eq!(next.reuse(), (0, 0));
+            assert_eq!(
+                map()?
+                    .prepare_with_references(&|_, _| Ok(None), Some(&next))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(next.reuse(), (1, before.size));
+            fs::write(&path, b"after!")?;
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            assert!(memo.digest_input(&identity).is_err());
+            let identity = PinnedInput::open(&path, true)?;
+            let after = memo.digest_input(&identity)?;
+            assert_eq!(after.id, ContentId::of(b"after!"));
+            let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+            assert_eq!(observed.id(), map()?.prepare()?.id());
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            assert_eq!(memo.reuse(), (1, before.size));
+            Ok(())
+        })
     }
 
-    #[test]
-    fn installed_digest_batches_preserve_order_and_mapping_identity() -> Result<()> {
+    fn prepare_ordered_batches(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp};
-        let dir = tempfile::tempdir()?;
+        let dir = root.join("ordered_batches");
+        fs::create_dir(&dir)?;
         let paths = (0_u8..70)
             .map(|index| {
-                let path = dir.path().join(format!("tool-{index:03}"));
+                let path = dir.join(format!("tool-{index:03}"));
                 fs::write(&path, [index])?;
                 Ok(path)
             })
             .collect::<Result<Vec<_>>>()?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&batches);
-        let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
-            observed
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
-                .push(files.len());
-            (0..files.len()).map(resolve).collect()
-        });
-        let cache =
-            SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
-        let actual = cache.file_digests(&paths, None)?;
-        let expected = (0_u8..70)
-            .map(|index| BlobRef {
-                id: ContentId::of(&[index]),
-                size: 1,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(actual, expected);
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6]
-        );
-        assert_eq!(
-            cache.file_digests(
-                &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
-                None
-            )?,
-            [expected[69], expected[0], expected[69]]
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6]
-        );
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-        };
-        let mapping = || -> Result<MappedTree> {
-            let mut mapping = MappedTree::new(metadata);
-            for (index, path) in paths.iter().enumerate() {
-                mapping.add_file(
-                    TreePath::new(format!("tool-{index:03}").into_bytes())?,
-                    path.clone(),
-                    MappedMetadata::Normalize(metadata.modified),
-                )?;
-            }
-            Ok(mapping)
-        };
-        let fresh = SourceDigestCache::default().with_descriptor_provider(Some(provider));
-        assert_eq!(
-            mapping()?.prepare_with_cache(&fresh)?.id(),
-            mapping()?.prepare()?.id()
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6, 64, 6]
-        );
-        // Freshly rewritten, same-length bytes must be hashed instead of
-        // entering the mature descriptor memo or reusing the old digest.
-        fs::write(&paths[0], [255])?;
-        assert_eq!(
-            cache.file_digests(&paths[..2], None)?[0].id,
-            ContentId::of(&[255])
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6, 64, 6]
-        );
-        Ok(())
+        Ok(move || {
+            let batches = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&batches);
+            let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                observed
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
+                    .push(files.len());
+                (0..files.len()).map(resolve).collect()
+            });
+            let cache =
+                SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
+            let actual = cache.file_digests(&paths, None)?;
+            let expected = (0_u8..70)
+                .map(|index| BlobRef {
+                    id: ContentId::of(&[index]),
+                    size: 1,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6]
+            );
+            assert_eq!(
+                cache.file_digests(
+                    &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
+                    None
+                )?,
+                [expected[69], expected[0], expected[69]]
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6]
+            );
+            let metadata = TreeMetadata {
+                mode: 0o755,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            };
+            let mapping = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(metadata);
+                for (index, path) in paths.iter().enumerate() {
+                    mapping.add_file(
+                        TreePath::new(format!("tool-{index:03}").into_bytes())?,
+                        path.clone(),
+                        MappedMetadata::Normalize(metadata.modified),
+                    )?;
+                }
+                Ok(mapping)
+            };
+            let fresh = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            assert_eq!(
+                mapping()?.prepare_with_cache(&fresh, None)?.id(),
+                mapping()?.prepare()?.id()
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6, 64, 6]
+            );
+            // Freshly rewritten, same-length bytes must be hashed instead of
+            // entering the mature descriptor memo or reusing the old digest.
+            fs::write(&paths[0], [255])?;
+            assert_eq!(
+                cache.file_digests(&paths[..2], None)?[0].id,
+                ContentId::of(&[255])
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6, 64, 6]
+            );
+            Ok(())
+        })
     }
 
-    #[test]
-    fn warm_shared_memo_skips_catalog_decoding_and_cold_miss_uses_attestation() -> Result<()> {
+    fn prepare_shared_observations(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = root.join("shared_observations");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        let alias = dir.join("alias");
+        fs::write(&path, b"initial")?;
+        fs::hard_link(&path, &alias)?;
+        Ok(move || {
+            let calls = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&calls);
+            let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                counted.fetch_add(u64::try_from(files.len())?, Ordering::Relaxed);
+                (0..files.len()).map(resolve).collect()
+            });
+            let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            let invocation = InvocationDigests::default();
+            let initial = cache.file_digests(std::slice::from_ref(&path), Some(&invocation))?[0];
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            let metadata = TreeMetadata::COMPILER_DIRECTORY;
+            let mapping = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(metadata);
+                mapping.add_file(
+                    TreePath::new(b"tool".to_vec())?,
+                    alias.clone(),
+                    MappedMetadata::Normalize(metadata.modified),
+                )?;
+                Ok(mapping)
+            };
+            let observed = mapping()?.prepare_with_cache(&cache, Some(&invocation))?;
+            assert_eq!(observed.id(), mapping()?.prepare()?.id());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(invocation.reuse(), (1, initial.size));
+
+            let independent = InvocationDigests::default();
+            assert_eq!(
+                mapping()?
+                    .prepare_with_cache(&cache, Some(&independent))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(independent.reuse(), (0, 0));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+            fs::write(&alias, b"changed")?;
+            assert_ne!(
+                mapping()?
+                    .prepare_with_cache(&cache, Some(&invocation))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(invocation.reuse(), (1, initial.size));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            Ok(())
+        })
+    }
+
+    fn prepare_private_namespace(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
         };
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
+        let dir = root.join("private_namespace");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"original")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-        };
-        let mut mapping = MappedTree::new(metadata);
-        mapping.add_file(
-            TreePath::new(b"tool".to_vec())?,
-            path.clone(),
-            MappedMetadata::Normalize(metadata.modified),
-        )?;
-        let prepared = mapping.prepare()?;
-        let (catalog, report) = InstallationCatalog::from_prepared(&prepared)?;
-        assert_eq!(report.verified_files, 1);
-        let catalog_path = dir.path().join("installation.catalog");
-        catalog.write(File::create(&catalog_path)?)?;
-        let expected = BlobRef {
-            id: ContentId::of(b"original"),
-            size: 8,
-        };
-        let warm: DescriptorDigestProvider =
-            Arc::new(move |files, _| Ok(vec![expected; files.len()]));
-        let warm_cache = SourceDigestCache::default()
-            .with_catalogs(vec![catalog_path.clone()])
-            .with_descriptor_provider(Some(warm));
-        assert_eq!(warm_cache.file_digest(&path)?, expected);
-        assert!(warm_cache.attested.get().is_none());
-        assert_eq!(warm_cache.catalog_hits(), (0, 0));
-        let cold: DescriptorDigestProvider =
-            Arc::new(|files, resolve| (0..files.len()).map(resolve).collect());
-        let cold_cache = SourceDigestCache::default()
-            .with_catalogs(vec![catalog_path])
-            .with_descriptor_provider(Some(cold));
-        let (mut file, version) = open_source(&path)?;
-        assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
-        assert_eq!(
-            file.stream_position()?,
-            0,
-            "verified catalog must not read file bytes"
-        );
-        assert!(cold_cache.attested.get().is_some());
-        assert_eq!(cold_cache.catalog_hits(), (1, 8));
-        fs::write(&path, b"changed!")?;
-        assert_eq!(
-            cold_cache.file_digest(&path)?.id,
-            ContentId::of(b"changed!")
-        );
-        assert_eq!(cold_cache.catalog_hits(), (1, 8));
-        Ok(())
+        Ok(move || {
+            let metadata = TreeMetadata {
+                mode: 0o755,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            };
+            let mut mapping = MappedTree::new(metadata);
+            mapping.add_file(
+                TreePath::new(b"tool".to_vec())?,
+                path.clone(),
+                MappedMetadata::Normalize(metadata.modified),
+            )?;
+            let prepared = mapping.prepare()?;
+            let (catalog, report) = InstallationCatalog::from_prepared(&prepared)?;
+            assert_eq!(report.verified_files, 1);
+            let catalog_path = dir.join("installation.catalog");
+            catalog.write(File::create(&catalog_path)?)?;
+            let expected = BlobRef {
+                id: ContentId::of(b"original"),
+                size: 8,
+            };
+            let warm: DescriptorDigestProvider =
+                Arc::new(move |files, _| Ok(vec![expected; files.len()]));
+            let warm_cache = SourceDigestCache::default()
+                .with_catalogs(vec![catalog_path.clone()])
+                .with_descriptor_provider(Some(warm));
+            assert_eq!(warm_cache.file_digest(&path)?, expected);
+            assert!(warm_cache.attested.get().is_none());
+            assert_eq!(warm_cache.catalog_hits(), (0, 0));
+            let cold: DescriptorDigestProvider =
+                Arc::new(|files, resolve| (0..files.len()).map(resolve).collect());
+            let cold_cache = SourceDigestCache::default()
+                .with_catalogs(vec![catalog_path])
+                .with_descriptor_provider(Some(cold));
+            let (mut file, version) = open_source(&path)?;
+            assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
+            assert_eq!(
+                file.stream_position()?,
+                8,
+                "provider misses must read bytes, not namespace catalog paths"
+            );
+            assert!(cold_cache.attested.get().is_none());
+            assert_eq!(cold_cache.catalog_hits(), (0, 0));
+            fs::write(&path, b"changed!")?;
+            assert_eq!(
+                cold_cache.file_digest(&path)?.id,
+                ContentId::of(b"changed!")
+            );
+            assert_eq!(cold_cache.catalog_hits(), (0, 0));
+            Ok(())
+        })
     }
 
-    #[test]
-    fn reuse_does_not_read_and_versions_invalidate_memo() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("tool");
+    fn prepare_version_invalidation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("version_invalidation");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"version1")?;
         // Exercise the stable fast path after the filesystem timestamp tick,
         // then exercise immediate same-size mutations below.
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let cache = SourceDigestCache::new(NonZeroUsize::MIN);
-        let (mut file, version) = open_source(&path)?;
-        let initial = cache.digest(&path, &file, &version)?;
-        assert_eq!(initial.id, ContentId::of(b"version1"));
-        file.seek(SeekFrom::Start(0))?;
-        assert_eq!(cache.digest(&path, &file, &version)?, initial);
-        assert_eq!(
-            file.stream_position()?,
-            0,
-            "warm digest must not read source"
-        );
-        let replacement = temp.path().join("replacement");
-        fs::write(&replacement, b"version2")?;
-        fs::rename(&replacement, &path)?;
-        let (file, version) = open_source(&path)?;
-        assert_eq!(
-            cache.digest(&path, &file, &version)?.id,
-            ContentId::of(b"version2")
-        );
-        fs::write(&path, b"version3")?;
-        let (file, version) = open_source(&path)?;
-        assert_eq!(
-            cache.digest(&path, &file, &version)?.id,
-            ContentId::of(b"version3")
-        );
-        let other = temp.path().join("other");
-        fs::write(&other, b"other")?;
-        let (file, version) = open_source(&other)?;
-        cache.digest(&other, &file, &version)?;
-        let entries = cache
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned memo"))?;
-        assert_eq!(entries.by_path.len(), 1);
-        assert!(!entries.by_path.contains_key(&path));
-        drop(entries);
-        Ok(())
+        Ok(move || {
+            let cache = SourceDigestCache::new(NonZeroUsize::MIN);
+            let (mut file, version) = open_source(&path)?;
+            let initial = cache.digest(&path, &file, &version)?;
+            assert_eq!(initial.id, ContentId::of(b"version1"));
+            file.seek(SeekFrom::Start(0))?;
+            assert_eq!(cache.digest(&path, &file, &version)?, initial);
+            assert_eq!(
+                file.stream_position()?,
+                0,
+                "warm digest must not read source"
+            );
+            let replacement = dir.join("replacement");
+            fs::write(&replacement, b"version2")?;
+            fs::rename(&replacement, &path)?;
+            let (file, version) = open_source(&path)?;
+            assert_eq!(
+                cache.digest(&path, &file, &version)?.id,
+                ContentId::of(b"version2")
+            );
+            fs::write(&path, b"version3")?;
+            let (file, version) = open_source(&path)?;
+            assert_eq!(
+                cache.digest(&path, &file, &version)?.id,
+                ContentId::of(b"version3")
+            );
+            let other = dir.join("other");
+            fs::write(&other, b"other")?;
+            let (file, version) = open_source(&other)?;
+            cache.digest(&other, &file, &version)?;
+            let entries = cache
+                .entries
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned memo"))?;
+            assert_eq!(entries.by_path.len(), 1);
+            assert!(!entries.by_path.contains_key(&path));
+            drop(entries);
+            Ok(())
+        })
     }
 }

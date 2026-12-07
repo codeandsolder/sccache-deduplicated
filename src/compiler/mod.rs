@@ -16,6 +16,7 @@
 mod args;
 mod c;
 mod c_driver_environment;
+mod c_tokens;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod c_toolchain;
 mod canonical_native;
@@ -26,6 +27,21 @@ mod clang;
 mod clippy_policy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod discovery;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod driver_plan;
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod probe;
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod probe_memo;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;
@@ -34,12 +50,28 @@ mod diab;
 #[cfg(target_os = "linux")]
 pub mod dynamic_dependencies;
 mod gcc;
+mod input_evidence;
 mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub use native::{CompilerPackagingPolicy, NativeCompilerClient};
+pub mod preparation;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub use native::NativeCompilerClient;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod packaging;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub use packaging::NativePackaging;
 mod native_archive;
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    feature = "dist-server",
+    target_os = "linux"
+))]
+pub use native_archive::projection_archive_fixture;
+mod native_command;
+pub use native_command::NativeCommand;
 mod nvcc;
 mod nvhpc;
 mod ptxas;
@@ -54,8 +86,6 @@ mod rust_native_library;
 mod rust_response;
 mod rust_target;
 mod tasking_vx;
-#[macro_use]
-mod counted_array;
 
 pub use crate::compiler::c::CCompilerKind;
 pub use crate::compiler::core::*;
@@ -93,10 +123,41 @@ fn unsupported_compilation_is_not_a_query() {
         &args(&["--emit=asm", "main.rs"]),
         cwd
     ));
+}
+
+#[test]
+fn c_driver_query_classification() {
+    use std::{ffi::OsString, path::Path};
+    let cwd = Path::new("/");
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
         let kind = CompilerKind::C(kind);
         for command in [
             &["-E", "probe.c"][..],
+            &["-Wpacked", "-E", "-x", "c", "-"],
+            &[
+                "-Wpointer-arith",
+                "-Wparentheses",
+                "-Wpadded",
+                "-Wpedantic",
+                "-E",
+                "-x",
+                "c",
+                "-",
+            ],
+            &["-Wp,-MMD,./.missing-syscalls.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,probe.o", "-Wp,-MD,probe.d", "-E", "probe.c"],
+            &["-Wp,-MMD,probe.d,-MP", "-E", "probe.c"],
+            &["-Wp,-MMD,-load", "-E", "-x", "c", "-"],
+            &[
+                "-Wp,-MMD,probe.d",
+                "-Xpreprocessor",
+                "-MT",
+                "-Xpreprocessor",
+                "probe.o",
+                "-E",
+                "probe.c",
+            ],
             &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
             &["-M", "probe.c"],
             &["-###", "probe.c", "-o", "probe"],
@@ -114,6 +175,24 @@ fn unsupported_compilation_is_not_a_query() {
             &["-Xclang", "-E", "probe.c"],
             &["-E", "@opaque.rsp"],
             &["-E", "-fplugin=plugin.so", "probe.c"],
+            &["-Wp,-MD,side-effect.d", "-c", "probe.c"],
+            &["-print-resource-dir", "-Wp,-MD,side-effect.d"],
+            &["-E", "-Wp,-MD", "probe.c"],
+            &["-E", "-Wp,-MMD,", "probe.c"],
+            &["-E", "-Wp,-MMD,@opaque.rsp", "probe.c"],
+            &[
+                "-E",
+                "-Wp,-MMD,probe.d",
+                "-Xpreprocessor",
+                "-load",
+                "probe.c",
+            ],
+            &["-E", "-Wp,-MMD,-load,plugin.so", "probe.c"],
+            &["-E", "-Wp,-MMD,probe.d,-load,plugin.so", "probe.c"],
+            &["-E", "-Wp,-MMD,probe.d", "-fplugin=plugin.so", "probe.c"],
+            &["-E", "-Wp", "probe.c"],
+            &["-E", "-Xpreprocessor", "-load", "probe.c"],
+            &["-E", "-Wp,-DTEST", "probe.c"],
             &["-c", "--", "-E"],
         ] {
             assert!(
@@ -122,6 +201,42 @@ fn unsupported_compilation_is_not_a_query() {
             );
         }
     }
+}
+
+#[test]
+fn compiler_specific_dependency_forwarding_queries() {
+    use std::{ffi::OsString, path::Path};
+    let cwd = Path::new("/");
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    for command in [
+        &["-Wp,-MMD", "-Wp,probe.d", "-E", "-x", "c", "-"][..],
+        &[
+            "-Xpreprocessor",
+            "-MMD",
+            "-Xpreprocessor",
+            "probe.d",
+            "-E",
+            "probe.c",
+        ],
+    ] {
+        assert!(
+            is_compiler_query(&CompilerKind::C(CCompilerKind::Gcc), &args(command), cwd),
+            "{command:?}"
+        );
+    }
+    assert!(is_compiler_query(
+        &CompilerKind::C(CCompilerKind::Clang),
+        &args(&[
+            "-Xpreprocessor",
+            "-dependency-file",
+            "-Xpreprocessor",
+            "probe.d",
+            "-MMD",
+            "-E",
+            "probe.c"
+        ]),
+        cwd
+    ));
     assert!(!is_compiler_query(
         &CompilerKind::C(CCompilerKind::Gcc),
         &args(&["main.c", "-o", "main"]),

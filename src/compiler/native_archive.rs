@@ -1,15 +1,14 @@
 //! Selected native archive inputs and deterministic worker serialization.
 //! All uses share the same member and index semantics; only the bytes actually
 //! consumed by the compiler determine the identity.
+use crate::build_runtime::ContentId;
 use crate::errors::{Context, Result};
-use crate::util::{Digest, debug_display, fmt_duration_as_secs, hash_input_batch};
+use crate::util::{CompilerKeyHasher, debug_display, fmt_duration_as_secs, hash_input_batch};
 use fs_err as fs;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use std::{
-    borrow::Cow,
     ffi::OsStr,
-    io::Write,
     path::{Path, PathBuf},
     str, time,
 };
@@ -24,7 +23,7 @@ pub struct ThinArchiveMember {
 
 #[derive(Debug)]
 pub struct ArchiveIdentity {
-    pub digest: String,
+    pub digest: ContentId,
     pub external_members: Vec<ThinArchiveMember>,
     /// If present, these exact canonical bytes replace the original in the worker.
     pub generated: Option<Vec<u8>>,
@@ -102,7 +101,7 @@ fn hash_archive(
                 normalize_archive_headers(&mut archive)
             }
         };
-        let mut digest = Digest::new();
+        let mut digest = CompilerKeyHasher::new();
         digest.delimiter(match usage {
             ArchiveUse::Packed => b"packed-native-archive-v2",
             ArchiveUse::Link => b"linked-native-archive-v2",
@@ -283,7 +282,7 @@ fn hash_fat_archive<A: FatArch>(
     }
     // Unknown/non-macOS consumers cannot be equated to an arbitrary slice.
     // Keep architecture association and slice boundaries explicit.
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.delimiter(b"fat-archive-v2");
     let mut external_members = Vec::new();
     for arch in arches {
@@ -302,7 +301,7 @@ fn hash_fat_archive<A: FatArch>(
 
 fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
     let archive = ArchiveFile::parse(data)?;
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.delimiter(b"archive-members-v2");
     let mut external_members = Vec::new();
     for entry in archive.members() {
@@ -340,205 +339,21 @@ fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
     })
 }
 
-/// GNU archives have a complete symbol-to-member index. Represent each
-/// symbol by its member ordinal, then serialize a deterministic archive with
-/// fresh offsets. This also makes packed thin archives self-contained.
 fn canonical_gnu_archive(path: &Path, data: &[u8]) -> Result<Option<Vec<u8>>> {
-    use object::read::archive::ArchiveKind;
-    let Ok(archive) = ArchiveFile::parse(data) else {
-        return Ok(None);
-    };
-    if !archive.is_thin() && !matches!(archive.kind(), ArchiveKind::Gnu | ArchiveKind::Gnu64) {
-        return Ok(None);
-    }
-    let mut members = Vec::new();
-    let mut ordinals = std::collections::HashMap::new();
-    let base = data.as_ptr().addr();
-    for (ordinal, member) in archive.members().enumerate() {
-        let member = member?;
-        let header = member
-            .header()
-            .context("GNU archive member has no standard header")?;
-        let offset = std::ptr::from_ref(header)
-            .addr()
-            .checked_sub(base)
-            .context("archive header outside data")?;
-        ordinals.insert(u64::try_from(offset)?, ordinal);
-        let name = member.name();
-        let content = if member.is_thin() {
-            Cow::Owned(fs::read(
-                path.parent()
-                    .context("archive has no parent")?
-                    .join(str::from_utf8(name)?),
-            )?)
-        } else {
-            Cow::Borrowed(member.data(data)?)
-        };
-        members.push((name, content));
-    }
-    let symbols = archive
-        .symbols()?
-        .map(|symbols| {
-            symbols
-                .map(|symbol| {
-                    let symbol = symbol?;
-                    let ordinal = *ordinals
-                        .get(&symbol.offset().0)
-                        .context("archive symbol references missing member")?;
-                    Ok((symbol.name(), ordinal))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    Ok(Some(write_gnu_archive(&members, symbols.as_deref())?))
-}
-
-/// Canonical GNU serialization preserves member and symbol order, supports
-/// arbitrary GNU extended member names, and chooses the smallest valid
-/// index word width. Index offsets are recomputed, not hashed as inputs.
-type GnuMember<'a> = (&'a [u8], Cow<'a, [u8]>);
-
-fn write_gnu_archive(
-    members: &[GnuMember<'_>],
-    symbols: Option<&[(&[u8], usize)]>,
-) -> Result<Vec<u8>> {
-    let (headers, names) = gnu_member_headers(members)?;
-    let symbol_name_bytes = symbols.map_or(0, |symbols| {
-        symbols.iter().map(|(name, _)| name.len() + 1).sum()
-    });
-    let offsets_for = |word: usize| -> Result<Vec<usize>> {
-        let mut offset = 8usize;
-        if let Some(symbols) = symbols {
-            offset = offset
-                .checked_add(gnu_record_size(
-                    word.checked_mul(symbols.len() + 1)
-                        .context("archive index too large")?
-                        .checked_add(symbol_name_bytes)
-                        .context("archive index too large")?,
-                )?)
-                .context("archive too large")?;
-        }
-        if symbols.is_none() || !names.is_empty() {
-            offset = offset
-                .checked_add(gnu_record_size(names.len())?)
-                .context("archive too large")?;
-        }
-        let mut offsets = Vec::with_capacity(members.len());
-        for (_, bytes) in members {
-            offsets.push(offset);
-            offset = offset
-                .checked_add(gnu_record_size(bytes.len())?)
-                .context("archive too large")?;
-        }
-        Ok(offsets)
-    };
-    let mut word = 4usize;
-    let mut offsets = offsets_for(word)?;
-    if offsets.iter().any(|offset| u32::try_from(*offset).is_err())
-        || symbols.is_some_and(|symbols| u32::try_from(symbols.len()).is_err())
-    {
-        word = 8;
-        offsets = offsets_for(word)?;
-    }
-    let mut output = object::archive::MAGIC.to_vec();
-    if let Some(symbols) = symbols {
-        let mut index = Vec::new();
-        let append_word = |index: &mut Vec<u8>, value: usize| -> Result<()> {
-            if word == 4 {
-                index.extend_from_slice(&u32::try_from(value)?.to_be_bytes());
-            } else {
-                index.extend_from_slice(&u64::try_from(value)?.to_be_bytes());
-            }
-            Ok(())
-        };
-        append_word(&mut index, symbols.len())?;
-        for (_, ordinal) in symbols {
-            append_word(&mut index, offsets[*ordinal])?;
-        }
-        for (name, _) in symbols {
-            index.extend_from_slice(name);
-            index.push(0);
-        }
-        append_gnu_record(
-            &mut output,
-            if word == 4 { b"/" } else { b"/SYM64/" },
-            &index,
-            true,
-        )?;
-    }
-    if symbols.is_none() || !names.is_empty() {
-        append_gnu_record(&mut output, b"//", &names, true)?;
-    }
-    for ((_, bytes), header) in members.iter().zip(headers) {
-        append_gnu_record(&mut output, &header, bytes, false)?;
-    }
-    Ok(output)
-}
-
-fn gnu_member_headers(members: &[GnuMember<'_>]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
-    let mut names = Vec::new();
-    let mut name_offsets = std::collections::HashMap::new();
-    let mut headers = Vec::new();
-    for (name, _) in members {
-        if !name.is_empty()
-            && name.len() < 16
-            && !name.contains(&b'/')
-            && !name.contains(&b'\n')
-            && !name.starts_with(b"#1/")
-        {
-            let mut short = name.to_vec();
-            short.push(b'/');
-            headers.push(short);
-        } else {
-            anyhow::ensure!(
-                !name.windows(2).any(|pair| pair == b"/\n"),
-                "unrepresentable GNU archive member name"
-            );
-            let offset = *name_offsets.entry(*name).or_insert_with(|| {
-                let offset = names.len();
-                names.extend_from_slice(name);
-                names.extend_from_slice(b"/\n");
-                offset
-            });
-            headers.push(format!("/{offset}").into_bytes());
-        }
-    }
-    Ok((headers, names))
-}
-
-fn gnu_record_size(size: usize) -> Result<usize> {
-    60usize
-        .checked_add(size)
-        .and_then(|size| size.checked_add(size % 2))
-        .context("archive member too large")
-}
-
-fn append_gnu_record(output: &mut Vec<u8>, name: &[u8], bytes: &[u8], special: bool) -> Result<()> {
-    anyhow::ensure!(
-        name.len() <= 16 && u64::try_from(bytes.len())? <= 9_999_999_999u64,
-        "archive member exceeds GNU header limits"
-    );
-    output.extend_from_slice(name);
-    output.extend(std::iter::repeat_n(b' ', 16 - name.len()));
-    writeln!(
-        output,
-        "{:<12}{:<6}{:<6}{:<8}{:<10}`",
-        0,
-        0,
-        0,
-        if special { "0" } else { "644" },
-        bytes.len()
-    )?;
-    output.extend_from_slice(bytes);
-    if bytes.len() % 2 != 0 {
-        output.push(b'\n');
-    }
-    Ok(())
+    sccache_build::archive::canonical_gnu_archive(data, |name| {
+        Ok(fs::read(
+            path.parent()
+                .context("archive has no parent")?
+                .join(str::from_utf8(name)?),
+        )?)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sccache_build::archive::{GnuMember, write_gnu_archive};
+    use std::borrow::Cow;
     fn archive_bytes(name: &[u8], data: &[u8], mtime: u64) -> anyhow::Result<Vec<u8>> {
         let mut builder = ar::Builder::new(Vec::new());
         let mut header = ar::Header::new(name.to_vec(), u64::try_from(data.len())?);
@@ -550,7 +365,7 @@ mod tests {
     #[test]
     fn archive_identity_frames_members_and_ignores_timestamps() -> anyhow::Result<()> {
         let path = Path::new("/lib.a");
-        let digest = |name: &[u8], data: &[u8], time| -> anyhow::Result<String> {
+        let digest = |name: &[u8], data: &[u8], time| -> anyhow::Result<ContentId> {
             Ok(super::hash_regular_archive(path, &archive_bytes(name, data, time)?)?.digest)
         };
         assert_eq!(digest(b"a", b"bc", 1)?, digest(b"a", b"bc", 2)?);
@@ -784,3 +599,13 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+mod projection_tests;
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    feature = "dist-server",
+    target_os = "linux"
+))]
+pub use projection_tests::projection_archive_fixture;

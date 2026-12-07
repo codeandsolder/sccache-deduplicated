@@ -10,16 +10,19 @@ use std::{
 };
 
 use anyhow::ensure;
-use object::{Object, read::ReadCache};
 
 use crate::{
     dist::pkg::ToolchainPackageBuilder,
     errors::{Context, Result},
 };
 
+use super::dynamic_dependencies::{
+    ElfLoader, Selection, loader_environment, loader_prefix, musl_loader, selected_libraries,
+    selection_files,
+};
+
 struct LoaderProbe {
-    executable: PathBuf,
-    interpreter: Option<PathBuf>,
+    loader: ElfLoader,
     plugins: Option<LinkerPlugins>,
 }
 
@@ -32,98 +35,32 @@ pub(super) struct LinkerPlugins {
     pub gold: bool,
 }
 
-type Selection = BTreeMap<Vec<u8>, PathBuf>;
-
 impl LoaderProbe {
+    #[cfg(test)]
     fn open(executable: PathBuf, cwd: &Path) -> Result<Self> {
-        let cache = ReadCache::new(fs_err::File::open(&executable)?);
-        let file = object::File::parse(&cache).with_context(|| {
-            format!(
-                "compiler helper {} is not a supported ELF executable; automatic packaging requires a declared executable closure",
-                executable.display()
-            )
-        })?;
-        let interpreter = crate::build_runtime::executable::elf_interpreter(&file, &cache)?
-            .map(|path| cwd.join(path));
-        if interpreter.is_none() {
-            ensure!(
-                file.imports()?.next().is_none(),
-                "ELF helper without interpreter has unresolved imports"
-            );
-        }
         Ok(Self {
-            executable,
-            interpreter,
+            loader: ElfLoader::open(executable, cwd)?,
             plugins: None,
         })
     }
 
     fn resolve(
         &self,
-        environment: &[(OsString, OsString)],
+        environment: &BTreeMap<OsString, OsString>,
         cwd: &Path,
-        loader_path: Option<&OsStr>,
         host_cache: bool,
     ) -> Result<Selection> {
-        let Some(interpreter) = &self.interpreter else {
-            ensure!(
-                self.plugins.is_none(),
-                "plugin linker has no dynamic ELF interpreter"
-            );
-            return Ok(Selection::new());
-        };
-        let environment = loader_environment(environment, loader_path);
-        let mut command = process::Command::new(interpreter);
-        command.current_dir(cwd).env_clear().envs(&environment);
-        let prefix = loader_prefix(interpreter, host_cache);
-        command.args(&prefix);
-        let output = command
-            .arg("--list")
-            .arg(&self.executable)
-            .stdin(process::Stdio::piped())
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "loader could not resolve {}: {}",
-            self.executable.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut selected = parse_selection(&output.stdout, cwd)?;
-        selected.insert(b"\0interpreter".to_vec(), interpreter.clone());
+        let mut selected = self.loader.resolve(environment, cwd, host_cache)?;
         if let Some(plugins) = &self.plugins {
-            selected.extend(plugins.resolve(interpreter, &prefix, &environment, cwd)?);
+            let interpreter = self
+                .loader
+                .interpreter
+                .as_ref()
+                .context("plugin linker has no dynamic ELF interpreter")?;
+            let prefix = loader_prefix(interpreter, host_cache);
+            selected.extend(plugins.resolve(interpreter, &prefix, environment, cwd)?);
         }
         Ok(selected)
-    }
-}
-
-fn loader_environment(
-    environment: &[(OsString, OsString)],
-    loader_path: Option<&OsStr>,
-) -> BTreeMap<OsString, OsString> {
-    let mut result = environment
-        .iter()
-        .filter(|(name, _)| name != "LD_LIBRARY_PATH")
-        .cloned()
-        .collect::<BTreeMap<_, _>>();
-    if let Some(path) = loader_path {
-        result.insert("LD_LIBRARY_PATH".into(), path.to_owned());
-    }
-    result
-}
-
-fn musl_loader(interpreter: &Path) -> bool {
-    interpreter
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-musl-"))
-}
-
-fn loader_prefix(interpreter: &Path, host_cache: bool) -> Vec<OsString> {
-    // The host cache is deliberately absent from the immutable worker.
-    if !host_cache && !musl_loader(interpreter) {
-        vec!["--inhibit-cache".into()]
-    } else {
-        Vec::new()
     }
 }
 
@@ -160,19 +97,16 @@ impl LinkerPlugins {
         // even if two plugin configurations touch the same file set.
         environment.remove(OsStr::new("LD_DEBUG_OUTPUT"));
         environment.remove(OsStr::new("LD_DEBUG"));
-        let tracee_environment = if musl_loader(interpreter) {
-            &[][..]
-        } else {
-            &["LD_DEBUG=files"][..]
-        };
-        let (output, observed) = DiscoveryPaths::query_with_tracee_environment(
+        if !musl_loader(interpreter) {
+            environment.insert("LD_DEBUG".into(), "files".into());
+        }
+        let (output, observed) = DiscoveryPaths::query_in_environment(
             interpreter,
             &arguments,
             cwd,
             &environment,
             private.path(),
             None,
-            tracee_environment,
         )?;
         let expected = if self.gold {
             gold_empty_probe(&output)
@@ -245,40 +179,6 @@ fn initialized_libraries(stderr: &[u8], cwd: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn parse_selection(output: &[u8], cwd: &Path) -> Result<Selection> {
-    let mut result = BTreeMap::new();
-    for line in output.split(|&byte| byte == b'\n') {
-        let line = line.trim_ascii();
-        let Some(end) = line.windows(2).rposition(|part| part == b" (") else {
-            ensure!(
-                !line.ends_with(b"=> not found"),
-                "unresolved ELF dependency"
-            );
-            continue;
-        };
-        let entry = &line[..end];
-        let (name, path) = if let Some(split) = entry.windows(3).position(|part| part == b" =>") {
-            (&entry[..split], entry[split + 3..].trim_ascii())
-        } else if entry.starts_with(b"/") {
-            (entry, entry)
-        } else {
-            // Linux's virtual DSO has no package file.
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-        let path = cwd.join(Path::new(OsStr::from_bytes(path)));
-        ensure!(
-            path.is_file(),
-            "loader returned unavailable dependency {}",
-            path.display()
-        );
-        result.insert(name.to_vec(), path);
-    }
-    Ok(result)
-}
-
 fn resolve(
     probes: &[LoaderProbe],
     environment: &[(OsString, OsString)],
@@ -286,30 +186,51 @@ fn resolve(
     path: Option<&OsStr>,
     host_cache: bool,
 ) -> Result<Vec<Selection>> {
+    let environment = loader_environment(environment, path);
     probes
         .iter()
-        .map(|probe| probe.resolve(environment, cwd, path, host_cache))
+        .map(|probe| probe.resolve(&environment, cwd, host_cache))
+        .collect()
+}
+
+fn canonicalize_selection(selection: &Selection) -> Result<Selection> {
+    selection
+        .iter()
+        .map(|(name, path)| {
+            let path = path.canonicalize()?;
+            let key = if name.starts_with(b"\0plugin-read:") {
+                [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat()
+            } else {
+                name.clone()
+            };
+            Ok((key, path))
+        })
         .collect()
 }
 
 fn canonical_selection(selections: &[Selection]) -> Result<Vec<Selection>> {
-    selections
-        .iter()
-        .map(|selection| {
-            selection
-                .iter()
-                .map(|(name, path)| {
-                    let path = path.canonicalize()?;
-                    let key = if name.starts_with(b"\0plugin-read:") {
-                        [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat()
-                    } else {
-                        name.clone()
-                    };
-                    Ok((key, path))
-                })
-                .collect()
-        })
-        .collect()
+    selections.iter().map(canonicalize_selection).collect()
+}
+
+/// Reject a candidate as soon as one executable observes a different
+/// closure. The returned selections retain their original path spellings
+/// and order for packaging, rather than the canonical comparison keys.
+fn verify_selections(
+    expected: &[Selection],
+    actual: impl ExactSizeIterator<Item = Result<Selection>>,
+) -> Option<Vec<Selection>> {
+    if actual.len() != expected.len() {
+        return None;
+    }
+    let mut verified = Vec::with_capacity(expected.len());
+    for (expected, actual) in expected.iter().zip(actual) {
+        let actual = actual.ok()?;
+        if canonicalize_selection(&actual).ok()? != *expected {
+            return None;
+        }
+        verified.push(actual);
+    }
+    Some(verified)
 }
 
 /// Build an explicit search list from the dependencies actually selected,
@@ -328,88 +249,106 @@ fn search_contract(
         .map(|(_, value)| value.as_os_str());
     let expected = resolve(probes, environment, cwd, caller, true)?;
     let canonical = canonical_selection(&expected)?;
-    let equivalent = |path: Option<&OsStr>| -> Option<Vec<Selection>> {
-        let actual = resolve(probes, environment, cwd, path, false).ok()?;
-        (canonical_selection(&actual).ok()? == canonical && compatible(path)).then_some(actual)
+    select_verified_search(&expected, caller, |path| {
+        let environment = loader_environment(environment, path);
+        let actual = verify_selections(
+            &canonical,
+            probes
+                .iter()
+                .map(|probe| probe.resolve(&environment, cwd, false)),
+        )?;
+        compatible(path).then_some(actual)
+    })
+}
+
+type SearchSelection = (Option<Vec<u8>>, Vec<Selection>);
+
+fn selected_library_directories(expected: &[Selection]) -> Result<Vec<Vec<u8>>> {
+    let mut directories = BTreeSet::new();
+    for selection in expected {
+        for path in selection.values() {
+            directories.insert(path.parent().context("library has no parent")?);
+        }
+    }
+    Ok(directories
+        .into_iter()
+        .map(|path| path.as_os_str().as_bytes().to_vec())
+        .collect())
+}
+
+fn search_path(entries: &[Vec<u8>]) -> Option<Vec<u8>> {
+    (!entries.is_empty()).then(|| entries.join(&b':'))
+}
+
+/// Keep the actual resolution returned by the accepted candidate. Every
+/// rejected path is checked at most once during this reconstruction; nothing
+/// is retained between independent toolchain preparations.
+fn select_verified_search(
+    expected: &[Selection],
+    caller: Option<&OsStr>,
+    mut equivalent: impl FnMut(Option<&OsStr>) -> Option<Vec<Selection>>,
+) -> Result<SearchSelection> {
+    // Bound per-candidate rejection metadata to a content identity, rather
+    // than retaining a quadratic number of bytes of overlapping paths.
+    let mut rejected = BTreeSet::new();
+    let mut attempt = |path: Option<Vec<u8>>| -> Option<SearchSelection> {
+        let id = path.as_deref().map(crate::build_runtime::ContentId::of);
+        if rejected.contains(&id) {
+            return None;
+        }
+        equivalent(path.as_deref().map(OsStr::from_bytes)).map_or_else(
+            || {
+                rejected.insert(id);
+                None
+            },
+            |selected| Some((path, selected)),
+        )
     };
-    if let Some(selected) = equivalent(None) {
-        return Ok((None, selected));
+    if let Some(selected) = attempt(None) {
+        return Ok(selected);
     }
 
     // Only directories of selected dependency files can be relevant. The
     // loader's configured directories are represented explicitly, rather
     // than shipping a host-global cache or a Cargo-specific blacklist.
-    let mut selected_dirs = BTreeSet::new();
-    for selection in &expected {
-        for path in selection.values() {
-            selected_dirs.insert(path.parent().context("library has no parent")?.to_owned());
-        }
-    }
-    let mut entries = selected_dirs
-        .into_iter()
-        .map(|path| path.as_os_str().as_bytes().to_vec())
-        .collect::<Vec<_>>();
+    let mut entries = selected_library_directories(expected)?;
+    let mut selected = attempt(search_path(&entries));
+
     // Preserve selection precedence if different helper libraries have
     // colliding names, or the linker uses this same variable for DT_NEEDED
     // lookup. Consider the original caller search before adding directories.
-    let joined = |entries: &[Vec<u8>]| entries.join(&b':');
-    let equivalent_entries = |entries: &[Vec<u8>]| {
-        let path = joined(entries);
-        equivalent((!entries.is_empty()).then(|| OsStr::from_bytes(&path)))
-    };
-    if equivalent_entries(&entries).is_none() {
+    if selected.is_none() {
         let mut priority = caller.map_or_else(Vec::new, |path| {
             path.as_bytes()
                 .split(|&byte| matches!(byte, b':' | b';'))
                 .map(<[u8]>::to_vec)
                 .collect()
         });
-        if equivalent_entries(&priority).is_none() {
+        selected = attempt(search_path(&priority));
+        if selected.is_none() {
             priority.append(&mut entries);
+            selected = attempt(search_path(&priority));
         }
         entries = priority;
     }
-    if equivalent_entries(&entries).is_none() {
+    let Some(mut selected) = selected else {
         // An opaque consumer may require the exact original spelling,
         // including semicolon delimiters and duplicate/empty components.
-        let selected = equivalent(caller).context(
+        return attempt(caller.map(|path| path.as_bytes().to_vec())).context(
             "could not reconstruct caller ELF and linker selection without host loader cache",
-        )?;
-        return Ok((caller.map(|path| path.as_bytes().to_vec()), selected));
-    }
+        );
+    };
     // Remove redundant entries by comparing the actual loader output for
     // every selected executable, not by guessing from directory existence.
-    let mut index = entries.len();
-    while index != 0 {
-        index -= 1;
+    for index in (0..entries.len()).rev() {
         let removed = entries.remove(index);
-        if equivalent_entries(&entries).is_none() {
+        if let Some(candidate) = attempt(search_path(&entries)) {
+            selected = candidate;
+        } else {
             entries.insert(index, removed);
         }
     }
-    let selected = equivalent_entries(&entries).context(
-        "could not reconstruct caller ELF and linker selection without host loader cache",
-    )?;
-    Ok(((!entries.is_empty()).then(|| joined(&entries)), selected))
-}
-
-/// Resolve the actual loader-selected files in requested-library-name order.
-/// Result identity can use this without constructing a delivery package.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) fn selected_loader_files(
-    executable: &Path,
-    environment: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Result<Vec<PathBuf>> {
-    let path = environment
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "LD_LIBRARY_PATH")
-        .map(|(_, value)| value.as_os_str());
-    Ok(LoaderProbe::open(executable.to_owned(), cwd)?
-        .resolve(environment, cwd, path, true)?
-        .into_values()
-        .collect())
+    Ok(selected)
 }
 
 /// The native platform supplies the core language and OS runtime. All other
@@ -455,9 +394,22 @@ pub(super) fn selected_compiler_libraries(
     cwd: &Path,
     private_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    compiler_code_paths(
+        &selected_libraries(executable, environment, cwd)?,
+        private_root,
+    )
+}
+
+/// Project the verified runtime closure onto compiler implementation code,
+/// excluding only the fixed platform's ordinary system runtime.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn compiler_code_paths(
+    libraries: &[PathBuf],
+    private_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
-    for path in selected_loader_files(executable, environment, cwd)? {
+    for path in libraries {
         let path = path.canonicalize()?;
         if is_compiler_code_library(&path, private_root) && seen.insert(path.clone()) {
             selected.push(path);
@@ -483,21 +435,25 @@ fn executable_loader_probes(
     builder: &mut ToolchainPackageBuilder,
     executables: &[PathBuf],
     cwd: &Path,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
 ) -> Result<Vec<LoaderProbe>> {
-    let mut pending = executables.iter().cloned().collect::<BTreeSet<_>>();
+    let mut requested = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut probes = Vec::new();
-    while let Some(executable) = pending.pop_first() {
-        if !seen.insert(executable.clone()) {
+    for executable in executables {
+        if !requested.insert(executable) {
             continue;
         }
-        if let Some(interpreter) =
-            crate::build_runtime::executable::script_interpreter(&executable)?
-        {
-            builder.add_file(executable)?;
-            pending.insert(cwd.join(interpreter));
-        } else {
-            probes.push(LoaderProbe::open(executable, cwd)?);
+        let (scripts, loader) = ElfLoader::chain(executable, cwd)?;
+        for script in scripts {
+            observe(&script, &[])?;
+            builder.add_file(script)?;
+        }
+        if seen.insert(loader.executable.clone()) {
+            probes.push(LoaderProbe {
+                loader,
+                plugins: None,
+            });
         }
     }
     Ok(probes)
@@ -514,35 +470,52 @@ pub(super) fn prepare_loader_search_with(
     plugins: Option<LinkerPlugins>,
     compatible: &dyn Fn(Option<&OsStr>) -> bool,
 ) -> Result<Option<Vec<u8>>> {
+    prepare_loader_search_observed(
+        builder,
+        executables,
+        environment,
+        cwd,
+        plugins,
+        compatible,
+        &mut |_, _| Ok(()),
+    )
+}
+
+fn prepare_loader_search_observed(
+    builder: &mut ToolchainPackageBuilder,
+    executables: &[PathBuf],
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+    plugins: Option<LinkerPlugins>,
+    compatible: &dyn Fn(Option<&OsStr>) -> bool,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
     ensure!(
         !environment.iter().any(|(name, value)| {
             matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
         }),
         "arbitrary loader extensions require an explicit executable closure"
     );
-    let mut probes = executable_loader_probes(builder, executables, cwd)?;
+    let mut probes = executable_loader_probes(builder, executables, cwd, observe)?;
     if let Some(plugins) = plugins {
         let probe = probes
             .iter_mut()
-            .find(|probe| probe.executable == plugins.linker)
+            .find(|probe| probe.loader.executable == plugins.linker)
             .context("selected plugin linker is absent from tool closure")?;
         probe.plugins = Some(plugins);
     }
-    let (libraries, selected) = search_contract(&probes, environment, cwd, compatible)?;
+    let (libraries, selected) = {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let _interval = TraceInterval::new(IntervalKind::NativeLoaderSearch);
+        search_contract(&probes, environment, cwd, compatible)?
+    };
     for (probe, closure) in probes.iter().zip(selected) {
-        if let Some(name) = probe.interpreter.as_ref().and_then(|path| path.file_name())
-            && let Some(prefix) = name.as_bytes().strip_suffix(b".so.1")
-            && prefix.starts_with(b"ld-musl-")
-        {
-            let config = Path::new("/etc")
-                .join(OsStr::from_bytes(prefix))
-                .with_extension("path");
-            if config.is_file() {
-                builder.add_file(config)?;
-            }
+        if let Some(config) = probe.loader.configuration_file() {
+            builder.add_file(config)?;
         }
-        let libraries = closure.into_values().collect::<Vec<_>>();
-        builder.add_resolved_executable(&probe.executable, &libraries)?;
+        let libraries = selection_files(closure)?;
+        observe(&probe.loader.executable, &libraries)?;
+        builder.add_resolved_executable(&probe.loader.executable, &libraries)?;
     }
     Ok(libraries)
 }
@@ -554,8 +527,17 @@ pub(super) fn prepare_search(
     helpers: &[(OsString, PathBuf)],
     environment: &[(OsString, OsString)],
     cwd: &Path,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
 ) -> Result<()> {
-    let libraries = prepare_loader_search(builder, executables, environment, cwd)?;
+    let libraries = prepare_loader_search_observed(
+        builder,
+        executables,
+        environment,
+        cwd,
+        None,
+        &|_| true,
+        observe,
+    )?;
     for (name, path) in helpers {
         builder.add_native_helper(name, path)?;
         builder.add_native_helper(path.file_name().context("helper has no basename")?, path)?;
@@ -568,6 +550,116 @@ pub(super) fn prepare_search(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn fixture_selection() -> Vec<Selection> {
+        vec![BTreeMap::from([
+            (b"liba.so".to_vec(), PathBuf::from("/a/liba.so")),
+            (b"libb.so".to_vec(), PathBuf::from("/b/libb.so")),
+        ])]
+    }
+
+    fn assert_search_attempts(
+        caller: Option<&OsStr>,
+        accepts: impl Fn(Option<&[u8]>) -> bool,
+        expected_path: Option<&[u8]>,
+        expected_attempts: &[Option<&[u8]>],
+    ) -> Result<()> {
+        let mut attempts = Vec::new();
+        let (path, selected) = select_verified_search(&fixture_selection(), caller, |path| {
+            let path = path.map(OsStrExt::as_bytes);
+            attempts.push(path.map(<[u8]>::to_vec));
+            accepts(path).then(|| {
+                vec![BTreeMap::from([(
+                    b"verified".to_vec(),
+                    PathBuf::from(OsStr::from_bytes(path.unwrap_or(b"<default>"))),
+                )])]
+            })
+        })?;
+        assert_eq!(path.as_deref(), expected_path);
+        assert_eq!(
+            selected[0][b"verified".as_slice()].as_os_str().as_bytes(),
+            expected_path.unwrap_or(b"<default>"),
+        );
+        assert_eq!(
+            attempts.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            expected_attempts,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loader_search_retains_verified_resolution_without_repeated_probes() -> Result<()> {
+        assert_search_attempts(None, |path| path.is_none(), None, &[None])?;
+        assert_search_attempts(
+            None,
+            |path| path.is_some_and(|p| p.starts_with(b"/a")),
+            Some(b"/a"),
+            &[None, Some(b"/a:/b"), Some(b"/a")],
+        )?;
+        // A consumer may only accept the caller's exact semicolon spelling.
+        assert_search_attempts(
+            Some(OsStr::new("/x;/y")),
+            |path| path == Some(b"/x;/y"),
+            Some(b"/x;/y"),
+            &[
+                None,
+                Some(b"/a:/b"),
+                Some(b"/x:/y"),
+                Some(b"/x:/y:/a:/b"),
+                Some(b"/x;/y"),
+            ],
+        )?;
+        // A redundant entry can produce the same rejected path twice.
+        assert_search_attempts(
+            Some(OsStr::new("/x:/x")),
+            |path| path == Some(b"/x:/x"),
+            Some(b"/x:/x"),
+            &[None, Some(b"/a:/b"), Some(b"/x:/x"), Some(b"/x")],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn loader_candidate_rejection_stops_at_first_different_selection() -> Result<()> {
+        use std::{cell::Cell, os::unix::fs::symlink};
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        let other = temp.path().join("other");
+        fs::write(&first, b"one")?;
+        fs::write(&other, b"two")?;
+        symlink(&first, &alias)?;
+        let selection = |path: &Path| BTreeMap::from([(b"lib.so".to_vec(), path.to_owned())]);
+        let expected = vec![selection(&first); 4];
+        let expected = canonical_selection(&expected)?;
+        let attempted = Cell::new(0);
+        let actual = [
+            alias.as_path(),
+            other.as_path(),
+            first.as_path(),
+            first.as_path(),
+        ];
+        let result = verify_selections(
+            &expected,
+            actual.iter().map(|path| {
+                attempted.set(attempted.get() + 1);
+                Ok(selection(path))
+            }),
+        );
+        assert!(result.is_none());
+        assert_eq!(attempted.get(), 2);
+
+        let actual = vec![selection(&alias); 4];
+        assert_eq!(
+            verify_selections(&expected, actual.iter().cloned().map(Ok)),
+            Some(actual)
+        );
+        assert!(verify_selections(&expected, std::iter::once(Ok(selection(&first)))).is_none());
+        assert!(
+            verify_selections(&expected, (0..4).map(|_| anyhow::bail!("probe failed"))).is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn selected_compiler_code_includes_distribution_and_private_libraries() {
@@ -595,21 +687,6 @@ mod tests {
             Path::new("/usr/lib/custom/libcode.so"),
             Some(Path::new("/usr/lib/custom"))
         ));
-    }
-
-    #[test]
-    fn loader_selection_parser_preserves_requested_names() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("libprobe.so"), b"fixture")?;
-        let selection = parse_selection(
-            b"linux-vdso.so.1 (0x123)\nlibprobe.so => libprobe.so (0x456)\n",
-            temp.path(),
-        )?;
-        assert_eq!(
-            selection[b"libprobe.so".as_slice()],
-            temp.path().join("libprobe.so")
-        );
-        Ok(())
     }
 
     #[test]

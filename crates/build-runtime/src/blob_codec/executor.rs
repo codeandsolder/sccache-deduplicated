@@ -358,6 +358,59 @@ impl CasCodec {
         retained: T,
         deadline: Option<Instant>,
     ) -> Result<EncodedWindow> {
+        let WindowPlan {
+            lengths,
+            remaining,
+            credit,
+        } = self.plan_window(wire).await?;
+        let (frames, (credit, retained)) =
+            crate::disk::read_file_window(file, offset, lengths.clone(), (credit, retained))
+                .await?;
+        self.submit_window(
+            wire,
+            frames,
+            WindowPlan {
+                lengths,
+                remaining,
+                credit,
+            },
+            retained,
+            deadline,
+        )
+    }
+
+    /// Submit a bounded window from an owned logical reader, such as a
+    /// projected immutable archive. Use the same admission and codec workers
+    /// as raw files; the reader advances exactly once per acquired window.
+    /// No complete intermediate file is required.
+    ///
+    /// # Errors
+    /// Returns I/O, admission, or invalid frame geometry errors.
+    pub async fn read_reader_window<R: Read + Send + 'static, T: Send + 'static>(
+        &self,
+        wire: &mut BlobWireEncoder,
+        mut reader: R,
+        retained: T,
+        deadline: Option<Instant>,
+    ) -> Result<(EncodedWindow, R)> {
+        let plan = self.plan_window(wire).await?;
+        // Credits and the caller's admission guard remain owned by the
+        // blocking read if the network consumer cancels its join.
+        let (reader, plan, frames, retained) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut frames = Vec::with_capacity(plan.lengths.len());
+            for &length in &plan.lengths {
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes)?;
+                frames.push(bytes);
+            }
+            Ok((reader, plan, frames, retained))
+        })
+        .await??;
+        let window = self.submit_window(wire, frames, plan, retained, deadline)?;
+        Ok((window, reader))
+    }
+
+    async fn plan_window(&self, wire: &BlobWireEncoder) -> Result<WindowPlan> {
         let desired = self
             .read_ahead
             .min(usize::try_from(wire.remaining.div_ceil(CHUNK as u64)).unwrap_or(usize::MAX));
@@ -381,9 +434,35 @@ impl CasCodec {
             lengths.push(size);
             remaining -= size as u64;
         }
-        let (frames, (mut credit, retained)) =
-            crate::disk::read_file_window(file, offset, lengths.clone(), (credit, retained))
-                .await?;
+        Ok(WindowPlan {
+            lengths,
+            remaining,
+            credit,
+        })
+    }
+
+    fn submit_window<T: Send + 'static>(
+        &self,
+        wire: &mut BlobWireEncoder,
+        frames: Vec<Vec<u8>>,
+        plan: WindowPlan,
+        retained: T,
+        deadline: Option<Instant>,
+    ) -> Result<EncodedWindow> {
+        let WindowPlan {
+            lengths,
+            remaining,
+            mut credit,
+        } = plan;
+        let count = lengths.len();
+        ensure!(
+            frames.len() == count
+                && frames
+                    .iter()
+                    .zip(&lengths)
+                    .all(|(bytes, &length)| bytes.len() == length),
+            "CAS window frame length mismatch"
+        );
         let permits = (0..count)
             .map(|_| credit.split(1).context("CAS codec credit mismatch"))
             .collect::<Result<Vec<_>>>()?;
@@ -414,6 +493,12 @@ impl CasCodec {
             remaining: count,
         })
     }
+}
+
+struct WindowPlan {
+    lengths: Vec<usize>,
+    remaining: u64,
+    credit: OwnedSemaphorePermit,
 }
 
 struct PendingFrame {
@@ -645,6 +730,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logical_reader_windows_preserve_content_and_release_failed_read_credits() -> Result<()>
+    {
+        let codec = CasCodec::new(&config(3, 2)).await?;
+        let mut plain = vec![0; 2 * CHUNK + 17];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut plain[..CHUNK]);
+        let (mut wire, header) = BlobWireEncoder::new(plain.len() as u64)?;
+        let mut physical = tempfile::tempfile()?;
+        physical.write_all(&header)?;
+        let mut reader = std::io::Cursor::new(plain.clone());
+        while wire.next_frame_size() != 0 {
+            let (mut window, next) = codec
+                .read_reader_window(&mut wire, reader, (), None)
+                .await?;
+            reader = next;
+            while let Some((frame, _)) = window.next_frame().await? {
+                physical.write_all(&frame)?;
+            }
+        }
+        assert_eq!(reader.position(), plain.len() as u64);
+        physical.rewind()?;
+        let mut decoded = Vec::new();
+        BlobReader::open(physical, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
+        assert_eq!(decoded, plain);
+        assert_eq!(codec.credits.available_permits(), 3);
+        assert_eq!(codec.statistics().cpu_frames, 3);
+
+        let (mut truncated, _) = BlobWireEncoder::new(CHUNK as u64)?;
+        assert!(
+            codec
+                .read_reader_window(&mut truncated, std::io::Cursor::new(vec![1]), (), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(truncated.next_frame_size(), CHUNK);
+        assert_eq!(codec.credits.available_permits(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unread_results_charge_credits_and_truncation_releases_them() -> Result<()> {
         let codec = CasCodec::new(&config(2, 2)).await?;
         let mut file = tempfile::tempfile()?;
@@ -724,14 +850,17 @@ mod tests {
         let mut file = tempfile::tempfile()?;
         file.write_all(&vec![0; CHUNK])?;
         let (mut wire, _) = BlobWireEncoder::new(CHUNK as u64)?;
-        let retained = Arc::new(());
+        let (retained, mut retired) = tokio::sync::oneshot::channel::<()>();
         let window = codec
-            .read_window(&mut wire, Arc::new(file), 0, Arc::clone(&retained), None)
+            .read_window(&mut wire, Arc::new(file), 0, retained, None)
             .await?;
         drop(window);
         assert_eq!(codec.credits.available_permits(), 0);
         assert_eq!(codec.statistics().frames, 1);
-        assert_eq!(Arc::strong_count(&retained), 2);
+        assert!(matches!(
+            retired.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         release.send(())?;
         let permit = tokio::time::timeout(
             Duration::from_secs(3),
@@ -739,6 +868,11 @@ mod tests {
         )
         .await??;
         assert_eq!(codec.statistics().frames, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), retired)
+                .await?
+                .is_err()
+        );
         drop(permit);
         Ok(())
     }

@@ -1,9 +1,10 @@
 # Native scheduler cache
 
-The native runtime in `crates/build-runtime` is a separate explicit action
-protocol. It does not reinterpret the archive compiler protocol's keys and
-is not yet the default compiler frontend. Neither enabling the scheduler
-listener nor enabling a worker changes ordinary archive assignments.
+The native runtime in `crates/build-runtime` is the compiler execution and
+result storage contract. The scheduler owns action receipts, placement and
+lease metadata; workers own content-addressed payloads. Compilers execute
+remotely in an isolated runtime, and verified results are delivered from
+their owners. There is no alternate compilation or artifact-cache backend.
 
 ## Content identity and lookup contract
 
@@ -31,17 +32,34 @@ also produces different identities for different write chunk boundaries.
 Do not shrink or replace the stored hash without an explicit format
 revision and measured end-to-end benefit.
 
-## Release epoch and cache lifetime
+### Digest representation
 
-The scheduler metadata catalog and independent peer CAS stores use the rollout
-epoch compiled from the release manifest. The same epoch preserves scheduler
+Compiler frontend inputs, archive identities, toolchain digests and semantic
+result identities carry raw 32-byte BLAKE3 digests. Native actions consume
+the typed semantic identity directly, not a second hash of its text.
+Hexadecimal is standard lowercase and used only when presenting evidence.
+Rust extern identity variants distinguish selected content, pathless lookup
+and unselected operands; optional archive identities are explicitly tagged.
+Package checksums retain their separate SHA-256 representation.
+
+The compiler semantic schema is deliberately incompatible with the former
+text-digest grammar (C 20, Rust 25). No old-key lookup or alternate encoding
+is supported. A coordinated rollout is necessary for consistent action
+identity; raw CAS blob identity and representation are unchanged.
+
+## Persistent cache epoch and rollout lifetime
+
+The scheduler metadata catalog and independent peer CAS stores use the cache
+epoch compiled from the release manifest. This is independent of the rollout
+epoch, which gates coordinated upgrades of wire-incompatible releases. A
+wire-only upgrade does not invalidate stored content. The same cache epoch preserves scheduler
 action receipts and statistics, and peer blobs and tree/package indexes.
 Any different epoch (including a downgrade), or an existing unmarked store,
 invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
 Interrupted cleanup resumes on the next open. The root binding is retained;
 an index associated with a different content directory is rejected rather
-than cleared. Epoch transitions require a coordinated fleet restart.
+than cleared. Cache epoch transitions require a coordinated fleet restart.
 
 ## Action and storage contract
 
@@ -49,8 +67,9 @@ A client describes quiescent files directly, or a store imports verified
 upstream packages and composes a tree. Tree
 manifests preserve byte paths, executable modes, timestamps, symbolic links
 and hardlink topology. Source capture uses descriptor-relative no-follow
-traversal and before/after stat checks; it is not a substitute for a
-filesystem snapshot if the source can change during capture.
+traversal and before/after stat checks. Subsequent hardlink aliases must
+match the first captured inode version. These checks are not a substitute
+for a filesystem snapshot if the source can change during capture.
 
 An `ExecutionSpec` declares an immutable root, immutable tree mounts, exact
 command bytes and environment, a platform contract, and named required or
@@ -68,8 +87,8 @@ trusted after this policy change.
 
 The client prepares manifests directly from mapped source files and generated
 bytes without a local CAS. File metadata is checked before and after hashing
-and again when a missing blob is opened; the scheduler verifies its exact
-digest and length. Sources must remain quiescent across the operation.
+and again when a missing blob is opened; the receiving worker verifies its
+exact digest and length. Sources must remain quiescent across the operation.
 Admission precedes upload: a cache hit does not require input trees to still
 exist, and a miss requests only unknown constituent manifests. Admission
 validates the complete immutable input identities without requiring the
@@ -80,41 +99,23 @@ finishes; it uploads bytes only in response to an explicit content demand.
 
 Assignments include the exact input blob identities and lengths. The worker
 pins resident input content at assignment, including partial trees, and
-acquires only missing content before taking a compiler slot. The scheduler
-serves available blobs directly; a missing blob registers a shared backfill
-flight and returns HTTP 202 while a source is selected. A bounded peer-source
-pool first tries workers whose latest residency summary predicts the blob.
-The peer uses a separate expiring HTTPS capability bound to the exact digest
-and length (not a compilation job token), with its enrolled mTLS identity.
-A short discovery window and bounded source-probe deadlines prevent a stale
-hint or a busy peer service from indefinitely delaying the original client.
-If no peer provides the bytes, the scheduler requests them from an active
-submitting client; claims share the global upload budget. An origin that
-cannot reopen its source can decline the demand, allowing another declared
-source tree, live origin, or another peer lookup to satisfy the same flight.
-Neither peer lookup nor backfill consumes a compiler slot. Peer transfers
-leave one shared upload slot available for direct uploads when the configured
-budget permits. Once the executor has pinned every input, it acknowledges
-staging completion before waiting for CPU capacity. That releases unconsumed
-origin claims and ends the origin's demand polling, including for long-running
-compilations.
+acquires only missing content before taking a compiler slot. Receivers select
+authorized sources: likely resident peers, verified package offers and
+authorized upstream packages, or an active submitting client. Residency
+hints are advisory. Peer blob capabilities are scoped to the recipient and
+exact content identity; the scheduler coordinates authorization and leases,
+not payload relays. Client-originated bytes go directly to the owning worker.
+The worker verifies and pins the complete input closure before execution.
 
 All incoming bytes are length- and digest-verified before publication.
-Individual verified acquisitions survive failures of other blobs, use the
-same deduplicated store, and remain pinned during staging. Interrupted or
-truncated input downloads retry that blob under the existing deadline.
-Indexed trees with missing payloads are repaired rather than requiring an
-entirely new tree; pending-GC content remains usable until actually removed.
-Prepared origins retain alternate verified file locators for identical bytes,
-prefer immutable generated bytes, and can decline a particular source tree
-idempotently. If all available origin locators are declined, the shared demand
-periodically rechecks peer residency until the existing action deadline.
-Interrupted origin uploads release the claim and are retried by polling;
-namespace clients drain an interrupted blob frame before requesting another.
-Only complete digest mismatches or overlong bodies reject the source locator
-(HTTP 422); short streams and storage failures are retryable (HTTP 503).
-A stale residency prediction therefore requires only acquisition of the
-missing content, not a new assignment.
+Individual verified acquisitions survive failures of other blobs and remain
+pinned during staging. Indexed trees with missing payloads are repaired;
+incomplete streams cannot publish content. Prepared origins retain alternate
+verified file locators for identical bytes and prefer immutable generated
+bytes. An origin that cannot reopen a source can decline the demand rather
+than substitute different bytes. Receiver-directed acquisition and result
+ownership are described in [Receiver-directed content transfer](#receiver-directed-content-transfer)
+and [Worker-owned result leases and metadata catalog](#worker-owned-result-leases-and-metadata-catalog).
 
 Rust input fingerprinting and mapped-tree capture share a bounded descriptor
 observation memo owned by one compiler invocation. The same mature inode
@@ -125,12 +126,26 @@ distributed execution, never shared across compile requests, and does not
 replace independent retained-reference authorization or installed-toolchain
 digest catalogs. The existing quiescent-input contract still applies.
 
+Completed native actions emit bounded `native_stage` intervals, including
+the action key, compile/codegen/link-plan/link stage, reuse or refresh mode,
+hit or worker outcome, producer and status. Query these intervals for per-action
+cache statistics: a request root reports its final action key but is classified
+as worker-executed if any stage ran. Root request hit rates and action hit rates
+therefore have different denominators. Scheduler `native_admission` spans
+identify the action and actual decision: hit, missing receipt, unavailable
+owner, refresh, in flight, missing input manifests, busy or error. Missing
+input retries are not counted as compiler misses. Stage intervals can overlap the request's
+exclusive phase timeline and must not be added to it.
+
 Result delivery emits bounded child spans for source planning and slow,
 large, or failed blob deliveries (at most 32 per result). Attributes
 separate global consumer admission, route header and body time across
-attempts, owner discovery, publication waiting, successful decoder queue
+attempts, empty route passes, cooldown skips, failed headers and bodies,
+unavailable replies, owner discovery, retry sleep, publication waiting, successful decoder queue
 and thread CPU time, logical and verified wire bytes, and the successful
-peer/route. Body wall time includes local verification and I/O; decoder
+peer/route and last failed header route. A ranked candidate is rechecked
+against the shared route failure cooldown immediately before delivery, so
+concurrent transfers do not blindly retry known failed paths. Body wall time includes local verification and I/O; decoder
 CPU time is a subset, not an additive phase. These diagnostics do not
 alter the action identity or source negotiation policy.
 
@@ -159,7 +174,14 @@ control request, bounded, and checked for access mode, file type and length.
 Content verification remains mandatory before result acknowledgment or
 origin publication. The executor publishes outputs only after the
 transaction completes. Ordinary namespace clients without a private
-descriptor channel use the verified stream transport.
+descriptor channel use the verified stream transport. An SCM_RIGHTS
+transfer does not grant another UID access to a private FUSE mount:
+Linux can reject even fstat or ftruncate on a passed file. The executor
+classifies the pinned inode by filesystem type before each transfer.
+FUSE input bytes are read by the executor and FUSE destinations are
+written there using the bounded, digest-verified stream. Ordinary files
+in mixed result batches still use direct descriptors. No mount access
+policy is relaxed and the daemon never reopens a caller pathname.
 
 Successful results publish only to the executing worker's CAS. The scheduler
 stores the exact authoritative result manifest, last confirmed owner and
@@ -172,8 +194,8 @@ the last confirmed owner or another live worker. It never restores result
 payloads into its own CAS. A missing complete closure is a cache miss; the
 exclusive action permit authorizes remote compilation. During refresh, readers
 may acquire the previous complete result until the new receipt commits.
-The scheduler still stages input trees and packages in this intermediate
-architecture; its result catalog has no content tables.
+Input and package payloads also remain on peers. The scheduler retains
+only bounded manifests, references, receipts, and lease state.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.
@@ -268,20 +290,21 @@ universally normalized.
 
 ## Configuration
 
-The native scheduler, worker and compiler client are opt-in. All distributed
-RPCs and the dedicated native cache listener use native mutual TLS with the
+Native compilation is the only supported execution contract. The scheduler
+requires a native metadata listener; compute and storage peers own all CAS
+payloads. All distributed RPCs and the dedicated metadata listener use native mutual TLS with the
 scheduler-owned cluster CA (see [Distributed.md](Distributed.md)). Bootstrap
 authorization enrolls a persistent public-key identity. Job and exact-content
 capabilities still scope operations. Configured reliable endpoints are retained
 as fallbacks; authenticated alternate interface addresses are probed and
 selected automatically.
 
-Scheduler configuration example (illustrative resource limits):
+Required scheduler metadata configuration (illustrative resource limits;
+add to the scheduler control configuration in [Distributed.md](Distributed.md)):
 
 ```toml
 [native_cache]
 public_addr = "127.0.0.1:10502"
-directory = "/var/lib/sccache-native/scheduler"
 index_directory = "/var/lib/sccache-native-index/scheduler"
 idle_timeout_secs = 120
 max_sessions = 128
@@ -289,34 +312,28 @@ max_result_bytes = 1073741824
 max_result_blobs = 1024
 max_tree_bytes = 21474836480
 max_tree_blobs = 200000
-max_concurrent_uploads = 64
-max_total_uploads = 128
 http_threads = 256
 max_metadata_bytes = 67108864
+result_catalog_bytes = 536870912
 
-[native_cache.space]
-min_available_bytes = 536870912
-target_available_bytes = 2147483648
-# On a dedicated quota-controlled filesystem, omit resident limits.
-max_evictions_per_pass = 32
-gc_batch = 1024
 ```
 
+The scheduler's `result_catalog_bytes` bounds persistent receipt metadata
+(default 512 MiB). It is independent of `max_metadata_bytes`, which bounds
+RPC metadata and the session manifest cache. Increasing catalog retention
+does not increase per-request or session limits. The database's physical
+allocation includes indexes and storage overhead beyond this logical budget.
+
 Linux native-only worker configuration example (use the reachable scheduler
-cache address, not necessarily the example loopback address). Select
-`builder.type = "native"` in the main worker configuration and omit archive
-`cache_dir` and archive sources. This worker never constructs the legacy
-overlay builder or archive cache, and cannot be scheduled for archive jobs.
-Legacy archive builders and their configuration fields have been removed.
+cache address, not necessarily the example loopback address). Native workers
+own the CAS directly; the removed builder selector and archive cache
+configuration are rejected.
 Workers require Bubblewrap with `--json-status-fd` support. A launch or
 namespace failure is a distinct infrastructure failure, with its bounded
 diagnostic delivered to the caller; compiler exit failures remain ordinary
 failed compilation results.
 
 ```toml
-[builder]
-type = "native"
-
 [native_worker]
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
@@ -355,15 +372,42 @@ optional resident watermarks count allocated blocks (st_blocks × 512) of distin
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
 scratch, shared extents and snapshots. Unknown incoming allocations reserve a
-conservative raw-byte forecast against filesystem headroom only. After fsync
-and content verification the actual inode allocation replaces that forecast.
+conservative raw-byte forecast against filesystem headroom only. After content verification and sealing the inode allocation charge replaces
+that forecast. For filesystems with immediate accounting this is the measured
+st_blocks; Linux ZFS instead uses a provisional encoded-extent charge until
+a natural transaction group completion confirms the measurement. ZFS
+maintenance observes the pool's readable txgs kstat, batches publication
+identities and remeasures at most 4096 completed members per pass. Repair
+and GC share mutation exclusion with reconciliation. Restart waits once for
+pre-existing transactions before rebuilding the ledger. ZFS requires enabled
+transaction history and access to /proc/spl/kstat/zfs/<pool>/txgs. Neither
+per-blob nor maintenance pool sync is forced. sync=disabled still deliberately
+weakens durability. Provisional charges can temporarily overestimate small
+files until reconciliation. Provisional admission refusal does not record
+eviction demand until the staged allocation is confirmed. Group transfers
+retain sealed files and retry after transaction completion; standalone
+staging waits on the pressure path only. Resident-only eviction on ZFS
+uses confirmed resident allocation and excludes unpublished reservations;
+physical free-space reclamation remains independent.
 Verified staging occupies filesystem blocks already, so it is not subtracted
-from free space a second time. Complete publication groups reserve their exact
-allocated bytes against resident capacity; incomplete transfers do not hold
+from free space a second time. Complete publication groups reserve their measured or provisional
+allocation against resident capacity; incomplete transfers do not hold
 resident reservations. A compressed object can therefore fit even when its
 logical size exceeds the resident budget. The dashboard shows forecasts,
 verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
-package trees, fetching missing inputs only. Access frequency and recency are
+package trees, fetching missing inputs only.
+
+Opportunistic result retention is opt-in. Set `native_worker.replication.ephemeral`
+on short-lived compute peers and `native_worker.replication.max_replica_bytes`
+on persistent recipients (a positive logical closure-size bound). The scheduler
+must explicitly allow the recipient identity in `native_cache.replica_receivers`.
+The receiver verifies and retains a complete closure through the ordinary CAS
+without publishing a fabricated action receipt. It charges only missing bytes
+against its measured route costs and declines copies exceeding the cost of one
+observed execution or its existing resource budgets. No result body passes
+through the scheduler. Retention uses ordinary eviction utility and remains
+recoverable through exact owner discovery after the producing peer disappears.
+ Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
 hold admission reservations through publication; their releases are applied
@@ -431,9 +475,10 @@ environment, source text and credentials. When trace logging is disabled,
 workers do not enumerate blobs or serialize JSON for this instrumentation.
 
 On an **isolated, coordinated native canary**, opt into the existing
-`sccache --peer server --syslog trace` logging mode for a **short** window.
-This mode enables other trace targets too, so avoid doing so on the busy
-production workers. Extract the two native events from the canary journal
+`sccache --peer server --log-filter warn,native_cas_replay=trace` logging mode
+for a **short** window (with the normal worker configuration argument).
+The explicit filter targets only the CAS replay trace; the default journal
+logging remains unchanged when no filter is supplied. Extract the two native events from the canary journal
 into a working directory, then compare candidate logical budgets:
 
 ```sh
@@ -485,13 +530,27 @@ reclaims pending garbage and evicts unpinned action/tree roots using
 persistent reuse statistics and uniquely reclaimable-content estimates in
 bounded passes, rechecking actual free space rather than assuming deleted
 logical lengths were reclaimed. Active writers reserve a
-conservative uncompressed upper bound until staged bytes are synced.
+per-file canonical physical extent forecast (32-byte header, 8 bytes per
+256 KiB frame, raw payload upper bound, rounded to the filesystem-reported
+allocation quantum) until staged bytes are synced. Original archives use
+raw extent forecasts. Empty files have a nonzero prospective allocation.
+Ingress rejects expanding compressed frames; this matches the canonical
+writer's raw bypass contract. Actual resident allocation is measured from st_blocks after sealing and,
+where required, confirmed filesystem transaction completion, not from the
+prospective extent forecast. The
+forecast may overestimate small files on ZFS; filesystem metadata, COW,
+replication and unrelated writers remain outside this extent estimate.
 Recency is in-memory and unknown roots after restart rank oldest.
 The external dataset quota remains the hard limit; snapshots, open files,
 clone extents, delayed accounting and other writers can prevent reclaim.
-Compiler preparation, process polling and capture check the managed
-filesystem's physical low watermark, including executions that do not
-retain output locally. This is a pressure guard, not a hard per-job quota:
+A single worker execution deadline covers preparation, process execution and
+result capture. Lease cancellation is checked during tree preparation,
+shared preparation waits, bounded file reads and output capture. Partial
+materializations and staged results are discarded on failure. These are
+cooperative checkpoints, not interruption of an individual filesystem or
+codec operation. Compiler preparation, process polling and capture check
+the managed filesystem's physical low watermark periodically and before
+returning a result, including executions that do not retain output locally. This is a pressure guard, not a hard per-job quota:
 bursts and unrelated writers can still exhaust the content dataset. If
 scratch uses a separate filesystem, provision its capacity independently.
 
@@ -545,16 +604,14 @@ max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 ```
 
-The contract must match an eligible worker. Native mode bypasses archive
-cache initialization, lookup and publication; it also bypasses the archive
-toolchain cache. The existing compiler frontend still performs cacheability
-analysis and source discovery. Cacheable supported commands produce an
+The contract must match an eligible worker. The compiler frontend performs
+cacheability analysis and source discovery. Cacheable supported commands produce an
 exact native execution specification. Dependency files remain locally
 generated; the worker's private Rust dep-info emission is retained where
 needed for identical rlib metadata.
 
 Unavailable native execution, unsupported custom toolchains, non-cacheable
-commands and force-no-cache requests execute locally without archive caching.
+commands and force-no-cache requests fail rather than executing locally.
 For eligible native actions, forced recache reserves a fresh compilation of
 the same action key and replaces its result only upon successful publication.
 Normal readers may keep using the prior result during refresh; existing
@@ -579,8 +636,8 @@ disconnect releases or expires the native action pins.
 
 ## Toolchain discovery and mapped trees
 
-The Linux C and Rust toolchain packagers share their existing dependency and
-path discovery between archive emission and native mapping. Native mapping
+The Linux C and Rust toolchain packagers discover dependencies and paths.
+Native mapping
 hashes selected files without staging, normalizes toolchain modes
 and timestamps, and rebases both symlink names and targets when a logical
 sysroot mapping is applied. No archive or intermediate materialized root is
@@ -601,9 +658,14 @@ C and Rust use one input discovery plan for logical paths, traversal
 directories and physical symlink topology. Native capture consumes the
 preprocessed C bytes directly and retains complete Rust dependency
 artifacts rather than generating another, metadata-only variant of each
-rlib. The archive emitter still supports per-file trimming and streams
-ordinary files instead of collecting them into a buffer. The native
-input and toolchain trees use the same explicit directory normalization.
+rlib. The native input and toolchain trees use the same explicit directory
+normalization. Locally prepared trees retain their verified immutable
+identity, so composing the execution root does not rehash each constituent.
+Link preparation appends additional layers to the existing composition
+instead of rebuilding all preceding layers. The final root is validated
+and hashed once, including cross-layer content lengths and hardlinks.
+The worker still independently verifies the delivered input closure and
+composed root.
 
 For ordinary preprocessed C and C++ actions, the package owns its executable
 search path. The client resolves helpers using the requested driver and its
@@ -968,7 +1030,8 @@ sccache --peer native-attest-installation --root /path/to/installed/sysroot \
 
 On the same kernel boot, reattestation reuses a previous matching catalog
 entry only when the expected upstream digest and the currently opened
-file's version agree; stale records are rehashed. The catalog and recipe
+file's version agree and that version is already mature at verification
+admission; stale or immature records are rehashed. The catalog and recipe
 are each written atomically. These files can be retained across compiler
 processes, but the recipe does not pin the scheduler's contents indefinitely.
 The normal compiler still discovers and hashes the actual local input
@@ -1000,37 +1063,64 @@ sccache --peer native-attest-installation --root /path/to/installed/sysroot \
   --manifest rustfmt.manifest --output /path/to/installation.catalog
 ```
 
-Configure the local client (or the direct-mode daemon) with the catalog:
+For administrator-approved local installations, including custom compiler
+companions that are not upstream Rustup package members, attest the actual
+installed bytes instead. This captures only explicitly selected regular files
+and directories, without following nested symlinks or acquiring packages;
+it does not assert upstream provenance or place content in the CAS.
+Refreshing the same catalog reuses mature matching file versions from
+the current boot, hashes changed mature files, and drops omitted or
+immature files:
+
+```sh
+sccache --peer native-attest-installation --root /path/to/installed/sysroot \
+  --local-path bin --local-path lib --output /path/to/installation.catalog
+```
+
+Generate the catalog as the trusted installation administrator, using a
+quiescent installation and a root-owned output directory for shared mode.
+This mode is mutually exclusive with package manifests and recipes.
+
+Configure the local client (or the shared daemon) with the catalog:
 
 ```toml
 [dist]
 native_installation_catalogs = ["/path/to/installation.catalog"]
 ```
 
-The namespace executor reads its own catalog, not a daemon-side substitute.
-Catalog decoding is deferred until a shared descriptor miss requires a local
-digest. Warm shared memo hits neither open nor decode the catalogs. A cold
-miss first checks the executor's verified catalog, then hashes the pinned file
-only when its attested version is unavailable; either verified result is
-published through the same scoped descriptor memo.
+In shared mode the supervisor resolves configured catalogs in its own
+filesystem view, accepting only regular files in root-owned directories
+without group/world write permissions. The supervisor observes configured catalogs on the first shared descriptor
+miss of each request, decoding only when the file generation changes. Atomic
+replacement, appearance and removal take effect for subsequent requests
+without restarting the daemon. A request retains its immutable snapshot;
+ordinary scoped memo hits do not observe catalogs. The private
+executor does not open catalog paths from its caller-controlled namespace.
+The supervisor checks the pinned descriptor's originally observed mature
+version against the matching catalog path label; it never opens a
+requester-supplied path. Verified attestation hits work across distinct
+runtime namespaces and do not occupy the scoped memo. Unattested files
+continue to use the ordinary credential-isolated content hash.
 The shared supervisor additionally retains a bounded metadata-only digest memo
 across credential-isolated executors. The key is the authenticated UID, GID,
-supplementary groups and mount/root identity plus the actual opened file's
-mature version. The root daemon inspects descriptor metadata without reading
-file content or opening a caller path. Installed-file discovery and mapped
-capture submit bounded batches of up to 64 pinned descriptors, preserving the
-individual stat versions and original input order. Warm batches require one
-lookup exchange; misses require one additional batched publication. Local
-resolution takes place under the caller's credentials; publication revalidates
-the descriptor and version. A conflicting digest disables reuse for that version. Public clients cannot use this private
-memo channel.
+supplementary groups and mount/root/PID namespace identity plus the actual
+opened file's mature version. Installed-file discovery and mapped capture
+submit bounded batches of up to 64 pinned descriptors and raw pathname
+labels, preserving individual stat versions and original input order.
+Warm batches require one lookup exchange; misses require one additional
+batched publication. Local resolution takes place under the caller's
+credentials; publication revalidates the descriptor and version.
+A conflicting digest disables reuse for that version. Public clients
+cannot use this private memo channel.
 Only files whose bytes verified against the expected BLAKE3 digest and whose
-current stat version matches the attestation reuse that digest. The catalog
-is scoped to the current Linux boot; reattest after reboot or installation
-changes. Missing, stale, changed and uncovered files use ordinary content
+current stat version matches the attestation and is mature reuse that digest.
+Maturity must also have been established before hashing, not afterward.
+The catalog is scoped to the current Linux boot; reattest after reboot or
+installation changes. Catalog format v3 rejects older attestations because
+their digest acquisition could have crossed the maturity boundary. Missing, stale, changed and uncovered files use ordinary content
 hashing. Treat the catalog as trusted local installation metadata and store
-it with the same ownership and write controls as the installation. The
-command publishes it atomically. The compiler still discovers exact
+it in root-owned, non-writable directories for shared mode. The command
+publishes it atomically. The compiler still discovers exact
 libraries, executable paths, symlinks, target files and host dependencies.
 No action identity or sandbox tree identity changes solely because a catalog
 is present. Preseeding the scheduler with original package bytes lets the
@@ -1108,9 +1198,19 @@ payload fallback exists.
 
 ### Worker-owned result leases and metadata catalog
 
+The scheduler's receipt retention prefers cold entries among the oldest 256
+receipts, using a bounded in-memory index of the 16,384 most recently hit
+actions. Only a verified live owner lease records a hit; metadata lookups,
+failed owner discovery and stale receipt generations cannot protect entries.
+When all candidates are hot, the least recently hit candidate is evicted.
+The just-published receipt is excluded. No hit-path database writes or result
+generation changes are needed, and the durable byte budget remains unchanged.
+After restart, insertion order applies until new live hits rebuild the index.
+
+
 The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
 
-Each group maintains one pin per distinct content ID and an indexed expiry. The worker request timeout sets the lease lifetime and the metadata limit bounds aggregate group metadata. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
+Each group retains compact blob pin sets, exact object identities and an indexed expiry. Verified packages retain only their indexed root pins, not decoded package manifests. The worker request timeout sets the lease lifetime; conservative fixed group/object and distinct-blob charges bound retained metadata growth. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
 
 The scheduler-side `RemoteOwnerGroup` maintains a conservative send-time lease deadline, renews live groups and releases their pins on final reference drop. Explicit expiry invalidates the group; an ambiguous network failure cannot extend the confirmed deadline. Multiple results can share the same remote group. `OwnerResults` uses a standalone metadata-only Redb catalog, not a NativeStore, for durable action-to-result receipts and global identical-output counters. A new successful publication obtains the assigned producer's exact worker lease before committing its receipt. A reuse request probes the previous producer first and hedges to all other live workers with bounded concurrency. Only an acquired lease establishes a hit; loss of every exact owner yields a remote compile miss. The last confirmed producer is a location hint, conditionally updated without replacing a newer result. The catalog reports allocated index bytes separately from its bounded receipt metadata charge; it has no blob or tree tables. Receipt replacement and duplicate counters share one transaction.
 
@@ -1457,15 +1557,14 @@ are injected into the placement simulator for both active and predicted
 candidate routes, for input delivery. Both endpoints cap scheduler-path service when known wired headroom is available.
 
 The receiver compares authenticated route latency and directional effective
-goodput. Results have worker sources only; scheduler fallback applies to inputs.
-An absent scheduler input can be obtained from a reachable worker without
-requesting origin backfill or populating the scheduler solely to relay it.
-Worker-side tree acquisition still verifies and pins all required content
-before compilation. A failed peer attempt falls back to the ordinary scheduler
-download/backfill path. Receivers stage and verify each attempted payload
-before publishing it; partial, corrupt or expired peer responses cannot
-contaminate a subsequent delivery. Loopback candidates are advertised only
-when bound and authenticated just like all other routes.
+goodput. Results have worker sources only; input sources may also include
+authorized active origins or upstream packages. Worker-side tree acquisition
+verifies and pins all required content before compilation. A failed peer
+attempt can try another authorized source without relaying payloads through
+the scheduler. Receivers stage and verify each attempted payload before
+publication; partial, corrupt or expired responses cannot contaminate a
+subsequent delivery. Loopback candidates are advertised only when bound and
+authenticated just like all other routes.
 
 Result publication negotiates only the manifest and commits only after
 the worker-owned closure is pinned and the scheduler receipt is durable.
@@ -1565,23 +1664,31 @@ On Linux, the managed Cargo launcher can use `sccache --cargo-final -- <cargo ar
 It invokes stock rustup-selected Cargo, with a private per-invocation build directory
 mounted through FUSE (requires access to `/dev/fuse` and `fusermount3`).
 The Cargo target directory is unchanged; durable final outputs are installed normally.
-When invoked as the exclusive top-level Cargo command of the managed runtime,
-its private /tmp contains the fixed FUSE lease path
-`/tmp/sccache-cargo/lease-primary/intermediates/primary`. Cargo observes this
-actual directory, including literal OUT_DIR uses; the compiler fingerprint
-does not discard or rewrite those observations. The runtime mounts a private
-root Cargo configuration that gives child processes a separate
-`nested/{workspace-path-hash}` build-directory template inside the same lease.
-This includes direct stock Cargo invocations through $CARGO. Different
-runtime sessions own disjoint mount namespaces and backing directories.
-Shared host/shell launchers still allocate independent scratch leases, and
-an explicitly supplied build directory remains caller-owned.
+The exclusive top-level managed runtime explicitly invokes
+`sccache --cargo-primary -- <cargo arguments>`. Its private /tmp contains
+the fixed FUSE lease path
+`/tmp/sccache-cargo/lease-primary/intermediates/primary`. Cargo's own
+command-line build-directory configuration selects this actual path,
+including literal OUT_DIR uses; the compiler fingerprint does not discard
+or rewrite them. Recursive stock Cargo and external Cargo subcommands
+inherit the workspace-hashed `nested/{workspace-path-hash}` template
+inside that lease, including invocations through the absolute $CARGO binary.
+Independent nested launchers that do not inherit a build-directory
+selection use unique scratch leases rather than claiming the primary slot.
+No container-wide Cargo configuration forces unrelated builds into that
+slot. Different runtime sessions own disjoint mount namespaces and backing
+directories. Explicit caller-owned build directories remain unchanged.
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
+Scratch creation and reclamation serialize on the private parent directory;
+a separate launcher-owned lock protects the root while the launcher waits
+for all inherited descendant descriptors to close. Commands are consumed by
+the lease-aware spawn operation, so a deferred child hook cannot outlive its
+owned descriptor.
 Only immutable content references and caller-scoped tokens are exposed to the
 mount; the daemon retains remote credentials. A reference is installed on a
 private staging inode only after the result is committed and retained.
@@ -1592,9 +1699,16 @@ receive verified bytes on data open, before a compiler can fault a remote
 read through an mmap. Identity-only descriptor probes do not open file data.
 Mutable operations detach from the immutable content, preserving hardlinks
 and ordinary file metadata; truncation need not read the old bytes. Multiple
-local reads share one verified private anonymous spool per content identity,
-held until the build mount exits. Spools and namespace data are temporary,
-not another cache.
+local reads share one verified private anonymous spool per content identity.
+Data handles (including kernel-retained mmap handles) and in-progress retrieval
+pin the spool; idle spools can be evicted in least-recently-used order.
+The mount budgets uncompressed allocation charges (rounded to filesystem
+fragments, with inode overhead), checks current available space and pending
+reservations, and limits spool descriptors to a quarter of the inherited soft
+descriptor limit, up to 4096. Its initial byte budget is half the available
+scratch space, leaving room for mutable build outputs. A request exceeding the
+budget, or competing with only pinned spools, fails before downloading bytes.
+Spools and namespace data remain build-scoped, not a persistent cache.
 
 An expired or unavailable lease fails the affected operation rather than
 exposing an empty placeholder or inventing a new content identity. Scratch

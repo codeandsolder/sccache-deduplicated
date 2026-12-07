@@ -14,7 +14,7 @@ use super::packages::{PackagePublication, PackageRecord, record_origin};
 use super::{
     BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins,
     Publication, StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin,
-    space::Root,
+    space::{Root, UsageRoot},
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
 
@@ -160,15 +160,7 @@ impl NativeStore {
             return Ok(());
         }
         let root = Self::replica_retention_manifest(blobs)?.id()?;
-        let mut pins = self.inner.lock_pins()?;
-        let read = self.inner.db.begin_read()?;
-        if pins.evicting != Some(Root::Tree(root))
-            && read.open_table(TREES)?.get(&root.0)?.is_some()
-        {
-            pins.touch(Root::Tree(root));
-        }
-        drop(pins);
-        Ok(())
+        self.record_indexed_usage(UsageRoot::Tree(root))
     }
 
     /// Resolve a tree with one in-flight acquisition per immutable identity.
@@ -375,7 +367,7 @@ impl NativeStore {
                 let stored: TreeManifest = encoding().deserialize(stored.value())?;
                 ensure!(stored == *manifest, "conflicting native tree");
                 if self.blobs_present(&blobs)? {
-                    self.inner.lock_pins()?.touch(Root::Tree(id));
+                    self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
                     return Ok(id);
                 }
             }
@@ -456,7 +448,7 @@ impl NativeStore {
             }
         }
         publication.commit(&self.inner, write)?;
-        self.inner.lock_pins()?.touch(Root::Tree(id));
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
         Ok(id)
     }
 
@@ -574,7 +566,7 @@ impl NativeStore {
         let mut pins = self.inner.lock_pins()?;
         let count = pins.trees.entry(id).or_default();
         *count = count.checked_add(1).context("tree pin count overflow")?;
-        pins.touch(Root::Tree(id));
+        pins.touch(UsageRoot::Tree(id));
         drop(pins);
         Ok(TreeLease {
             inner: Arc::clone(&self.inner),
@@ -629,7 +621,7 @@ impl NativeStore {
         if !self.blobs_present(&blobs)? {
             return Ok(None);
         }
-        self.inner.lock_pins()?.touch(Root::Tree(id));
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
         Ok(Some(TreeLease {
             inner: Arc::clone(&self.inner),
             id,
@@ -696,9 +688,11 @@ impl NativeStore {
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
         };
-        write.open_table(USAGE)?.remove(&Root::Tree(id).key())?;
+        write
+            .open_table(USAGE)?
+            .remove(&UsageRoot::Tree(id).key())?;
         write.commit()?;
-        claim.committed = true;
+        claim.retired_usage = Some(UsageRoot::Tree(id));
         drop(claim);
         Ok(Eviction::Removed {
             unreferenced_logical_bytes: bytes,
@@ -717,6 +711,18 @@ pub struct TreeLease {
 }
 
 impl TreeLease {
+    // Transfer the exact indexed root's RAII pin without retaining its
+    // decoded manifest or content map. Composed leases are not eligible.
+    pub(super) fn into_indexed_pin(mut self) -> Result<TreePin> {
+        ensure!(
+            self.constituents.is_empty() && self.pins.len() == 1,
+            "expected one indexed tree pin"
+        );
+        let pin = self.pins.pop().context("missing indexed tree pin")?;
+        ensure!(pin.id == self.id, "indexed tree pin identity mismatch");
+        Ok(pin)
+    }
+
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
         Arc::ptr_eq(&self.inner, &store.inner)
     }
@@ -788,7 +794,7 @@ impl TreeLease {
     }
 }
 
-struct TreePin {
+pub struct TreePin {
     inner: Arc<Inner>,
     id: TreeId,
 }

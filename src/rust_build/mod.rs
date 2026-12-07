@@ -7,8 +7,9 @@ use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
-    BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolveOptions, Settings, Sources,
-    TargetKind, TargetSelection, Toolchain, Workspace,
+    BuildMode, CompilerIdentity, GitHandoff, Graph, Lockfile, PlanFlag, PlanOptions, Planner,
+    ResolutionSnapshot, ResolveOptions, Settings, Sources, TargetKind, TargetSelection, Toolchain,
+    Workspace, WorkspaceInputs, WorkspaceSnapshot,
 };
 use std::{
     collections::BTreeSet,
@@ -177,11 +178,30 @@ impl RustBuildArgs {
         .collect();
         Ok(PlanOptions {
             mode,
+            umask: crate::util::current_umask().context("read native plan process umask")?,
             flags,
             profile: self.profile.clone(),
             targets,
             trailing: self.trailing.clone(),
         })
+    }
+
+    fn resolve_options(&self, selected: Vec<PathBuf>, toolchain: &Toolchain) -> ResolveOptions {
+        ResolveOptions {
+            selected,
+            features: self
+                .features
+                .iter()
+                .flat_map(|f| f.split_whitespace())
+                .map(str::to_owned)
+                .collect(),
+            default_features: !self.no_default_features,
+            all_features: self.all_features,
+            dev_dependencies: self.dev_dependencies() || self.mode == Mode::Metadata,
+            host: toolchain.host.clone(),
+            target: toolchain.target.clone(),
+            source_jobs: self.source_jobs,
+        }
     }
 
     fn dev_dependencies(&self) -> bool {
@@ -352,13 +372,42 @@ impl OutputDirectory {
     }
 }
 
+impl Drop for OutputDirectory {
+    fn drop(&mut self) {
+        // This guard owns the directory lock, not the lifetime of every
+        // transient CLOEXEC copy inherited by unrelated concurrent forks.
+        if let Err(error) = self.lock.unlock() {
+            log::warn!(
+                "release native output directory lock {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Execute,
     RuntimePackages,
 }
 
-fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
+fn import_root(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    args.import_root
+        .clone()
+        .or_else(|| environment.get(OsStr::new("CARGO_HOME")).map(PathBuf::from))
+        .or_else(|| {
+            environment
+                .get(OsStr::new("HOME"))
+                .map(|p| PathBuf::from(p).join(".cargo"))
+        })
+        .map(|path| cwd.join(path))
+}
+
+fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
         return Ok(0);
     }
@@ -368,22 +417,18 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         args.locked = true;
         args.offline = true;
     }
-    let manifest = args.manifest_path.clone().map_or_else(
-        || {
-            cwd.ancestors()
-                .map(|directory| directory.join("Cargo.toml"))
-                .find(|path| path.is_file())
-                .context("no Rust manifest found")
-        },
-        Ok,
+    let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    let import = import_root(&args, &cwd, &environment);
+    let WorkspaceSnapshot {
+        workspace,
+        settings,
+        inputs,
+    } = WorkspaceSnapshot::discover(
+        args.manifest_path.as_deref(),
+        &cwd,
+        import.as_deref(),
+        environment,
     )?;
-    let workspace = Workspace::discover(&manifest)?;
-    let import = args
-        .import_root
-        .clone()
-        .or_else(|| std::env::var_os("CARGO_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")));
-    let settings = Settings::load(&cwd, import.as_deref())?;
     let registries = sccache_rust_build::Registries::from_settings(&settings.document)?;
     let selected =
         if args.mode == Mode::Metadata && args.packages.is_empty() && args.exclude.is_empty() {
@@ -432,10 +477,26 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             installation.map(|path| cwd.join(path)).as_deref(),
         );
     }
-    let toolchain = selected_toolchain(&args, &settings, &cwd, installation)?;
+    let compiler = selected_compiler(&args, &cwd, installation)?;
+    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
+        return generate_lockfile(
+            &args,
+            &workspace,
+            inputs,
+            compiler.release(),
+            registries,
+            import,
+        );
+    }
+    let target = args
+        .target
+        .as_deref()
+        .or_else(|| settings.target().map(OsStr::new));
+    let toolchain = compiler.platforms(target, &settings)?;
     let request = BuildRequest {
         args: &args,
         workspace: &workspace,
+        inputs,
         settings: &settings,
         toolchain: &toolchain,
         registries,
@@ -443,53 +504,104 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         import,
         target_root: cwd.join(target_root),
         purpose,
+        handoff,
     };
-    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
-        return request.generate_lockfile();
-    }
     request.resolve_and_execute()
 }
 
-fn selected_toolchain(
+fn selected_compiler(
     args: &RustBuildArgs,
-    settings: &Settings,
     cwd: &Path,
     installation: Option<&Path>,
-) -> Result<Toolchain> {
-    let target = args
-        .target
-        .as_deref()
-        .or_else(|| settings.target().map(OsStr::new));
-    let needs_docs =
-        args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
+) -> Result<CompilerIdentity> {
     installation.map_or_else(
-        || {
-            Toolchain::discover(
-                cwd,
-                args.rustc.as_deref(),
-                args.toolchain.as_deref(),
-                target,
-                args.mode == Mode::Clippy,
-                needs_docs,
-                settings,
-            )
-        },
-        |root| {
-            Toolchain::from_root(
-                cwd,
-                root,
-                target,
-                args.mode == Mode::Clippy,
-                needs_docs,
-                settings,
-            )
-        },
+        || CompilerIdentity::discover(cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
+        |root| CompilerIdentity::from_root(cwd, root),
     )
+}
+
+const RESOLUTION_FILE: &str = "resolution";
+
+/// A private resolution directory is created exclusively for capture. Its
+/// topology marker is published only on successful preflight; restoration
+/// borrows a read-only mount and always owns a separate execution lease.
+enum ResolutionHandoff {
+    None,
+    Capture { path: PathBuf, published: bool },
+    Restore(PathBuf),
+}
+
+impl ResolutionHandoff {
+    fn prepare(purpose: Purpose, path: Option<PathBuf>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::None);
+        };
+        if purpose == Purpose::RuntimePackages {
+            fs::create_dir(&path)?;
+            Ok(Self::Capture {
+                path,
+                published: false,
+            })
+        } else {
+            Ok(Self::Restore(path))
+        }
+    }
+
+    fn git_objects(&self) -> Option<GitHandoff> {
+        match self {
+            Self::None => None,
+            Self::Capture { path, .. } => Some(GitHandoff::Capture(path.clone())),
+            Self::Restore(path) => Some(GitHandoff::Restore(path.clone())),
+        }
+    }
+
+    fn restore_path(&self) -> Option<PathBuf> {
+        if let Self::Restore(path) = self {
+            Some(path.join(RESOLUTION_FILE))
+        } else {
+            None
+        }
+    }
+
+    fn publish(
+        &mut self,
+        graph: &Graph,
+        sources: &Sources<'_>,
+        options: &ResolveOptions,
+        compiler_version: &str,
+        inputs: WorkspaceInputs,
+    ) -> Result<()> {
+        if let Self::Capture { path, published } = self {
+            write_handoff(
+                &path.join(RESOLUTION_FILE),
+                graph,
+                sources,
+                options,
+                compiler_version,
+                inputs,
+            )?;
+            *published = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResolutionHandoff {
+    fn drop(&mut self) {
+        if let Self::Capture {
+            path,
+            published: false,
+        } = self
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 struct BuildRequest<'a> {
     args: &'a RustBuildArgs,
     workspace: &'a Workspace,
+    inputs: WorkspaceInputs,
     settings: &'a Settings,
     toolchain: &'a Toolchain,
     registries: sccache_rust_build::Registries,
@@ -497,42 +609,43 @@ struct BuildRequest<'a> {
     import: Option<PathBuf>,
     target_root: PathBuf,
     purpose: Purpose,
+    handoff: Option<PathBuf>,
+}
+
+fn generate_lockfile(
+    args: &RustBuildArgs,
+    workspace: &Workspace,
+    mut inputs: WorkspaceInputs,
+    release: &semver::Version,
+    registries: sccache_rust_build::Registries,
+    import: Option<PathBuf>,
+) -> Result<i32> {
+    ensure!(
+        !args.locked,
+        "lockfile generation requires permission to change the lock"
+    );
+    let scratch = tempfile::Builder::new()
+        .prefix("native-resolution-")
+        .tempdir()?;
+    let lock_path = workspace.root.join("Cargo.lock");
+    let previous = Lockfile::load(&lock_path)?;
+    let lock = if args.mode == Mode::Update {
+        Lockfile::default()
+    } else {
+        previous.clone()
+    };
+    let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
+    sources.set_registries(registries);
+    if !args.offline {
+        sources.download = Some(&download);
+    }
+    let lock = sources.resolve_lock(release)?;
+    validate_resolution_inputs(&mut inputs, &mut sources)?;
+    lock.commit(&lock_path, &previous)?;
+    Ok(0)
 }
 
 impl BuildRequest<'_> {
-    fn generate_lockfile(self) -> Result<i32> {
-        let Self {
-            args,
-            workspace,
-            toolchain,
-            registries,
-            import,
-            ..
-        } = self;
-        ensure!(
-            !args.locked,
-            "lockfile generation requires permission to change the lock"
-        );
-        let scratch = tempfile::Builder::new()
-            .prefix("native-resolution-")
-            .tempdir()?;
-        let lock_path = workspace.root.join("Cargo.lock");
-        let previous = Lockfile::load(&lock_path)?;
-        let lock = if args.mode == Mode::Update {
-            Lockfile::default()
-        } else {
-            previous.clone()
-        };
-        let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
-        sources.registries = registries;
-        if !args.offline {
-            sources.download = Some(&download);
-        }
-        let lock = sources.resolve_lock(&toolchain.version)?;
-        lock.commit(&lock_path, &previous)?;
-        Ok(0)
-    }
-
     fn resolve_and_execute(self) -> Result<i32> {
         let output = if self.args.mode == Mode::Metadata || self.purpose == Purpose::RuntimePackages
         {
@@ -549,11 +662,9 @@ impl BuildRequest<'_> {
             !self.args.locked || lock.version.is_some(),
             "--locked requires an existing lockfile"
         );
-        let result = crate::cargo_launcher::with_build_intermediates(
+        let result = crate::cargo_launcher::with_build_namespace(
             crate::cargo_launcher::ScratchLayout::Unique,
-            |lease, intermediate, content| {
-                self.leased_build(lease, intermediate, content, lock, &target_root)
-            },
+            |namespace| self.leased_build(namespace, lock, &target_root),
         );
         drop(output);
         result
@@ -574,9 +685,7 @@ impl BuildRequest<'_> {
 
     fn leased_build(
         self,
-        lease: &crate::cargo_launcher::ScratchLease,
-        intermediate: &Path,
-        content: &crate::dist::native::intermediate::Content,
+        namespace: &crate::cargo_launcher::BuildNamespace,
         lock: Lockfile,
         target_root: &Path,
     ) -> Result<i32> {
@@ -584,72 +693,54 @@ impl BuildRequest<'_> {
         let Self {
             args,
             workspace,
+            mut inputs,
             settings,
             toolchain,
             registries,
             selected,
             import,
             purpose,
+            handoff,
             ..
         } = self;
         let lock_path = workspace.root.join("Cargo.lock");
-        let previous = lock.clone();
+        let intermediate = namespace.intermediate();
+        let lease = namespace.lease();
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
-        let package_tree = |package: &sccache_rust_build::LockedPackage,
-                            registry: &sccache_rust_build::Registry,
-                            key: &str,
-                            stem: &str| {
-            project_package(
-                content,
-                intermediate,
-                args.offline,
-                package,
-                registry,
-                key,
-                stem,
-            )
+        let package_tree = |request: &sccache_rust_build::RegistryRequest| {
+            let content = namespace.content()?;
+            project_package(&content, intermediate, args.offline, request)
         };
+        let mut handoff = ResolutionHandoff::prepare(purpose, handoff)?;
         let mut sources = Sources::new(workspace, lock, import, sources_root);
-        sources.registries = registries;
+        sources.git_handoff = handoff.git_objects();
+        sources.set_registries(registries);
         sources.package_tree = Some(&package_tree);
         if !args.offline {
             sources.download = Some(&download);
         }
-        let options = ResolveOptions {
-            selected,
-            features: args
-                .features
-                .iter()
-                .flat_map(|f| f.split_whitespace())
-                .map(str::to_owned)
-                .collect(),
-            default_features: !args.no_default_features,
-            all_features: args.all_features,
-            dev_dependencies: args.dev_dependencies() || args.mode == Mode::Metadata,
-            host: toolchain.host.clone(),
-            target: toolchain.target.clone(),
-            source_jobs: args.source_jobs,
-        };
+        let options = args.resolve_options(selected, toolchain);
         let graph = resolve_graph(
             &mut sources,
-            options,
+            &mut inputs,
+            &options,
             toolchain,
             args.locked,
             &lock_path,
-            &previous,
+            handoff.restore_path().as_deref(),
         )?;
         if args.mode == Mode::Metadata {
             return metadata::write(&sccache_rust_build::workspace_metadata(
                 workspace,
                 target_root,
-                &sources.registries,
+                sources.registries(),
                 Some((&graph, &sources)),
             )?);
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let planner = Planner::new(
+        let selected_plan = Planner::select(
             &graph,
             workspace,
             settings,
@@ -658,30 +749,96 @@ impl BuildRequest<'_> {
             intermediate.to_path_buf(),
             final_root,
         )?;
-        if purpose == Purpose::RuntimePackages {
-            let declarations =
-                crate::cargo_launcher::runtime_profile::native_declarations(&graph, &planner)?;
-            let mut output = io::stdout().lock();
-            for declaration in declarations {
-                writeln!(output, "{declaration}")?;
-            }
+        if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
+            handoff.publish(&graph, &sources, &options, &toolchain.version, inputs)?;
             return Ok(0);
         }
-        execute_plan(&planner, &graph, args, lease)
+        // Lowering writes compiler inputs and outputs into the retained
+        // namespace. A planning-only request has already returned above.
+        namespace.content()?;
+        let (planner, readiness) = selected_plan.lower()?;
+        execute_plan(&planner, readiness, &graph, args, lease)
     }
+}
+
+fn runtime_request(
+    purpose: Purpose,
+    graph: &Graph,
+    selected_plan: &sccache_rust_build::SelectedPlan<'_>,
+    settings: &Settings,
+    workspace_root: &Path,
+) -> Result<bool> {
+    use crate::runtime_requirements::{
+        native_request,
+        profile::{ProfileRequest, SESSION},
+    };
+    let requested = || {
+        native_request(
+            graph,
+            selected_plan.active_units(),
+            &settings.environment,
+            workspace_root,
+        )
+    };
+    if purpose == Purpose::RuntimePackages {
+        let mut output = io::stdout().lock();
+        for declaration in requested()?.declarations() {
+            writeln!(output, "{declaration}")?;
+        }
+        return Ok(true);
+    }
+    if let Some(provisioned) = ProfileRequest::load_session(Path::new(SESSION))? {
+        provisioned.require(&requested()?)?;
+    }
+    Ok(false)
+}
+
+fn validate_resolution_inputs(
+    inputs: &mut WorkspaceInputs,
+    sources: &mut Sources<'_>,
+) -> Result<()> {
+    inputs.merge(sources.local_inputs()?)?;
+    ensure!(
+        inputs.validate()?,
+        "workspace, configuration or local dependency inputs changed during native resolution"
+    );
+    Ok(())
 }
 
 fn resolve_graph(
     sources: &mut Sources<'_>,
-    options: ResolveOptions,
+    inputs: &mut WorkspaceInputs,
+    options: &ResolveOptions,
     toolchain: &Toolchain,
     locked: bool,
     lock_path: &Path,
-    previous: &Lockfile,
+    handoff: Option<&Path>,
 ) -> Result<Graph> {
+    let started = std::time::Instant::now();
+    if let Some(path) = handoff {
+        let snapshot = ResolutionSnapshot::read(fs::File::open(path)?)?;
+        if let Some((graph, observations)) =
+            snapshot.restore(sources, options, &toolchain.version, inputs)?
+        {
+            ensure!(
+                Lockfile::load(lock_path)? == *sources.lock(),
+                "workspace lockfile changed during native resolution handoff"
+            );
+            *inputs = observations;
+            log::debug!(
+                "Reused native resolution snapshot: packages={} units={} elapsed_us={}",
+                graph.packages.len(),
+                graph.units.len(),
+                started.elapsed().as_micros()
+            );
+            return Ok(graph);
+        }
+        log::debug!("Native resolution snapshot invalidated; resolving current inputs");
+    }
+    let previous = sources.lock().clone();
     let mut changed = sources.lock().version.is_none();
     if changed {
-        let lock = sources.resolve_lock(&toolchain.version)?;
+        let lock = sources.resolve_lock(&toolchain.release)?;
         sources.replace_lock(lock);
     }
     let graph = match Graph::resolve(sources, options.clone()) {
@@ -692,46 +849,66 @@ fn resolve_graph(
                     .downcast_ref::<sccache_rust_build::LockMismatch>()
                     .is_some() =>
         {
-            let lock = sources.resolve_lock(&toolchain.version)?;
+            let lock = sources.resolve_lock(&toolchain.release)?;
             sources.replace_lock(lock);
             changed = true;
-            Graph::resolve(sources, options)?
+            Graph::resolve(sources, options.clone())?
         }
         Err(error) => return Err(error),
     };
+    validate_resolution_inputs(inputs, sources)?;
     if changed {
-        sources.lock().commit(lock_path, previous)?;
+        sources.lock().commit(lock_path, &previous)?;
+    } else {
+        ensure!(
+            Lockfile::load(lock_path)? == *sources.lock(),
+            "workspace lockfile changed during native resolution"
+        );
     }
+    log::debug!(
+        "Resolved native dependency graph: packages={} units={} elapsed_us={}",
+        graph.packages.len(),
+        graph.units.len(),
+        started.elapsed().as_micros()
+    );
     Ok(graph)
+}
+
+fn write_handoff(
+    path: &Path,
+    graph: &Graph,
+    sources: &Sources<'_>,
+    options: &ResolveOptions,
+    compiler_version: &str,
+    inputs: WorkspaceInputs,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?
+        .write(&mut file)?;
+    file.persist_noclobber(path)?;
+    Ok(())
 }
 
 fn project_package(
     content: &crate::dist::native::intermediate::Content,
     intermediate: &Path,
     offline: bool,
-    package: &sccache_rust_build::LockedPackage,
-    registry: &sccache_rust_build::Registry,
-    key: &str,
-    stem: &str,
+    request: &sccache_rust_build::RegistryRequest,
 ) -> Result<PathBuf> {
-    let checksum = package
-        .checksum
-        .as_deref()
-        .context("missing package checksum")?;
-    let identity = crate::build_runtime::PackageIdentity::from_sha256_hex(
-        checksum,
-        crate::build_runtime::PackageCompression::Gzip,
-    )?;
-    let path = registry.archive_path(&package.name, &package.version.to_string(), checksum)?;
-    let destination = intermediate
-        .join("package-sources")
-        .join(blake3::hash(key.as_bytes()).to_hex().as_str());
+    let archive = request.archive();
+    let destination = archive.destination(&intermediate.join("package-sources"));
+    let origin = request.origin();
     let locator = crate::dist::native::PackageLocator {
-        identity,
+        identity: archive.identity(),
         expected_size: None,
-        upstream: registry.upstream.clone(),
-        path,
+        upstream: origin.upstream.clone(),
+        path: origin.path.clone(),
     };
+    let stem = archive.stem();
     ensure!(
         content.project_package(&locator, offline, &destination, stem)?,
         "registry package {stem} not present in the worker CAS"
@@ -741,6 +918,7 @@ fn project_package(
 
 fn execute_plan(
     planner: &Planner<'_>,
+    readiness: crate::build_runtime::BuildGraph,
     graph: &Graph,
     args: &RustBuildArgs,
     lease: &crate::cargo_launcher::ScratchLease,
@@ -752,21 +930,21 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(planner.graph()?, args.max_in_flight, |index| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        build_plan::execute_node(&session, &node, &node.action)
-            .with_context(|| node.label.clone())?;
-        planner.complete(index)
+        let completion =
+            build_plan::execute_node(&session, &node).with_context(|| node.label.clone())?;
+        planner.complete(index, completion)
     })?;
     Ok(0)
 }
 
-fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
+fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     if let Some(toolchain) = args
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -782,7 +960,7 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
-        Ok(args) => execute(args, purpose),
+        Ok(args) => execute(args, purpose, handoff),
         Err(error)
             if purpose == Purpose::RuntimePackages
                 && matches!(
@@ -831,23 +1009,51 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             ) {
                 return None;
             }
-            return Some(parse(args, Purpose::Execute));
+            return Some(parse(args, Purpose::Execute, None));
         }
     };
     args.remove(1);
+    let handoff = if args.get(1).map(OsString::as_os_str) == Some(OsStr::new("--snapshot")) {
+        if args.len() < 4 || args[2].is_empty() || args[2] == "--" {
+            return Some(Err(anyhow::anyhow!("expected a resolution snapshot path")));
+        }
+        args.remove(1);
+        Some(PathBuf::from(args.remove(1)))
+    } else {
+        None
+    };
     if args.get(1).map(OsString::as_os_str) != Some(OsStr::new("--")) {
         return Some(Err(anyhow::anyhow!(
             "expected -- before native Rust arguments"
         )));
     }
     args.remove(1);
-    Some(parse(args, purpose))
+    Some(parse(args, purpose, handoff))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn failed_handoff_capture_reclaims_only_its_owned_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("handoff");
+        let capture = ResolutionHandoff::prepare(Purpose::RuntimePackages, Some(path.clone()))?;
+        fs::write(path.join("partial"), b"objects")?;
+        assert!(ResolutionHandoff::prepare(Purpose::RuntimePackages, Some(path.clone())).is_err());
+        assert!(path.join("partial").is_file());
+        drop(capture);
+        assert!(!path.exists());
+        fs::create_dir(&path)?;
+        fs::write(path.join(RESOLUTION_FILE), b"snapshot")?;
+        let restore = ResolutionHandoff::prepare(Purpose::Execute, Some(path.clone()))?;
+        assert_eq!(restore.restore_path(), Some(path.join(RESOLUTION_FILE)));
+        drop(restore);
+        assert!(path.join(RESOLUTION_FILE).is_file());
+        Ok(())
+    }
 
     #[test]
     fn local_sparse_index_read_preserves_absence() -> Result<()> {
@@ -865,15 +1071,54 @@ mod tests {
     }
 
     #[test]
+    fn lock_commands_need_only_compiler_release_not_execution_platform() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n",
+        )?;
+        let rustc = root.join("rustc");
+        fs::write(
+            &rustc,
+            "#!/bin/sh\n[ \"$*\" = '-vV' ] || exit 42\nprintf 'release: 1.100.0-nightly\\n'\n",
+        )?;
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700))?;
+        for mode in ["generate-lockfile", "update"] {
+            let args = RustBuildArgs::try_parse_from([
+                OsStr::new("sccache"),
+                OsStr::new(mode),
+                OsStr::new("--manifest-path"),
+                manifest.as_os_str(),
+                OsStr::new("--rustc"),
+                rustc.as_os_str(),
+                OsStr::new("--target"),
+                root.join("missing-target.json").as_os_str(),
+                OsStr::new("--offline"),
+            ])?;
+            assert_eq!(execute(args, Purpose::Execute, None)?, 0);
+            let lock = Lockfile::load(&root.join("Cargo.lock"))?;
+            assert_eq!(lock.packages.len(), 1);
+            assert_eq!(lock.packages[0].name, "fixture");
+            assert!(!root.join("target").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn clean_preserves_output_lock_inode_and_marker() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let workspace = Workspace {
-            root: temp.path().join("workspace"),
-            members: Vec::new(),
-            defaults: Vec::new(),
-            document: toml::Table::new(),
-        };
-        fs::create_dir(&workspace.root)?;
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='workspace'\nversion='0.1.0'\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let target = workspace.root.join("target");
         let output = OutputDirectory::open(&target, &workspace, true)?
             .context("missing output directory")?;
@@ -889,8 +1134,12 @@ mod tests {
         assert_eq!(fs::metadata(&target)?.ino(), before);
         assert!(target.join(OUTPUT_MARKER).is_file());
         assert_eq!(fs::read_dir(&target)?.count(), 1);
+        // Model a transient descriptor inherited during an unrelated fork.
+        // Explicit owner unlock must release the lock despite that copy.
+        let inherited = output.lock.try_clone()?;
         drop(output);
         waiter.try_lock()?;
+        drop(inherited);
         Ok(())
     }
 }

@@ -58,11 +58,11 @@ pub(super) fn NativeStatus(data: DashboardSource, tab: RwSignal<Tab>) -> impl In
             Tab::Overview => view! {<Overview totals=totals history=history/>}.into_any(),
             Tab::Workers => view! {<WorkerTable workers=workers sampled_at=sampled_at/>}.into_any(),
             Tab::Jobs => view! {<JobTable jobs=jobs sampled_at=sampled_at controls=job_controls/>}.into_any(),
-            Tab::Cas => view! {<CasPanel telemetry=telemetry/>}.into_any(),
+            Tab::Cas => view! {<CasPanel telemetry=telemetry tab=tab/>}.into_any(),
             Tab::Topology => view! {<super::topology::Topology graph=topology selected=selected_host/>}.into_any(),
             Tab::CacheHits => view! {<AdmissionPanel telemetry=telemetry history=history/>}.into_any(),
             Tab::CacheAnalytics => view! {<super::analytics::CacheAnalytics workers=workers/>}.into_any(),
-            Tab::Network => view! {<NetworkPanel telemetry=telemetry/>}.into_any(),
+            Tab::Network => view! {<NetworkPanel telemetry=telemetry graph=topology/>}.into_any(),
             Tab::Traces => view! {<super::traces::TracePanel data=data/>}.into_any(),
             Tab::Fleet => ().into_any(),
         }}
@@ -197,6 +197,8 @@ fn AdmissionPanel(
     telemetry: Memo<Option<NativeTelemetry>>,
     history: Memo<Vec<Sample>>,
 ) -> impl IntoView {
+    use sccache_build::analytics::{DuplicateMisses, DuplicateTally};
+    type TallyProjection = fn(DuplicateMisses) -> DuplicateTally;
     let latest = Memo::new(move |_| {
         telemetry.with(|value| {
             let value = value.as_ref()?;
@@ -206,6 +208,32 @@ fn AdmissionPanel(
     let duplicates = Memo::new(move |_| {
         telemetry.with(|value| value.as_ref().and_then(|sample| sample.duplicate_misses))
     });
+    let classes: [(&str, TallyProjection); 4] = [
+        ("Nonzero artifact bytes", |value| value.payload),
+        ("Zero-byte artifacts", |value| value.zero_byte),
+        ("No artifacts (diagnostics only)", |value| {
+            value.no_artifacts
+        }),
+        ("Lifetime", |value| value.total),
+    ];
+    let duplicate_rows = classes
+        .into_iter()
+        .map(|(name, project)| {
+            let tally = Memo::new(move |_| duplicates.get().map(project));
+            let format = move |select: fn(DuplicateTally) -> u64| {
+                tally
+                    .get()
+                    .map_or_else(|| "—".into(), |value| select(value).to_string())
+            };
+            view! {
+                <tr><td>{name}</td>
+                    <td>{move || format(|value| value.new_keys)}</td>
+                    <td>{move || format(|value| value.identical_outputs)}</td>
+                    <td>{move || format(|value| value.identical_results)}</td>
+                </tr>
+            }
+        })
+        .collect_view();
     let series = Memo::new(move |_| history.with(|history| admission_history(history)));
     let unit = Memo::new(|_| "percent".into());
     let step = Signal::derive(|| 2_u64);
@@ -236,12 +264,11 @@ fn AdmissionPanel(
                 }}
             </tbody></table></div>
             <h3>"Identical-output cache misses"</h3>
-            <p class=styles::muted>"Successful new-key results that match another known action’s artifacts. Exact results also match stdout and stderr. Counters survive restart; existing results and retained eviction receipts are comparison data, not retroactively counted misses. Forced refreshes and known same-key restorations are excluded."</p>
-            <div class=styles::stats id="duplicate-misses">
-                <div class=styles::stat><small>"Identical-output misses"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.identical_outputs.to_string())}</strong></div>
-                <div class=styles::stat><small>"Identical complete results"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.identical_results.to_string())}</strong></div>
-                <div class=styles::stat><small>"New-key results"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.new_keys.to_string())}</strong></div>
-            </div>
+            <p class=styles::muted>"Distinct successful new-key publications, not proof of avoidable work. Exact results include stdout and stderr. Lifetime counters include older observations and count matches only for actions with artifacts. Classified counts start at the classification rollout and survive restarts. Zero-byte artifacts include lint placeholders and empty trees; actions without artifacts count exact diagnostic results only."</p>
+            <div class=styles::tablewrap id="duplicate-misses"><table>
+                <thead><tr><th>"Publication class"</th><th>"New keys"</th><th>"Matching artifacts"</th><th>"Exact results"</th></tr></thead>
+                <tbody>{duplicate_rows}</tbody>
+            </table></div>
             <h3>"Rolling native admission hit rate"</h3>
             <HistoryChart series=series unit=unit step=step window=Signal::derive(|| None)/>
         </section>
@@ -310,14 +337,14 @@ mod admission_tests {
     }
 
     #[test]
-    fn worker_label_reports_both_capabilities_independently() {
-        assert_eq!(execution_protocols(true), "CAS execution");
-        assert_eq!(execution_protocols(false), "No execution protocol");
+    fn worker_label_distinguishes_storage_from_compute() {
+        assert_eq!(worker_role(8), "CAS execution");
+        assert_eq!(worker_role(0), "Storage only");
     }
 }
 
 #[component]
-fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
+fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>, tab: RwSignal<Tab>) -> impl IntoView {
     let service = Memo::new(move |_| {
         telemetry.with(|value| {
             value
@@ -328,7 +355,12 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
     view! {
         <section id="cas"><h2>"Scheduler metadata (worker-owned CAS)"</h2>
             <p class=styles::muted>{move || telemetry.with(|value| value.as_ref().map_or_else(|| "No native telemetry yet".into(), |value| timestamp(Some(value.sampled_at))))}</p>
+            <p class=styles::muted>"The scheduler stores result receipts and manifests; the payload CAS lives on the workers."</p>
+            <button on:click=move |_| tab.set(Tab::CacheAnalytics)>"View worker CAS storage"</button>
             <h3>"Result metadata catalog"</h3>
+            <Show when=move || telemetry.with(|value| value.as_ref().is_none_or(|value| value.result_catalog.is_none()))>
+                <p class=styles::muted>"Result catalog observation unavailable."</p>
+            </Show>
             {move || telemetry.with(|value| value.as_ref().and_then(|value| value.result_catalog)).map(|catalog|view! {
                 <div class=styles::stats>
                     <Stat label="Result receipts" value=catalog.entries.to_string()/>
@@ -337,6 +369,9 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
                 </div>
             })}
             <h3>"Native service capacity"</h3>
+            <Show when=move || telemetry.with(|value| value.as_ref().is_none_or(|value| value.service.is_none() && value.service_error.is_none()))>
+                <p class=styles::muted>"Native service observation unavailable."</p>
+            </Show>
             {move || service.get().map(|(service,error)|view!{
                 {error.map(|error|view!{<p class=styles::warning>{error}</p>})}
                 {service.map(|service|view!{<ServiceStatus service=service/>})}
@@ -354,7 +389,10 @@ fn observed_rate(value: u64) -> String {
 }
 
 #[component]
-fn NetworkPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
+fn NetworkPanel(
+    telemetry: Memo<Option<NativeTelemetry>>,
+    graph: Memo<crate::NetworkGraph>,
+) -> impl IntoView {
     let network = Memo::new(move |_| {
         telemetry.with(|telemetry| {
             telemetry.as_ref().map(|telemetry| {
@@ -368,8 +406,13 @@ fn NetworkPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
     });
     view! {
         <section id="network"><h2>"Native transport"</h2>
+            <super::topology::MeasuredRoutes graph=graph/>
+            <h3>"Scheduler-local transport observations"</h3>
+            <Show when=move || network.with(|network| network.as_ref().is_none_or(|(peers, groups, independent)| peers.is_empty() && groups.is_empty() && independent.is_empty()))>
+                <p class=styles::muted>"No scheduler-local bulk transfers observed. Payload traffic normally travels directly between workers and clients."</p>
+            </Show>
             <p class=styles::muted>"Recent sustained HTTP-body peak and isolated service estimates, not instantaneous throughput or physical link rates. Wire/logical ratio is an estimate; 100% is the initial default."</p>
-            {move || network.get().map(|(peers,groups,independent)| view!{
+            {move || network.get().filter(|(peers, groups, independent)| !(peers.is_empty() && groups.is_empty() && independent.is_empty())).map(|(peers,groups,independent)| view!{
                 <div class=styles::tablewrap><table><thead><tr><th>"Peer"</th><th>"Direction"</th><th>"Observed peak"</th><th>"Isolated estimate"</th><th>"Wire / logical estimate"</th><th>"Remaining"</th><th>"Body bytes"</th></tr></thead><tbody>
                     {peers.into_iter().map(|peer| view!{
                         <tr><td>{peer.peer}</td><td>{peer.direction}</td><td>{observed_rate(peer.observed_bytes_per_second)}</td><td>{observed_rate(peer.isolated_bytes_per_second)}</td><td>{format!("{:.1}%", display_count(peer.wire_per_mille) / 10.0)}</td><td>{bytes(peer.remaining_bytes)}</td><td>{bytes(peer.body_bytes)}</td></tr>
@@ -408,11 +451,11 @@ fn WorkerTable(workers: Memo<Vec<Worker>>, sampled_at: Memo<Option<u64>>) -> imp
     }.into_any()
 }
 
-const fn execution_protocols(native: bool) -> &'static str {
-    if native {
+const fn worker_role(compiler_slots: u32) -> &'static str {
+    if compiler_slots != 0 {
         "CAS execution"
     } else {
-        "No execution protocol"
+        "Storage only"
     }
 }
 
@@ -433,9 +476,7 @@ fn native_text(
     worker: Memo<Option<Worker>>,
     format: impl Fn(&crate::NativeWorker) -> String + Send + Sync + Copy + 'static,
 ) -> impl Fn() -> String + Send + Sync + Copy + 'static {
-    row_text(worker, move |worker| {
-        worker.native.as_ref().map_or_else(|| "—".into(), format)
-    })
+    row_text(worker, move |worker| format(&worker.native))
 }
 
 #[component]
@@ -456,7 +497,7 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
     });
     view! {
         <td><b>{row_text(worker, |worker| worker.name.clone())}</b><small title=identity>{identity}</small>
-            <small>{row_text(worker, |worker| execution_protocols(worker.native_available.is_some()).into())}</small>
+            <small>{row_text(worker, |worker| worker_role(worker.native.compiler_slots).into())}</small>
         </td>
         <td>
             <span class=move || if worker.with(|worker| worker.as_ref().is_some_and(|worker| sampled_at.get().is_some_and(|now| now.saturating_mul(1000).saturating_sub(worker.heartbeat_at_ms)>15_000))) {styles::warning} else {styles::healthy}>
@@ -467,10 +508,9 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
         <td>{row_text(worker, |worker| format!("{:.1}",worker.cpu_capacity))}</td>
         <td>{row_text(worker, |worker| worker.assigned.to_string())}<small>{row_text(worker, |worker| format!("{} assigning",worker.assigning))}</small></td>
         <td>{row_text(worker, |worker| format!("{} / {}",worker.compiler_demand,worker.max_jobs))}</td>
-        <td>{row_text(worker, |worker| worker.available.to_string())}
-            <small>{row_text(worker, |worker| format!("CAS: {}",worker.native_available.map_or_else(||"—".into(),|value|value.to_string())))}</small></td>
+        <td>{row_text(worker, |worker| worker.available.to_string())}</td>
         <td>{native_text(worker, |native| format!("{} / {}", native.compiler_active, native.compiler_slots))}</td>
-        <td>{native_text(worker, |native| format!("{} / {}", native.reservations, native.capacity))}</td>
+        <td>{row_text(worker, |worker| format!("{} / {}", worker.native.reservations, worker.max_jobs))}</td>
         <td title=phases><span class=styles::clamped>{phases}</span></td>
         <td>{native_text(worker, |native| bytes(native.remaining_input_bytes))}</td>
         <td>
@@ -735,7 +775,7 @@ fn input_coverage(job: &Job) -> Option<f64> {
 fn JobCells(job: Memo<Option<Job>>, sampled_at: Memo<Option<u64>>) -> impl IntoView {
     let title = row_text(job, |job| {
         job.description.as_ref().map_or_else(
-            || "Legacy archive job".into(),
+            || "Job details unavailable".into(),
             |description| {
                 description.subject.as_ref().map_or_else(
                     || description.executable.clone(),
@@ -848,12 +888,13 @@ mod job_tests {
 fn ServiceStatus(service: NativeService) -> impl IntoView {
     view! {
         <div class=styles::stats>
-            <Stat label="Registered tickets / limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions)/>
+            <Stat label="Registered tickets / combined limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions.saturating_mul(2))/>
             <Stat label="Manifest cache" value=service.manifests.map_or_else(||"—".into(),|manifest| format!("{} / {} · {} entries",bytes(manifest.bytes as u64),bytes(service.manifest_budget_bytes as u64),manifest.entries))/>
         </div>
         {service.tickets.map(|tickets|view!{
             <div class=styles::stats>
                 <Stat label="Action / tree tickets" value=format!("{} / {}",tickets.action,tickets.tree)/>
+                <Stat label="Admission reservations / limit" value=format!("{}/{}",tickets.admitting,service.max_sessions)/>
                 <Stat label="Pending / publishing" value=format!("{} / {}",tickets.pending,tickets.publishing)/>
                 <Stat label="Ready / failed" value=format!("{} / {}",tickets.ready,tickets.failed)/>
                 <Stat label="Expired (not reaped)" value=tickets.expired.to_string()/>

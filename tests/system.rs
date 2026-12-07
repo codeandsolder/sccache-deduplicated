@@ -19,8 +19,8 @@
 #[macro_use]
 extern crate log;
 use crate::harness::{
-    get_stats, sccache_client_cfg, sccache_command, start_local_daemon, stop_local_daemon,
-    write_json_cfg, write_source, zero_stats,
+    WarmDistFixture, get_stats, run_warm_regressions, sccache_client_cfg, sccache_command,
+    start_local_daemon, stop_local_daemon, write_json_cfg, write_source, zero_stats,
 };
 use assert_cmd::prelude::*;
 use fs::File;
@@ -219,163 +219,74 @@ fn copy_to_tempdir(inputs: &[&str], tempdir: &Path) {
     }
 }
 
-fn test_basic_compile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile: {name}");
-    // Compile a source file.
+// A single cold compilation supplies the reference for all three replay
+// destinations. Each distinct delivery mode is exercised once; repeating a
+// successful discard or stream request cannot test a new cache transition.
+fn test_basic_output_replay(compiler: &Compiler, tempdir: &Path) {
+    let name = compiler.name;
+    println!("test_basic_output_replay: {name}");
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
+    let compile = |destination| {
+        sccache_command()
+            .args(compile_cmdline(
+                name,
+                &compiler.exe,
+                INPUT,
+                destination,
+                Vec::new(),
+            ))
+            .current_dir(tempdir)
+            .envs(compiler.env_vars.clone())
+            .assert()
+            .success()
+    };
+    compile(OUTPUT);
     let out_file = tempdir.join(OUTPUT);
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(0, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_key).unwrap());
-    });
-    trace!("compile");
+    let expected = fs::read(&out_file).unwrap();
+    assert_ne!(expected, [] as [u8; 0]);
+    verify_basic_output_stats(name, 0);
+
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_key).unwrap());
-    });
+    compile(OUTPUT);
+    assert_eq!(fs::read(&out_file).unwrap(), expected);
+    verify_basic_output_stats(name, 1);
+
+    // Discard must not create or alter any caller-owned regular output.
+    compile(NULL_PATH);
+    assert_eq!(fs::read(&out_file).unwrap(), expected);
+    verify_basic_output_stats(name, 2);
+
+    #[cfg(unix)]
+    {
+        compile(DEV_STDOUT).stdout(expected);
+        verify_basic_output_stats(name, 3);
+    }
 }
 
-fn test_basic_compile_into_null(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_null: {name}");
-    zero_stats();
-    // Compile a source file.
-    copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
+fn verify_basic_output_stats(compiler: &'static str, hits: u64) {
+    get_stats(move |info| {
+        let stats = info.stats;
+        assert_eq!(hits + 1, stats.compile_requests);
+        assert_eq!(hits + 1, stats.requests_executed);
+        assert_eq!(hits, stats.cache_hits.all());
+        assert_eq!(1, stats.cache_misses.all());
+        assert_eq!(Some(&1), stats.cache_misses.get("C/C++"));
+        let advanced = adv_key_kind("c", compiler);
+        assert_eq!(Some(&1), stats.cache_misses.get_adv(&advanced));
+        assert_eq!(
+            hits,
+            stats.cache_hits.get("C/C++").copied().unwrap_or_default()
+        );
+        assert_eq!(
+            hits,
+            stats
+                .cache_hits
+                .get_adv(&advanced)
+                .copied()
+                .unwrap_or_default()
+        );
+        assert_eq!(0, stats.dist_errors);
     });
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(2, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert_eq!(&2, info.stats.cache_hits.get("C/C++").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-}
-
-#[cfg(unix)]
-fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_stdout: {name}");
-    let expected = fs::read(tempdir.join(OUTPUT)).unwrap();
-    zero_stats();
-    // Compile a source file.
-    copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success()
-        .stdout(expected.clone());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success()
-        .stdout(expected);
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(2, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert_eq!(&2, info.stats.cache_hits.get("C/C++").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-}
-
-#[cfg(not(unix))]
-fn test_basic_compile_into_dev_stdout(_: Compiler, _: &Path) {
-    info!("Not unix, skipping tests with /dev/stdout");
 }
 
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
@@ -714,9 +625,7 @@ fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
 
 fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
     if compiler.name != "clang++" {
-        test_basic_compile(compiler.clone(), tempdir);
-        test_basic_compile_into_null(compiler.clone(), tempdir);
-        test_basic_compile_into_dev_stdout(compiler.clone(), tempdir);
+        test_basic_output_replay(&compiler, tempdir);
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
@@ -1621,45 +1530,48 @@ fn find_hip_compiler() -> Option<Compiler> {
     None
 }
 
-// TODO: This runs multiple test cases, for multiple compilers. It should be
-// split up to run them individually. In the current form, it is hard to see
-// which sub test cases are executed, and if one fails, the remaining tests
-// are not run.
+// Keep driver alias resolution and the real compiler matrix on the same
+// worker while giving each contract independent client state and paths.
 #[test]
 #[serial]
-#[cfg(any(unix, target_env = "msvc"))]
-fn test_sccache_command() {
+fn test_sccache_command() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        ("system compiler matrix", verify_system_compiler_commands),
+        ("compiler symlink aliases", verify_symlinked_exe),
+    ])
+}
+
+fn verify_system_compiler_commands(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
     let compilers = find_compilers();
     if compilers.is_empty() {
         warn!("No compilers found, skipping test");
-    } else {
-        // Ensure there's no existing sccache server running.
-        let _ = stop_local_daemon();
-        // Create the configurations
-        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-        system.add_scheduler();
-        system.add_server(&[]);
-        let mut sccache_cfg = sccache_client_cfg();
-        system.configure_client(&mut sccache_cfg);
-        write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
-        let sccache_cached_cfg_path = tempdir.path().join("sccache-cached-cfg");
-        // Start a server.
-        trace!("start server");
-        start_local_daemon(
-            &tempdir.path().join("sccache-cfg.json"),
-            &sccache_cached_cfg_path,
-        );
-        for compiler in compilers {
-            run_sccache_command_tests(compiler, tempdir.path());
-            zero_stats();
-        }
-        let _ = stop_local_daemon();
+        return Ok(());
     }
+    let case = fixture.case()?;
+    for compiler in compilers {
+        let start = std::time::Instant::now();
+        let name = compiler.name;
+        run_sccache_command_tests(compiler, case.root.path());
+        eprintln!("system compiler {name}: {:.2?}", start.elapsed());
+        zero_stats();
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_output_contracts() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "assembler identity invalidation",
+            verify_assembler_affects_cache,
+        ),
+        (
+            "relocated Cargo objects and depfiles",
+            verify_cargo_native_relocated_objects_and_depfiles,
+        ),
+    ])
 }
 
 /// The assembler is what turns the compiler's output into the object file, so a
@@ -1667,21 +1579,14 @@ fn test_sccache_command() {
 /// Preprocessor cache mode is the interesting half of this: a hit there hands
 /// back the object cache key stored with the entry, so the assembler has to be
 /// part of that key too.
-#[test]
-#[serial]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn test_assembler_affects_cache() {
+fn verify_assembler_affects_cache(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
 
     // GCC always assembles by spawning `as`, so it needs no flag to opt into
     // this, unlike clang.
     let Some(compiler) = find_compilers().into_iter().find(|c| c.name == "gcc") else {
         warn!("No gcc found, skipping test");
-        return;
+        return Ok(());
     };
     let assembler = Command::new(&compiler.exe)
         .arg("-print-prog-name=as")
@@ -1692,12 +1597,14 @@ fn test_assembler_affects_cache() {
         .and_then(|name| which_in(name, env::var_os("PATH"), env::current_dir().unwrap()).ok());
     let Some(assembler) = assembler else {
         warn!("No assembler found, skipping test");
-        return;
+        return Ok(());
     };
 
     // Something that assembles identically and reports the same version, but
     // isn't the same file, the way a distro rebuild wouldn't be.
-    let bindir = tempdir.path().join("bin");
+    let case = fixture.case()?;
+    let root = case.root.path();
+    let bindir = root.join("bin");
     fs::create_dir_all(&bindir).unwrap();
     // Use a real ELF helper, not a script with an undeclared transitive
     // execution closure. ELF loaders ignore bytes after the mapped image.
@@ -1732,22 +1639,16 @@ fn test_assembler_affects_cache() {
         bindir.join("as")
     );
 
-    copy_to_tempdir(&[INPUT], tempdir.path());
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut sccache_cfg = sccache_client_cfg();
-    system.configure_client(&mut sccache_cfg);
-    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
-    let cached_cfg = tempdir.path().join("sccache-cached-cfg");
-
+    copy_to_tempdir(&[INPUT], root);
     // The compiler is only looked at once per server, so anything that wants a
     // fresh look at the assembler needs a fresh server.
-    let compile = |search: Option<&OsStr>, expected_hits: u64| {
-        let _ = stop_local_daemon();
-        start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    let compile = |search: Option<&OsStr>, expected_hits: u64, restart: bool| {
+        if restart {
+            let _ = stop_local_daemon();
+            start_local_daemon(&case.config, &case.cached_config);
+        }
         zero_stats();
-        fs::remove_file(tempdir.path().join(OUTPUT)).ok();
+        fs::remove_file(root.join(OUTPUT)).ok();
         let mut command = sccache_command();
         match search {
             Some(search) => {
@@ -1765,7 +1666,7 @@ fn test_assembler_affects_cache() {
                 OUTPUT,
                 Vec::new(),
             ))
-            .current_dir(tempdir.path())
+            .current_dir(root)
             .assert()
             .success();
         get_stats(move |info| {
@@ -1774,11 +1675,11 @@ fn test_assembler_affects_cache() {
         });
     };
 
-    compile(original_search.as_deref(), 0);
-    compile(Some(bindir.as_os_str()), 0);
+    compile(original_search.as_deref(), 0, false);
+    compile(Some(bindir.as_os_str()), 0, true);
     // Back to the assembler the cache was populated with.
-    compile(original_search.as_deref(), 1);
-    let _ = stop_local_daemon();
+    compile(original_search.as_deref(), 1, true);
+    Ok(())
 }
 
 #[test]
@@ -1873,37 +1774,20 @@ fn test_hip_sccache_command() {
 }
 
 // Test that invoking (e.g.) a symlink called "gcc" to "sccache" results in sccache invoking gcc
-#[test]
-#[serial]
-#[cfg(unix)]
-fn test_symlinked_exe() {
+fn verify_symlinked_exe(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let compilers = find_compilers();
     if compilers.is_empty() {
         warn!("No compilers found, skipping test");
-        return;
+        return Ok(());
     }
 
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
-
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-    let _ = stop_local_daemon();
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut config = sccache_client_cfg();
-    system.configure_client(&mut config);
-    write_json_cfg(tempdir.path(), "sccache-cfg.json", &config);
-    start_local_daemon(
-        &tempdir.path().join("sccache-cfg.json"),
-        &tempdir.path().join("sccache-cached-cfg"),
-    );
+    let case = fixture.case()?;
+    let root = case.root.path();
 
     let get_version = |compiler: &mut Command| {
         let output = compiler
             .arg("--version")
-            .current_dir(&tempdir)
+            .current_dir(root)
             .output()
             .unwrap();
         assert!(
@@ -1928,7 +1812,7 @@ fn test_symlinked_exe() {
         assert_ne!(compiler_ver_stdout, sc_ver_stdout);
 
         let exe_filename = Path::new(&compiler.exe).file_name().unwrap();
-        let sccache_compiler_alias = tempdir.path().join(exe_filename);
+        let sccache_compiler_alias = root.join(exe_filename);
         unix_fs::symlink(&sccache_path, &sccache_compiler_alias).unwrap();
 
         let compiler_alias_ver_stdout = get_version(
@@ -1938,26 +1822,14 @@ fn test_symlinked_exe() {
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
     }
-    let _ = stop_local_daemon();
+    Ok(())
 }
 
-#[test]
-#[serial]
-#[cfg(target_os = "linux")]
-fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
-    let tempdir = tempfile::tempdir()?;
-    let root = tempdir.path();
-    let _ = stop_local_daemon();
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut cfg = sccache_client_cfg();
-    system.configure_client(&mut cfg);
-    write_json_cfg(root, "sccache-cfg.json", &cfg);
-    start_local_daemon(
-        &root.join("sccache-cfg.json"),
-        &root.join("sccache-cached-cfg"),
-    );
+fn verify_cargo_native_relocated_objects_and_depfiles(
+    fixture: &mut WarmDistFixture,
+) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let root = case.root.path();
 
     for compiler_name in ["gcc", "clang"] {
         let compiler = which(compiler_name)?;
@@ -2033,6 +1905,5 @@ fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
             }
         }
     }
-    let _ = stop_local_daemon();
     Ok(())
 }

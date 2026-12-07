@@ -44,7 +44,7 @@ jobs:
           contrib/codeandsolder/test-native-cache-reuse --self-test
           sudo contrib/codeandsolder/fleet/test-activate-host
           shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
-          shellcheck -x scripts/ci-{prepare-linux-tests,prepare-dashboard,check-native-dependencies}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh
+          shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
           contrib/codeandsolder/runtime/test-run
           contrib/codeandsolder/runtime/test-profile
           contrib/codeandsolder/runtime/test-profile-service
@@ -59,18 +59,9 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+    uses: ./.github/workflows/linux-tests.yml
     with:
-      isolate-public-sccache-server: true
-      runner: ubuntu-26.04
-      prepare-command: bash scripts/ci-prepare-linux-tests.sh && bash scripts/ci-check-native-dependencies.sh && bash scripts/ci-prepare-dashboard.sh
-      test-suites: |
-        [
-          {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
-        ]
-      sccache-cache-scope: sccache-native-tests
-      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi"
-      rustflags: "-C target-cpu=x86-64-v2"
+      tier: routine
 
   windows-rust-response-files:
     name: Windows Rust response-file regression
@@ -86,11 +77,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
-      - name: Verify long Rust response-file encoding
-        run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib compiler::rust_response::tests -- --test-threads 1
+      - name: Verify Windows response-file and canonical path contracts
+        run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main

@@ -23,19 +23,27 @@ impl RootMapping {
         }
     }
 
-    fn to_canonical(&self, path: &Path) -> Option<(usize, PathBuf)> {
+    fn best_match<'a>(&self, path: &'a Path) -> Option<(usize, &'a Path)> {
         self.aliases
             .iter()
             .filter_map(|physical| {
                 let suffix = path.strip_prefix(physical).ok()?;
-                let logical = if suffix.as_os_str().is_empty() {
-                    self.canonical.clone()
-                } else {
-                    self.canonical.join(suffix)
-                };
-                Some((physical.components().count(), logical))
+                Some((physical.components().count(), suffix))
             })
             .min_by_key(|(specificity, _)| std::cmp::Reverse(*specificity))
+    }
+
+    fn destination(&self, suffix: &Path) -> PathBuf {
+        if suffix.as_os_str().is_empty() {
+            self.canonical.clone()
+        } else {
+            self.canonical.join(suffix)
+        }
+    }
+
+    fn to_canonical(&self, path: &Path) -> Option<(usize, PathBuf)> {
+        self.best_match(path)
+            .map(|(specificity, suffix)| (specificity, self.destination(suffix)))
     }
 
     #[cfg(test)]
@@ -46,9 +54,139 @@ impl RootMapping {
     }
 }
 
+/// Longest-prefix relocation with explicit literal input placements.
+/// Declaration order breaks ties between relocated aliases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootMappings {
+    declared: Vec<RootMapping>,
+    literal_roots: Vec<PathBuf>,
+}
+
+impl RootMappings {
+    const fn new(declared: Vec<RootMapping>) -> Self {
+        Self {
+            declared,
+            literal_roots: Vec::new(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RootMapping> {
+        self.declared.iter()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn register_alias(&mut self, canonical: &Path, alias: PathBuf) {
+        if let Some(root) = self
+            .declared
+            .iter_mut()
+            .find(|root| root.canonical == canonical)
+            && !root.aliases.contains(&alias)
+        {
+            root.aliases.push(alias);
+        }
+    }
+
+    fn retain(&mut self, predicate: impl FnMut(&RootMapping) -> bool) {
+        self.declared.retain(predicate);
+    }
+
+    fn prepend(&mut self, root: RootMapping) {
+        self.declared.insert(0, root);
+    }
+
+    fn normalize(&self, value: &OsStr) -> OsString {
+        let Some(text) = value.to_str() else {
+            let path = Path::new(value);
+            return if path.is_absolute() {
+                self.to_canonical(path).into_os_string()
+            } else {
+                value.to_owned()
+            };
+        };
+        // Match only the original bytes. A logical destination is not
+        // another physical input, and literal placements must shadow their
+        // relocated ancestors without rewriting embedded path prefixes.
+        let mut matches = std::collections::BTreeMap::new();
+        let placements = self
+            .literal_roots
+            .iter()
+            .map(|path| (path.as_path(), path.as_path()))
+            .chain(self.declared.iter().flat_map(|root| {
+                root.aliases
+                    .iter()
+                    .map(|alias| (alias.as_path(), root.canonical.as_path()))
+            }));
+        for (physical, destination) in placements {
+            let (Some(physical), Some(destination)) = (physical.to_str(), destination.to_str())
+            else {
+                continue;
+            };
+            for (start, _) in text.match_indices(physical) {
+                let end = start + physical.len();
+                if embedded_path_match_is_token(text, start, end) {
+                    matches
+                        .entry(start)
+                        .and_modify(|entry: &mut (usize, &str)| {
+                            if end > entry.0 {
+                                *entry = (end, destination);
+                            }
+                        })
+                        .or_insert((end, destination));
+                }
+            }
+        }
+        if matches.is_empty() {
+            return value.to_owned();
+        }
+        let mut output = String::with_capacity(text.len());
+        let mut copied_until = 0;
+        for (start, (end, destination)) in matches {
+            if start >= copied_until {
+                output.push_str(&text[copied_until..start]);
+                output.push_str(destination);
+                copied_until = end;
+            }
+        }
+        output.push_str(&text[copied_until..]);
+        OsString::from(output)
+    }
+
+    fn mapped_root<'a, 'b>(&'a self, path: &'b Path) -> Option<(usize, &'a RootMapping, &'b Path)> {
+        let mapped = self
+            .iter()
+            .filter_map(|root| {
+                let (specificity, suffix) = root.best_match(path)?;
+                Some((specificity, root, suffix))
+            })
+            .min_by_key(|(specificity, _, _)| std::cmp::Reverse(*specificity));
+        if dist::literal_placement_wins(
+            path,
+            mapped.as_ref().map(|(depth, _, _)| *depth),
+            self.literal_roots.iter().map(PathBuf::as_path),
+        ) {
+            return None;
+        }
+        mapped
+    }
+
+    fn to_canonical(&self, path: &Path) -> PathBuf {
+        self.mapped_root(path).map_or_else(
+            || path.to_owned(),
+            |(_, root, suffix)| root.destination(suffix),
+        )
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn preserve_literal(&mut self, path: &Path) {
+        if !self.literal_roots.iter().any(|root| root == path) {
+            self.literal_roots.push(path.to_owned());
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalRustPaths {
-    roots: Vec<RootMapping>,
+    roots: RootMappings,
     pub(crate) build_root: PathBuf,
     pub(crate) target_root: PathBuf,
     pub(crate) intermediate_root: Option<PathBuf>,
@@ -191,14 +329,6 @@ impl RustEnvironmentPath {
             _ => Self::Other,
         }
     }
-
-    // Diagnostic disclosure is intentionally narrower than canonicalization.
-    pub(super) const fn disclose_in_shadow(self) -> bool {
-        matches!(
-            self,
-            Self::Ordinary | Self::Temporary | Self::Cargo | Self::Rustc | Self::Rustdoc
-        )
-    }
 }
 
 fn embedded_path_match_is_token(text: &str, start: usize, end: usize) -> bool {
@@ -248,26 +378,6 @@ fn embedded_path_match_is_token(text: &str, start: usize, end: usize) -> bool {
         });
 
     before_ok && after_ok
-}
-
-fn replace_embedded_path(text: &str, physical: &str, canonical: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut copied_until = 0;
-
-    for (start, _) in text.match_indices(physical) {
-        if start < copied_until {
-            continue;
-        }
-        let end = start + physical.len();
-        if embedded_path_match_is_token(text, start, end) {
-            output.push_str(&text[copied_until..start]);
-            output.push_str(canonical);
-            copied_until = end;
-        }
-    }
-
-    output.push_str(&text[copied_until..]);
-    output
 }
 
 /// Normalize an absolute path in the constructed logical namespace.
@@ -415,10 +525,10 @@ impl CanonicalRustPaths {
         if let Some(config_dir) = clippy_config_dir.as_ref()
             && config_dir.is_dir()
             && !roots.iter().any(|root| {
-                root.to_canonical(config_dir).is_some()
+                root.best_match(config_dir).is_some()
                     || config_dir
                         .canonicalize()
-                        .is_ok_and(|real| root.to_canonical(&real).is_some())
+                        .is_ok_and(|real| root.best_match(&real).is_some())
             })
         {
             let policy = super::clippy_policy::ClippyPolicy::from_start(config_dir.clone());
@@ -428,7 +538,7 @@ impl CanonicalRustPaths {
         }
 
         Some(Self {
-            roots,
+            roots: RootMappings::new(roots),
             build_root,
             target_root,
             intermediate_root,
@@ -444,14 +554,7 @@ impl CanonicalRustPaths {
         let Some(alias) = verified_toolchain_alias(executable, &self.rust_root) else {
             return;
         };
-        if let Some(root) = self
-            .roots
-            .iter_mut()
-            .find(|root| root.canonical == Path::new("/rust"))
-            && !root.aliases.contains(&alias)
-        {
-            root.aliases.push(alias);
-        }
+        self.roots.register_alias(Path::new("/rust"), alias);
     }
 
     /// The metadata projection may contain external literal paths alongside
@@ -478,18 +581,40 @@ impl CanonicalRustPaths {
         else {
             return false;
         };
-        // Keep every independent mapping. A policy checkout or registry
-        // directory not observed by Cargo need not become path-sensitive.
-        // Compiler/toolchain output roots cannot be removed individually:
-        // their virtual locations are part of the execution contract.
-        self.roots.retain(|root| {
-            matches!(
-                root.canonical.to_str(),
-                Some("/target" | "/intermediate" | "/generated" | "/rust")
-            ) || !metadata_paths.iter().any(|(path, resolved)| {
-                root.to_canonical(path).is_some() || root.to_canonical(resolved).is_some()
-            })
-        });
+        self.preserve_observed_namespace(&metadata_paths)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn preserve_observed_namespace(&mut self, metadata_paths: &[(&Path, PathBuf)]) -> bool {
+        // Only the effective (longest-prefix) root owns an observation.
+        // Removing every ancestor also discards unrelated workspace reuse.
+        let physical: Vec<_> = metadata_paths
+            .iter()
+            .flat_map(|(path, resolved)| [*path, resolved.as_path()])
+            .collect();
+        let mut remove = HashSet::new();
+        for path in &physical {
+            if let Some((_, root, _)) = self.roots.mapped_root(path)
+                && !matches!(
+                    root.canonical.to_str(),
+                    Some("/target" | "/intermediate" | "/generated" | "/rust")
+                )
+            {
+                remove.insert(root.canonical.clone());
+            }
+        }
+        self.roots.retain(|root| !remove.contains(&root.canonical));
+        // A literal input inside a compiler-output root can be placed at
+        // its original location without relocating the whole output lease.
+        // Toolchain packaging has its own verified installation mapping.
+        for path in physical {
+            if let Some((_, root, _)) = self.roots.mapped_root(path) {
+                if root.canonical == Path::new("/rust") {
+                    return false;
+                }
+                self.roots.preserve_literal(path);
+            }
+        }
         self.physical_workspace = true;
         metadata_paths
             .iter()
@@ -517,10 +642,48 @@ impl CanonicalRustPaths {
                 }
                 let resolved = path.canonicalize().ok()?;
                 (self.to_canonical(path) != path || self.to_canonical(&resolved) != resolved)
-                    .then_some(path)
+                    .then_some((path, resolved))
             })
             .collect::<Vec<_>>();
-        paths.is_empty() || self.preserve_workspace_namespace(paths)
+        paths.is_empty() || self.preserve_observed_namespace(&paths)
+    }
+
+    /// Keep the resolved targets of actual reads through a literal subtree
+    /// at their physical coordinates. In particular a generated file may be
+    /// a symlink into an otherwise independently relocated input root.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_literal_input_paths<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        if self.roots.literal_roots.is_empty() {
+            return true;
+        }
+        for path in inputs {
+            if !self
+                .roots
+                .literal_roots
+                .iter()
+                .any(|root| path.starts_with(root))
+            {
+                continue;
+            }
+            let Ok(resolved) = path.canonicalize() else {
+                return false;
+            };
+            for coordinate in [path, resolved.as_path()] {
+                if let Some((_, root, _)) = self.roots.mapped_root(coordinate) {
+                    if root.canonical == Path::new("/rust") {
+                        return false;
+                    }
+                    self.roots.preserve_literal(coordinate);
+                }
+            }
+            if !self.physical_workspace_paths_visible(path, &resolved) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The actual native command preserves source-observed values. A policy
@@ -605,16 +768,12 @@ impl CanonicalRustPaths {
             && out != self.target_root
             && self.root_is_known(&out)
         {
-            self.roots.insert(0, RootMapping::new(&out, "/generated"));
+            self.roots.prepend(RootMapping::new(&out, "/generated"));
         }
     }
 
     pub(crate) fn to_canonical(&self, path: &Path) -> PathBuf {
-        self.roots
-            .iter()
-            .filter_map(|root| root.to_canonical(path))
-            .min_by_key(|(specificity, _)| std::cmp::Reverse(*specificity))
-            .map_or_else(|| path.to_owned(), |(_, logical)| logical)
+        self.roots.to_canonical(path)
     }
 
     #[cfg(test)]
@@ -635,46 +794,57 @@ impl CanonicalRustPaths {
     }
 
     pub(crate) fn normalize_os_value(&self, value: &OsStr) -> OsString {
-        let Some(mut text) = value.to_str().map(str::to_owned) else {
-            return self.os_to_canonical(value);
-        };
+        self.roots.normalize(value)
+    }
 
-        let mut replacements = self
-            .roots
+    /// A user remap is a single prefix substitution. It can only be moved
+    /// into a relocated namespace if it has exactly the same scope and
+    /// suffixes in every independent root (including physical aliases).
+    pub(super) fn remap_prefix_is_relocatable(&self, prefix: &Path) -> bool {
+        let logical = self.to_canonical(prefix);
+        self.roots
             .iter()
-            .flat_map(|root| {
-                root.aliases.iter().filter_map(move |alias| {
-                    alias.to_str().map(|alias| {
-                        (
-                            alias.to_owned(),
-                            root.canonical.to_string_lossy().into_owned(),
-                        )
-                    })
-                })
+            .flat_map(|root| &root.aliases)
+            .chain(&self.roots.literal_roots)
+            .all(|alias| {
+                let destination = self.to_canonical(alias);
+                if let Ok(suffix) = alias.strip_prefix(prefix) {
+                    destination == logical.join(suffix)
+                } else if prefix.starts_with(alias) {
+                    true
+                } else {
+                    !destination.starts_with(&logical) && !logical.starts_with(destination)
+                }
             })
-            .collect::<Vec<_>>();
-        replacements.sort_by_key(|(physical, _)| std::cmp::Reverse(physical.len()));
-
-        for (physical, canonical) in replacements {
-            text = replace_embedded_path(&text, &physical, &canonical);
-        }
-        text.into()
     }
 
     pub(crate) fn canonical_cwd(&self, cwd: &Path) -> PathBuf {
         self.to_canonical(cwd)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn canonical_executable(&self, executable: &Path) -> PathBuf {
-        self.to_canonical(executable)
+    pub(crate) fn root_is_known(&self, path: &Path) -> bool {
+        let resolved = path.canonicalize().ok();
+        self.observed_root_is_known(
+            path,
+            resolved.as_deref(),
+            self.physical_workspace && self.to_canonical(path) == path,
+        )
     }
 
-    pub(crate) fn root_is_known(&self, path: &Path) -> bool {
-        let candidate = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        if self.physical_workspace && self.to_canonical(path) == path {
-            return self.physical_workspace_input(path);
+    /// Use the same physical observation for root membership and the literal
+    /// workspace exception. Unavailable paths retain the historical lexical
+    /// membership check; materialization still validates the actual input.
+    fn observed_root_is_known(
+        &self,
+        path: &Path,
+        resolved: Option<&Path>,
+        literal_workspace_candidate: bool,
+    ) -> bool {
+        if literal_workspace_candidate {
+            return resolved
+                .is_some_and(|resolved| self.physical_workspace_paths_visible(path, resolved));
         }
+        let candidate = resolved.unwrap_or(path);
         self.roots.iter().any(|root| {
             root.aliases
                 .iter()
@@ -698,27 +868,39 @@ impl CanonicalRustPaths {
     /// compiler roots. In particular, tracing a procedural macro observes the
     /// dynamic loader's libraries, which must not invalidate lease relocation.
     pub(crate) fn native_input_is_visible(&self, path: &Path) -> bool {
-        if self.has_unmapped_relocated_alias(path) {
+        // A single observation must drive alias rejection, root membership,
+        // and system visibility. In particular, do not re-resolve an alias
+        // between deciding it is safe and deciding where its input belongs.
+        let resolved = path.canonicalize().ok();
+        let unchanged = self.to_canonical(path) == path;
+        let resolved_unchanged = unchanged
+            && resolved
+                .as_deref()
+                .is_some_and(|resolved| self.to_canonical(resolved) == resolved);
+        if unchanged && resolved.is_some() && !resolved_unchanged {
             return false;
         }
-        if self.root_is_known(path) {
+        if self.observed_root_is_known(
+            path,
+            resolved.as_deref(),
+            self.physical_workspace && unchanged,
+        ) {
             return true;
         }
         let system_path = |candidate: &Path| {
             ["/usr", "/etc", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| candidate.starts_with(root))
-                && self.to_canonical(candidate) == candidate
                 && !self
                     .roots
                     .iter()
                     .any(|root| candidate.starts_with(&root.canonical))
         };
-        system_path(path)
+        unchanged
+            && resolved_unchanged
+            && system_path(path)
             && !path.components().any(|part| part == Component::ParentDir)
-            && path
-                .canonicalize()
-                .is_ok_and(|resolved| system_path(&resolved))
+            && resolved.as_deref().is_some_and(system_path)
     }
 
     pub(crate) fn env_to_canonical(
@@ -828,7 +1010,6 @@ impl CanonicalRustPaths {
 
     /// Canonical sandbox paths must never be remapped back into a physical
     /// checkout, registry alias, or private build lease by a distributed worker.
-    #[cfg(feature = "dist-client")]
     pub(super) fn is_canonical_mapping(&self, physical: &Path, logical: &str) -> bool {
         self.roots.iter().any(|root| {
             root.canonical == Path::new(logical)
@@ -837,128 +1018,15 @@ impl CanonicalRustPaths {
     }
 
     pub(crate) fn add_to_transformer(&self, transformer: &mut dist::PathTransformer) {
-        for root in &self.roots {
-            transformer
-                .add_root_mapping(root.aliases[0].clone(), &root.canonical.to_string_lossy());
-            for alias in root.aliases.iter().skip(1) {
+        for root in self.roots.iter() {
+            for alias in &root.aliases {
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bwrap_arguments(
-        &self,
-        executable: &Path,
-        arguments: &[OsString],
-        cwd: &Path,
-    ) -> Vec<OsString> {
-        let mut out = self.bwrap_mount_arguments();
-        out.extend([
-            OsString::from("--chdir"),
-            self.canonical_cwd(cwd).into_os_string(),
-            OsString::from("--"),
-            self.canonical_executable(executable).into_os_string(),
-        ]);
-        out.extend(arguments.iter().map(|arg| self.normalize_os_value(arg)));
-        out
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bwrap_mount_arguments(&self) -> Vec<OsString> {
-        let mut out = Vec::<OsString>::new();
-
-        macro_rules! push {
-            ($value:expr) => {
-                out.push(OsString::from($value))
-            };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        for root in &self.roots.literal_roots {
+            transformer.preserve_literal_root(root.clone());
         }
-
-        push!("--die-with-parent");
-        push!("--tmpfs");
-        push!("/");
-        push!("--proc");
-        push!("/proc");
-        push!("--dev-bind");
-        push!("/dev");
-        push!("/dev");
-
-        for system in ["/usr", "/usr/local", "/etc", "/bin", "/lib", "/lib64"] {
-            if Path::new(system).exists() {
-                push!("--ro-bind");
-                push!(system);
-                push!(system);
-            }
-        }
-
-        for (physical, virtual_path) in self.mappings() {
-            if physical.exists() {
-                if matches!(virtual_path.to_str(), Some("/target" | "/intermediate")) {
-                    push!("--bind");
-                } else {
-                    push!("--ro-bind");
-                }
-                out.push(physical.as_os_str().to_owned());
-            } else {
-                push!("--dir");
-            }
-            out.push(virtual_path.as_os_str().to_owned());
-        }
-
-        // Set up the sandbox temporary filesystem before mounting declared
-        // physical aliases below. Cargo target roots commonly live under /tmp;
-        // mounting an alias first and then replacing /tmp with a tmpfs would
-        // hide it from rustc while preserved OUT_DIR values still point at it.
-        push!("--tmpfs");
-        push!("/tmp");
-        push!("--dir");
-        push!("/tmp/home");
-
-        // Build scripts can generate Rust source containing absolute paths from
-        // their physical OUT_DIR/CARGO_MANIFEST_DIR. The rustc invocation is
-        // canonicalized to /target and /build, but include_bytes!/include_str!
-        // in that generated source still resolves the literal physical path.
-        //
-        // Keep only the declared roots available at their physical aliases as
-        // compatibility mounts. Compiler arguments/environment remain
-        // canonical, and any literal physical path embedded in an input file
-        // remains part of that file's cache-key material.
-        let canonical_mounts = self
-            .roots
-            .iter()
-            .map(|root| root.canonical.as_path())
-            .collect::<Vec<_>>();
-        let mut physical_aliases = Vec::new();
-        for root in &self.roots {
-            let writable = matches!(root.canonical.to_str(), Some("/target" | "/intermediate"));
-            for alias in &root.aliases {
-                if !alias.exists() || canonical_mounts.contains(&alias.as_path()) {
-                    continue;
-                }
-                physical_aliases.push((alias.as_path(), writable));
-            }
-        }
-        physical_aliases
-            .sort_by_key(|(alias, writable)| (alias.components().count(), u8::from(*writable)));
-
-        for (alias, writable) in physical_aliases {
-            if writable {
-                push!("--bind");
-            } else {
-                push!("--ro-bind");
-            }
-            out.push(alias.as_os_str().to_owned());
-            out.push(alias.as_os_str().to_owned());
-        }
-
-        out
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn mappings(&self) -> impl Iterator<Item = (&Path, &Path)> {
-        self.roots
-            .iter()
-            .map(|root| (root.aliases[0].as_path(), root.canonical.as_path()))
     }
 }
 
@@ -997,25 +1065,24 @@ mod tests {
     }
 
     #[test]
-    fn rust_environment_classification_preserves_disclosure_policy() {
+    fn rust_environment_classification() {
         use super::RustEnvironmentPath as Kind;
         use std::ffi::OsStr;
-        for (name, expected, disclose) in [
-            ("CARGO_BIN_EXE_example", Kind::Ordinary, true),
-            ("CARGO_MANIFEST_PATH", Kind::Ordinary, true),
-            ("TMPDIR", Kind::Temporary, true),
-            ("TEMPDIR", Kind::Temporary, true),
-            ("HOME", Kind::Home, false),
-            ("CLIPPY_CONF_DIR", Kind::ClippyConfig, false),
-            ("CARGO", Kind::Cargo, true),
-            ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir, false),
-            ("RUSTC", Kind::Rustc, true),
-            ("RUSTDOC", Kind::Rustdoc, true),
-            ("CARGO_REGISTRIES_PRIVATE_TOKEN", Kind::Other, false),
+        for (name, expected) in [
+            ("CARGO_BIN_EXE_example", Kind::Ordinary),
+            ("CARGO_MANIFEST_PATH", Kind::Ordinary),
+            ("TMPDIR", Kind::Temporary),
+            ("TEMPDIR", Kind::Temporary),
+            ("HOME", Kind::Home),
+            ("CLIPPY_CONF_DIR", Kind::ClippyConfig),
+            ("CARGO", Kind::Cargo),
+            ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir),
+            ("RUSTC", Kind::Rustc),
+            ("RUSTDOC", Kind::Rustdoc),
+            ("CARGO_REGISTRIES_PRIVATE_TOKEN", Kind::Other),
         ] {
             let kind = Kind::classify(OsStr::new(name));
             assert_eq!(kind, expected, "{name}");
-            assert_eq!(kind.disclose_in_shadow(), disclose, "{name}");
         }
     }
 
@@ -1231,9 +1298,6 @@ mod tests {
                 canonical_out_dir,
                 OsStr::new("/intermediate/debug/build/some-crate-hash/out")
             );
-
-            #[cfg(target_os = "linux")]
-            verify_ephemeral_bwrap(&roots, &registry_crate, &intermediate, &persistent_target);
         }
         assert_eq!(normalized[0], normalized[1]);
     }
@@ -1250,28 +1314,6 @@ mod tests {
                     .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
             );
             assert!(!roots.is_canonical_mapping(lease, "/intermediate"));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn verify_ephemeral_bwrap(
-        roots: &CanonicalRustPaths,
-        registry_crate: &Path,
-        intermediate: &Path,
-        persistent_target: &Path,
-    ) {
-        {
-            let args = roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], registry_crate);
-            assert!(args.windows(3).any(|three| {
-                three[0] == "--bind"
-                    && three[1] == intermediate.as_os_str()
-                    && three[2] == "/intermediate"
-            }));
-            assert!(args.windows(3).any(|three| {
-                three[0] == "--bind"
-                    && three[1] == persistent_target.as_os_str()
-                    && three[2] == "/target"
-            }));
         }
     }
 
@@ -1583,26 +1625,84 @@ mod tests {
         );
         assert!(roots.root_is_known(&source));
 
-        #[cfg(target_os = "linux")]
-        {
-            let args = roots.bwrap_arguments(
-                Path::new("/rust/bin/rustc"),
-                &[source.into_os_string()],
-                &ephemeral_registry.join("index/pkg"),
-            );
-            assert!(args.windows(2).any(|pair| {
-                pair[0] == ephemeral_registry.as_os_str()
-                    && pair[1] == OsStr::new("/cargo/registry/src")
-            }));
-            assert!(args.windows(2).any(|pair| {
-                pair[0] == OsStr::new("--chdir")
-                    && pair[1] == OsStr::new("/cargo/registry/src/index/pkg")
-            }));
-            assert!(
-                args.iter()
-                    .any(|arg| arg == OsStr::new("/cargo/registry/src/index/pkg/src/lib.rs"))
-            );
-        }
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&source).as_deref(),
+            Some("/cargo/registry/src/index/pkg/src/lib.rs")
+        );
+        assert_eq!(
+            transformer
+                .as_dist_abs(&ephemeral_registry.join("index/pkg"))
+                .as_deref(),
+            Some("/cargo/registry/src/index/pkg")
+        );
+    }
+
+    #[test]
+    fn root_rewrite_plan_retains_precedence_after_edits() {
+        let mapping = |physical: &str, canonical: &str| RootMapping {
+            aliases: vec![physical.into()],
+            canonical: canonical.into(),
+        };
+        let mut roots = RootMappings::new(vec![
+            mapping("/work/project", "/build"),
+            mapping("/work/project/target", "/target"),
+            mapping("/toolchain", "/rust"),
+            mapping("/build", "/other"),
+        ]);
+        let original = roots.clone();
+        let value = OsStr::new("x=/work/project/target/a;y=/work/project/src;z=/toolchain/bin");
+        // A mapped destination is not a second physical input.
+        assert_eq!(
+            roots.normalize(value),
+            "x=/target/a;y=/build/src;z=/rust/bin"
+        );
+        roots.prepend(mapping("/work/project/target", "/generated"));
+        assert_eq!(
+            roots.normalize(value),
+            "x=/generated/a;y=/build/src;z=/rust/bin"
+        );
+        roots.retain(|root| {
+            root.canonical != Path::new("/generated") && root.canonical != Path::new("/other")
+        });
+        assert_eq!(
+            roots.normalize(value),
+            "x=/target/a;y=/build/src;z=/rust/bin"
+        );
+        assert_eq!(
+            roots.to_canonical(Path::new("/work/project/target/a")),
+            Path::new("/target/a")
+        );
+        assert_eq!(
+            original.normalize(value),
+            "x=/target/a;y=/build/src;z=/rust/bin"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_rewrite_preserves_nonunicode_paths() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let roots = RootMappings::new(vec![RootMapping {
+            aliases: vec![
+                "/work/project".into(),
+                PathBuf::from(OsStr::from_bytes(b"/work/\xff")),
+            ],
+            canonical: "/build".into(),
+        }]);
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"/work/project/\xff")),
+            OsStr::from_bytes(b"/build/\xff")
+        );
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"/work/\xff/source")),
+            OsStr::new("/build/source")
+        );
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"relative/\xff")),
+            OsStr::from_bytes(b"relative/\xff")
+        );
     }
 
     #[test]
@@ -1734,7 +1834,12 @@ mod tests {
 
         let overlapping = lease.join("Cargo.toml");
         std::fs::write(&overlapping, b"fixture")?;
-        assert!(!roots.preserve_workspace_namespace([overlapping.as_path()]));
+        assert!(roots.preserve_workspace_namespace([overlapping.as_path()]));
+        assert_eq!(roots.to_canonical(&overlapping), overlapping);
+        assert_eq!(
+            roots.to_canonical(&lease.join("debug/deps")),
+            Path::new("/target/debug/deps")
+        );
         Ok(())
     }
 
@@ -1821,6 +1926,109 @@ mod tests {
             assert_eq!(paths.to_canonical(&rust), Path::new("/rust"));
             assert!(paths.native_input_is_visible(&raw_policy.join("clippy.toml")));
         }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
+    #[test]
+    fn literal_generated_tree_preserves_symlinks_and_independent_outputs() -> anyhow::Result<()> {
+        use crate::build_runtime::NativeStore;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let target = workspace.join("target");
+        let lease = root.join("lease");
+        let output = lease.join("debug/deps");
+        let actual = target.join("debug/build/owner/real");
+        let generated = actual.with_file_name("out");
+        let rust = root.join("toolchain");
+        for directory in [&workspace, &actual, &output, &rust] {
+            std::fs::create_dir_all(directory)?;
+        }
+        std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
+        std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        std::fs::write(workspace.join("lib.rs"), b"source")?;
+        std::fs::write(target.join("generated-value"), b"generated")?;
+        symlink("real", &generated)?;
+        symlink(target.join("generated-value"), actual.join("value"))?;
+        let name = OsString::from("OUT_DIR");
+        let env = [
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                workspace.clone().into_os_string(),
+            ),
+            ("CARGO_TARGET_DIR".into(), target.clone().into_os_string()),
+            (name.clone(), generated.clone().into_os_string()),
+        ];
+        let mut paths = CanonicalRustPaths::from_env_with_output_dir(
+            &env,
+            &workspace,
+            &rust,
+            Some(&output),
+            None,
+        )
+        .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        paths.normalize_generated_root(&env);
+        let observed = HashSet::from([name.clone()]);
+        assert!(paths.preserve_observed_environment_roots(&env, &observed));
+        let input = generated.join("value");
+        assert!(paths.preserve_literal_input_paths([input.as_path()]));
+        assert!(paths.native_input_is_visible(&input));
+        assert_eq!(
+            paths.to_canonical(&workspace.join("lib.rs")),
+            Path::new("/build/lib.rs")
+        );
+        assert_eq!(
+            paths.to_canonical(&output),
+            Path::new("/intermediate/debug/deps")
+        );
+        assert_eq!(
+            paths.to_canonical(&target.join("other")),
+            Path::new("/target/other")
+        );
+        assert_eq!(
+            paths.env_value_to_canonical(&name, generated.as_os_str()),
+            generated.as_os_str()
+        );
+        let embedded = format!(
+            "x={}/value;y={}/other",
+            generated.display(),
+            target.display()
+        );
+        assert_eq!(
+            paths.normalize_os_value(OsStr::new(&embedded)),
+            OsString::from(format!("x={}/value;y=/target/other", generated.display()))
+        );
+        let mut transformer = dist::PathTransformer::new();
+        paths.add_to_transformer(&mut transformer);
+        assert_eq!(transformer.as_dist_abs(&input).as_deref(), input.to_str());
+        let mut inputs = crate::dist::pkg::CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("lib.rs"), None)?;
+        inputs.file(&input, None)?;
+        inputs.directory(&generated)?;
+        let store = NativeStore::open(&root.join("cas"))?;
+        let tree = inputs.into_native_mapping()?.prepare()?.import(&store)?;
+        let view = tree.materialize(&root, &mut || Ok(()))?;
+        let physical = |path: &Path| -> anyhow::Result<PathBuf> {
+            Ok(view.root().join(path.strip_prefix("/")?))
+        };
+        // Absolute symlink targets are worker-root relative, so inspect their
+        // original spelling and the materialized destination independently.
+        assert_eq!(
+            std::fs::read_link(physical(&generated)?)?,
+            Path::new("real")
+        );
+        assert_eq!(
+            std::fs::read_link(physical(&actual.join("value"))?)?,
+            target.join("generated-value")
+        );
+        assert_eq!(
+            std::fs::read(physical(&target.join("generated-value"))?)?,
+            b"generated"
+        );
+        assert_eq!(std::fs::read(view.root().join("build/lib.rs"))?, b"source");
         Ok(())
     }
 
@@ -1968,6 +2176,47 @@ mod tests {
         assert!(!roots.native_input_is_visible(&build.join("escape")));
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[test]
+    fn canonical_input_observation_preserves_missing_and_literal_path_policies()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let external = root.join("external");
+        std::fs::create_dir(&workspace)?;
+        std::fs::create_dir(&external)?;
+        std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
+        std::fs::write(workspace.join("source"), b"source")?;
+        std::fs::write(external.join("source"), b"external")?;
+        symlink(&workspace, root.join("alias"))?;
+        symlink(external.join("missing"), workspace.join("dangling"))?;
+        symlink(external.join("source"), workspace.join("escape"))?;
+        let env = vec![("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into())];
+        let mut paths = CanonicalRustPaths::from_env(&env, &workspace, Path::new("/rust"))
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        for name in ["source", "missing", "dangling"] {
+            // Lexically mapped missing inputs are accepted by the historical
+            // visibility predicate; inventory capture is responsible for
+            // rejecting an absent file.
+            assert!(paths.root_is_known(&workspace.join(name)));
+            assert!(paths.native_input_is_visible(&workspace.join(name)));
+        }
+        assert!(!paths.native_input_is_visible(&workspace.join("escape")));
+        assert!(!paths.native_input_is_visible(&root.join("alias/source")));
+        assert!(!paths.native_input_is_visible(&external.join("source")));
+        assert!(!paths.native_input_is_visible(Path::new("/usr/nonexistent-sccache-fixture")));
+
+        assert!(paths.preserve_workspace_namespace([workspace.as_path(), external.as_path()]));
+        assert!(paths.native_input_is_visible(&workspace.join("source")));
+        assert!(paths.native_input_is_visible(&external.join("source")));
+        assert!(paths.native_input_is_visible(&root.join("alias/source")));
+        assert!(!paths.native_input_is_visible(&workspace.join("missing")));
+        assert!(!paths.native_input_is_visible(&workspace.join("dangling")));
+        Ok(())
+    }
+
     #[test]
     fn preserves_explicit_environment_dependencies() {
         let env = vec![
@@ -2041,14 +2290,12 @@ mod tests {
             roots.env_value_to_canonical(OsStr::new("CLIPPY_CONF_DIR"), policy.as_os_str()),
             OsString::from("/clippy-config")
         );
-        let args = roots.bwrap_arguments(
-            Path::new("/rust/bin/clippy-driver"),
-            &[OsString::from("--version")],
-            &build,
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&policy).as_deref(),
+            Some("/clippy-config")
         );
-        assert!(args.windows(3).any(|a| {
-            a[0] == "--ro-bind" && a[1] == policy.as_os_str() && a[2] == "/clippy-config"
-        }));
         Ok(())
     }
 
@@ -2094,7 +2341,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bwrap_uses_empty_dir_for_missing_target_root() {
+    fn missing_target_root_still_has_logical_mapping() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             temp.path().join("Cargo.toml"),
@@ -2110,25 +2357,18 @@ mod tests {
             ),
         ];
         let roots = CanonicalRustPaths::from_env(&env, temp.path(), Path::new("/rust")).unwrap();
-        let args = roots.bwrap_arguments(
-            Path::new("/rust/bin/rustc"),
-            &[OsString::from("-vV")],
-            temp.path(),
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&missing_target).as_deref(),
+            Some("/target")
         );
-
-        let pairs = args.windows(2).collect::<Vec<_>>();
-        assert!(
-            pairs
-                .iter()
-                .any(|pair| pair[0] == "--dir" && pair[1] == "/target"),
-            "{args:?}"
-        );
-        assert!(!args.iter().any(|arg| arg == missing_target.as_os_str()));
+        assert!(!missing_target.exists());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bwrap_keeps_declared_physical_roots_as_compatibility_aliases() {
+    fn native_transformer_maps_declared_roots() {
         let temp = tempfile::tempdir().unwrap();
         let build = temp.path().join("build");
         let target = temp.path().join("target");
@@ -2161,39 +2401,16 @@ mod tests {
             ),
         ];
         let roots = CanonicalRustPaths::from_env(&env, &build, &rust_root).unwrap();
-        let args = roots.bwrap_arguments(
-            &rust_root.join("bin/rustc"),
-            &[OsString::from("-vV")],
-            &build,
-        );
-
-        let has_mount = |kind: &str, path: &Path| {
-            args.windows(3).any(|triple| {
-                triple[0] == kind && triple[1] == path.as_os_str() && triple[2] == path.as_os_str()
-            })
-        };
-
-        assert!(has_mount("--bind", &target));
-        assert!(has_mount("--ro-bind", &build));
-        assert!(has_mount("--ro-bind", &cargo_home));
-        assert!(has_mount("--ro-bind", &rust_root));
-
-        let tmpfs_index = args
-            .windows(2)
-            .position(|pair| pair[0] == "--tmpfs" && pair[1] == "/tmp")
-            .unwrap();
-        let target_alias_index = args
-            .windows(3)
-            .position(|triple| {
-                triple[0] == "--bind"
-                    && triple[1] == target.as_os_str()
-                    && triple[2] == target.as_os_str()
-            })
-            .unwrap();
-        assert!(
-            tmpfs_index < target_alias_index,
-            "physical target alias under /tmp must be mounted after the sandbox tmpfs: {args:?}"
-        );
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        for (physical, logical) in [
+            (&target, "/target"),
+            (&build, "/build"),
+            (&cargo_home, "/cargo"),
+            (&rust_root, "/rust"),
+        ] {
+            assert_eq!(transformer.as_dist_abs(physical).as_deref(), Some(logical));
+        }
     }
 
     #[test]

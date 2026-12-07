@@ -16,15 +16,15 @@ use crate::client::connect_to_server;
 use crate::commands::{CompileInvocation, do_compile, request_shutdown, request_stats};
 use crate::jobserver::Client;
 use crate::mock_command::*;
-use crate::server::{DistClientContainer, SccacheServer, ServerMessage};
-use crate::test::mock_storage::MockStorage;
+use crate::server::{NativeClient, SccacheServer, ServerMessage};
+use crate::session::CompilationSession;
 use crate::test::utils::*;
 use futures::channel::oneshot::{self, Sender};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 /// Options for running the server in tests.
@@ -60,16 +60,16 @@ where
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let handle = thread::spawn(move || {
         let runtime = Runtime::new().unwrap();
-        let dist_client = DistClientContainer::new_disabled();
-        let storage = Arc::new(MockStorage::new());
+        let native_client = NativeClient::default();
+        let session = CompilationSession::for_test();
 
         let client = Client::new();
         let srv = SccacheServer::new(
             0,
             runtime,
             &client,
-            dist_client,
-            storage,
+            native_client,
+            session,
             crate::config::CompilerAliases::default(),
             crate::server::activity::CompileLimits::default(),
         )
@@ -86,8 +86,20 @@ where
         tx.send((addr, creator)).unwrap();
         srv.run(shutdown_rx).unwrap();
     });
-    let (addr, creator) = rx.recv().unwrap();
+    let (addr, creator) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("server failed to start");
     (addr, shutdown_tx, creator, handle)
+}
+
+// A broken shutdown must fail the test, not strand the entire test runner.
+fn join_server(child: thread::JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !child.is_finished() {
+        assert!(Instant::now() < deadline, "server failed to shut down");
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.join().unwrap();
 }
 
 #[test]
@@ -99,14 +111,14 @@ fn test_server_shutdown() {
     // Ask it to shut down
     request_shutdown(conn).unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 /// The server will shutdown when requested when the idle timeout is disabled.
 #[test]
 fn test_server_shutdown_no_idle() {
     let f = TestFixture::new();
-    // Set a ridiculously low idle timeout.
+    // Zero disables automatic idle shutdown.
     let (addr, _sender, _storage, child) = run_server_thread(
         f.tempdir.path(),
         ServerOptions {
@@ -116,7 +128,7 @@ fn test_server_shutdown_no_idle() {
 
     let conn = connect_to_server(&addr).unwrap();
     request_shutdown(conn).unwrap();
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -131,9 +143,7 @@ fn test_server_idle_timeout() {
     );
     // Don't connect to it.
     // Ensure that it shuts down.
-    // It would be nice to have an explicit timeout here so we don't hang
-    // if something breaks...
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -150,7 +160,7 @@ fn test_server_stats() {
     // Now signal it to shut down.
     sender.send(ServerMessage::Shutdown).ok().unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -203,7 +213,7 @@ fn test_server_unsupported_compiler() {
     // Shut down the server.
     sender.send(ServerMessage::Shutdown).ok().unwrap();
     // Ensure that it shuts down.
-    child.join().unwrap();
+    join_server(child);
 }
 
 #[test]
@@ -242,5 +252,5 @@ fn test_server_rejects_compilation_without_native_scheduler() {
     assert!(!matches!(result, Ok(0)));
     assert!(!fixture.tempdir.path().join("file.o").exists());
     sender.send(ServerMessage::Shutdown).unwrap();
-    child.join().unwrap();
+    join_server(child);
 }

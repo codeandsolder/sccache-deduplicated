@@ -22,6 +22,16 @@ if [[ ${1:-} == --lockfile-only ]]; then
   exit
 fi
 check_lockfile Cargo.lock
+# The dated nightly is the only supported compiler. Resolve the real package
+# metadata (including inheritance), without fetching or compiling dependencies.
+compiler_line="$(rustc --version | awk '{ split($2, v, "."); print v[1] "." v[2] }')"
+cargo metadata --locked --no-deps --format-version 1 | jq -e --arg compiler "$compiler_line" '
+  .workspace_members as $members |
+  [.packages[] | select(.id as $id | $members | index($id))] |
+  length == ($members | length) and
+  all(.[]; .edition == "2024" and .rust_version == $compiler and .publish == [] and
+    .repository == "https://github.com/codeandsolder/sccache-deduplicated")
+'
 packages="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --no-default-features \
   --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
   --edges normal --prefix none --format '{p}')"

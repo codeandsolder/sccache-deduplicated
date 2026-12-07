@@ -7,7 +7,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile cargo-request BINARY PROJECT_DIRECTORY [CARGO_ARGS...]
-       sccache-runtime-profile native-request BINARY PROJECT_DIRECTORY [RUST_ARGS...]
+       sccache-runtime-profile native-request BINARY MANIFEST SNAPSHOT [RUST_ARGS...]
        sccache-runtime-profile canonical MANIFEST
        sccache-runtime-profile key MANIFEST
        sccache-runtime-profile ensure BASE_IMAGE_ID MANIFEST CATALOG_DIR SOCKET
@@ -45,15 +45,49 @@ request_key() {
     printf '%s\n' "$1" | sha256sum | cut -d ' ' -f1
 }
 image_field() { docker image inspect --format "$2" "$1"; }
-label() { image_field "$1" "{{index .Config.Labels \"org.codeandsolder.sccache-runtime.$2\"}}"; }
-verify_image() {
-    local image=$1 key=$2 base=${3:-} actual_base
+# Inspect the immutable ID and all relevant labels in a single engine call.
+# JSON-encoded fields keep newlines and delimiters inside labels unambiguous.
+read_image_metadata() {
+    image_field "$1" '{{json .Id}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.version")}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request")}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.profile-base")}}'
+}
+validate_image_metadata() {
+    local image=$1 metadata=$2 key base
+    local -a fields
     valid_image "$image"
-    [[ $(image_field "$image" '{{.Id}}') == "$image" ]] || fail "Runtime profile is not resident: $image"
-    [[ $(label "$image" version) == 1 && $(label "$image" profile-request) == "$key" ]] || fail "Runtime profile does not match package request $key: $image"
-    actual_base=$(label "$image" profile-base)
+    mapfile -t fields <<< "$metadata"
+    [[ ${#fields[@]} == 4 && ${fields[0]} == "\"$image\"" ]] || fail "Runtime image ID mismatch: $image"
+    [[ ${fields[1]} == '"1"' ]] || fail "Incompatible runtime image: $image"
+    case ${fields[2]} in
+        null|'""') key= ;;
+        *)
+            [[ ${fields[2]} =~ ^\"[0-9a-f]{64}\"$ ]] || fail "Invalid runtime profile label: $image"
+            key=${fields[2]:1:-1} ;;
+    esac
+    case ${fields[3]} in
+        null|'""') base= ;;
+        *)
+            [[ ${fields[3]} =~ ^\"sha256:[0-9a-f]{64}\"$ ]] || fail "Invalid runtime profile base: $image"
+            base=${fields[3]:1:-1} ;;
+    esac
+    printf '%s|%s\n' "$key" "$base"
+}
+inspect_runtime_image() {
+    local metadata
+    valid_image "$1"
+    metadata=$(read_image_metadata "$1") || fail "Runtime profile is not resident: $1"
+    validate_image_metadata "$1" "$metadata"
+}
+verify_profile_metadata() {
+    local image=$1 key=$2 base=$3 actual=$4 actual_base
+    [[ ${actual%%|*} == "$key" ]] || fail "Runtime profile does not match package request $key: $image"
+    actual_base=${actual#*|}
     valid_image "$actual_base"
     [[ -z $base || $actual_base == "$base" ]] || fail "Runtime profile was built for a different base: $actual_base"
+}
+verify_image() {
+    local image=$1 key=$2 base=${3:-} actual
+    actual=$(inspect_runtime_image "$image")
+    verify_profile_metadata "$image" "$key" "$base" "$actual"
 }
 verify_ancestry() {
     local base=$1 image=$2 parent child
@@ -105,7 +139,7 @@ register_image() (
 build_image() (
     local base=$1 manifest=$2 request key scratch here base_tag tag image name digest url
     valid_image "$base"
-    [[ $(image_field "$base" '{{.Id}}') == "$base" && $(label "$base" version) == 1 ]] || fail "Base runtime is not resident or compatible: $base"
+    inspect_runtime_image "$base" >/dev/null
     request=$(normalize "$manifest")
     [[ -n $request ]] || fail 'Empty package requests use the base image directly'
     key=$(request_key "$request")
@@ -183,29 +217,35 @@ provision_images() (
 # A fast local hit needs neither the broker nor network access. On a
 # missing image or record, the privileged broker imports/creates and
 # verifies the exact authoritative mapping before the build can start.
+# The returned record is a validated image ID and profile key, separated by
+# a delimiter that cannot occur in either digest. The launcher consumes it
+# directly, rather than interrogating the engine again.
 ensure_image() (
-    local base=$1 manifest=$2 catalog=$3 socket=$4 request key record image reply scratch
+    local base=$1 manifest=$2 catalog=$3 socket=$4 request='' key record image reply metadata actual
     valid_image "$base"
-    if [[ ! -e $manifest && ! -L $manifest ]]; then printf '%s\n' "$base"; return; fi
-    request=$(normalize "$manifest")
-    if [[ -z $request ]]; then printf '%s\n' "$base"; return; fi
+    if [[ -e $manifest || -L $manifest ]]; then request=$(normalize "$manifest"); fi
+    if [[ -z $request ]]; then
+        actual=$(inspect_runtime_image "$base")
+        printf '%s|%s\n' "$base" "${actual%%|*}"
+        return
+    fi
     key=$(request_key "$request")
     record=$catalog/${base#sha256:}/$key
-    scratch=$(mktemp -d)
-    trap 'rm -rf -- "$scratch"' EXIT
-    printf '%s\n' "$request" > "$scratch/request"
     if [[ -e $record || -L $record ]]; then
         [[ -f $record && ! -L $record && -r $record ]] || fail "Invalid runtime catalog record: $record"
         image=$(cat -- "$record")
         valid_image "$image"
-        if docker image inspect "$image" >/dev/null 2>&1; then
-            select_image "$base" "$scratch/request" "$catalog"
+        if metadata=$(read_image_metadata "$image" 2>/dev/null); then
+            # A present but invalid image must never trigger provisioning.
+            actual=$(validate_image_metadata "$image" "$metadata")
+            verify_profile_metadata "$image" "$key" "$base" "$actual"
+            printf '%s|%s\n' "$image" "$key"
             return
         fi
     fi
     [[ -S $socket ]] || fail "Runtime profile broker is unavailable: $socket"
     printf 'Resolving immutable runtime profile %s\n' "$key" >&2
-    if ! reply=$( { printf '%s\n' "$base"; cat "$scratch/request"; } | socat -t 3600 - "UNIX-CONNECT:$socket"); then
+    if ! reply=$( { printf '%s\n' "$base"; printf '%s\n' "$request"; } | socat -t 3600 - "UNIX-CONNECT:$socket"); then
         printf 'Runtime profile broker connection failed\n' >&2
         exit 69
     fi
@@ -214,29 +254,47 @@ ensure_image() (
         exit 69
     fi
     valid_image "$reply"
-    image=$(select_image "$base" "$scratch/request" "$catalog")
+    [[ -f $record && ! -L $record && -r $record ]] || fail "Invalid runtime catalog record: $record"
+    image=$(cat -- "$record")
     [[ $image == "$reply" ]] || fail 'Broker returned a different catalog image'
-    printf '%s\n' "$image"
+    verify_image "$image" "$key" "$base"
+    printf '%s|%s\n' "$image" "$key"
 )
+
+explicit_image() {
+    local image=$1 manifest=$2 request='' actual key
+    actual=$(inspect_runtime_image "$image")
+    if [[ -e $manifest || -L $manifest ]]; then request=$(normalize "$manifest"); fi
+    if [[ -n $request ]]; then
+        key=$(request_key "$request")
+        verify_profile_metadata "$image" "$key" "" "$actual"
+    fi
+    printf '%s|%s\n' "$image" "${actual%%|*}"
+}
 
 # Collect a root declaration plus the actual Cargo dependency closure, then
 # normalize once so incompatible pinned declarations fail rather than win by
 # order. The resolver prints declarations only, never runs build scripts.
 build_request() (
-    local selector=$1 binary=$2 project=$3 manifest scratch
+    local selector=$1 binary=$2 manifest=$3 scratch
     shift 3
-    manifest=$("$0" manifest "$project")
+    if [[ $selector == --cargo-runtime-packages ]]; then manifest=$("$0" manifest "$manifest"); fi
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     if [[ -e $manifest || -L $manifest ]]; then cat -- "$manifest" > "$scratch"; fi
     printf '\n' >> "$scratch"
-    "$binary" "$selector" -- "$@" >> "$scratch"
+    local snapshot_args=()
+    if [[ $selector == --native-runtime-packages ]]; then
+        snapshot_args=(--snapshot "$1")
+        shift
+    fi
+    "$binary" "$selector" "${snapshot_args[@]}" -- "$@" >> "$scratch"
     normalize "$scratch"
 )
 
 case ${1:-} in
     cargo-request) (($# >= 3)) || usage; build_request --cargo-runtime-packages "${@:2}" ;;
-    native-request) (($# >= 3)) || usage; build_request --native-runtime-packages "${@:2}" ;;
+    native-request) (($# >= 4)) || usage; build_request --native-runtime-packages "${@:2}" ;;
     manifest)
         [[ $# == 2 ]] || usage
         directory=$(realpath -e -- "$2")
@@ -250,12 +308,6 @@ case ${1:-} in
     register) [[ $# == 5 ]] || usage; register_image "$2" "$3" "$4" "$5" ;;
     build) [[ $# == 3 ]] || usage; build_image "$2" "$3" ;;
     provision) [[ $# -ge 4 ]] || usage; provision_images "${@:2}" ;;
-    verify)
-        [[ $# == 3 ]] || usage
-        valid_image "$2"
-        if [[ -e $3 || -L $3 ]]; then
-            request=$(normalize "$3")
-            if [[ -n $request ]]; then verify_image "$2" "$(request_key "$request")"; fi
-        fi ;;
+    verify) [[ $# == 3 ]] || usage; explicit_image "$2" "$3" ;;
     *) usage ;;
 esac

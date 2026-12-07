@@ -20,13 +20,17 @@ key=$("$profile" key "$manifest")
 [[ $key == "$("$profile" key "$root/equivalent")" ]]
 [[ $key != "$("$profile" key "$root/other")" ]]
 # Export only fake Docker metadata to the test process.
-export TEST_BASE=$base TEST_IMAGE=$image TEST_OTHER=$other TEST_WRONG=$wrong TEST_KEY=$key
+export TEST_BASE=$base TEST_IMAGE=$image TEST_OTHER=$other TEST_WRONG=$wrong TEST_KEY=$key TEST_ROOT=$root
 cat > "$root/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $1 == image && $2 == inspect && $3 == --format ]]
+printf 'inspect\n' >> "$TEST_ROOT/inspect-calls"
 case "$4" in
     '{{.Id}}') printf '%s\n' "$5" ;;
+    *'json .Id'*'profile-request'*)
+        if [[ -f $TEST_ROOT/inspect-override ]]; then cat "$TEST_ROOT/inspect-override"; exit; fi
+        printf '"%s"\n"1"\n"%s"\n"%s"\n' "$5" "$TEST_KEY" "$TEST_BASE" ;;
     *'profile-request'*) printf '%s\n' "$TEST_KEY" ;;
     *'profile-base'*) printf '%s\n' "$TEST_BASE" ;;
     *'version'*) printf '1\n' ;;
@@ -45,6 +49,22 @@ reject() {
     "$@" > "$root/rejection" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/rejection" >&2; printf 'Expected %s, got %s\n' "$expected" "$status" >&2; exit 1; }
 }
+# A single inspection binds all fields to the selected immutable image.
+: > "$root/inspect-calls"
+[[ $("$profile" verify "$image" "$root/empty") == "$image|$key" ]]
+[[ $(wc -l < "$root/inspect-calls") == 1 ]]
+printf '"%s"\n"1"\nnull\nnull\n' "$base" > "$root/inspect-override"
+[[ $("$profile" verify "$base" "$root/empty") == "$base|" ]]
+reject_metadata() {
+    printf '%s\n' "$@" > "$root/inspect-override"
+    reject 65 "$profile" verify "$image" "$root/empty"
+}
+reject_metadata "\"$other\"" '"1"' null null
+reject_metadata "\"$image\"" '"2"' null null
+reject_metadata "\"$image\"" '"1"' '"bad\nlabel"' null
+reject_metadata "\"$image\"" '"1"' null '"bad"'
+reject_metadata "\"$image\"" '"1"' null null extra
+rm "$root/inspect-override"
 [[ $("$profile" select "$base" "$root/absent" "$catalog") == "$base" ]]
 [[ $("$profile" select "$base" "$root/empty" "$catalog") == "$base" ]]
 reject 69 "$profile" select "$base" "$manifest" "$catalog"
@@ -75,7 +95,10 @@ reject 65 "$profile" register "$base" "$manifest" "$wrong" "$catalog"
 reject 65 "$profile" register "$base" "$manifest" "$other" "$catalog"
 reject 69 "$profile" select "$other" "$manifest" "$catalog"
 reject 65 "$profile" verify "$image" "$root/other"
-"$profile" verify "$image" "$root/equivalent"
+[[ $("$profile" verify "$image" "$root/equivalent") == "$image|$key" ]]
+: > "$root/inspect-calls"
+[[ $("$profile" ensure "$base" "$manifest" "$catalog" "$root/no-broker") == "$image|$key" ]]
+[[ $(wc -l < "$root/inspect-calls") == 1 ]]
 [[ $(find "$catalog" -type f ! -path "*/.locks/*" | wc -l) == 1 ]]
 printf 'debian:latest\n' > "$catalog/${base#sha256:}/$key"
 reject 65 "$profile" select "$base" "$manifest" "$catalog"
@@ -86,9 +109,12 @@ printf 'poppler-utils\n' > "$root/native-project/.sccache-runtime-packages"
 cat > "$root/bin/native-frontend" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 8 && $1 == --native-runtime-packages && $2 == -- && $3 == +nightly && $4 == build && $5 == --locked && $6 == --offline && $7 == --manifest-path && $8 == 'path with spaces/Cargo.toml' ]]
+[[ $# == 10 && $1 == --native-runtime-packages && $2 == --snapshot && $4 == -- && $5 == +nightly && $6 == build && $7 == --locked && $8 == --offline && $9 == --manifest-path && ${10} == 'path with spaces/Cargo.toml' ]]
+mkdir "$3"
+printf 'resolution handoff' > "$3/resolution"
 printf 'pkg-config\npoppler-utils\n'
 MOCK
 chmod +x "$root/bin/native-frontend"
-[[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
+[[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project/.sccache-runtime-packages" "$root/native snapshot" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
+[[ $(cat "$root/native snapshot/resolution") == 'resolution handoff' ]]
 echo 'Immutable runtime profile normalization, explicit selection, ancestry and atomic registration passed'

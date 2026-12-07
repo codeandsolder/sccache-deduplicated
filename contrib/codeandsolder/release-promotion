@@ -1,8 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The Actions token cannot create a release targeting a commit whose workflow
+# tree differs from the current default branch. An existing, correctly pinned
+# tag needs no target_commitish and can be published by the ordinary token.
+workflow_tree() {
+  local github
+  github="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$1" --jq '.tree[] | select(.path == ".github") | .sha')" || return 1
+  if [[ -n "$github" ]]; then
+    gh api "repos/$GITHUB_REPOSITORY/git/trees/$github" --jq '.tree[] | select(.path == "workflows") | .sha'
+  fi
+}
+
+release_target() {
+  local sha="$1" latest="$2" tag="sccache-ci-$1" existing pinned source_tree main_tree
+  existing="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")"
+  target_flags=(--target "$sha")
+  if [[ -n "$existing" ]]; then
+    pinned="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)"
+    [[ "$pinned" == "$sha" ]] || {
+      echo "::error::Release tag $tag points to $pinned rather than $sha" >&2
+      return 1
+    }
+    target_flags=(--verify-tag)
+  elif [[ "$sha" != "$latest" ]]; then
+    source_tree="$(workflow_tree "$sha")"
+    main_tree="$(workflow_tree "$latest")"
+    [[ "$source_tree" == "$main_tree" ]] || {
+      echo "::error::The selected release changes .github/workflows relative to current main. The Actions token cannot create this tag; select a verified revision with matching workflows, or create the exact tag with an authorized workflow-write credential before publication." >&2
+      return 1
+    }
+  fi
+}
+
 case "${1:?expected gates or publish}" in
   gates)
+    shift
+    qualification_only=false
+    if [[ ${1:-} == --qualification-only ]]; then
+      qualification_only=true
+      shift
+    fi
+    [[ $# == 0 ]] || { echo 'Unexpected release gate arguments' >&2; exit 2; }
     # An explicit release request may select an exact, previously
     # verified main ancestor even while development continues.
     # Branch-only CI or a divergent commit cannot qualify.
@@ -25,11 +64,17 @@ case "${1:?expected gates or publish}" in
         ready=false
       fi
     done
-    echo "ready=$ready" >> "$GITHUB_OUTPUT"
     if [[ "$ready" != true ]]; then
+      echo "ready=false" >> "$GITHUB_OUTPUT"
       echo "::error::The exact main-history revision has not passed every fleet release gate."
       exit 1
     fi
+    # Qualification does not create a tag or publish a bundle. Keep every
+    # exact-main CI gate, but do not require publication-specific tag rights.
+    if [[ "$qualification_only" == false ]]; then
+      release_target "$sha" "$latest"
+    fi
+    echo "ready=true" >> "$GITHUB_OUTPUT"
     ;;
   publish)
     shift
@@ -51,12 +96,13 @@ case "${1:?expected gates or publish}" in
       release_flags=(--prerelease --latest=false)
       echo "Publishing verified historical main bundle; automatic promotion remains unchanged."
     fi
+    release_target "$sha" "$latest"
     if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
       echo "Release $RELEASE_TAG already exists; immutable release is already published."
       exit 0
     fi
     gh release create "$RELEASE_TAG" "${release_flags[@]}" \
-      --target "$sha" \
+      "${target_flags[@]}" \
       --title "CI sccache bundle $sha" \
       --notes "Pinned Linux x86-64-v2 unified sccache peer bundle for centrally managed CI." \
       "$2/sccache-linux-x86_64-v2" "$2/SHA256SUMS" "$2/build.txt" \

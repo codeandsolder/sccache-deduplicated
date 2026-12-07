@@ -17,7 +17,13 @@ use sccache::{config, dist::ServerId};
 
 mod parse;
 
-pub use parse::try_parse_from;
+pub use parse::{parse_command, parse_options};
+
+#[derive(Clone, Copy, Debug)]
+pub enum PeerConfigRole {
+    Scheduler,
+    Worker,
+}
 
 #[derive(Debug)]
 pub enum Command {
@@ -39,6 +45,10 @@ pub enum Command {
     },
     ClusterStatus {
         client_config: std::path::PathBuf,
+    },
+    MigrateConfig {
+        config: std::path::PathBuf,
+        role: PeerConfigRole,
     },
     Scheduler(Box<config::scheduler::Config>, Vec<i32>),
     Server(Box<config::server::Config>, Vec<i32>),
@@ -96,6 +106,7 @@ pub enum Command {
         root: std::path::PathBuf,
         manifests: Vec<std::path::PathBuf>,
         recipe: Option<std::path::PathBuf>,
+        local_paths: Vec<std::path::PathBuf>,
         output: std::path::PathBuf,
     },
 }

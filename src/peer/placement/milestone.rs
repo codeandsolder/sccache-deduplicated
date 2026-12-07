@@ -76,7 +76,7 @@ mod tests {
         let id = JobId(42);
         let mut state = None;
         Milestone::advance(&mut state, NativeJobPhase::Ready, now);
-        let mut queue = NativeQueueSnapshot::default();
+        let mut queue = crate::peer::scheduler_tests::fixture_compute_placement().queue;
         state.unwrap().apply(&mut queue, id, now);
         assert_eq!(queue.jobs[&id].phase, NativeJobPhase::Ready);
         queue.jobs.get_mut(&id).unwrap().phase = NativeJobPhase::Executing;

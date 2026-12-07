@@ -1,5 +1,4 @@
 use crate::util::OsStrExt as _;
-use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Debug, Display};
@@ -140,10 +139,12 @@ impl<T: ArgumentValue> Argument<T> {
         }
     }
 
-    pub fn to_os_string(&self) -> OsString {
-        match *self {
-            Self::Raw(ref s) | Self::UnknownFlag(ref s) => s.clone(),
-            Self::Flag(ref s, _) | Self::WithValue(ref s, _, _) => s.into(),
+    /// Borrow the option name or the unchanged positional/unknown argument.
+    /// This deliberately does not serialize a known option's value.
+    pub fn flag_or_raw(&self) -> &OsStr {
+        match self {
+            Self::Raw(s) | Self::UnknownFlag(s) => s,
+            Self::Flag(s, _) | Self::WithValue(s, _, _) => OsStr::new(s),
         }
     }
 
@@ -170,7 +171,6 @@ impl<T: ArgumentValue> Argument<T> {
     }
 
     /// Transforms a parsed argument into an iterator over strings, with transformed paths.
-    #[cfg(feature = "dist-client")]
     pub const fn iter_strings<F: FnMut(&Path) -> Option<String>>(
         &self,
         path_transformer: F,
@@ -227,14 +227,12 @@ impl<T: ArgumentValue> Iterator for Iter<'_, T> {
     }
 }
 
-#[cfg(feature = "dist-client")]
 pub struct IterStrings<'a, T, F> {
     arg: &'a Argument<T>,
     emitted: usize,
     path_transformer: F,
 }
 
-#[cfg(feature = "dist-client")]
 impl<T: ArgumentValue, F: FnMut(&Path) -> Option<String>> Iterator for IterStrings<'_, T, F> {
     type Item = ArgToStringResult;
 
@@ -519,25 +517,23 @@ impl<T: ArgumentValue> ArgInfo<T> {
         })
     }
 
-    /// Returns whether the given string matches the argument description, and if not,
-    /// how it differs.
-    fn cmp(&self, arg: &str) -> Ordering {
+    /// Match an exact spelling or a permitted concatenated operand.
+    fn matches(&self, arg: &[u8]) -> bool {
+        let Some(suffix) = arg.strip_prefix(self.flag_str().as_bytes()) else {
+            return false;
+        };
+        if suffix.is_empty() {
+            return true;
+        }
         match self {
-            &Self::TakeArg(s, _, ArgDisposition::CanBeSeparated(None))
-            | &Self::TakeArg(s, _, ArgDisposition::Concatenated(None))
-            | &Self::TakeArg(s, _, ArgDisposition::CanBeConcatenated(None))
-                if arg.starts_with(s) =>
-            {
-                Ordering::Equal
-            }
-            &Self::TakeArg(s, _, ArgDisposition::CanBeSeparated(Some(d)))
-            | &Self::TakeArg(s, _, ArgDisposition::Concatenated(Some(d)))
-            | &Self::TakeArg(s, _, ArgDisposition::CanBeConcatenated(Some(d)))
-                if arg.len() > s.len() && arg.starts_with(s) =>
-            {
-                arg.as_bytes()[s.len()].cmp(&d)
-            }
-            _ => self.flag_str().cmp(arg),
+            Self::TakeArg(
+                _,
+                _,
+                ArgDisposition::Concatenated(delimiter)
+                | ArgDisposition::CanBeSeparated(delimiter)
+                | ArgDisposition::CanBeConcatenated(delimiter),
+            ) => delimiter.is_none_or(|d| suffix.first() == Some(&d)),
+            Self::Flag(..) | Self::TakeArg(_, _, ArgDisposition::Separated) => false,
         }
     }
 
@@ -548,40 +544,33 @@ impl<T: ArgumentValue> ArgInfo<T> {
     }
 }
 
-/// Binary search for a `key` in a sorted array of items, given a comparison
-/// function. This implementation is tweaked to handle the case where the
-/// comparison function does prefix matching, where multiple items in the array
-/// might match, but the last match is the one actually matching.
-fn bsearch<K, T, F>(key: K, items: &[T], cmp: F) -> Option<&T>
-where
-    F: Fn(&T, &K) -> Ordering,
-{
-    let mut slice = items;
-    while !slice.is_empty() {
-        let middle = slice.len() / 2;
-        match cmp(&slice[middle], &key) {
-            Ordering::Equal => {
-                let found_after = if slice.len() == 1 {
-                    None
-                } else {
-                    bsearch(key, &slice[middle + 1..], cmp)
-                };
-                return found_after.or(Some(&slice[middle]));
-            }
-            Ordering::Greater => {
-                slice = &slice[..middle];
-            }
-            Ordering::Less => {
-                slice = &slice[middle + 1..];
-            }
+/// Search a lexically sorted table for the longest matching option name.
+fn search_table<'a, T: ArgumentValue>(
+    mut table: &'a [ArgInfo<T>],
+    key: &[u8],
+) -> Option<&'a ArgInfo<T>> {
+    let mut prefix = key;
+    loop {
+        // Only ordinary lexicographic comparisons are monotone. If the
+        // predecessor does not match, every remaining matching name must
+        // be a prefix of the common part of that name and the search key.
+        let end = table.partition_point(|info| info.flag_str().as_bytes() <= prefix);
+        let (candidate, earlier) = table[..end].split_last()?;
+        if candidate.matches(key) {
+            return Some(candidate);
         }
+        let name = candidate.flag_str().as_bytes();
+        let common = name.iter().zip(prefix).take_while(|(a, b)| a == b).count();
+        // Exclude the tested name even when it is a prefix but its
+        // disposition/delimiter does not permit the suffix.
+        prefix = &prefix[..common.min(name.len().saturating_sub(1))];
+        table = earlier;
     }
-    None
 }
 
 /// Trait for generically search over a "set" of `ArgInfos`.
 pub trait SearchableArgInfo<T> {
-    fn search(&self, key: &str) -> Option<&ArgInfo<T>>;
+    fn search(&self, key: &OsStr) -> Option<&ArgInfo<T>>;
 
     #[cfg(debug_assertions)]
     fn check(&self) -> bool;
@@ -590,8 +579,8 @@ pub trait SearchableArgInfo<T> {
 /// Allow to search over a sorted array of `ArgInfo` items associated with extra
 /// data.
 impl<T: ArgumentValue> SearchableArgInfo<T> for &'static [ArgInfo<T>] {
-    fn search(&self, key: &str) -> Option<&ArgInfo<T>> {
-        bsearch(key, self, |i, k| i.cmp(k))
+    fn search(&self, key: &OsStr) -> Option<&ArgInfo<T>> {
+        search_table(self, key.as_encoded_bytes())
     }
 
     #[cfg(debug_assertions)]
@@ -608,7 +597,7 @@ impl<T: ArgumentValue> SearchableArgInfo<T> for &'static [ArgInfo<T>] {
 /// Allow to search over a couple of arrays of `ArgInfo`, where the second
 /// complements or overrides the first one.
 impl<T: ArgumentValue> SearchableArgInfo<T> for (&'static [ArgInfo<T>], &'static [ArgInfo<T>]) {
-    fn search(&self, key: &str) -> Option<&ArgInfo<T>> {
+    fn search(&self, key: &OsStr) -> Option<&ArgInfo<T>> {
         match (self.0.search(key), self.1.search(key)) {
             (None, None) => None,
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -683,18 +672,11 @@ where
                     return Some(Ok(Argument::Raw(arg)));
                 }
             }
-            let s = arg.to_string_lossy();
-            let arguments = &mut self.arguments;
-            Some(self.arg_info.search(&s[..]).map_or_else(
-                || {
-                    Ok(if s.starts_with('-') {
-                        Argument::UnknownFlag(arg.clone())
-                    } else {
-                        Argument::Raw(arg.clone())
-                    })
-                },
-                |i| i.clone().process(&arg, || arguments.next()),
-            ))
+            Some(match self.arg_info.search(&arg) {
+                Some(info) => info.clone().process(&arg, || self.arguments.next()),
+                None if arg.as_encoded_bytes().starts_with(b"-") => Ok(Argument::UnknownFlag(arg)),
+                None => Ok(Argument::Raw(arg)),
+            })
         } else {
             None
         }
@@ -740,7 +722,7 @@ macro_rules! take_arg {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use itertools::{Diff, Itertools as _, diff_with};
 
@@ -791,69 +773,44 @@ mod tests {
     use self::ArgData::*;
 
     #[test]
-    fn test_arginfo_cmp() {
-        let info = flag!("-foo", FooFlag);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Less);
-        assert_eq!(info.cmp("-foo="), Ordering::Less);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Less);
-
-        let info = take_arg!("-foo", OsString, Separated, Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Less);
-        assert_eq!(info.cmp("-foo="), Ordering::Less);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Less);
-
-        let info = take_arg!("-foo", OsString, Concatenated, Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Equal);
-        assert_eq!(info.cmp("-foo="), Ordering::Equal);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
-
-        let info = take_arg!("-foo", OsString, Concatenated(b'='), Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
-        assert_eq!(info.cmp("-foo="), Ordering::Equal);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
-
-        let info = take_arg!("-foo", OsString, CanBeConcatenated(b'='), Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
-        assert_eq!(info.cmp("-foo="), Ordering::Equal);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
-
-        let info = take_arg!("-foo", OsString, CanBeSeparated, Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Equal);
-        assert_eq!(info.cmp("-foo="), Ordering::Equal);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
-
-        let info = take_arg!("-foo", OsString, CanBeSeparated(b'='), Foo);
-        assert_eq!(info.cmp("-foo"), Ordering::Equal);
-        assert_eq!(info.cmp("bar"), Ordering::Less);
-        assert_eq!(info.cmp("-bar"), Ordering::Greater);
-        assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
-        assert_eq!(info.cmp("-foo="), Ordering::Equal);
-        assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
+    fn test_arginfo_matches() {
+        for (info, accepted) in [
+            (flag!("-foo", FooFlag), [true, false, false, false]),
+            (
+                take_arg!("-foo", OsString, Separated, Foo),
+                [true, false, false, false],
+            ),
+            (
+                take_arg!("-foo", OsString, Concatenated, Foo),
+                [true, true, true, true],
+            ),
+            (
+                take_arg!("-foo", OsString, Concatenated(b'='), Foo),
+                [true, false, true, true],
+            ),
+            (
+                take_arg!("-foo", OsString, CanBeConcatenated(b'='), Foo),
+                [true, false, true, true],
+            ),
+            (
+                take_arg!("-foo", OsString, CanBeSeparated, Foo),
+                [true, true, true, true],
+            ),
+            (
+                take_arg!("-foo", OsString, CanBeSeparated(b'='), Foo),
+                [true, false, true, true],
+            ),
+        ] {
+            for (key, expected) in ["-foo", "-foobar", "-foo=", "-foo=bar"]
+                .into_iter()
+                .zip(accepted)
+            {
+                assert_eq!(info.matches(key.as_bytes()), expected, "{info:?}, {key}");
+            }
+            assert!(!info.matches(b"bar"));
+            assert!(!info.matches(b"-bar"));
+            assert!(!info.matches(b"-qux"));
+        }
     }
 
     #[test]
@@ -928,94 +885,157 @@ mod tests {
     }
 
     #[test]
-    fn test_bsearch() {
-        let data = vec![
-            ("bar", 1),
-            ("foo", 2),
-            ("fuga", 3),
-            ("hoge", 4),
-            ("plop", 5),
-            ("qux", 6),
-            ("zorglub", 7),
+    fn overlapping_prefixes() {
+        static TABLE: &[ArgInfo<ArgData>] = &[
+            take_arg!("-a", OsString, Concatenated, Foo),
+            flag!("-ab", FooFlag),
+            take_arg!("-abc", OsString, Concatenated(b'='), Foo),
+            flag!("-abd", FooFlag),
         ];
-        for item in &data {
-            assert_eq!(bsearch(item.0, &data, |i, k| i.0.cmp(k)), Some(item));
-        }
-
-        // Try again with an even number of items
-        let data = &data[..6];
-        for item in data {
-            assert_eq!(bsearch(item.0, data, |i, k| i.0.cmp(k)), Some(item));
-        }
-
-        // Once more, with prefix matches
-        let data = vec![
-            ("a", 1),
-            ("ab", 2),
-            ("abc", 3),
-            ("abd", 4),
-            ("abe", 5),
-            ("abef", 6),
-            ("abefg", 7),
-        ];
-        for item in &data {
+        for (key, expected) in [
+            ("-a", Some("-a")),
+            ("-ab", Some("-ab")),
+            ("-abc", Some("-abc")),
+            ("-abc=", Some("-abc")),
+            ("-abc=x", Some("-abc")),
+            ("-abcz", Some("-a")),
+            ("-abdx", Some("-a")),
+            ("-ac", Some("-a")),
+            ("-b", None),
+            ("", None),
+        ] {
             assert_eq!(
-                bsearch(item.0, &data, |i, k| if k.starts_with(i.0) {
-                    Ordering::Equal
-                } else {
-                    i.0.cmp(k)
-                }),
-                Some(item)
-            );
-        }
-
-        // Try again with an even number of items
-        let data = &data[..6];
-        for item in data {
-            assert_eq!(
-                bsearch(item.0, data, |i, k| if k.starts_with(i.0) {
-                    Ordering::Equal
-                } else {
-                    i.0.cmp(k)
-                }),
-                Some(item)
+                TABLE.search(OsStr::new(key)).map(ArgInfo::flag_str),
+                expected,
+                "{key}"
             );
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_multi_search() {
-        static ARGS: [ArgInfo<ArgData>; 1] = [take_arg!("-include", OsString, Concatenated, Foo)];
-        static ARGS2: [ArgInfo<ArgData>; 1] =
-            [take_arg!("-include-pch", OsString, Concatenated, Foo)];
-        static ARGS3: [ArgInfo<ArgData>; 1] =
-            [take_arg!("-include", PathBuf, Concatenated, FooPath)];
+    fn non_utf8_concatenated_operand() -> ArgParseResult<()> {
+        use std::os::unix::ffi::OsStringExt as _;
+        static TABLE: &[ArgInfo<ArgData>] = &[take_arg!("-I", OsString, Concatenated, Foo)];
+        let raw = OsString::from_vec(vec![b'-', b'I', 0xff, b'x']);
+        let parsed = ArgsIter::new(std::iter::once(raw.clone()), TABLE)
+            .collect::<ArgParseResult<Vec<_>>>()?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].flag_str(), Some("-I"));
+        assert_eq!(parsed[0].iter_os_strings().collect::<Vec<_>>(), [raw]);
+        Ok(())
+    }
 
+    #[test]
+    fn all_compiler_tables_match_linear_grammar() {
+        use super::super::{cicc, clang, cudafe, diab, gcc, nvcc, nvhpc, ptxas, tasking_vx};
+        assert_table_grammar(cicc::ARGS);
+        assert_table_grammar(clang::ARGS);
+        assert_table_grammar(cudafe::ARGS);
+        assert_table_grammar(diab::ARGS);
+        assert_table_grammar(gcc::ARGS);
+        assert_table_grammar(nvcc::ARGS);
+        assert_table_grammar(nvhpc::ARGS);
+        assert_table_grammar(ptxas::ARGS);
+        assert_table_grammar(tasking_vx::ARGS);
+    }
+
+    // An independent linear grammar oracle: check the whole table, then
+    // choose the longest admissible name, without using the search predicate.
+    pub(in crate::compiler) fn assert_table_grammar<T: ArgumentValue>(
+        table: &'static [ArgInfo<T>],
+    ) {
         assert!(
-            (&ARGS[..], &ARGS2[..])
-                .search("-include")
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS[0]))
+            table
+                .windows(2)
+                .all(|pair| pair[0].flag_str() < pair[1].flag_str())
         );
-        assert!(
-            (&ARGS[..], &ARGS2[..])
-                .search("-include-pch")
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS2[0]))
+        let compare = |key: &str| {
+            let expected = table
+                .iter()
+                .filter(|info| {
+                    let name = info.flag_str();
+                    if key == name {
+                        return true;
+                    }
+                    match info {
+                        ArgInfo::Flag(..) | ArgInfo::TakeArg(_, _, ArgDisposition::Separated) => {
+                            false
+                        }
+                        ArgInfo::TakeArg(
+                            _,
+                            _,
+                            ArgDisposition::Concatenated(delimiter)
+                            | ArgDisposition::CanBeSeparated(delimiter)
+                            | ArgDisposition::CanBeConcatenated(delimiter),
+                        ) => key.strip_prefix(name).is_some_and(|suffix| {
+                            delimiter.is_none_or(|d| suffix.starts_with(char::from(d)))
+                        }),
+                    }
+                })
+                .max_by_key(|info| info.flag_str().len())
+                .map(ArgInfo::flag_str);
+            assert_eq!(
+                table.search(OsStr::new(key)).map(ArgInfo::flag_str),
+                expected,
+                "{key}"
+            );
+        };
+        for info in table {
+            let name = info.flag_str();
+            for suffix in [
+                "", "=x", ",x", "foo", "-bar", "/tmp/x", "+x", ":x", "0", "é",
+            ] {
+                compare(&format!("{name}{suffix}"));
+            }
+            for (index, _) in name
+                .char_indices()
+                .skip(1)
+                .chain(std::iter::once((name.len(), '\0')))
+            {
+                for byte in b'!'..=b'~' {
+                    compare(&format!("{}{}x", &name[..index], char::from(byte)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_tables_parse_longest_match_and_later_overrides() -> ArgParseResult<()> {
+        static ARGS: &[ArgInfo<ArgData>] = &[take_arg!("-include", OsString, Concatenated, Foo)];
+        static PCH: &[ArgInfo<ArgData>] = &[take_arg!("-include-pch", OsString, Concatenated, Foo)];
+        static OVERRIDE: &[ArgInfo<ArgData>] =
+            &[take_arg!("-include", PathBuf, Concatenated, FooPath)];
+        for tables in [(ARGS, PCH), (PCH, ARGS)] {
+            let parsed = ArgsIter::new(
+                ["-includeheader.h", "-include-pchheader.pch"]
+                    .into_iter()
+                    .map(OsString::from),
+                tables,
+            )
+            .collect::<ArgParseResult<Vec<_>>>()?;
+            assert_eq!(
+                parsed,
+                [
+                    arg!(WithValue("-include", Foo("header.h"), Concatenated)),
+                    arg!(WithValue("-include-pch", Foo("header.pch"), Concatenated)),
+                ]
+            );
+        }
+        let parsed = ArgsIter::new(
+            std::iter::once(OsString::from("-includeheader.h")),
+            (ARGS, OVERRIDE),
+        )
+        .collect::<ArgParseResult<Vec<_>>>()?;
+        assert_eq!(
+            parsed,
+            [arg!(WithValue(
+                "-include",
+                FooPath("header.h"),
+                Concatenated
+            ))]
         );
-        assert!(
-            (&ARGS2[..], &ARGS[..])
-                .search("-include")
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS[0]))
-        );
-        assert!(
-            (&ARGS2[..], &ARGS[..])
-                .search("-include-pch")
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS2[0]))
-        );
-        assert!(
-            (&ARGS[..], &ARGS3[..])
-                .search("-include")
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS3[0]))
-        );
+        Ok(())
     }
 
     #[test]
@@ -1295,60 +1315,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_arginfo_process_take_concat_arg_delim_doesnt_crash() {
-        let _ = take_arg!("-foo", OsString, Concatenated(b'='), Foo).process("-foo", || None);
-    }
-
     #[cfg(debug_assertions)]
     mod assert_tests {
         use super::*;
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_flag() {
-            flag!("-foo", FooFlag).process("-bar", || None).unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_arg() {
-            take_arg!("-foo", OsString, Separated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_concat_arg() {
-            take_arg!("-foo", OsString, Concatenated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_concat_arg_delim() {
-            take_arg!("-foo", OsString, Concatenated(b'='), Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_maybe_concat_arg() {
-            take_arg!("-foo", OsString, CanBeSeparated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_maybe_concat_arg_delim() {
-            take_arg!("-foo", OsString, CanBeSeparated(b'='), Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
 
         #[test]
         #[should_panic(expected = "can't precede")]
@@ -1367,7 +1336,16 @@ mod tests {
         #[test]
         fn test_args_iter_no_conflict() {
             static ARGS: [ArgInfo<ArgData>; 2] = [flag!("-foo", FooFlag), flag!("-fooz", FooFlag)];
-            ArgsIter::new(Vec::<OsString>::new().into_iter(), &ARGS[..]);
+            let parsed = ArgsIter::new(
+                [OsString::from("-foo"), OsString::from("-fooz")].into_iter(),
+                &ARGS[..],
+            )
+            .collect::<ArgParseResult<Vec<_>>>()
+            .unwrap();
+            assert_eq!(
+                parsed,
+                [arg!(Flag("-foo", FooFlag)), arg!(Flag("-fooz", FooFlag))]
+            );
         }
     }
 }

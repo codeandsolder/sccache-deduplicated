@@ -1,13 +1,13 @@
 //! In-process frontend-to-executor contract. Plans describe logical actions,
 //! not cache keys: compiler inputs can change after prerequisite actions run.
 
-use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::path::Path;
+use std::{collections::BTreeSet, fs::File};
 
 use anyhow::{Result, ensure};
 
-use crate::BuildPath;
+use crate::{BuildPath, CommandSpec};
 
 #[derive(Debug, Clone)]
 pub struct PlanNode {
@@ -23,73 +23,187 @@ pub struct PlanNode {
 
 #[derive(Debug, Clone)]
 pub enum PlanAction {
-    /// A logical dependency with no process (for example an overridden
-    /// build script whose outputs are already supplied by configuration).
-    Noop,
+    /// An explicitly configured result needs a fresh output directory, but
+    /// no executable or captured process streams.
+    CreateDirectory { path: BuildPath },
     /// Use the normal sccache compiler frontend and admission path.
-    Compile { command: PlanCommand },
+    Compile { command: CommandSpec },
+    /// A build script owns a fresh generated tree and two captured streams.
+    /// This declaration describes outputs, not permission to reuse a result.
+    BuildScript {
+        command: CommandSpec,
+        outputs: ScriptOutputs,
+    },
     /// A process with effects not covered by a compiler cache key. Execute
-    /// locally; no result cache entry is inferred from this declaration.
+    /// locally with inherited output streams.
     Process {
-        command: PlanCommand,
-        stdout: Option<BuildPath>,
-        stderr: Option<BuildPath>,
+        command: CommandSpec,
         inherit_stdin: bool,
     },
-    /// Materialize a final output from a completed predecessor.
-    Publish {
-        source: BuildPath,
-        destination: BuildPath,
-    },
+    /// Materialize the final outputs of one completed predecessor.
+    Publish { artifacts: Vec<ArtifactPublication> },
 }
 
-#[derive(Debug, Clone)]
-pub struct PlanCommand {
-    pub executable: BuildPath,
-    pub cwd: BuildPath,
-    pub arguments: Vec<Vec<u8>>,
-    /// Overlay on the invoking environment, or on an empty environment when
-    /// inheritance is false. Byte arrays preserve non-UTF-8 POSIX strings.
-    pub inherit_environment: bool,
-    pub environment: Vec<EnvironmentChange>,
+/// Completion of a validated in-process action. A script transports its
+/// actual output descriptors rather than forcing the frontend to reopen paths.
+#[derive(Debug)]
+pub enum PlanCompletion {
+    Finished,
+    BuildScript(ScriptCompletion),
 }
 
-#[derive(Debug, Clone)]
-pub struct EnvironmentChange {
-    pub name: Vec<u8>,
-    /// None removes a variable.
-    pub value: Option<Vec<u8>>,
+/// Successful local script execution. These descriptors identify its outputs;
+/// they are not yet immutable CAS objects or proof that the script is cacheable.
+#[derive(Debug)]
+pub struct ScriptCompletion {
+    pub tree: File,
+    pub stdout: File,
+    pub stderr: File,
 }
 
-impl PlanCommand {
-    fn validate(&self) -> Result<()> {
-        self.executable.validate()?;
-        self.cwd.validate()?;
+impl ScriptCompletion {
+    /// Consume the original stdout from byte zero. Bound the reader to the
+    /// observed length and reject detected changes before accepting the parsed
+    /// result. The script's process tree must already be quiescent.
+    ///
+    /// # Errors
+    /// Nonregular diagnostic, unreadable/incomplete stream, parse failure,
+    /// or detected concurrent mutation.
+    pub fn read_stdout<T>(
+        self,
+        read: impl FnOnce(&mut dyn std::io::Read) -> Result<T>,
+    ) -> Result<T> {
+        use std::io::{Read, Seek};
+        let mut file = self.stdout;
+        let before = diagnostic_version(&file)?;
+        file.rewind()?;
+        let mut bounded = (&mut file).take(before.0);
+        let result = read(&mut bounded)?;
+        ensure!(bounded.limit() == 0, "incomplete build script stdout");
         ensure!(
-            self.executable.as_bytes() != b"/",
-            "root is not an executable"
+            before == diagnostic_version(&file)?,
+            "build script stdout changed during parsing"
         );
-        ensure!(
-            self.arguments.iter().all(|arg| !arg.contains(&0)),
-            "NUL in plan argument"
-        );
-        let mut names = BTreeSet::new();
-        for change in &self.environment {
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn diagnostic_version(file: &File) -> Result<(u64, crate::file_version::FileVersion)> {
+    let stat = rustix::fs::fstat(file)?;
+    ensure!(
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile,
+        "build script stdout is not a regular file"
+    );
+    Ok((u64::try_from(stat.st_size)?, (&stat).into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn diagnostic_version(file: &File) -> Result<(u64, std::time::SystemTime)> {
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "build script stdout is not a regular file"
+    );
+    Ok((metadata.len(), metadata.modified()?))
+}
+
+/// Complete generated-output contract of a native build script.
+#[derive(Debug, Clone)]
+pub struct ScriptOutputs {
+    pub tree: BuildPath,
+    pub stdout: BuildPath,
+    pub stderr: BuildPath,
+}
+
+impl ScriptOutputs {
+    /// The generated directory is the only named artifact; stdout and
+    /// stderr use the ordinary `ResultManifest` diagnostic slots.
+    pub const GENERATED: &'static str = "generated";
+
+    /// Output declaration for isolated execution of the same script.
+    #[must_use = "use the exact generated tree declaration"]
+    pub fn result_outputs(&self) -> std::collections::BTreeMap<String, crate::OutputSpec> {
+        std::collections::BTreeMap::from([(
+            Self::GENERATED.into(),
+            crate::OutputSpec {
+                path: self.tree.clone(),
+                required: true,
+                kind: crate::OutputKind::Tree,
+            },
+        )])
+    }
+
+    fn validate(&self, command: &CommandSpec, node: &PlanNode) -> Result<()> {
+        let paths = [&self.tree, &self.stdout, &self.stderr];
+        for (index, output) in paths.iter().enumerate() {
+            for other in &paths[index + 1..] {
+                ensure!(
+                    !output.within(other.as_bytes()) && !other.within(output.as_bytes()),
+                    "build script outputs overlap"
+                );
+            }
             ensure!(
-                !change.name.is_empty()
-                    && !change.name.contains(&0)
-                    && !change.name.contains(&b'='),
-                "invalid plan environment name"
+                !command.executable.within(output.as_bytes())
+                    && !command.cwd.within(output.as_bytes()),
+                "build script command depends on an uninitialized output"
             );
-            ensure!(names.insert(&change.name), "duplicate environment change");
             ensure!(
-                change
-                    .value
-                    .as_ref()
-                    .is_none_or(|value| !value.contains(&0)),
-                "NUL in plan environment value"
+                node.required_outputs.contains(output),
+                "build script output is not declared"
+            );
+            ensure!(
+                node.directories
+                    .iter()
+                    .all(|directory| !directory.within(output.as_bytes())),
+                "build script output must not be precreated"
             );
         }
+        ensure!(
+            node.required_outputs.len() == paths.len(),
+            "build script must declare exactly its generated tree and captured streams"
+        );
+        ensure!(
+            command
+                .environment
+                .get(b"OUT_DIR".as_slice())
+                .map(Vec::as_slice)
+                == Some(self.tree.as_bytes()),
+            "build script OUT_DIR differs from its declared generated tree"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactPublication {
+    pub source: BuildPath,
+    pub destination: BuildPath,
+}
+
+/// Session-owned resource controls are injected at process launch, never
+/// supplied by the frontend's declared command environment.
+pub const PLAN_JOBSERVER_ENV: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
+impl CommandSpec {
+    /// Validate an in-process frontend command before it enters the managed
+    /// execution session. Stdin inheritance is an explicit Process action
+    /// policy; a CAS-backed stdin belongs to the isolated worker contract.
+    ///
+    /// # Errors
+    /// Invalid operands, declared jobserver resources, or CAS-backed stdin.
+    pub fn validate_plan(&self) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            self.stdin.is_none(),
+            "in-process plan cannot declare CAS-backed stdin"
+        );
+        ensure!(
+            PLAN_JOBSERVER_ENV
+                .iter()
+                .all(|name| !self.environment.contains_key(name.as_bytes())),
+            "plan command must not declare jobserver resources"
+        );
         Ok(())
     }
 }
@@ -109,7 +223,7 @@ impl PlanNode {
     ///
     /// # Errors
     /// Returns an error for an invalid command or undeclared output.
-    pub fn validate_action(&self, action: &PlanAction) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(!self.label.is_empty(), "empty action label");
         for path in &self.directories {
             path.validate()?;
@@ -123,35 +237,43 @@ impl PlanNode {
                 "duplicate declared output: {output:?}"
             );
         }
-        match action {
-            PlanAction::Noop => {}
-            PlanAction::Compile { command } => command.validate()?,
-            PlanAction::Process {
-                command,
-                stdout,
-                stderr,
-                ..
-            } => {
-                command.validate()?;
-                for path in stdout.iter().chain(stderr) {
-                    ensure!(
-                        self.required_outputs.contains(path),
-                        "captured stream must be a declared output"
-                    );
-                }
-            }
-            PlanAction::Publish {
-                source,
-                destination,
-            } => {
-                source.validate()?;
+        match &self.action {
+            PlanAction::CreateDirectory { path } => {
                 ensure!(
-                    source != destination,
-                    "publication source equals destination"
+                    outputs.len() == 1 && outputs.contains(path),
+                    "directory action must declare exactly its directory"
                 );
                 ensure!(
-                    self.required_outputs.contains(destination),
-                    "publication destination must be a declared output"
+                    self.directories
+                        .iter()
+                        .all(|directory| !directory.within(path.as_bytes())),
+                    "directory action must not be precreated"
+                );
+            }
+            PlanAction::Compile { command } | PlanAction::Process { command, .. } => {
+                command.validate_plan()?;
+            }
+            PlanAction::BuildScript { command, outputs } => {
+                command.validate_plan()?;
+                outputs.validate(command, self)?;
+            }
+            PlanAction::Publish { artifacts } => {
+                ensure!(!artifacts.is_empty(), "empty artifact publication");
+                let mut destinations = BTreeSet::new();
+                for artifact in artifacts {
+                    artifact.source.validate()?;
+                    ensure!(
+                        artifact.source != artifact.destination,
+                        "publication source equals destination"
+                    );
+                    ensure!(
+                        destinations.insert(&artifact.destination),
+                        "duplicate publication destination"
+                    );
+                }
+                ensure!(
+                    destinations == outputs,
+                    "publication destinations must match declared outputs"
                 );
             }
         }
@@ -162,9 +284,188 @@ impl PlanNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn path(bytes: &[u8]) -> Result<BuildPath> {
         BuildPath::new(bytes.to_vec())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completed_stdout_is_read_from_zero_and_rejects_mutation() -> Result<()> {
+        use std::{
+            fs,
+            io::{Seek, SeekFrom},
+        };
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("stdout");
+        fs::write(&path, b"original")?;
+        let completion = || -> Result<ScriptCompletion> {
+            let mut stdout = File::open(&path)?;
+            stdout.seek(SeekFrom::Start(3))?;
+            Ok(ScriptCompletion {
+                tree: File::open(root.path())?,
+                stdout,
+                stderr: File::open(&path)?,
+            })
+        };
+        let captured = completion()?;
+        fs::rename(&path, root.path().join("old"))?;
+        fs::write(&path, b"replacement")?;
+        let bytes = captured.read_stdout(|reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        assert_eq!(bytes, b"original");
+        assert!(completion()?.read_stdout(|_| Ok(())).is_err());
+        let mutated = completion()?.read_stdout(|reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            fs::write(&path, b"longer replacement")?;
+            Ok(bytes)
+        });
+        assert!(mutated.is_err_and(|error| error.to_string().contains("changed")));
+        fs::write(&path, b"")?;
+        assert_eq!(
+            completion()?.read_stdout(|reader| {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?,
+            b""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_action_requires_one_fresh_output() -> Result<()> {
+        let directory = path(b"/lease/out")?;
+        let mut node = PlanNode {
+            label: "configured script output".into(),
+            dependencies: vec![],
+            estimated_cost: 1,
+            directories: vec![path(b"/lease")?],
+            required_outputs: vec![directory.clone()],
+            action: PlanAction::CreateDirectory {
+                path: directory.clone(),
+            },
+        };
+        node.validate()?;
+        node.directories.push(directory);
+        assert!(node.validate().is_err());
+        node.directories.pop();
+        node.required_outputs.push(path(b"/other")?);
+        assert!(node.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_requires_exact_nonempty_destination_set() -> Result<()> {
+        let first = ArtifactPublication {
+            source: path(b"/intermediate/first")?,
+            destination: path(b"/final/first")?,
+        };
+        let second = ArtifactPublication {
+            source: path(b"/intermediate/second")?,
+            destination: path(b"/final/second")?,
+        };
+        let mut node = PlanNode {
+            label: "publish".into(),
+            dependencies: vec![0],
+            estimated_cost: 1,
+            directories: Vec::new(),
+            required_outputs: vec![first.destination.clone(), second.destination.clone()],
+            action: PlanAction::Publish {
+                artifacts: vec![first.clone(), second.clone()],
+            },
+        };
+        node.validate()?;
+        for artifacts in [
+            vec![],
+            vec![first.clone()],
+            vec![first.clone(), first.clone()],
+            vec![
+                first,
+                ArtifactPublication {
+                    source: second.source.clone(),
+                    destination: second.source,
+                },
+            ],
+        ] {
+            node.action = PlanAction::Publish { artifacts };
+            assert!(node.validate().is_err());
+        }
+        Ok(())
+    }
+
+    fn script_node() -> Result<PlanNode> {
+        let outputs = ScriptOutputs {
+            tree: path(b"/lease/script/out")?,
+            stdout: path(b"/lease/script/stdout")?,
+            stderr: path(b"/lease/script/stderr")?,
+        };
+        let command = CommandSpec {
+            umask: 0o027,
+            stdin: None,
+            executable: path(b"/lease/build-script")?,
+            cwd: path(b"/source")?,
+            arguments: Vec::new(),
+            environment: BTreeMap::from([(b"OUT_DIR".to_vec(), outputs.tree.as_bytes().to_vec())]),
+        };
+        Ok(PlanNode {
+            label: "build script".into(),
+            dependencies: vec![0],
+            estimated_cost: 1,
+            directories: vec![path(b"/lease/script")?],
+            required_outputs: vec![
+                outputs.tree.clone(),
+                outputs.stdout.clone(),
+                outputs.stderr.clone(),
+            ],
+            action: PlanAction::BuildScript { command, outputs },
+        })
+    }
+
+    #[test]
+    fn build_script_contract_binds_exact_output_set_and_environment() -> Result<()> {
+        let node = script_node()?;
+        node.validate()?;
+        let mut missing = node.clone();
+        missing.required_outputs.pop();
+        assert!(missing.validate().is_err());
+        let mut extra = node.clone();
+        extra.required_outputs.push(path(b"/lease/unrelated")?);
+        assert!(extra.validate().is_err());
+        let mut precreated = node.clone();
+        precreated
+            .directories
+            .push(path(b"/lease/script/out/nested")?);
+        assert!(precreated.validate().is_err());
+        let mut wrong = node.clone();
+        let PlanAction::BuildScript { command, .. } = &mut wrong.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command
+            .environment
+            .insert(b"OUT_DIR".to_vec(), b"/other".to_vec());
+        assert!(wrong.validate().is_err());
+        let mut inherited = node.clone();
+        let PlanAction::BuildScript { command, .. } = &mut inherited.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command
+            .environment
+            .insert(b"CARGO_MAKEFLAGS".to_vec(), b"stale".to_vec());
+        assert!(inherited.validate().is_err());
+        let mut nested = node;
+        let PlanAction::BuildScript { outputs, .. } = &mut nested.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        outputs.stdout = path(b"/lease/script/out/stdout")?;
+        nested.required_outputs[1] = outputs.stdout.clone();
+        assert!(nested.validate().is_err());
+        Ok(())
     }
 
     #[test]
@@ -176,21 +477,45 @@ mod tests {
             directories: vec![],
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
-                command: PlanCommand {
+                command: CommandSpec {
+                    umask: 0o022,
+                    stdin: None,
                     executable: path(b"/tool/rustc")?,
                     cwd: path(b"/source")?,
                     arguments: vec![vec![0xff]],
-                    inherit_environment: true,
-                    environment: vec![EnvironmentChange {
-                        name: b"REMOVED".to_vec(),
-                        value: None,
-                    }],
+                    environment: BTreeMap::from([(b"EXACT".to_vec(), vec![0xff])]),
                 },
             },
         };
-        node.validate_action(&node.action)?;
+        node.validate()?;
+        let mut invalid_mask = node.clone();
+        let PlanAction::Compile { command } = &mut invalid_mask.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.umask = 0o1000;
+        assert!(invalid_mask.validate().is_err());
+        let mut stdin = node.clone();
+        let PlanAction::Compile { command } = &mut stdin.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.stdin = Some(crate::CommandInput {
+            tree: crate::TreeId([1; 32]),
+            blob: crate::BlobRef {
+                id: crate::ContentId([2; 32]),
+                size: 1,
+            },
+        });
+        assert!(stdin.validate().is_err());
+        let mut malformed = node.clone();
+        let PlanAction::Compile { command } = &mut malformed.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command
+            .environment
+            .insert(b"INVALID=NAME".to_vec(), b"value".to_vec());
+        assert!(malformed.validate().is_err());
         node.required_outputs.push(path(b"/output")?);
-        assert!(node.validate_action(&node.action).is_err());
+        assert!(node.validate().is_err());
         Ok(())
     }
 }

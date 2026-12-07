@@ -26,16 +26,15 @@ use serde::{
 use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(feature = "dist-client")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str::FromStr;
-use std::sync::Mutex;
 use typed_path::Utf8TypedPathBuf;
 
-use crate::errors::{Context, Result, anyhow, bail};
-
-static CACHED_CONFIG: Mutex<Option<(PathBuf, CachedFileConfig)>> = Mutex::new(None);
+use crate::errors::{Context, Result, bail};
 
 const ORGANIZATION: &str = "Mozilla";
 const APP_NAME: &str = "sccache";
@@ -116,8 +115,22 @@ impl HTTPUrl {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "type")]
+// Authentication diagnostics deliberately expose only the variant name.
+macro_rules! redacted_auth_debug {
+    ($ty:ident, $($variant:ident $({ $($fields:tt)* })?),+ $(,)?) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let kind = match self {
+                    $(Self::$variant $({ $($fields)* })? => stringify!($variant)),+
+                };
+                f.debug_struct(stringify!($ty)).field("kind", &kind).finish()
+            }
+        }
+    };
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum DistAuth {
     #[serde(rename = "token")]
     Token { token: String },
@@ -131,50 +144,37 @@ pub enum DistAuth {
     Oauth2Implicit { client_id: String, auth_url: String },
 }
 
-// Convert a type = "mozilla" immediately into an actual oauth configuration
-// https://github.com/serde-rs/serde/issues/595 could help if implemented
-impl<'a> Deserialize<'a> for DistAuth {
-    fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
-    where
-        D: Deserializer<'a>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        #[serde(tag = "type")]
-        pub enum Helper {
-            #[serde(rename = "token")]
-            Token { token: String },
-            #[serde(rename = "oauth2_code_grant_pkce")]
-            Oauth2CodeGrantPKCE {
-                client_id: String,
-                auth_url: String,
-                token_url: String,
-            },
-            #[serde(rename = "oauth2_implicit")]
-            Oauth2Implicit { client_id: String, auth_url: String },
+redacted_auth_debug!(
+    DistAuth,
+    Token { .. },
+    Oauth2CodeGrantPKCE { .. },
+    Oauth2Implicit { .. }
+);
+
+#[cfg(feature = "dist-client")]
+impl DistAuth {
+    /// Resolve the current enrollment credential, including refreshed OAuth
+    /// credentials persisted by the explicit authentication command.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enrollment_token(&self) -> Result<String> {
+        match self {
+            Self::Token { token } => Ok(token.clone()),
+            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
+                CredentialCache::configured()
+                    .and_then(|cache| cache.token(auth_url))
+                    .context("could not load enrollment token, run |sccache --dist-auth|")
+            }
         }
+    }
 
-        let helper: Helper = Deserialize::deserialize(deserializer)?;
-
-        Ok(match helper {
-            Helper::Token { token } => Self::Token { token },
-            Helper::Oauth2CodeGrantPKCE {
-                client_id,
-                auth_url,
-                token_url,
-            } => Self::Oauth2CodeGrantPKCE {
-                client_id,
-                auth_url,
-                token_url,
-            },
-            Helper::Oauth2Implicit {
-                client_id,
-                auth_url,
-            } => Self::Oauth2Implicit {
-                client_id,
-                auth_url,
-            },
-        })
+    pub(crate) fn save_enrollment_token(&self, token: String) -> Result<()> {
+        let auth_url = match self {
+            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
+                auth_url
+            }
+            Self::Token { .. } => bail!("static credentials do not use the OAuth token cache"),
+        };
+        CredentialCache::configured()?.save_token(auth_url, token)
     }
 }
 
@@ -494,6 +494,7 @@ pub struct FileConfig {
     pub shared_daemon: Option<SharedDaemonConfig>,
     pub compiler_aliases: CompilerAliases,
     pub compile_limits: crate::server::activity::CompileLimits,
+    pub connection_limits: crate::server::ConnectionLimits,
     pub traces: Option<crate::latency_trace::TraceConfig>,
 }
 
@@ -643,9 +644,7 @@ fn config_from_environment(environment: &Environment) -> Result<EnvConfig> {
     })
 }
 
-// The directories crate changed the location of `config_dir` on macos in version 3,
-// so we also check the config in `preference_dir` (new in that version), which
-// corresponds to the old location, for compatibility with older setups.
+#[cfg(feature = "dist-client")]
 fn config_file(env_var: &str, leaf: &str) -> Result<PathBuf> {
     let environment = Environment::capture();
     config_file_with_environment(&environment, env_var, leaf)
@@ -661,17 +660,6 @@ fn config_file_with_environment(
     }
     let dirs = ProjectDirs::from("", ORGANIZATION, APP_NAME)
         .context("unable to determine the user configuration directory")?;
-    // If the new location exists, use that.
-    let path = dirs.config_dir().join(leaf);
-    if path.exists() {
-        return Ok(path);
-    }
-    // If the old location exists, use that.
-    let path = dirs.preference_dir().join(leaf);
-    if path.exists() {
-        return Ok(path);
-    }
-    // Otherwise, use the new location.
     Ok(dirs.config_dir().join(leaf))
 }
 
@@ -686,6 +674,7 @@ pub struct Config {
     pub shared_daemon: Option<SharedDaemonConfig>,
     pub compiler_aliases: CompilerAliases,
     pub compile_limits: crate::server::activity::CompileLimits,
+    pub connection_limits: crate::server::ConnectionLimits,
     pub traces: Option<crate::latency_trace::TraceConfig>,
 }
 
@@ -727,6 +716,7 @@ impl Config {
             shared_daemon,
             compiler_aliases,
             compile_limits,
+            connection_limits,
             traces,
         } = file_conf;
         compile_limits.validate()?;
@@ -827,16 +817,25 @@ impl Config {
             shared_daemon,
             compiler_aliases,
             compile_limits,
+            connection_limits,
             traces,
         })
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct CachedDistConfig {
     pub auth_tokens: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for CachedDistConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDistConfig")
+            .field("auth_token_count", &self.auth_tokens.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -846,133 +845,128 @@ pub struct CachedFileConfig {
     pub dist: CachedDistConfig,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct CachedConfig {
-    file_conf_path: PathBuf,
+/// Persistent OAuth credential file. Reads are fresh and side-effect free;
+/// writers serialize read-modify-replace using a stable sibling lock inode.
+#[cfg(feature = "dist-client")]
+struct CredentialCache {
+    path: PathBuf,
 }
 
-impl CachedConfig {
-    /// Load the persistent cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cached-config path
-    /// cannot be resolved, or the cached file cannot be created, read, or parsed.
-    pub fn load() -> Result<Self> {
-        let mut cached = CACHED_CONFIG
-            .lock()
-            .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-
-        if cached.is_none() {
-            let file_conf_path = config_file("SCCACHE_CACHED_CONF", "cached-config")?;
-            let cfg = Self::load_file_config(&file_conf_path)
-                .context("Unable to initialise cached config")?;
-            *cached = Some((file_conf_path, cfg));
-        }
-
-        let file_conf_path = cached
-            .as_ref()
-            .map(|(path, _)| path.clone())
-            .context("cached config was not initialised")?;
-        drop(cached);
-        Ok(Self { file_conf_path })
+#[cfg(feature = "dist-client")]
+impl CredentialCache {
+    fn configured() -> Result<Self> {
+        Ok(Self {
+            path: config_file("SCCACHE_CACHED_CONF", "cached-config")?,
+        })
     }
 
-    /// Discard the in-process cached configuration and reload it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned or loading the replacement
-    /// cached configuration fails.
-    pub fn reload() -> Result<Self> {
+    fn read(&self) -> Result<CachedFileConfig> {
+        Ok(try_read_config_file(&self.path)?.unwrap_or_default())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn token(&self, auth_url: &str) -> Result<String> {
+        self.read()?
+            .dist
+            .auth_tokens
+            .remove(auth_url)
+            .with_context(|| format!("token for url {auth_url} not present in cached config"))
+    }
+
+    fn save_token(&self, auth_url: &str, token: String) -> Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut lock_name = self
+            .path
+            .file_name()
+            .context("missing cached config filename")?
+            .to_os_string();
+        lock_name.push(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
         {
-            let mut cached = CACHED_CONFIG
-                .lock()
-                .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-            *cached = None;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
         }
-        Self::load()
-    }
-
-    /// Run `f` against a stable snapshot of the cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cache is uninitialized,
-    /// or this handle was invalidated by a reload.
-    pub fn with<F: FnOnce(&CachedFileConfig) -> T, T>(&self, f: F) -> Result<T> {
-        let config = {
-            let cached = CACHED_CONFIG
-                .lock()
-                .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-            let (path, config) = cached
-                .as_ref()
-                .context("cached config was not initialised")?;
-            if path != &self.file_conf_path {
-                bail!("cached config handle is stale after reload");
-            }
-            let config = config.clone();
-            drop(cached);
-            config
+        let lock = options.open(parent.join(lock_name))?;
+        lock.lock().context("lock credential cache")?;
+        let mut config = self.read()?;
+        config.dist.auth_tokens.insert(auth_url.to_owned(), token);
+        let serialized = if self.path.extension().is_some_and(|ext| ext == "json") {
+            serde_json::to_string_pretty(&config)?
+        } else {
+            toml::to_string(&config)?
         };
-        Ok(f(&config))
-    }
-
-    /// Mutate and persist the cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cache is uninitialized,
-    /// this handle was invalidated by a reload, or persisting the update fails.
-    pub fn with_mut<F: FnOnce(&mut CachedFileConfig)>(&self, f: F) -> Result<()> {
-        let mut cached = CACHED_CONFIG
-            .lock()
-            .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-        let (path, config) = cached
-            .as_mut()
-            .context("cached config was not initialised")?;
-        if path != &self.file_conf_path {
-            bail!("cached config handle is stale after reload");
-        }
-
-        let mut new_config = config.clone();
-        f(&mut new_config);
-        Self::save_file_config(path, &new_config)?;
-        *config = new_config;
-        drop(cached);
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(serialized.as_bytes())?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(&self.path)
+            .context("replace credential cache")?;
+        // A reader sees either complete version. The lock remains on its
+        // separate inode across replacement, preventing lost writer updates.
+        lock.unlock().context("unlock credential cache")?;
         Ok(())
     }
+}
 
-    fn load_file_config(file_conf_path: &Path) -> Result<CachedFileConfig> {
-        if !file_conf_path.exists() {
-            let file_conf_dir = file_conf_path
-                .parent()
-                .context("cached config path has no parent directory")?;
-            if !file_conf_dir.is_dir() {
-                fs::create_dir_all(file_conf_dir)
-                    .context("Failed to create dir to hold cached config")?;
-            }
-            Self::save_file_config(file_conf_path, &CachedFileConfig::default()).with_context(
-                || {
-                    format!(
-                        "Unable to create cached config file at {}",
-                        file_conf_path.display()
-                    )
-                },
-            )?;
+/// Remove a retired peer setting, preserving all other document values.
+#[cfg(feature = "dist-server")]
+fn migrate_peer_config<T: DeserializeOwned>(
+    path: &Path,
+    retired: &str,
+    validate: impl FnOnce(&T) -> Result<()>,
+    check_retired: impl FnOnce(serde_json::Value) -> Result<()>,
+) -> Result<Option<String>> {
+    if path.extension().is_some_and(|ext| ext == "json") {
+        let mut value: serde_json::Value =
+            try_read_config_file(path)?.context("peer configuration unavailable")?;
+        let removed = value
+            .as_object_mut()
+            .context("peer configuration must be an object")?
+            .remove(retired);
+        let config = T::deserialize(&value).context("invalid migrated peer configuration")?;
+        validate(&config)?;
+        return if let Some(removed) = removed {
+            check_retired(removed)?;
+            Ok(Some(serde_json::to_string_pretty(&value)?))
+        } else {
+            Ok(None)
+        };
+    }
+    let mut table: toml::Table =
+        try_read_config_file(path)?.context("peer configuration unavailable")?;
+    let removed = table.remove(retired);
+    let config: T = table
+        .clone()
+        .try_into()
+        .context("invalid migrated peer configuration")?;
+    validate(&config)?;
+    if let Some(removed) = removed {
+        check_retired(serde_json::to_value(removed)?)?;
+        Ok(Some(toml::to_string(&table)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "dist-server")]
+pub(crate) fn explicit_routes(
+    primary: std::net::SocketAddr,
+    alternatives: Option<&[std::net::SocketAddr]>,
+) -> Result<Option<sccache_peer_identity::RouteSet>> {
+    alternatives.map(|alternatives| {
+        let routes = sccache_peer_identity::RouteSet::new(primary, alternatives.iter().copied());
+        if !routes.valid() || routes.alternatives.len() != alternatives.len() {
+            bail!("advertised_routes must contain at most eight distinct eligible alternate endpoints, excluding public_addr");
         }
-        try_read_config_file(file_conf_path)
-            .context("Failed to load cached config file")?
-            .with_context(|| format!("Failed to load from {}", file_conf_path.display()))
-    }
-
-    fn save_file_config(file_conf_path: &Path, config: &CachedFileConfig) -> Result<()> {
-        let serialized =
-            toml::to_string(config).context("failed to serialize cached configuration")?;
-        let mut file = File::create(file_conf_path).context("Could not open config for writing")?;
-        file.write_all(serialized.as_bytes())
-            .context("failed to write cached configuration")
-    }
+        Ok(routes)
+    }).transpose()
 }
 
 #[cfg(feature = "dist-server")]
@@ -984,7 +978,7 @@ pub mod scheduler {
 
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ClientAuth {
@@ -1005,7 +999,15 @@ pub mod scheduler {
         },
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    redacted_auth_debug!(
+        ClientAuth,
+        Insecure,
+        Token { .. },
+        JwtValidate { .. },
+        ProxyToken { .. }
+    );
+
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ServerAuth {
@@ -1017,60 +1019,16 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct JobSlackConfig {
-        pub static_jobs: usize,
-        pub percent: f64,
-    }
+    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
-    impl Default for JobSlackConfig {
-        fn default() -> Self {
-            Self {
-                static_jobs: 1,
-                percent: 12.5,
-            }
-        }
-    }
-
-    impl JobSlackConfig {
-        /// # Errors
-        /// Rejects a negative or nonfinite proportional slack setting.
-        pub fn validate(self) -> Result<()> {
-            if !self.percent.is_finite() || self.percent < 0.0 {
-                bail!("scheduler job_slack.percent must be finite and non-negative");
-            }
-            Ok(())
-        }
-
-        #[must_use = "the computed admission capacity limits worker reservations"]
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "validated nonnegative capacity is intentionally rounded to whole job slots using saturating float-to-integer casts"
-        )]
-        #[expect(
-            clippy::cast_sign_loss,
-            reason = "CPU capacity and proportional slack have been validated as nonnegative"
-        )]
-        pub fn max_jobs(self, cpu_capacity: f64) -> usize {
-            if !cpu_capacity.is_finite() || cpu_capacity < 0.0 {
-                return 0;
-            }
-            let proportional = (cpu_capacity * self.percent / 100.0).floor() as usize;
-            (cpu_capacity.ceil() as usize)
-                .max(1)
-                .saturating_add(self.static_jobs)
-                .saturating_add(proportional)
-        }
-    }
-
-    /// Owner-configured repository prefix for original package archives.
-    /// Dedicated native cache listener and its explicit resource limits.
+    /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct NativeCacheConfig {
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
+        /// Explicit forwarded/listener alternatives; omission discovers local interfaces.
+        pub advertised_routes: Option<Vec<SocketAddr>>,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
         pub idle_timeout_secs: u64,
@@ -1085,6 +1043,13 @@ pub mod scheduler {
         /// advertisements alone never authorize receiving another peer's data.
         #[serde(default)]
         pub replica_receivers: std::collections::BTreeSet<sccache_peer_identity::PeerId>,
+        /// Persistent action receipts; independent of request and session memory.
+        #[serde(default = "default_result_catalog_bytes")]
+        pub result_catalog_bytes: u64,
+    }
+
+    const fn default_result_catalog_bytes() -> u64 {
+        512 * 1024 * 1024
     }
 
     impl NativeCacheConfig {
@@ -1093,11 +1058,15 @@ pub mod scheduler {
         /// # Errors
         /// Returns an error for a relative path or unusable resource bounds.
         pub fn session_limits(&self) -> Result<crate::build_runtime::SessionLimits> {
+            super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             if !self.index_directory.is_absolute() {
                 bail!("native metadata directory must be absolute");
             }
             if self.http_threads == 0 || self.max_metadata_bytes == 0 {
                 bail!("native metadata service requires nonzero HTTP threads and metadata limit");
+            }
+            if self.result_catalog_bytes == 0 {
+                bail!("native result catalog budget must be positive");
             }
             let limits = crate::build_runtime::SessionLimits {
                 idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
@@ -1135,8 +1104,7 @@ pub mod scheduler {
         pub server_auth: ServerAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
-        pub job_slack: JobSlackConfig,
-        pub native_cache: Option<NativeCacheConfig>,
+        pub native_cache: NativeCacheConfig,
         pub cas_codec: Option<PathBuf>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
@@ -1149,64 +1117,195 @@ pub mod scheduler {
         let config: Option<Config> = super::try_read_config_file(conf_path)
             .context("Failed to load scheduler config file")?;
         if let Some(config) = &config {
-            config.job_slack.validate()?;
-            if let Some(dashboard) = &config.dashboard {
-                if !cfg!(feature = "scheduler-dashboard") {
-                    bail!("dashboard requires the scheduler-dashboard build feature");
-                }
-                if !dashboard.bind_address.ip().is_loopback() || !dashboard.assets.is_absolute() {
-                    bail!("dashboard requires a loopback bind address and absolute assets path");
-                }
-                if dashboard.bind_address == config.public_addr
-                    || config
-                        .native_cache
-                        .as_ref()
-                        .is_some_and(|native| native.public_addr == dashboard.bind_address)
-                {
-                    bail!("dashboard requires a separate listener address");
-                }
-            }
-            if let Some(native) = &config.native_cache {
-                native.session_limits()?;
-                if native.public_addr == config.public_addr {
-                    bail!("native cache listener must have a separate address");
-                }
-            }
+            validate(config)?;
         }
         Ok(config)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        if config
+            .maintenance_drain_file
+            .as_deref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            bail!("scheduler maintenance_drain_file must be absolute");
+        }
+        if let Some(dashboard) = &config.dashboard {
+            if !cfg!(feature = "scheduler-dashboard") {
+                bail!("dashboard requires the scheduler-dashboard build feature");
+            }
+            if !dashboard.bind_address.ip().is_loopback() || !dashboard.assets.is_absolute() {
+                bail!("dashboard requires a loopback bind address and absolute assets path");
+            }
+            if dashboard.bind_address == config.public_addr
+                || config.native_cache.public_addr == dashboard.bind_address
+            {
+                bail!("dashboard requires a separate listener address");
+            }
+        }
+        let native = &config.native_cache;
+        native.session_limits()?;
+        if native.public_addr == config.public_addr {
+            bail!("native metadata listener must have a separate address");
+        }
+        Ok(())
+    }
+
+    /// Prepare a scheduler configuration for the current schema.
+    ///
+    /// The release transaction, not the scheduler, handles retired admission
+    /// settings. Return no replacement when the existing file is already valid.
+    ///
+    /// # Errors
+    /// Rejects missing files, malformed settings and unknown current fields.
+    pub fn migrate(path: &Path) -> Result<Option<String>> {
+        super::migrate_peer_config(path, "job_slack", validate, |_| Ok(()))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
-        #[test]
-        fn scheduler_requires_explicit_valid_admission_policy() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("scheduler.toml");
-            let base = r#"
+        const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
 [client_auth]
 type = "DANGEROUSLY_INSECURE"
 [server_auth]
 type = "DANGEROUSLY_INSECURE"
+[native_cache]
+public_addr = "127.0.0.1:10602"
+index_directory = "/tmp/test-scheduler-index"
+idle_timeout_secs = 120
+max_sessions = 128
+max_result_bytes = 1073741824
+max_result_blobs = 1024
+max_tree_bytes = 21474836480
+max_tree_blobs = 200000
+http_threads = 16
+max_metadata_bytes = 67108864
 "#;
-            for (policy, valid) in [
-                ("", false),
-                ("[job_slack]\nstatic_jobs = 0\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = -1.0\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = nan\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = inf\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = 200.0\n", true),
-            ] {
-                std::fs::write(&path, format!("{base}\n{policy}")).unwrap();
-                let loaded = from_path(&path);
-                assert_eq!(loaded.is_ok(), valid, "{policy}");
-                if valid {
-                    assert_eq!(loaded.unwrap().unwrap().job_slack.max_jobs(12.0), 36);
-                }
-            }
+
+        #[test]
+        fn scheduler_accepts_only_current_admission_schema() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.toml");
+            std::fs::write(&path, BASE)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            let legacy = format!("{BASE}\n[job_slack]\nstatic_jobs = 0\npercent = 200.0\n");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            std::fs::write(&path, &replacement)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            let expected: toml::Table = toml::from_str(BASE)?;
+            assert_eq!(toml::from_str::<toml::Table>(&replacement)?, expected);
+            std::fs::write(&path, format!("unknown_field = true\n{legacy}"))?;
+            assert!(migrate(&path).is_err());
+            std::fs::write(
+                &path,
+                format!("maintenance_drain_file = \"relative\"\n{legacy}"),
+            )?;
+            assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn durable_catalog_budget_is_independent_of_session_metadata() -> Result<()> {
+            let config: Config = toml::from_str(BASE)?;
+            assert_eq!(config.native_cache.result_catalog_bytes, 512 * 1024 * 1024);
+            let custom: Config =
+                toml::from_str(&format!("{BASE}result_catalog_bytes = 1048576\n"))?;
+            assert_eq!(custom.native_cache.result_catalog_bytes, 1024 * 1024);
+            assert_eq!(
+                custom
+                    .native_cache
+                    .session_limits()?
+                    .max_manifest_cache_bytes,
+                config
+                    .native_cache
+                    .session_limits()?
+                    .max_manifest_cache_bytes
+            );
+            let invalid: Config = toml::from_str(&format!("{BASE}result_catalog_bytes = 0\n"))?;
+            assert!(validate(&invalid).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn scheduler_requires_native_metadata_service() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.toml");
+            let (without_native, _) = BASE
+                .split_once("[native_cache]")
+                .context("missing metadata fixture")?;
+            std::fs::write(&path, without_native)?;
+            assert!(from_path(&path).is_err());
+            assert!(migrate(&path).is_err());
+            std::fs::write(&path, BASE.replace("127.0.0.1:10602", "127.0.0.1:10600"))?;
+            assert!(from_path(&path).is_err());
+            assert!(migrate(&path).is_err());
+            std::fs::write(&path, BASE)?;
+            assert!(from_path(&path)?.is_some());
+            Ok(())
+        }
+
+        #[cfg(feature = "scheduler-dashboard")]
+        #[test]
+        fn fleet_scheduler_provisioning_matches_current_schema() -> Result<()> {
+            let (control, _) = BASE
+                .split_once("[native_cache]")
+                .context("missing metadata fixture")?;
+            let config: Config = toml::from_str(&format!(
+                "{control}\n{}",
+                include_str!("../contrib/codeandsolder/config/scheduler-native.toml")
+            ))?;
+            validate(&config)?;
+            assert!(config.dashboard.is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn scheduler_migration_preserves_json_nulls_and_other_fields() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.json");
+            let mut original = serde_json::to_value(toml::from_str::<Config>(BASE)?)?;
+            let fields = original
+                .as_object_mut()
+                .context("test fixture must be an object")?;
+            assert_eq!(fields.get("dashboard"), Some(&serde_json::Value::Null));
+            assert_eq!(
+                fields.get("maintenance_drain_file"),
+                Some(&serde_json::Value::Null)
+            );
+            assert!(
+                fields
+                    .insert(
+                        "job_slack".to_owned(),
+                        serde_json::json!({"static_jobs": 0, "percent": 200.0}),
+                    )
+                    .is_none()
+            );
+            std::fs::write(&path, serde_json::to_vec(&original)?)?;
+            let replacement = migrate(&path)?.context("missing migration")?;
+            assert!(
+                original
+                    .as_object_mut()
+                    .context("test fixture must be an object")?
+                    .remove("job_slack")
+                    .is_some()
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&replacement)?,
+                original
+            );
+            std::fs::write(&path, replacement)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            Ok(())
         }
     }
 }
@@ -1220,15 +1319,7 @@ pub mod server {
 
     use crate::errors::{Context, Result, bail};
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-    #[serde(tag = "type")]
-    #[serde(deny_unknown_fields)]
-    pub enum BuilderType {
-        #[serde(rename = "native")]
-        Native,
-    }
-
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum SchedulerAuth {
@@ -1239,6 +1330,8 @@ pub mod server {
         #[serde(rename = "token")]
         Token { token: String },
     }
+
+    redacted_auth_debug!(SchedulerAuth, Insecure, JwtToken { .. }, Token { .. });
 
     const fn default_artifact_grace_secs() -> u64 {
         300
@@ -1312,9 +1405,10 @@ pub mod server {
     #[serde(deny_unknown_fields)]
     pub struct Config {
         pub cluster: sccache_peer_identity::PeerConfig,
-        pub builder: BuilderType,
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
+        /// Explicit forwarded/listener alternatives; omission discovers local interfaces.
+        pub advertised_routes: Option<Vec<SocketAddr>>,
         pub scheduler_url: HTTPUrl,
         pub scheduler_auth: SchedulerAuth,
         pub native_worker: NativeWorkerConfig,
@@ -1324,6 +1418,7 @@ pub mod server {
 
     impl Config {
         pub(super) fn validate_native_store(&self) -> Result<()> {
+            super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             let native = &self.native_worker;
             native.validate_execution()?;
             if !native.directory.is_absolute() || !native.index_directory.is_absolute() {
@@ -1344,6 +1439,20 @@ pub mod server {
             config.validate_native_store()?;
         }
         Ok(config)
+    }
+
+    /// Prepare a native worker configuration for the current schema.
+    ///
+    /// # Errors
+    /// Rejects missing or invalid configurations and non-native legacy builders.
+    pub fn migrate(path: &Path) -> Result<Option<String>> {
+        super::migrate_peer_config(path, "builder", Config::validate_native_store, |builder| {
+            anyhow::ensure!(
+                builder == serde_json::json!({"type": "native"}),
+                "only an existing native builder can be migrated"
+            );
+            Ok(())
+        })
     }
 }
 
@@ -1722,6 +1831,7 @@ token = "secrettoken"
             shared_daemon: None,
             compiler_aliases: crate::config::CompilerAliases::default(),
             compile_limits: crate::server::activity::CompileLimits::default(),
+            connection_limits: crate::server::ConnectionLimits::default(),
             traces: None,
         }
     );
@@ -1729,13 +1839,31 @@ token = "secrettoken"
 
 #[test]
 #[cfg(feature = "dist-server")]
-fn server_toml_parse() {
-    const CONFIG: &str = r#"
+fn explicit_forwarded_route_configuration() -> Result<()> {
+    let primary = "100.64.0.1:10501".parse()?;
+    let forwarded = "[fd7a:115c:a1e0::1]:10502".parse()?;
+    assert_eq!(explicit_routes(primary, None)?, None);
+    let primary_only = explicit_routes(primary, Some(&[]))?.context("missing override")?;
+    assert_eq!(primary_only.alternatives, []);
+    let routes = explicit_routes(primary, Some(&[forwarded]))?.context("missing override")?;
+    assert_eq!(routes.alternatives, [forwarded]);
+    assert!(explicit_routes(primary, Some(&[forwarded, forwarded])).is_err());
+    assert!(explicit_routes(primary, Some(&[primary])).is_err());
+    assert!(explicit_routes(primary, Some(&["0.0.0.0:10501".parse()?])).is_err());
+    assert!(explicit_routes(primary, Some(&["[fe80::1]:10501".parse()?])).is_err());
+    let oversized = (1..=9)
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect::<Vec<_>>();
+    assert!(explicit_routes(primary, Some(&oversized)).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-server"))]
+const WORKER_CONFIG_FIXTURE: &str = r#"
 public_addr = "192.168.1.1:10501"
 bind_address = "0.0.0.0:10501"
+advertised_routes = ["[fd7a:115c:a1e0::1]:10502"]
 scheduler_url = "https://192.168.1.1"
-[builder]
-type = "native"
 [cluster]
 directory = "/tmp/worker-identity"
 ca_certificate = "/tmp/ca.pem"
@@ -1764,8 +1892,12 @@ target_resident_bytes = 3221225472
 max_evictions_per_pass = 32
 gc_batch = 1024
 "#;
+
+#[test]
+#[cfg(feature = "dist-server")]
+fn server_toml_parse() {
+    const CONFIG: &str = WORKER_CONFIG_FIXTURE;
     let config: server::Config = toml::from_str(CONFIG).unwrap();
-    assert_eq!(config.builder, server::BuilderType::Native);
     assert_eq!(config.public_addr, "192.168.1.1:10501".parse().unwrap());
     assert_eq!(
         config
@@ -1783,11 +1915,11 @@ gc_batch = 1024
     let storage_only = toml::to_string(&storage_only).unwrap();
     assert!(!storage_only.contains("[native_worker.execution]"));
     assert!(toml::from_str::<server::Config>(&storage_only).is_ok());
-    for retired in ["overlay", "docker", "pot"] {
+    for retired in ["native", "overlay", "docker", "pot"] {
         assert!(
-            toml::from_str::<server::Config>(
-                &CONFIG.replace("type = \"native\"", &format!("type = \"{retired}\""))
-            )
+            toml::from_str::<server::Config>(&format!(
+                "{CONFIG}\n[builder]\ntype = \"{retired}\"\n"
+            ))
             .is_err()
         );
     }
@@ -1819,6 +1951,70 @@ gc_batch = 1024
     let relative: server::Config =
         toml::from_str(&CONFIG.replace("/tmp/worker-store", "worker-store")).unwrap();
     assert!(relative.validate_native_store().is_err());
+}
+
+#[test]
+#[cfg(feature = "dist-server")]
+fn worker_config_migration_preserves_values_and_rejects_other_builders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let expected: server::Config = toml::from_str(WORKER_CONFIG_FIXTURE)?;
+    for extension in ["toml", "json"] {
+        let path = dir.path().join(format!("worker.{extension}"));
+        let legacy = |builder: serde_json::Value| -> Result<String> {
+            if extension == "json" {
+                let mut value = serde_json::to_value(&expected)?;
+                value["builder"] = builder;
+                Ok(serde_json::to_string(&value)?)
+            } else {
+                let mut table: toml::Table = toml::from_str(WORKER_CONFIG_FIXTURE)?;
+                assert!(
+                    table
+                        .insert("builder".into(), toml::Value::try_from(builder)?)
+                        .is_none()
+                );
+                Ok(toml::to_string(&table)?)
+            }
+        };
+        let original = legacy(serde_json::json!({"type":"native"}))?;
+        std::fs::write(&path, &original)?;
+        assert!(server::from_path(&path).is_err());
+        let replacement = server::migrate(&path)?.context("missing worker migration")?;
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        std::fs::write(&path, replacement)?;
+        assert_eq!(server::from_path(&path)?.as_ref(), Some(&expected));
+        assert!(server::migrate(&path)?.is_none());
+        for builder in [
+            serde_json::json!({"type":"overlay"}),
+            serde_json::json!({"type":"native","unknown":true}),
+            serde_json::json!({}),
+        ] {
+            std::fs::write(&path, legacy(builder)?)?;
+            assert!(server::migrate(&path).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn connection_limits_are_positive_and_explicit() -> Result<()> {
+    for name in ["max_connections", "idle_request_timeout_secs"] {
+        assert!(
+            toml::from_str::<FileConfig>(&format!("[connection_limits]\n{name} = 0\n")).is_err()
+        );
+    }
+    let file: FileConfig = toml::from_str(
+        "[connection_limits]\nmax_connections = 512\nidle_request_timeout_secs = 45\n",
+    )?;
+    let config = Config::from_env_and_file_configs(EnvConfig::default(), file)?;
+    assert_eq!(
+        config
+            .connection_limits
+            .max_connections
+            .map(std::num::NonZeroUsize::get),
+        Some(512)
+    );
+    assert_eq!(config.connection_limits.idle_request_timeout_secs.get(), 45);
+    Ok(())
 }
 
 #[test]
@@ -2078,4 +2274,97 @@ fn provenance_configuration_is_explicit_and_caller_scoped() -> Result<()> {
     assert!(make(&caller.replace("/tmp/observation", "relative")).is_err());
     assert!(make(&caller.replace("true", "false")).is_err());
     Ok(())
+}
+
+#[test]
+fn auth_diagnostics_redact_credential_values() {
+    let sentinel = "auth-sentinel".to_owned();
+    let auth = DistAuth::Token {
+        token: sentinel.clone(),
+    };
+    assert!(!format!("{auth:?}").contains(&sentinel));
+    let cache = CachedDistConfig {
+        auth_tokens: HashMap::from([(sentinel.clone(), sentinel.clone())]),
+    };
+    assert!(!format!("{cache:?}").contains(&sentinel));
+    #[cfg(feature = "dist-server")]
+    {
+        let client = scheduler::ClientAuth::Token {
+            token: sentinel.clone(),
+        };
+        let server = scheduler::ServerAuth::JwtHS256 {
+            secret_key: sentinel.clone(),
+        };
+        let scheduler = server::SchedulerAuth::JwtToken {
+            token: sentinel.clone(),
+        };
+        assert!(!format!("{client:?} {server:?} {scheduler:?}").contains(&sentinel));
+    }
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+mod credential_cache_tests {
+    use super::*;
+
+    #[test]
+    fn auth_variants_roundtrip_and_reject_unknown_fields() -> Result<()> {
+        for auth in [
+            DistAuth::Token {
+                token: "static".into(),
+            },
+            DistAuth::Oauth2Implicit {
+                client_id: "id".into(),
+                auth_url: "https://example.test/authorize".into(),
+            },
+            DistAuth::Oauth2CodeGrantPKCE {
+                client_id: "id".into(),
+                auth_url: "https://example.test/authorize".into(),
+                token_url: "https://example.test/token".into(),
+            },
+        ] {
+            let value = serde_json::to_value(&auth)?;
+            assert_eq!(serde_json::from_value::<DistAuth>(value.clone())?, auth);
+            let mut invalid = value;
+            invalid["obsolete"] = serde_json::Value::Bool(true);
+            assert!(serde_json::from_value::<DistAuth>(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn credential_cache_reads_fresh_and_serializes_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for filename in ["cached-config", "cached-config.json"] {
+            let cache = CredentialCache {
+                path: dir.path().join(filename),
+            };
+            assert!(cache.token("first").is_err());
+            assert!(!cache.path.exists());
+            std::thread::scope(|scope| -> Result<()> {
+                let first = scope.spawn(|| cache.save_token("first", "a".into()));
+                let second = scope.spawn(|| cache.save_token("second", "b".into()));
+                first
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("first writer panicked"))??;
+                second
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("second writer panicked"))??;
+                Ok(())
+            })?;
+            assert_eq!(cache.token("first")?, "a");
+            assert_eq!(cache.token("second")?, "b");
+            cache.save_token("first", "updated".into())?;
+            assert_eq!(cache.token("first")?, "updated");
+            assert_eq!(cache.token("second")?, "b");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(fs::metadata(&cache.path)?.permissions().mode() & 0o077, 0);
+            }
+            fs::write(&cache.path, b"invalid configuration")?;
+            assert!(cache.save_token("third", "c".into()).is_err());
+            assert_eq!(fs::read(&cache.path)?, b"invalid configuration");
+        }
+        Ok(())
+    }
 }

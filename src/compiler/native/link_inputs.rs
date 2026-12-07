@@ -16,7 +16,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
     dist::{PathTransformer, pkg},
 };
 
@@ -209,7 +209,23 @@ pub(super) struct DirectDriverPlan {
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
+    metadata_projection: bool,
+    archive_projection: Option<BTreeSet<TreePath>>,
     pub environment: BTreeMap<OsString, OsString>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ProjectionRequest {
+    pub metadata: bool,
+    pub archives: bool,
+}
+
+pub(super) struct CapturedInputs {
+    pub trees: Vec<PreparedTree>,
+    pub metadata_projection: bool,
+    /// None means some part of this invocation is not a proven ordinary
+    /// final-link consumer. A set contains only exclusive archive placements.
+    pub archive_projection: Option<BTreeSet<TreePath>>,
 }
 
 pub(super) struct LinkInputs {
@@ -225,12 +241,47 @@ pub(super) struct LinkInputs {
 fn combined_driver_outputs(
     mut auxiliary: auxiliary::AuxiliaryOutputs,
     link_outputs: BTreeSet<PathBuf>,
+    information_exit: bool,
     compile_outputs: BTreeSet<PathBuf>,
 ) -> auxiliary::AuxiliaryOutputs {
-    for path in link_outputs.into_iter().chain(compile_outputs) {
+    // Information-exit linker invocations can succeed without creating a
+    // linked artifact. Still capture any actual side effects (LLD can
+    // produce --reproduce archives), and never weaken compiler-stage
+    // output requirements for compound driver actions.
+    for path in link_outputs {
+        auxiliary.file(path, !information_exit);
+    }
+    for path in compile_outputs {
         auxiliary.file(path, true);
     }
     auxiliary
+}
+
+#[test]
+fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
+    let path = PathBuf::from;
+    let outputs = || {
+        [path("program"), path("map"), path("overlap")]
+            .into_iter()
+            .collect()
+    };
+    let result = combined_driver_outputs(
+        auxiliary::AuxiliaryOutputs::default(),
+        outputs(),
+        true,
+        [path("overlap"), path("object.o")].into_iter().collect(),
+    );
+    assert!(!result.files[&path("program")].required);
+    assert!(!result.files[&path("map")].required);
+    assert!(result.files[&path("overlap")].required);
+    assert!(result.files[&path("object.o")].required);
+    let result = combined_driver_outputs(
+        auxiliary::AuxiliaryOutputs::default(),
+        outputs(),
+        false,
+        BTreeSet::new(),
+    );
+    assert!(result.files.values().all(|file| file.required));
 }
 
 /// The same normalized assignments drive relocation and actual execution.
@@ -275,15 +326,11 @@ impl LinkInputs {
         arguments: Vec<OsString>,
         external_linkers: usize,
     ) -> Self {
-        let mut mapping = PathTransformer::new();
-        for (physical, logical) in transformer.path_mappings() {
-            mapping.add_root_mapping(physical, &logical);
-        }
         Self {
             compiler,
             cwd,
             environment,
-            transformer: mapping,
+            transformer: transformer.fork_layout(),
             arguments,
             linker_alias: None,
             external_linkers,
@@ -299,10 +346,6 @@ impl LinkInputs {
         command: &mut crate::build_runtime::CommandSpec,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        let mut mapping = PathTransformer::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            mapping.add_root_mapping(physical, &logical);
-        }
         for name in [
             "PATH",
             "COMPILER_PATH",
@@ -325,8 +368,8 @@ impl LinkInputs {
                 .map(|path| {
                     if path.is_absolute() {
                         Ok(PathBuf::from(
-                            mapping
-                                .as_dist_abs(&path)
+                            self.transformer
+                                .logical_absolute_path(&path)
                                 .context("link search path has no native mapping")?,
                         ))
                     } else {
@@ -475,17 +518,32 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         cache: &SourceDigestCache,
-        client: Option<&super::NativeCompilerClient>,
-    ) -> Result<Vec<PreparedTree>> {
+        native: Option<&super::NativePreparation>,
+        projection: ProjectionRequest,
+    ) -> Result<CapturedInputs> {
         let driver = driver::DriverPlan::discover(self, capture)?;
-        let DirectDriverPlan { tools, inputs, .. } =
-            self.prepare_mappings(driver, capture, generated_paths, true, false)?;
-        let inputs = if let Some(client) = client {
-            client.prepare_mapping(inputs, None)?
+        let DirectDriverPlan {
+            tools,
+            inputs,
+            metadata_projection,
+            archive_projection,
+            ..
+        } = self.prepare_mappings(driver, capture, generated_paths, true, false, projection)?;
+        let inputs = if let Some(native) = native {
+            native.prepare_mapping(inputs)?
         } else {
             inputs.prepare()?
         };
-        Ok(vec![tools.mapping.prepare_with_cache(cache)?, inputs])
+        let tools = if let Some(native) = native {
+            native.prepare_toolchain_mapping(tools.mapping)?
+        } else {
+            tools.mapping.prepare_with_cache(cache, None)?
+        };
+        Ok(CapturedInputs {
+            trees: vec![tools, inputs],
+            metadata_projection,
+            archive_projection,
+        })
     }
 
     pub(super) fn prepare_direct(
@@ -511,7 +569,43 @@ impl LinkInputs {
             &BTreeSet::new(),
             preserve_search,
             stdin.is_none() && !preserve_search,
+            ProjectionRequest::default(),
         )
+    }
+
+    /// Identify native archive consumers by observed inode identity rather
+    /// than suffix, spelling, or matching bytes at unrelated paths.
+    fn exclusive_archives(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        generated: &dyn Fn(&Path) -> bool,
+    ) -> Result<BTreeSet<PathBuf>> {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| -> Result<_> {
+            let metadata = std::fs::metadata(path)?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let independent = driver
+            .response_files
+            .iter()
+            .chain(&driver.compilation.inputs)
+            .chain(&driver.discovery.opened_files)
+            .chain(&driver.discovery.executed_files)
+            .chain(&driver.discovery.interpreter_files)
+            .chain(&closure.opaque_files)
+            .chain(closure.files.difference(&closure.archives))
+            .filter(|path| !generated(path))
+            .map(|path| inode(&self.physical(path)?))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mut selected = BTreeSet::new();
+        for archive in &closure.archives {
+            let path = self.physical(archive)?.canonicalize()?;
+            if !independent.contains(&inode(&path)?) {
+                selected.insert(path);
+            }
+        }
+        Ok(selected)
     }
 
     fn normalize_archives(
@@ -519,24 +613,12 @@ impl LinkInputs {
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
         preserve_search: bool,
+        generated: &dyn Fn(&Path) -> bool,
     ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut normalized = BTreeMap::new();
         if !preserve_search && !closure.archives.is_empty() {
-            let independently_observed = driver
-                .response_files
-                .iter()
-                .chain(&driver.compilation.inputs)
-                .chain(&driver.discovery.opened_files)
-                .chain(&closure.opaque_files)
-                .map(|path| self.physical(path)?.canonicalize().map_err(Into::into))
-                .collect::<Result<BTreeSet<_>>>()?;
-            for archive in &closure.archives {
-                let path = self.physical(archive)?.canonicalize()?;
-                if !independently_observed.contains(&path)
-                    && !normalized.contains_key(&path)
-                    && let Some(bytes) =
-                        super::super::native_archive::normalized_link_archive(&path)?
-                {
+            for path in self.exclusive_archives(driver, closure, generated)? {
+                if let Some(bytes) = super::super::native_archive::normalized_link_archive(&path)? {
                     normalized.insert(path, bytes);
                 }
             }
@@ -740,6 +822,39 @@ impl LinkInputs {
         })
     }
 
+    /// Metadata is a frontend role, but an opaque link extension can read
+    /// arbitrary files. Only project it after a recognized driver/linker
+    /// selection; the complete captured file closure always takes priority.
+    fn metadata_projection_allowed(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> bool {
+        driver.links
+            && driver.plugin_loader != driver::PluginLoader::Deferred
+            && !driver.opaque_driver
+            && !closure.paths.opaque
+            && !capture.environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && matches!(
+                        name.to_str(),
+                        Some(
+                            "LD_PRELOAD" | "LD_AUDIT" | "GCC_EXEC_PREFIX" | "CCC_OVERRIDE_OPTIONS"
+                        )
+                    )
+            })
+            && driver.discovery.executed_files.iter().all(|path| {
+                path.canonicalize().is_ok_and(|path| {
+                    driver
+                        .tools
+                        .iter()
+                        .any(|tool| tool.canonicalize().is_ok_and(|tool| path == tool))
+                })
+            })
+            && self.relocatable_plugin_selection(driver, closure, capture)
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -747,6 +862,7 @@ impl LinkInputs {
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
         relocate_relative: bool,
+        projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
@@ -755,6 +871,9 @@ impl LinkInputs {
         };
         let closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        let compatible = (projection.metadata || projection.archives)
+            && self.metadata_projection_allowed(&driver, &closure, capture);
+        let metadata_projection = projection.metadata && compatible;
         let tools =
             self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
         // Decide relocation using exactly the worker's effective environment.
@@ -771,7 +890,20 @@ impl LinkInputs {
         if let Some(root) = &relative_root {
             inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
-        let mut normalized = self.normalize_archives(&driver, &closure, preserve_search)?;
+        let archive_sources = if projection.archives
+            && compatible
+            && driver.native_elf_linker
+            && closure.paths.archive_projection
+            && driver.compilation.auxiliary.files.is_empty()
+            && driver.compilation.auxiliary.generated_dirs.is_empty()
+            && !driver.compilation.auxiliary.fresh
+        {
+            Some(self.exclusive_archives(&driver, &closure, &generated)?)
+        } else {
+            None
+        };
+        let mut normalized =
+            self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
         for directory in closure
             .directories
             .into_iter()
@@ -780,7 +912,7 @@ impl LinkInputs {
         {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {
-                inputs.add_dir(physical)?;
+                inputs.add_dir(&physical)?;
             }
         }
         for file in closure
@@ -803,16 +935,23 @@ impl LinkInputs {
                 }
             }
         }
+        let archive_projection = archive_sources
+            .as_ref()
+            .map(|sources| inputs.selected_native_files(sources))
+            .transpose()?;
         Ok(DirectDriverPlan {
             tools,
             inputs: inputs.into_native_mapping()?,
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
                 closure.outputs,
+                closure.information_exit,
                 driver.compilation.outputs,
             ),
             links: driver.links,
             relative_root,
+            metadata_projection,
+            archive_projection,
             environment,
         })
     }

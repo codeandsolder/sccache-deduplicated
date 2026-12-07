@@ -21,7 +21,8 @@ impl Transfer {
         // Reserve the entire missing write forecast against filesystem
         // headroom; resident capacity is admitted only after verification.
         let bytes = reservation.missing().iter().try_fold(0_u64, |sum, blob| {
-            sum.checked_add(blob.size).context("transfer size overflow")
+            sum.checked_add(store.staging_forecast(blob.size, NativeStore::physical_encoding())?)
+                .context("transfer allocation forecast overflow")
         })?;
         let budget = store.reserve_transfer(bytes)?;
         Ok(Self {
@@ -59,12 +60,30 @@ impl Transfer {
         Ok(())
     }
 
-    pub(crate) fn complete(&self) -> bool {
+    pub(crate) const fn complete(&self) -> bool {
         self.active.is_empty() && self.staged.len() == self.missing.len()
     }
 
     pub(crate) fn admit(&mut self, store: &NativeStore) -> Result<()> {
         ensure!(self.complete(), "native upload incomplete");
+        let result = self.admit_members(
+            store,
+            !self.staged.values().any(StagedBlob::provisional_allocation),
+        );
+        if !store.deferred_allocation()
+            || !result.as_ref().is_err_and(|error| {
+                error.is::<crate::StageSpaceExhausted>() || error.is::<crate::StageSpaceTooLarge>()
+            })
+        {
+            return result;
+        }
+        if !store.settle_staging_pressure(self.staged.values_mut())? {
+            return Err(NativeServiceBusy.into());
+        }
+        self.admit_members(store, true)
+    }
+
+    fn admit_members(&mut self, store: &NativeStore, record_pressure: bool) -> Result<()> {
         // Another action can publish the same immutable bytes between begin
         // and commit. Pin those newly resident members before computing the
         // incremental allocation. Do not retain new pins on a busy reply.
@@ -74,6 +93,8 @@ impl Transfer {
             .map(|blob| (blob.id, blob.size))
             .collect();
         let duplicates = store.reserve_blobs(&candidates)?;
+        let unsettled =
+            self.reservation.unsettled_allocations()? || duplicates.unsettled_allocations()?;
         let existing = self
             .reservation
             .allocated_bytes()?
@@ -84,11 +105,22 @@ impl Transfer {
                 .staged
                 .get(&blob.id)
                 .context("missing verified stage")?
-                .allocated_bytes()?;
+                .allocated_bytes();
             sum.checked_add(allocation)
                 .context("resident admission overflow")
         })?;
-        self.budget.admit_delta(store, existing, additional)?;
+        let admission = self
+            .budget
+            .admit_delta(store, existing, additional, record_pressure);
+        if record_pressure
+            && unsettled
+            && admission
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
+        {
+            return Err(NativeServiceBusy.into());
+        }
+        admission?;
         self.reservation.merge_pins(duplicates)
     }
 

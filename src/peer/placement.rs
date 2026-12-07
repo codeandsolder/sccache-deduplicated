@@ -55,8 +55,7 @@ fn native_missing_inputs(
                 progress.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
             })
         })
-        .filter_map(|(_, inputs)| inputs.as_ref())
-        .map(|job| &job.inputs);
+        .map(|(_, job)| &job.inputs);
     for (&id, &size) in dist::NativeInputClosure::distinct_trees(queued).flat_map(BTreeMap::iter) {
         if !residency.contains(id, size) {
             missing.entry(id).or_insert(size);
@@ -296,9 +295,7 @@ fn direct_input_forecasts(
     let mut forecasts = BTreeMap::new();
     let now = std::time::Instant::now();
     for (&receiver, details) in servers {
-        let Some(placement) = &details.capabilities.native_placement else {
-            continue;
-        };
+        let placement = &details.capabilities.native_placement;
         if placement.peer_download_rates.is_empty()
             || now.duration_since(details.last_seen) >= Duration::from_secs(20)
         {
@@ -311,11 +308,7 @@ fn direct_input_forecasts(
                 .flat_map(|inputs| inputs.iter())
                 .map(|(&id, &size)| (id, size)),
         );
-        let queued = details
-            .jobs_assigned
-            .values()
-            .flatten()
-            .map(|job| &job.inputs);
+        let queued = details.jobs_assigned.values().map(|job| &job.inputs);
         for tree in dist::NativeInputClosure::distinct_trees(queued) {
             inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
         }
@@ -330,9 +323,7 @@ fn direct_input_forecasts(
             {
                 continue;
             }
-            let Some(source_placement) = &source.capabilities.native_placement else {
-                continue;
-            };
+            let source_placement = &source.capabilities.native_placement;
             let residency = pipeline::WorkerResidency::new(
                 &source.jobs_assigned,
                 source_placement,
@@ -367,11 +358,7 @@ fn path_rates(
     servers
         .iter()
         .filter_map(|(&id, details)| {
-            let mut rates = details
-                .capabilities
-                .native_placement
-                .as_ref()?
-                .cache_path_rates;
+            let mut rates = details.capabilities.native_placement.cache_path_rates;
             if !rates.valid() {
                 return None;
             }
@@ -505,7 +492,7 @@ fn worker_interfaces(
     servers
         .iter()
         .filter_map(|(&id, details)| {
-            let placement = details.capabilities.native_placement.as_ref()?;
+            let placement = &details.capabilities.native_placement;
             (details.last_seen.elapsed() < Duration::from_secs(20))
                 .then(|| (Peer::Worker(id), placement.interfaces.clone()))
         })
@@ -645,37 +632,36 @@ impl<'a> NativeTransferPlan<'a> {
         // contend for a known shared resource. Avoid scanning them otherwise.
         if !send.shared.is_empty() {
             for (&id, details) in servers {
-                if let Some(placement) = &details.capabilities.native_placement {
-                    let rate = path_rates
-                        .get(&Peer::Worker(id))
-                        .and_then(|rates| rates.download);
-                    let peer = predicted_peer(Peer::Worker(id), rate);
-                    let Some(forecast) = WorkerForecast::new(details, None) else {
-                        continue;
-                    };
-                    let rates = DeliveryRates::new(
+                let placement = &details.capabilities.native_placement;
+                let rate = path_rates
+                    .get(&Peer::Worker(id))
+                    .and_then(|rates| rates.download);
+                let peer = predicted_peer(Peer::Worker(id), rate);
+                let Some(forecast) = WorkerForecast::new(details, None) else {
+                    continue;
+                };
+                let rates = DeliveryRates::new(
+                    &send,
+                    peer,
+                    placement.timing.transfer,
+                    rate.map(|rate| rate.bytes_per_second),
+                );
+                let traffic = pipeline::publication_forecast(
+                    forecast,
+                    &dist::NativeInputBlobs::new(),
+                    None,
+                    rates,
+                    direct_inputs.get(&Peer::Worker(id)),
+                )
+                .traffic;
+                if traffic.wire_bytes > 0 {
+                    let demand = Self::input_demand(
                         &send,
                         peer,
-                        placement.timing.transfer,
+                        traffic,
                         rate.map(|rate| rate.bytes_per_second),
                     );
-                    let traffic = pipeline::publication_forecast(
-                        forecast,
-                        &dist::NativeInputBlobs::new(),
-                        None,
-                        rates,
-                        direct_inputs.get(&Peer::Worker(id)),
-                    )
-                    .traffic;
-                    if traffic.wire_bytes > 0 {
-                        let demand = Self::input_demand(
-                            &send,
-                            peer,
-                            traffic,
-                            rate.map(|rate| rate.bytes_per_second),
-                        );
-                        send_demands.insert(peer, demand);
-                    }
+                    send_demands.insert(peer, demand);
                 }
             }
         }
@@ -810,7 +796,7 @@ pub struct WorkerForecast<'a> {
 impl<'a> WorkerForecast<'a> {
     pub(super) fn new(details: &'a ServerDetails, cost: Option<ActionCost>) -> Option<Self> {
         details.capabilities.native_platform?;
-        let placement = details.capabilities.native_placement.as_ref()?;
+        let placement = &details.capabilities.native_placement;
         Some(Self {
             capacity: details.cpu_capacity,
             assigned: &details.jobs_assigned,
@@ -890,6 +876,10 @@ pub fn native_estimate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::{
+        Scheduler,
+        scheduler_tests::{TestJobAuthorizer, fixture_compute_placement},
+    };
     use sccache::build_runtime::PeerCapacity;
     use sccache::build_runtime::wire::EndpointFlow;
 
@@ -1031,7 +1021,6 @@ mod tests {
     }
     #[test]
     fn requester_upload_uses_direct_path_and_endpoint_pressure() -> anyhow::Result<()> {
-        use crate::peer::{Scheduler, scheduler_tests::TestJobAuthorizer};
         use sccache::{
             build_runtime::wire::{InterfaceDirection, InterfaceTraffic},
             dist::{SchedulerIncoming, ServerNonce},
@@ -1048,7 +1037,7 @@ mod tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(sccache::build_runtime::ContentId::of(b"test")),
-                native_placement: Some(dist::NativePlacement::default()),
+                native_placement: fixture_compute_placement(),
             },
         )?;
         let workers = scheduler.servers.lock().unwrap();

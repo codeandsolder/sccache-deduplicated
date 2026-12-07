@@ -357,6 +357,9 @@ impl ClusterListener {
                 && router.allow_enrollment == self.allow_enrollment,
             "cluster router belongs to a different listener"
         );
+        // Match the outbound transport: small TLS/control records must not
+        // wait behind unacknowledged writes on an otherwise idle connection.
+        socket.set_nodelay(true)?;
         // The listener already bounds accepted sockets. Queue handshake
         // admission instead of resetting valid connections during a burst.
         // Admission and TLS negotiation share one deadline.

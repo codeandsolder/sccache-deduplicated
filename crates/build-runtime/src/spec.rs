@@ -7,37 +7,22 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, BlobRef, ContentId, OutputKind, TreeId, TreeManifest, TreePath, TreeRecipe,
-    identity::typed_digest, wire::ActionRequest,
+    ActionFingerprint, Artifact, BlobRef, ContentId, OutputKind, ResultManifest, TreeId,
+    TreeManifest, TreePath, TreeRecipe, identity::typed_digest, wire::ActionRequest,
 };
 
-/// Exact canonical absolute POSIX path, including non-UTF-8 names.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BuildPath(Vec<u8>);
+crate::tree::validated_path!(
+    /// Exact canonical absolute POSIX path, including non-UTF-8 names.
+    BuildPath
+);
 
 impl BuildPath {
-    /// Construct a canonical absolute path.
-    ///
-    /// # Errors
-    /// Returns an error for noncanonical or relative paths.
-    pub fn new(bytes: Vec<u8>) -> Result<Self> {
-        let path = Self(bytes);
-        path.validate()?;
-        Ok(path)
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(self.0.starts_with(b"/"), "build path must be absolute");
         if self.0 != b"/" {
-            TreePath::new(self.0[1..].to_vec())?;
+            TreePath::validate_bytes(&self.0[1..])?;
         }
         Ok(())
-    }
-
-    #[must_use = "these bytes identify the logical build path"]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
     }
 
     pub(crate) fn within(&self, parent: &[u8]) -> bool {
@@ -172,8 +157,18 @@ impl ExecutionRoot {
     /// # Errors
     /// Returns an error if composition or hashing fails.
     pub fn resolve(recipe: TreeRecipe, packages: &BTreeMap<TreeId, &TreeManifest>) -> Result<Self> {
-        let id = recipe.compose(packages)?.id()?;
+        let id = recipe.compose_checked_inputs(packages)?.id()?;
         Ok(Self { id, recipe })
+    }
+
+    /// Resolve directly from immutable prepared inputs. Their identities
+    /// were checked at construction; the composed root is verified once.
+    ///
+    /// # Errors
+    /// Missing inputs, conflicting entries or invalid composed root.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn resolve_prepared(recipe: TreeRecipe, packages: &[crate::PreparedTree]) -> Result<Self> {
+        crate::PreparedComposition::new(recipe, packages)?.finish()
     }
 
     /// Check the declared identity against independently resolved content.
@@ -365,6 +360,47 @@ impl ExecutionSpec {
             .collect()
     }
 
+    /// Validate the complete result and return the requested content closure.
+    ///
+    /// Unlike constructing an action fingerprint, delivery needs only the
+    /// declared output contract. None selects all outputs; a selection also
+    /// validates unselected artifacts and includes diagnostics.
+    ///
+    /// # Errors
+    /// Invalid declaration, missing or unexpected outputs, invalid artifact
+    /// metadata, overlapping generated files or inconsistent content lengths.
+    pub fn validate_result(
+        &self,
+        result: &ResultManifest,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<ContentId, u64>> {
+        self.validate()?;
+        ensure!(
+            selected.is_none_or(|names| names.iter().all(|name| self.outputs.contains_key(name))),
+            "undeclared selected result output"
+        );
+        result.validate_output_contract(
+            self.outputs
+                .iter()
+                .filter(|(_, output)| output.required)
+                .map(|(name, _)| name),
+            |name| self.outputs.get(name).map(|output| output.kind),
+        )?;
+        for (name, artifact) in &result.outputs {
+            if let Artifact::GeneratedFiles(tree) = artifact {
+                let directory = &self.outputs[name];
+                ensure!(
+                    self.outputs
+                        .values()
+                        .filter_map(|child| directory.generated_file_child(child))
+                        .all(|child| !tree.entries.contains_key(child)),
+                    "generated files overlap independently declared outputs"
+                );
+            }
+        }
+        selected.map_or_else(|| result.blobs(), |names| result.validated_selection(names))
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -514,6 +550,249 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    const fn result_file(blob: BlobRef) -> Artifact {
+        Artifact::File {
+            blob,
+            mode: Some(0o644),
+        }
+    }
+
+    fn result_tree_spec() -> Result<ExecutionSpec> {
+        let mut action = spec()?;
+        action.outputs.insert(
+            "tree".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/out/tree".to_vec())?,
+                required: false,
+                kind: OutputKind::GeneratedTree,
+            },
+        );
+        action.outputs.insert(
+            "optional".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/out/optional".to_vec())?,
+                required: false,
+                kind: OutputKind::File,
+            },
+        );
+        Ok(action)
+    }
+
+    fn result_blob(bytes: &[u8]) -> Result<BlobRef> {
+        Ok(BlobRef {
+            id: ContentId::of(bytes),
+            size: u64::try_from(bytes.len())?,
+        })
+    }
+
+    fn result_fixture() -> Result<ResultManifest> {
+        let object = result_blob(b"obj")?;
+        Ok(ResultManifest {
+            outputs: BTreeMap::from([
+                ("object".into(), result_file(object)),
+                (
+                    "tree".into(),
+                    Artifact::GeneratedTree(TreeManifest {
+                        root: TreeMetadata::COMPILER_DIRECTORY,
+                        entries: BTreeMap::from([
+                            (
+                                TreePath::new(b"private".to_vec())?,
+                                crate::TreeEntry::File {
+                                    blob: result_blob(b"private")?,
+                                    metadata: TreeMetadata::compiler_file(0o644),
+                                },
+                            ),
+                            (
+                                TreePath::new(b"shared".to_vec())?,
+                                crate::TreeEntry::File {
+                                    blob: object,
+                                    metadata: TreeMetadata::compiler_file(0o644),
+                                },
+                            ),
+                        ]),
+                    }),
+                ),
+            ]),
+            stdout: None,
+            stderr: Some(result_blob(b"diagnostic")?),
+        })
+    }
+
+    #[test]
+    fn result_selection_matches_wire_contract() -> Result<()> {
+        let action = result_tree_spec()?;
+        let mut result = result_fixture()?;
+        let object = result_blob(b"obj")?;
+        let diagnostic = result_blob(b"diagnostic")?;
+        let wire = action.action_request()?;
+        wire.validate_result(&result)?;
+        let selected = BTreeSet::from(["object".into(), "optional".into()]);
+        assert_eq!(action.validate_result(&result, None)?, result.blobs()?);
+        assert_eq!(
+            action.validate_result(&result, Some(&selected))?,
+            BTreeMap::from([(object.id, object.size), (diagnostic.id, diagnostic.size)])
+        );
+        assert_eq!(
+            action.validate_result(&result, Some(&BTreeSet::new()))?,
+            BTreeMap::from([(diagnostic.id, diagnostic.size)])
+        );
+        assert!(
+            action
+                .validate_result(&result, Some(&BTreeSet::from(["unknown".into()])))
+                .is_err()
+        );
+        result.outputs.remove("object");
+        assert!(
+            action
+                .validate_result(&result, Some(&BTreeSet::new()))
+                .is_err()
+        );
+        assert!(wire.validate_result(&result).is_err());
+        result.outputs.insert(
+            "object".into(),
+            Artifact::AppendFile {
+                blob: object,
+                mode: None,
+            },
+        );
+        assert!(action.validate_result(&result, None).is_err());
+        assert!(wire.validate_result(&result).is_err());
+        result.outputs.insert("object".into(), result_file(object));
+        result.outputs.insert("unknown".into(), result_file(object));
+        assert!(action.validate_result(&result, None).is_err());
+        assert!(wire.validate_result(&result).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn result_selection_rejects_invalid_unselected_artifacts() -> Result<()> {
+        let action = result_tree_spec()?;
+        let mut result = result_fixture()?;
+        let selected = BTreeSet::from(["object".into()]);
+        let object = result_blob(b"obj")?;
+        let private = result_blob(b"private")?;
+        let metadata = TreeMetadata::compiler_file(0o644);
+        let path = TreePath::new(b"private".to_vec())?;
+        let Some(Artifact::GeneratedTree(tree)) = result.outputs.get_mut("tree") else {
+            anyhow::bail!("missing fixture tree");
+        };
+        // Isolate a cross-output conflict: the unselected tree is valid alone.
+        tree.entries.remove(&TreePath::new(b"shared".to_vec())?);
+        tree.entries.insert(
+            path.clone(),
+            crate::TreeEntry::File {
+                blob: BlobRef { size: 4, ..object },
+                metadata,
+            },
+        );
+        tree.validate()?;
+        assert!(action.validate_result(&result, Some(&selected)).is_err());
+        let Some(Artifact::GeneratedTree(tree)) = result.outputs.get_mut("tree") else {
+            anyhow::bail!("missing fixture tree");
+        };
+        tree.entries.insert(
+            path.clone(),
+            crate::TreeEntry::Hardlink(TreePath::new(b"absent".to_vec())?),
+        );
+        assert!(action.validate_result(&result, Some(&selected)).is_err());
+        let Some(Artifact::GeneratedTree(tree)) = result.outputs.get_mut("tree") else {
+            anyhow::bail!("missing fixture tree");
+        };
+        tree.entries.insert(
+            path,
+            crate::TreeEntry::File {
+                blob: private,
+                metadata,
+            },
+        );
+        // Two unselected artifacts must also agree with each other.
+        result.outputs.insert(
+            "optional".into(),
+            result_file(BlobRef { size: 8, ..private }),
+        );
+        assert!(action.validate_result(&result, Some(&selected)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "controlled result metadata validation benchmark"]
+    fn result_delivery_validation_benchmark() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+
+        let mut action = result_tree_spec()?;
+        for index in 0..250 {
+            action.command.arguments.push(
+                format!("--extern dep{index}=/path/to/target/libdep{index}.rlib").into_bytes(),
+            );
+        }
+        for index in 0..100 {
+            action
+                .command
+                .environment
+                .insert(format!("VARIABLE_{index}").into_bytes(), vec![b'x'; 200]);
+        }
+        let blob = BlobRef {
+            id: ContentId::of(b"obj"),
+            size: 3,
+        };
+        let mut entries = BTreeMap::new();
+        for index in 0..10_000 {
+            let name = format!("object-{index:06}");
+            entries.insert(
+                TreePath::new(name.as_bytes().to_vec())?,
+                crate::TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(name.as_bytes()),
+                        size: 1024,
+                    },
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            );
+        }
+        let result = ResultManifest {
+            outputs: BTreeMap::from([
+                ("object".into(), result_file(blob)),
+                (
+                    "tree".into(),
+                    Artifact::GeneratedTree(TreeManifest {
+                        root: TreeMetadata::COMPILER_DIRECTORY,
+                        entries,
+                    }),
+                ),
+            ]),
+            stdout: None,
+            stderr: Some(blob),
+        };
+        for selected in [
+            BTreeSet::from(["object".into(), "tree".into()]),
+            BTreeSet::from(["object".into()]),
+        ] {
+            let old = || -> Result<_> {
+                action.action_request()?.validate_result(&result)?;
+                let blobs = result.selected_blobs(&selected)?;
+                action.action_request()?.validate_result(&result)?;
+                Ok(blobs)
+            };
+            let new = || action.validate_result(&result, Some(&selected));
+            assert_eq!(old()?, new()?);
+            let start = Instant::now();
+            for _ in 0..8 {
+                black_box(old()?);
+            }
+            let old_time = start.elapsed() / 8;
+            let start = Instant::now();
+            for _ in 0..8 {
+                black_box(new()?);
+            }
+            let new_time = start.elapsed() / 8;
+            println!(
+                "{} selected outputs: previous {old_time:?}, single validation {new_time:?}",
+                selected.len()
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -758,6 +1037,14 @@ mod tests {
             b"/a\0b",
         ] {
             assert!(BuildPath::new(path.to_vec()).is_err());
+            let raw = bincode::serialize(&path.to_vec())?;
+            assert!(bincode::deserialize::<BuildPath>(&raw).is_err());
+        }
+        for valid in [b"/".as_slice(), b"/ordinary/path", b"/non-utf8/\xff"] {
+            let path = BuildPath::new(valid.to_vec())?;
+            let encoded = bincode::serialize(&path)?;
+            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
+            assert_eq!(bincode::deserialize::<BuildPath>(&encoded)?, path);
         }
         let mut invalid = spec()?;
         invalid

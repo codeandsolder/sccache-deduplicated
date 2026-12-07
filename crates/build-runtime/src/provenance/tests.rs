@@ -274,6 +274,17 @@ fn actual_mount_and_hardlink_topology_controls_observations() -> Result<()> {
     mount
         .entries
         .insert(path(b"alias")?, TreeEntry::Hardlink(path(b"file")?));
+    mount.entries.insert(
+        path(b"symlink")?,
+        TreeEntry::Symlink {
+            target: b"missing".to_vec(),
+            modified: TreeMetadata::COMPILER_DIRECTORY.modified,
+        },
+    );
+    mount.entries.insert(
+        path(b"symlink-alias")?,
+        TreeEntry::Hardlink(path(b"symlink")?),
+    );
     let mut spec = spec(&root, b"mount test")?;
     spec.mounts
         .insert(BuildPath::new(b"/mounted".to_vec())?, mount.id()?);
@@ -302,6 +313,9 @@ fn actual_mount_and_hardlink_topology_controls_observations() -> Result<()> {
             observations.get(&mounted(name)?),
             Some(&Some(blob(b"mounted bytes")?))
         );
+    }
+    for name in [b"symlink".as_slice(), b"symlink-alias".as_slice()] {
+        assert_eq!(observations.get(&mounted(name)?), Some(&None));
     }
     assert!(observations.contains_key(&InputLocation::RootDirectory));
     assert!(
@@ -500,5 +514,75 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
         ..input
     };
     assert!(!graph.is_generated_input(&other, &alias)?);
+    Ok(())
+}
+
+#[test]
+fn projected_archive_edges_retain_original_producer_without_aliasing_equal_bytes() -> Result<()> {
+    let source = tree(b"source", b"source")?;
+    let original = result(b"ordinary library")?;
+    let mut producer =
+        ActionProvenance::new(&spec(&source, b"producer")?, &original, Origin::Executed)?;
+    producer.set_frontend(FrontendEvidence {
+        outputs: BTreeMap::from([("artifact".into(), ArtifactRole::OrdinaryRustLibrary)]),
+        ..Default::default()
+    })?;
+    let mut graph = ProvenanceGraph::default();
+    graph.insert(
+        &producer,
+        &BTreeMap::from([(source.id()?, &source)]),
+        &original,
+    )?;
+    let mut input = tree(b"library", b"projected library")?;
+    let path = TreePath::new(b"library".to_vec())?;
+    let alias = TreePath::new(b"unrelated".to_vec())?;
+    input
+        .entries
+        .insert(alias.clone(), input.entries[&path].clone());
+    let projected = blob(b"projected library")?;
+    let derivation = ArchiveInputProjection {
+        original: blob(b"ordinary library")?,
+        projected,
+    };
+    let output = result(b"binary")?;
+    let mut consumer =
+        ActionProvenance::new(&spec(&input, b"consumer")?, &output, Origin::Executed)?;
+    consumer.set_frontend(FrontendEvidence {
+        archive_projections: BTreeMap::from([(path.clone(), derivation)]),
+        ..Default::default()
+    })?;
+    let trees = BTreeMap::from([(input.id()?, &input)]);
+    assert!(consumer.verify(&trees, &output).is_err());
+    consumer.references.insert(
+        input.id()?,
+        BTreeMap::from([(projected.id, projected.size)]),
+    );
+    consumer.verify(&trees, &output)?;
+    graph.insert(&consumer, &trees, &output)?;
+    let closure = graph.closure(blob(b"binary")?, |action, input| {
+        action.archive_projection(input).is_some()
+    })?;
+    assert_eq!(
+        closure.actions,
+        BTreeSet::from([consumer.id()?, producer.id()?])
+    );
+    graph.visit_inputs(consumer.id()?, |observed| {
+        if observed.location == InputLocation::Root(path.clone()) {
+            assert_eq!(consumer.producer_blob(&observed), Some(derivation.original));
+            assert!(graph.is_generated_input(&consumer, &observed)?);
+        } else if observed.location == InputLocation::Root(alias.clone()) {
+            assert_eq!(consumer.producer_blob(&observed), Some(projected));
+            assert!(!graph.is_generated_input(&consumer, &observed)?);
+        }
+        Ok(())
+    })?;
+    let mut invalid = consumer;
+    invalid
+        .frontend
+        .archive_projections
+        .get_mut(&path)
+        .context("missing projection")?
+        .projected = blob(b"wrong")?;
+    assert!(invalid.verify(&trees, &output).is_err());
     Ok(())
 }

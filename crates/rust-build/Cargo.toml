@@ -1,12 +1,17 @@
 [package]
 name = "sccache-rust-build"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+bincode = "1"
+cargo-platform = "0.3.3"
+cargo-util-schemas = "0.15"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = ">=1.0, <1.0.155"

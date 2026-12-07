@@ -1,0 +1,24 @@
+# Native Clippy metadata consumer
+
+The native Rust planner resolves the workspace once. For a selected compilation unit it projects the metadata consumed by Clippy's Cargo lints: workspace publication metadata and feature names, wildcard registry requirements in that unit's own package, and duplicate versions reachable through normal dependencies of that unit. Build/dev edges cannot create a normal dependency path. Package identities are deduplicated after traversing the actual host/target units. The JSON is location independent and content addressed in the build lease.
+
+The driver receives `--sccache-clippy-metadata PATH`. Its input is included in compiler discovery, cache identity, and worker inputs; the rustc-only link stage does not see this option. The driver consumes the metadata without spawning Cargo, including when a workspace has multiple members. The wildcard check uses the compiled package, not the first workspace package; duplicate versions reflect the selected unit rather than unrelated resolution edges. Other Clippy passes are unchanged. Without metadata, enabled Cargo lints explicitly report the missing context.
+
+## Building the pinned driver
+
+`build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY` creates a standalone driver bundle through the managed Cargo launcher. It verifies the pinned Rust revision and toolchain commit, extracts the upstream Clippy sources into a temporary directory, applies `driver.patch`, copies the shared schema, and uses the checked-in standalone `Cargo.lock` (all external package identities and checksums come from the pinned upstream Rust lockfile). It builds with the installation-relative ELF runpath and emits a checksummed driver, ELF metadata and build receipt. Temporary sources and target directories are removed. The selected Linux Rustup installation must contain the matching `rustc-dev` component and Cargo; it is not modified by the script.
+
+`apply` is also available for developing against a checkout at the pinned revision in `upstream-revision` (nightly 2026-11-26). It applies the patch and copies the shared input schema.
+
+## Installing and selecting the companion
+
+`install BUNDLE_DIRECTORY RUST_SYSROOT` validates the bundle's exact hashes, source receipt, pinned compiler version and host, native metadata ABI, and reported sysroot before atomically installing `bin/sccache-clippy-driver` beside `bin/rustc`. It does not replace `bin/clippy-driver`, alter Rustup's selection, or duplicate the installed target libraries. Use the actual compiler installation, e.g.:
+
+```sh
+rustc_path=$(rustup which --toolchain nightly-2026-11-26 rustc)
+contrib/codeandsolder/native-clippy/install /path/to/qualified/bundle "$(dirname "$(dirname "$rustc_path")")"
+```
+
+The native frontend selects the companion from the exact selected compiler's sysroot and requires its ABI and full verbose compiler version to match. It always supplies native metadata; a missing or incompatible companion is an error, not permission to invoke Cargo. Stock `cargo clippy` remains independent and uses the original stock Clippy. When the pinned Rust revision changes, rebuild and qualify the matching companion before native Clippy use.
+
+`qualify SCCACHE_BINARY RUSTUP_TOOLCHAIN EVIDENCE_DIRECTORY` exercises normal managed `native-rust` toolchain selection in an isolated two-member workspace: lint from an unselected sibling, cache replay, deny behavior, and sibling-only metadata invalidation. It requires the matching installed release on the shared daemon and workers. It never uses a local compiler fallback or a separate daemon.

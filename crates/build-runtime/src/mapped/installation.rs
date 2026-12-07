@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -23,7 +23,7 @@ use crate::{
     source::{FileVersion, version_is_mature},
 };
 
-const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v2\0";
+const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v3\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AttestedFile {
@@ -33,7 +33,7 @@ pub(super) struct AttestedFile {
 
 impl AttestedFile {
     pub(super) fn lookup(self, stat: &Stat) -> Option<BlobRef> {
-        (self.version == FileVersion::from(stat)).then_some(self.blob)
+        (self.version == FileVersion::from(stat) && version_is_mature(stat)).then_some(self.blob)
     }
 }
 
@@ -68,6 +68,19 @@ fn boot_id() -> Result<Vec<u8>> {
     Ok(boot)
 }
 
+fn previous_records(previous: Option<&Path>) -> BTreeMap<PathBuf, AttestedFile> {
+    match previous {
+        Some(path) if path.exists() => match InstallationCatalog::load(path) {
+            Ok(files) => files,
+            Err(error) => {
+                log::warn!("Previous installation catalog unavailable: {error:#}");
+                BTreeMap::new()
+            }
+        },
+        _ => BTreeMap::new(),
+    }
+}
+
 impl InstallationCatalog {
     /// Verify original package file digests against one installed sysroot.
     /// Missing or modified files remain ordinary discovered inputs.
@@ -77,6 +90,24 @@ impl InstallationCatalog {
         root: &Path,
         manifests: &[InstallationManifest],
         previous: Option<&Path>,
+    ) -> Result<(Self, InstallationReport)> {
+        Self::attest_with(
+            root,
+            manifests,
+            previous,
+            version_is_mature,
+            hash_open_source,
+        )
+    }
+
+    // Maturity is an observation at digest admission, not a property that
+    // can be retroactively established after reading the bytes.
+    fn attest_with(
+        root: &Path,
+        manifests: &[InstallationManifest],
+        previous: Option<&Path>,
+        mature: impl Fn(&Stat) -> bool,
+        hash: impl Fn(&File, &Stat) -> Result<BlobRef>,
     ) -> Result<(Self, InstallationReport)> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "installation root is not a directory");
@@ -96,16 +127,7 @@ impl InstallationCatalog {
             }
         }
         ensure!(!expected.is_empty(), "no installation files to verify");
-        let previous = match previous {
-            Some(path) if path.exists() => match Self::load(path) {
-                Ok(files) => files,
-                Err(error) => {
-                    log::warn!("Previous installation catalog unavailable: {error:#}");
-                    BTreeMap::new()
-                }
-            },
-            _ => BTreeMap::new(),
-        };
+        let previous = previous_records(previous);
         let mut report = InstallationReport::default();
         for (path, blob) in expected {
             let local = root.join(std::ffi::OsStr::from_bytes(path.as_bytes()));
@@ -126,18 +148,20 @@ impl InstallationCatalog {
                 report.differing_files += 1;
                 continue;
             }
-            let reused = lookup(&previous, &resolved, &file, &stat)? == Some(blob);
+            let mature_at_start = mature(&stat);
+            let reused =
+                mature_at_start && lookup(&previous, &resolved, &file, &stat)? == Some(blob);
             if reused {
                 report.reused_files += 1;
                 report.reused_bytes += blob.size;
-            } else if hash_open_source(&file, &stat)? != blob {
+            } else if hash(&file, &stat)? != blob {
                 report.differing_files += 1;
                 continue;
             }
             // Attest the verified bytes, but never publish a metadata-only
             // fast path for a file whose original digest was acquired within
             // a timestamp tick that may still conceal same-size rewrites.
-            if version_is_mature(&stat) {
+            if mature_at_start {
                 let record = AttestedFile {
                     version: FileVersion::from(&stat),
                     blob,
@@ -149,6 +173,67 @@ impl InstallationCatalog {
             }
             report.verified_files += 1;
             report.verified_bytes += blob.size;
+        }
+        Ok((catalog, report))
+    }
+
+    /// Attest administrator-selected local regular files without a tree capture.
+    ///
+    /// Reuse only mature matching versions from a previous catalog in the
+    /// current kernel boot. The new catalog covers exactly the current
+    /// selection; no package provenance is invented for local bytes.
+    /// # Errors
+    /// Returns an error for unstable or unreadable files.
+    pub fn attest_local(
+        files: impl IntoIterator<Item = PathBuf>,
+        previous: Option<&Path>,
+    ) -> Result<(Self, InstallationReport)> {
+        Self::attest_local_with(files, previous, version_is_mature, hash_open_source)
+    }
+
+    fn attest_local_with(
+        files: impl IntoIterator<Item = PathBuf>,
+        previous: Option<&Path>,
+        mature: impl Fn(&Stat) -> bool,
+        hash: impl Fn(&File, &Stat) -> Result<BlobRef>,
+    ) -> Result<(Self, InstallationReport)> {
+        let mut catalog = Self {
+            boot: boot_id()?,
+            packages: BTreeSet::new(),
+            files: BTreeMap::new(),
+        };
+        let previous = previous_records(previous);
+        let mut report = InstallationReport::default();
+        for path in files {
+            let path = path.canonicalize()?;
+            if catalog.files.contains_key(path.as_os_str().as_bytes()) {
+                continue;
+            }
+            let (file, stat) = open_source(&path)?;
+            // A newly installed file cannot yet enter a metadata-only
+            // catalog. Do not waste a content read on an ineligible version.
+            if !mature(&stat) {
+                continue;
+            }
+            let blob = if let Some(blob) = lookup(&previous, &path, &file, &stat)? {
+                report.reused_files += 1;
+                report.reused_bytes += blob.size;
+                blob
+            } else {
+                hash(&file, &stat)?
+            };
+            let record = AttestedFile {
+                version: FileVersion::from(&stat),
+                blob,
+            };
+            catalog
+                .files
+                .insert(path.into_os_string().into_vec(), record);
+            report.verified_files += 1;
+            report.verified_bytes = report
+                .verified_bytes
+                .checked_add(blob.size)
+                .context("installation catalog size overflow")?;
         }
         Ok((catalog, report))
     }
@@ -168,7 +253,7 @@ impl InstallationCatalog {
             files: BTreeMap::new(),
         };
         let mut report = InstallationReport::default();
-        for (&id, source) in prepared.sources.iter() {
+        for (&id, source) in prepared.content.sources.iter() {
             let PreparedSource::File {
                 primary,
                 alternatives,
@@ -177,13 +262,16 @@ impl InstallationCatalog {
                 continue;
             };
             for captured in std::iter::once(primary).chain(alternatives) {
-                if !captured.mature {
+                if !captured.mature || captured.root.is_some() {
                     continue;
                 }
                 let resolved = captured.path.canonicalize()?;
                 let (file, stat) = open_source(&resolved)?;
                 crate::source::unchanged(&captured.stat, &stat)?;
                 crate::source::unchanged(&stat, &fstat(&file)?)?;
+                if !version_is_mature(&stat) {
+                    continue;
+                }
                 let blob = BlobRef {
                     id,
                     size: u64::try_from(stat.st_size)?,
@@ -221,7 +309,11 @@ impl InstallationCatalog {
     }
 
     pub(super) fn load(path: &Path) -> Result<BTreeMap<PathBuf, AttestedFile>> {
-        let catalog: Self = read_document(File::open(path)?, CATALOG_MAGIC)?;
+        Self::load_reader(File::open(path)?)
+    }
+
+    pub(super) fn load_reader(reader: impl Read) -> Result<BTreeMap<PathBuf, AttestedFile>> {
+        let catalog: Self = read_document(reader, CATALOG_MAGIC)?;
         ensure!(
             catalog.boot == boot_id()?,
             "installation catalog belongs to another kernel boot"

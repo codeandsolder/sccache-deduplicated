@@ -22,7 +22,7 @@ fn blob(value: &[u8]) -> Result<BlobRef> {
 fn tree(files: &[(&str, &[u8])]) -> Result<TreeManifest> {
     let mut entries = BTreeMap::new();
     for (name, value) in files {
-        let mut current = path(name)?;
+        let current = path(name)?;
         entries.insert(
             current.clone(),
             TreeEntry::File {
@@ -30,11 +30,13 @@ fn tree(files: &[(&str, &[u8])]) -> Result<TreeManifest> {
                 metadata: TreeMetadata::compiler_file(0o644),
             },
         );
-        while let Some(parent) = current.parent() {
-            entries
-                .entry(parent.clone())
-                .or_insert(TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY));
-            current = parent;
+        for ancestor in current.ancestors() {
+            if !entries.contains_key(ancestor) {
+                entries.insert(
+                    TreePath::new(ancestor.to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                );
+            }
         }
     }
     Ok(TreeManifest {
@@ -618,7 +620,11 @@ fn shared_namespace_binds_distinct_commands_without_copying_dependency_paths() -
     spec.command.arguments.push(b"other test".to_vec());
     let second = namespace.bind(&spec)?;
     assert!(!first.same_contract(&second));
-    assert!(std::sync::Arc::ptr_eq(&first.paths, &second.paths));
+    assert_eq!(first.paths, second.paths);
+    assert_eq!(
+        first.kind(&TreePath::new(b"nested/lib.rs".to_vec())?),
+        Some(InputKind::Code)
+    );
     assert_eq!(namespace.source(), source.id());
     spec.root.id = TreeId(ContentId::of(b"wrong root").0);
     assert!(namespace.bind(&spec).is_err());

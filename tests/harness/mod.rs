@@ -15,14 +15,11 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "dist-server")]
 use std::process::Child;
 use std::process::{Command, Stdio};
-use std::str::{self};
 #[cfg(feature = "dist-server")]
 use std::thread;
 #[cfg(feature = "dist-server")]
 use std::time::{Duration, Instant};
 
-use assert_cmd::prelude::*;
-use predicates::prelude::*;
 use serde::Serialize;
 
 #[cfg(feature = "dist-server")]
@@ -112,24 +109,28 @@ pub fn stop_local_daemon() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub fn get_stats<F: 'static + Fn(ServerInfo)>(f: F) {
-    sccache_command()
+/// Read a real client statistics snapshot.
+/// # Errors
+/// Returns an error if the client command or JSON decoding fails.
+pub fn read_stats() -> anyhow::Result<ServerInfo> {
+    let output = sccache_command()
         .args(["--show-stats", "--stats-format=json"])
-        .assert()
-        .success()
-        .stdout(predicate::function(move |output: &[u8]| {
-            let Ok(text) = str::from_utf8(output) else {
-                eprintln!("sccache stats output was not UTF-8: {output:?}");
-                return false;
-            };
-            let Ok(stats) = serde_json::from_str(text) else {
-                eprintln!("failed to parse sccache JSON stats: {text}");
-                return false;
-            };
-            eprintln!("get server stats: {stats:?}");
-            f(stats);
-            true
-        }));
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "statistics request failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Assert behavior against a statistics snapshot.
+/// # Panics
+/// Panics if the fixture statistics cannot be read.
+pub fn get_stats(f: impl FnOnce(ServerInfo)) {
+    let stats = read_stats().expect("read test client statistics");
+    eprintln!("get server stats: {stats:?}");
+    f(stats);
 }
 
 pub fn zero_stats() {
@@ -206,11 +207,6 @@ pub fn sccache_command() -> Command {
     prune_command(Command::new(sccache_path()))
 }
 
-#[must_use = "the returned command must be executed to invoke Cargo"]
-pub fn cargo_command() -> Command {
-    fixture_cargo_command(Command::new("cargo"))
-}
-
 #[must_use = "the returned configuration must be used to configure the test client"]
 pub fn sccache_client_cfg() -> sccache::config::FileConfig {
     sccache::config::FileConfig {
@@ -229,6 +225,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
         shared_daemon: None,
         compiler_aliases: sccache::config::CompilerAliases::default(),
         compile_limits: sccache::server::activity::CompileLimits::default(),
+        connection_limits: sccache::server::ConnectionLimits::default(),
         traces: None,
     }
 }
@@ -256,9 +253,10 @@ fn sccache_scheduler_cfg(
         cluster_directory: root.join("cluster"),
         maintenance_drain_file: None,
         dashboard: None,
-        native_cache: Some(sccache::config::scheduler::NativeCacheConfig {
+        native_cache: sccache::config::scheduler::NativeCacheConfig {
             public_addr: cache_addr,
             bind_address: Some(cache_addr),
+            advertised_routes: None,
             index_directory: root.join("scheduler-index"),
             idle_timeout_secs: 300,
             max_sessions: 128,
@@ -269,9 +267,9 @@ fn sccache_scheduler_cfg(
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
             replica_receivers: std::collections::BTreeSet::new(),
-        }),
+            result_catalog_bytes: 64 * 1024 * 1024,
+        },
         traces: None,
-        job_slack: sccache::config::scheduler::JobSlackConfig::default(),
         public_addr: address,
         client_auth: sccache::config::scheduler::ClientAuth::Insecure,
         server_auth: sccache::config::scheduler::ServerAuth::Token {
@@ -301,9 +299,9 @@ fn sccache_server_cfg(
             ca_certificate: tmpdir.join("cluster/ca.pem"),
             scheduler_id,
         },
-        builder: sccache::config::server::BuilderType::Native,
         public_addr: server_addr,
         bind_address: Some(server_addr),
+        advertised_routes: None,
         scheduler_url,
         scheduler_auth: sccache::config::server::SchedulerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
@@ -804,11 +802,110 @@ fn wait_for<F: Fn() -> Result<(), String>>(f: F, interval: Duration, max_wait: D
     panic!("wait timed out, last error result: {lasterr}")
 }
 
-/// Fixture compilations test the compiler cache, not the outer test harness's
-/// instrumentation or build directory.
+/// One worker per compatible group, with a fresh client daemon per case.
+///
+/// Keeping the worker alive also retains verified extracted toolchains.
+/// Tests that require a cold result index or installation use their own fleet.
+#[cfg(all(unix, feature = "dist-server"))]
+pub struct WarmDistFixture {
+    system: DistSystem,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+/// Exclusive, fresh client session on a retained worker and scheduler.
+pub struct WarmDistCase<'a> {
+    pub root: tempfile::TempDir,
+    pub config: PathBuf,
+    pub cached_config: PathBuf,
+    _fleet: &'a mut WarmDistFixture,
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+impl WarmDistFixture {
+    /// Start a warm-input fleet.
+    /// # Errors
+    /// Returns an error if its private root cannot be created.
+    /// # Panics
+    /// Panics if scheduler or worker startup fails.
+    pub fn new(environment: &[(&str, &str)]) -> anyhow::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let mut system = DistSystem::new(&sccache_path(), root.path());
+        system.add_scheduler();
+        let _worker = system.add_server(environment);
+        Ok(Self {
+            system,
+            _root: root,
+        })
+    }
+
+    /// Start an independent client session with fresh counters and output root.
+    /// # Errors
+    /// Returns an error if the case root cannot be created.
+    /// # Panics
+    /// Panics if fixture configuration or daemon startup fails.
+    pub fn case(&mut self) -> anyhow::Result<WarmDistCase<'_>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let mut cfg = sccache_client_cfg();
+        self.system.configure_client(&mut cfg);
+        let config = path.join("sccache-cfg.json");
+        let cached_config = path.join("sccache-cached-cfg");
+        write_json_cfg(path, "sccache-cfg.json", &cfg);
+        let _ = stop_local_daemon();
+        start_local_daemon(&config, &cached_config);
+        Ok(WarmDistCase {
+            root,
+            config,
+            cached_config,
+            _fleet: self,
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "dist-server"))]
+impl Drop for WarmDistCase<'_> {
+    fn drop(&mut self) {
+        let _ = stop_local_daemon();
+        if std::thread::panicking()
+            && let Ok(log) = std::fs::read_to_string(self.config.with_extension("log"))
+        {
+            eprintln!("{log}");
+        }
+    }
+}
+
+/// Named independent stages that share a worker and retain its result index.
+#[cfg(all(unix, feature = "dist-server"))]
+pub type WarmRegression = (&'static str, fn(&mut WarmDistFixture) -> anyhow::Result<()>);
+
+#[cfg(all(unix, feature = "dist-server"))]
+/// Execute compatible cases in order while recording setup and stage timings.
+/// # Errors
+/// Returns the first failing case or fixture setup error.
+pub fn run_warm_regressions(cases: &[WarmRegression]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let start = std::time::Instant::now();
+    let mut fixture = WarmDistFixture::new(&[])?;
+    eprintln!("distributed fixture setup: {:.2?}", start.elapsed());
+    for (name, case) in cases {
+        let start = std::time::Instant::now();
+        let result = case(&mut fixture).with_context(|| format!("distributed regression: {name}"));
+        eprintln!("{name}: {:.2?}", start.elapsed());
+        result?;
+    }
+    Ok(())
+}
+
+/// Invoke the Cargo executable selected by the outer test runner, not a
+/// PATH-resolved managed launcher. Fixture compilations use their own test
+/// cache wrapper, socket and target directory.
+/// # Panics
+/// Panics if Cargo did not supply its executable to the test process.
 #[must_use = "the returned command must be executed to invoke Cargo"]
-pub fn fixture_cargo_command(command: Command) -> Command {
-    let mut command = prune_command(command);
+pub fn cargo_command() -> Command {
+    let cargo = env::var_os("CARGO").expect("Cargo test runner executable");
+    let mut command = prune_command(Command::new(cargo));
     for name in [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",

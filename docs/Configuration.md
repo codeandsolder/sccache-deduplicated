@@ -33,6 +33,11 @@ server_startup_timeout_ms = 10000
 basedirs = ["/home/user/project"]
 # basedirs = ["/home/user/project", "/home/user/workspace"]
 
+[connection_limits]
+# Omit max_connections for the capacity-derived default.
+# max_connections = 1024
+idle_request_timeout_secs = 90
+
 [dist]
 # where to find the scheduler
 scheduler_url = "https://1.2.3.4:10600"
@@ -63,6 +68,27 @@ fallback are not supported. The scheduler owns admission and result storage;
 workers consume verified CAS trees and publish results under native action keys.
 See [native CAS](NativeCache.md) for storage and worker configuration.
 
+### Daemon connection admission
+
+The public listener accepts at most `connection_limits.max_connections`
+connections concurrently. If omitted, the limit is
+`max(256, 4 * execution_capacity + 32)`, where execution capacity is the local
+jobserver capacity or the configured maximum shared private executor count.
+Excess connections remain in the operating system's listen backlog until
+admitted. Size an explicit override to leave room for compile observation,
+control and transfer connections as well as compilers. Both settings must be
+positive when specified.
+
+The idle request deadline applies while waiting for a complete next request
+frame, including the first frame. Partial data does not renew the deadline.
+Active compile and control operations use their existing phase deadlines;
+private shared-daemon executor connections remain owned by their parent
+compile and do not consume public connection slots. The daemon-wide idle
+shutdown timer starts a fresh idle window after the last active request
+finishes. On explicit shutdown, the listener stops accepting, idle public
+connections close, and already active work has the existing shutdown grace
+period.
+
 sccache looks for its configuration file at the path indicated by env variable `SCCACHE_CONF`.
 
 If no such env variable is set, sccache looks at default locations as below:
@@ -84,17 +110,17 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_CONF` configuration file path
 * `SCCACHE_BASEDIRS` base directory (or directories) to strip from paths for cache key computation. This is similar to ccache's `CCACHE_BASEDIR` and enables cache hits across different absolute paths when compiling the same source code. Multiple directories can be separated by `;` on Windows hosts and by `:` on any other operating system. When multiple directories are specified, the longest matching prefix is used. Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems. Environment variable takes precedence over file configuration. Only absolute paths are supported; relative paths will cause an error and prevent the server from start.
 * `SCCACHE_CACHED_CONF`
-* `SCCACHE_DIST_WORKER_NAME` stable distributed worker display name used by client statistics and telemetry. Workers default to their OS hostname. Named workers register this metadata through an additive scheduler side channel; legacy workers remain fully compatible and continue to appear by transport address until upgraded.
+* `SCCACHE_DIST_WORKER_NAME` stable distributed worker display name used by client statistics and telemetry. Workers default to their OS hostname. The scheduler uses registered worker names for display.
 * `SCCACHE_MIN_JOBS` minimum local compiler jobserver capacity, default `12`. Higher detected CPU counts are preserved; `0` disables the floor. Restart an existing daemon to change its capacity. Set upstream Cargo build.jobs in the managed Cargo configuration to supply sufficient work; sccache cannot increase the number of requests submitted by an external build tool.
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
 * `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
-* `SCCACHE_MAX_FRAME_LENGTH` how much data can be transferred between client and server
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
-* `SCCACHE_CLIENT_SIDE` set to `1` to discover inputs in the client process and use the daemon as a gateway to the native scheduler (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This mode is forbidden on a shared multi-UID daemon. Managed shared hosts use server-owned credential-isolated execution; their private executor alone uses the cache broker.
+* `SCCACHE_CLIENT_SIDE` set to `1` to discover inputs in the client process and use the daemon as a gateway to the native scheduler (see [the architecture doc](Architecture.md)). This mode is forbidden on a shared multi-UID daemon. Managed shared hosts use server-owned credential-isolated execution; their private executor alone uses the cache broker.
 * `SCCACHE_CACHE_MULTIARCH` to disable caching of multi architecture builds.
 * `SCCACHE_LOG_MILLIS` when set (to any value), enables millisecond precision timestamps in log output instead of the default second precision.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
+* `SCCACHE_NONCACHEABLE_LOG` explicitly opt in to a JSONL diagnostic file containing the raw arguments, working directory and rejection details for non-cacheable compiler invocations. Treat the file as sensitive; ordinary debug/trace logging does not dump these arguments or environment variables.
 
 ### Transparent compiler launchers
 

@@ -200,6 +200,13 @@ pub struct VerifiedPackage {
 }
 
 impl VerifiedPackage {
+    // The verified indexed root protects the package mapping and its
+    // content, including the original archive. No manifest is needed for
+    // a retention-only owner lease.
+    pub(crate) fn into_owner_pin(self) -> Result<super::TreePin> {
+        self.tree.into_indexed_pin()
+    }
+
     #[must_use = "the source identifies the verified upstream archive"]
     pub const fn source(&self) -> PackageSource {
         self.source
@@ -667,8 +674,8 @@ struct ArchiveStager {
 impl ArchiveStager {
     fn new(store: &NativeStore, identity: PackageIdentity, length: ArchiveLength) -> Result<Self> {
         let mut budget = StageBudget::new(store);
-        // Reserve exactly the permitted compressed input, not a second archive.
-        budget.grow_to(length.maximum())?;
+        // Reserve the permitted original archive's physical extents.
+        budget.grow_for_blob(length.maximum(), crate::BlobEncoding::Raw)?;
         let (file, path) =
             tempfile::NamedTempFile::new_in(store.inner.root.join("staging"))?.into_parts();
         Ok(Self {
@@ -740,23 +747,27 @@ impl ArchiveStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
-        let reservation = self.budget.finish(super::allocation::bytes(&metadata)?)?;
+        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
+        let reservation = self.budget.finish_verified(allocation.bytes())?;
+        let mut staged = StagedBlob {
+            path: self.path,
+            metadata,
+            allocation,
+            reference: BlobRef {
+                id: ContentId(*self.blake.finalize().as_bytes()),
+                size: self.size,
+            },
+            encoding: crate::BlobEncoding::Raw,
+            owner: Arc::clone(&self.store.inner),
+            reservation,
+        };
+        staged.admit_standalone(&self.store)?;
         Ok((
             PackageSource {
                 identity: self.identity,
                 size: self.size,
             },
-            StagedBlob {
-                path: self.path,
-                metadata,
-                reference: BlobRef {
-                    id: ContentId(*self.blake.finalize().as_bytes()),
-                    size: self.size,
-                },
-                encoding: crate::BlobEncoding::Raw,
-                owner: Arc::clone(&self.store.inner),
-                reservation,
-            },
+            staged,
         ))
     }
 }
@@ -937,9 +948,11 @@ impl ImportedTree {
                     .get(&current)
                     .context("missing archive hardlink target")?
                 {
-                    TreeEntry::File { .. } => break,
+                    TreeEntry::File { .. } | TreeEntry::Symlink { .. } => break,
                     TreeEntry::Hardlink(target) => current = target.clone(),
-                    _ => bail!("archive hardlink target is not a regular file"),
+                    TreeEntry::Directory(_) => {
+                        bail!("archive hardlink target is not a regular file or symlink")
+                    }
                 }
             }
             for link in visited {
@@ -1289,7 +1302,7 @@ mod tests {
             PackageDecoder::InProcess,
         )?;
         let retained = first.retained_package();
-        retained.validate_registry(source.identity, "sample-1.0.0")?;
+        retained.verify_registry(source.identity, "sample-1.0.0")?;
         let second = store
             .lookup_package(source.identity, policy())?
             .context("missing package")?;
@@ -1306,6 +1319,49 @@ mod tests {
             super::super::Eviction::Pinned
         );
         assert!(store.lookup_package(source.identity, policy())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_hardlinks_to_symlinks_preserve_inode_topology() -> Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (kind, path, target) in [
+            (tar::EntryType::Symlink, "component/link", "missing"),
+            (tar::EntryType::Link, "component/alias", "component/link"),
+            (tar::EntryType::Link, "component/second", "component/alias"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(0o777);
+            header.set_size(0);
+            archive.append_link(&mut header, path, target)?;
+        }
+        let bytes = archive.into_inner()?;
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let src = source(&bytes, PackageCompression::Tar);
+        let package = store.import_package(
+            src.identity,
+            ArchiveLength::Exact(src.size),
+            policy(),
+            &bytes[..],
+            PackageDecoder::InProcess,
+        )?;
+        let manifest = package.tree().manifest();
+        let target = TreePath::new(b"component/link".to_vec())?;
+        assert!(
+            matches!(manifest.entries.get(&target), Some(TreeEntry::Symlink { target, .. }) if target == b"missing")
+        );
+        for alias in [
+            b"component/alias".as_slice(),
+            b"component/second".as_slice(),
+        ] {
+            assert_eq!(
+                manifest.entries.get(&TreePath::new(alias.to_vec())?),
+                Some(&TreeEntry::Hardlink(target.clone()))
+            );
+        }
+        assert_eq!(store.stats()?.blobs, 0);
         Ok(())
     }
 

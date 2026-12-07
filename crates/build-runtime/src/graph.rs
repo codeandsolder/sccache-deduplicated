@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 /// Static graph structure, independent of the action payload.
 pub struct BuildGraph {
     successors: Vec<Vec<usize>>,
+    reverse_order: Box<[usize]>,
     remaining: Vec<usize>,
     priority: Vec<u64>,
     state: Vec<State>,
@@ -86,9 +87,9 @@ impl BuildGraph {
             .filter_map(|(i, &degree)| (active[i] && degree == 0).then_some(i))
             .collect();
         let mut priority = costs.to_vec();
-        let mut visited = 0;
+        let mut reverse_order = Vec::with_capacity(active_count);
         while let Some(node) = leaves.pop() {
-            visited += 1;
+            reverse_order.push(node);
             for &dep in &dependencies[node] {
                 priority[dep] = priority[dep].max(costs[dep].saturating_add(priority[node]));
                 outgoing[dep] -= 1;
@@ -97,10 +98,11 @@ impl BuildGraph {
                 }
             }
         }
-        ensure!(visited == active_count, "cycle in build graph");
+        ensure!(reverse_order.len() == active_count, "cycle in build graph");
 
         let mut graph = Self {
             successors,
+            reverse_order: reverse_order.into_boxed_slice(),
             remaining,
             priority,
             state: active
@@ -122,6 +124,14 @@ impl BuildGraph {
             }
         }
         Ok(graph)
+    }
+
+    /// The validated selected nodes in consumer-before-dependency order.
+    /// Independent of dispatch priority or the mutable readiness frontier.
+    pub fn reverse_topological(
+        &self,
+    ) -> impl ExactSizeIterator<Item = usize> + DoubleEndedIterator + '_ {
+        self.reverse_order.iter().copied()
     }
 
     fn make_ready(&mut self, index: usize) {
@@ -172,6 +182,12 @@ mod tests {
             &[vec![], vec![0], vec![0], vec![1, 2], vec![]],
             &[1, 2, 8, 3, 5],
         )?;
+        let reverse = graph.reverse_topological().collect::<Vec<_>>();
+        let position = |node| reverse.iter().position(|&index| index == node);
+        assert_eq!(reverse.len(), 5);
+        for (consumer, dependency) in [(1, 0), (2, 0), (3, 1), (3, 2)] {
+            assert!(position(consumer) < position(dependency));
+        }
         assert_eq!(graph.take_ready(), Some(0));
         assert_eq!(graph.take_ready(), Some(4));
         assert_eq!(graph.take_ready(), None);
@@ -203,12 +219,14 @@ mod tests {
     fn selected_closure_excludes_unrelated_actions() -> Result<()> {
         let deps = [vec![], vec![0], vec![0], vec![1], vec![4]];
         let mut graph = BuildGraph::new_reachable(&deps, &[1; 5], [3])?;
+        assert_eq!(graph.reverse_topological().collect::<Vec<_>>(), [3, 1, 0]);
         for node in [0, 1, 3] {
             assert_eq!(graph.take_ready(), Some(node));
             graph.complete(node)?;
         }
         assert_eq!(graph.take_ready(), None);
         assert!(graph.is_complete());
+        assert_eq!(graph.reverse_topological().collect::<Vec<_>>(), [3, 1, 0]);
         assert!(BuildGraph::new_reachable(&deps, &[1; 5], [4]).is_err());
         Ok(())
     }

@@ -15,17 +15,16 @@
 
 use crate::{
     compiler::{
-        ColorMode, CompilerArguments, Language, SingleCompileCommand,
+        ColorMode, CompilerArguments, Language,
         args::{
             ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
             NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
         },
         c::{
-            ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-            CPreprocessContext, ParsedArguments,
+            ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+            ParsedArguments,
         },
     },
-    counted_array,
     errors::Result,
     mock_command::{CommandCreatorSync, RunCommand},
     util::run_input_output,
@@ -45,8 +44,6 @@ pub struct TaskingVX;
 
 #[async_trait]
 impl CCompilerImpl for TaskingVX {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::TaskingVX
     }
@@ -65,7 +62,7 @@ impl CCompilerImpl for TaskingVX {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..])
+        parse_arguments(arguments, cwd, ARGS)
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -78,27 +75,65 @@ impl CCompilerImpl for TaskingVX {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
-            rewrite_includes_only,
             ..
         } = context;
-        preprocess(
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
-            rewrite_includes_only,
-        )
-        .await
+        let mut preprocess = creator.clone().new_command_sync(executable);
+        preprocess
+            .arg("-E")
+            .arg(&parsed_args.input)
+            .args(&parsed_args.preprocessor_args)
+            .args(&parsed_args.common_args)
+            .env_clear()
+            .envs(env_vars.to_vec())
+            .current_dir(cwd);
+
+        if log_enabled!(Trace) {
+            trace!("preprocess: {preprocess:?}");
+        }
+
+        let preprocess = run_input_output(preprocess, None);
+
+        // Tasking can produce a dep file while preprocessing, BUT if this is
+        // enabled the preprocessor output is discarded. Run depfile generation
+        // first and preprocessing for hash generation afterwards.
+        //
+        // From: TASKING  VX-toolset for TriCore User Guide
+        // With --preprocess=+make the compiler
+        // will generate dependency lines that can be used in a Makefile. The
+        // preprocessor output is discarded. The default target name is the basename
+        // of the input file, with the extension .o. With the option --make-target
+        // you can specify a target name which overrules the default target name.
+
+        if let Some(ref depfile) = parsed_args.depfile {
+            let mut generate_depfile = creator.clone().new_command_sync(executable);
+            generate_depfile
+                .arg("-Em")
+                .arg("-o")
+                .arg(depfile)
+                .arg(&parsed_args.input)
+                .args(&parsed_args.preprocessor_args)
+                .args(&parsed_args.common_args)
+                .env_clear()
+                .envs(env_vars.to_vec())
+                .current_dir(cwd);
+
+            if log_enabled!(Trace) {
+                trace!("dep file generation: {generate_depfile:?}");
+            }
+            let generate_depfile = run_input_output(generate_depfile, None);
+            generate_depfile.and_then(|_| preprocess).await
+        } else {
+            preprocess.await
+        }
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
-        context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        crate::compiler::c::local_dash_o_compile_commands(&context)
+        _context: CCompileContext<'_>,
+    ) -> Result<crate::compiler::NativeCommand> {
+        Err(crate::errors::anyhow!(
+            "compiler has no native worker planner"
+        ))
     }
 }
 
@@ -120,14 +155,34 @@ use self::ArgData::{
     PreprocessorArgument, PreprocessorArgumentPath, TooHard, TooHardFlag,
 };
 
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
-    take_arg!("--define", OsString, Concatenated(b'='), PreprocessorArgument),
+pub static ARGS: &[ArgInfo<ArgData>] = &[
+    take_arg!(
+        "--define",
+        OsString,
+        Concatenated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("--dep-file", PathBuf, Concatenated(b'='), DepFile),
     flag!("--dry-run", TooHardFlag),
     take_arg!("--help", OsString, Concatenated(b'='), NotCompilation),
-    take_arg!("--include-directory", PathBuf, Concatenated(b'='), PreprocessorArgumentPath),
-    take_arg!("--include-file", PathBuf, Concatenated(b'='), PreprocessorArgumentPath),
-    take_arg!("--library-directory", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "--include-directory",
+        PathBuf,
+        Concatenated(b'='),
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "--include-file",
+        PathBuf,
+        Concatenated(b'='),
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "--library-directory",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     take_arg!("--mil-split", OsString, Concatenated(b'='), TooHard),
     take_arg!("--option-file", OsString, Concatenated(b'='), TooHard),
     take_arg!("--output", PathBuf, Concatenated(b'='), Output),
@@ -146,7 +201,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-f", OsString, Separated, TooHard),
     flag!("-n", TooHardFlag),
     take_arg!("-o", PathBuf, Separated, Output),
-]);
+];
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -283,70 +338,7 @@ where
         msvc_explicit_language: false,
         profile_generate: false,
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
-}
-
-async fn preprocess<T>(
-    creator: &T,
-    executable: &Path,
-    parsed_args: &ParsedArguments,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
-    _may_dist: bool,
-    _rewrite_includes_only: bool,
-) -> Result<process::Output>
-where
-    T: CommandCreatorSync,
-{
-    let mut preprocess = creator.clone().new_command_sync(executable);
-    preprocess
-        .arg("-E")
-        .arg(&parsed_args.input)
-        .args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.common_args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-
-    if log_enabled!(Trace) {
-        trace!("preprocess: {preprocess:?}");
-    }
-
-    let preprocess = run_input_output(preprocess, None);
-
-    // Tasking can produce a dep file while preprocessing, BUT if this is
-    // enabled the preprocessor output is discarded. Run depfile generation
-    // first and preprocessing for hash generation afterwards.
-    //
-    // From: TASKING  VX-toolset for TriCore User Guide
-    // With --preprocess=+make the compiler
-    // will generate dependency lines that can be used in a Makefile. The
-    // preprocessor output is discarded. The default target name is the basename
-    // of the input file, with the extension .o. With the option --make-target
-    // you can specify a target name which overrules the default target name.
-
-    if let Some(ref depfile) = parsed_args.depfile {
-        let mut generate_depfile = creator.clone().new_command_sync(executable);
-        generate_depfile
-            .arg("-Em")
-            .arg("-o")
-            .arg(depfile)
-            .arg(&parsed_args.input)
-            .args(&parsed_args.preprocessor_args)
-            .args(&parsed_args.common_args)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .current_dir(cwd);
-
-        if log_enabled!(Trace) {
-            trace!("dep file generation: {generate_depfile:?}");
-        }
-        let generate_depfile = run_input_output(generate_depfile, None);
-        generate_depfile.and_then(|_| preprocess).await
-    } else {
-        preprocess.await
-    }
 }
 
 #[cfg(test)]
@@ -362,7 +354,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..])
+        parse_arguments(&args, ".".as_ref(), ARGS)
     }
 
     #[test_case::test_case(true; "explicit output")]
@@ -621,55 +613,25 @@ mod test {
     }
 
     #[test]
-    fn test_compile_simple() -> crate::errors::Result<()> {
+    fn test_compile_simple() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = TaskingVX
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                rewrite_includes_only: false,
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
-    }
-
-    #[test]
-    fn test_cuda_threads_included_in_compile_command() -> crate::errors::Result<()> {
-        let f = TestFixture::new();
-        let parsed_args = ParsedArguments {
-            unhashed_args: ovec!["--threads", "2"],
-            ..ParsedArguments::test_compile("foo.cu", "foo.o", Language::Cuda)
-        };
-        let compiler = &f.bins[0];
-        let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = TaskingVX
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                rewrite_includes_only: false,
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_eq!(
-            ovec!["-c", "foo.cu", "-o", "foo.o", "--threads", "2"],
-            command.arguments
+        let command = TaskingVX.generate_native_command(CCompileContext {
+            path_transformer: &mut path_transformer,
+            executable: compiler,
+            parsed_args: &parsed_args,
+            cwd: f.tempdir.path(),
+            env_vars: &[],
+            native_resolution: None,
+            native_source: false,
+        });
+        assert!(
+            command
+                .unwrap_err()
+                .to_string()
+                .contains("no native worker planner")
         );
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
     }
 }

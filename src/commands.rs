@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::IpcStorage;
 use crate::client::{ServerConnection, connect_to_server, connect_with_retry};
 use crate::cmdline::{Command, StatsFormat};
 use crate::compiler::ColorMode;
@@ -21,8 +20,8 @@ use crate::jobserver::Client;
 use crate::mock_command::{CommandChild, CommandCreatorSync, ProcessCommandCreator, RunCommand};
 use crate::protocol::{Compile, CompileFinished, CompileResponse, Request, Response};
 use crate::server::{self, DistInfo, ServerInfo, ServerStartup, ServerStats};
+use crate::session::IpcSession;
 use crate::util::{daemonize, new_client_runtime};
-use byteorder::{BigEndian, ByteOrder};
 use fs::{File, OpenOptions};
 use fs_err as fs;
 use log::Level::Trace;
@@ -37,7 +36,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process;
-use std::sync::Arc;
 use std::time::Duration;
 use strip_ansi_escapes::Writer;
 use tokio::io::AsyncReadExt;
@@ -129,15 +127,7 @@ pub fn get_addr() -> crate::net::SocketAddr {
 async fn read_server_startup_status<R: AsyncReadExt + Unpin>(
     mut server: R,
 ) -> Result<ServerStartup> {
-    // This is an async equivalent of ServerConnection::read_one_response
-    let mut bytes = [0u8; 4];
-    server.read_exact(&mut bytes[..]).await?;
-
-    let len = BigEndian::read_u32(&bytes);
-    let mut data = vec![0; len as usize];
-    server.read_exact(data.as_mut_slice()).await?;
-
-    Ok(bincode::deserialize(&data)?)
+    crate::ipc::read_async(&mut server).await
 }
 
 /// Re-execute the current executable as a background server, and wait
@@ -170,7 +160,7 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         .env("SCCACHE_START_SERVER", "1")
         .env("SCCACHE_STARTUP_NOTIFY", &socket_path)
         .env("RUST_BACKTRACE", "1")
-        // The daemon is always a storage proxy; it never runs in client-side
+        // The daemon is always a native session broker; it never runs in client-side
         // mode itself.  Strip the variable so an inherited value cannot
         // accidentally influence daemon behaviour in the future.
         .env_remove("SCCACHE_CLIENT_SIDE")
@@ -846,27 +836,24 @@ where
     runtime
         .block_on(observer.run(async {
             server::activity::phase(server::activity::Phase::ResolveDistribution);
-            let storage = IpcStorage::connect(conn).await?;
-            let conn_arc = storage.conn();
+            let session = IpcSession::connect(conn).await?;
+            let conn_arc = session.conn();
             let (tx, _rx) = futures::channel::mpsc::channel(1);
             let (_, info) = server::WaitUntilZero::new();
-            #[cfg(feature = "dist-client")]
-            let dist_client = storage.dist_client(
-                &config.dist,
-                #[cfg(target_os = "linux")]
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let native_client = session.native_client(
+                &config.dist.native_installation_catalogs,
+                config.dist.native_provenance_directory.clone(),
                 config.compiler_aliases.clone(),
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
             );
-            #[cfg(not(feature = "dist-client"))]
-            let dist_client = server::DistClientContainer::new_disabled();
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let native_client = server::NativeClient::default();
             let service = server::SccacheService::<C>::new(
-                dist_client,
-                Arc::new(storage),
+                native_client,
+                session.into_session(),
                 jobserver,
                 runtime.handle().clone(),
                 tx,
@@ -922,7 +909,7 @@ fn show_stats(_config: &Config, fmt: StatsFormat, advanced: bool) -> Result<()> 
     Ok(())
 }
 
-fn start_internal_server(config: &Config) -> Result<()> {
+unsafe fn start_internal_server(config: &Config) -> Result<()> {
     trace!("Command::InternalStartServer");
     // Check again in the re-executed server process. This prevents callers from
     // bypassing the public command path by invoking the managed ELF directly
@@ -934,10 +921,12 @@ fn start_internal_server(config: &Config) -> Result<()> {
         let preserve = [file.as_raw_fd()];
         #[cfg(windows)]
         let preserve = [file.as_raw_handle()];
-        daemonize(&preserve)?;
+        // SAFETY: startup has no runtime yet, and the error log is preserved.
+        unsafe { daemonize(&preserve) }?;
         redirect_error_log(file)?;
     } else {
-        daemonize(&[])?;
+        // SAFETY: startup has no runtime or owned nonstandard descriptors.
+        unsafe { daemonize(&[]) }?;
     }
     server::start_server(config, &get_addr())
 }
@@ -960,11 +949,11 @@ fn authenticate_dist(config: &Config) -> Result<()> {
     use crate::dist;
     use url::Url;
 
-    let save_token = |auth_url: &str, token: String| -> Result<()> {
-        config::CachedConfig::load()?
-            .with_mut(|cached| {
-                cached.dist.auth_tokens.insert(auth_url.to_owned(), token);
-            })
+    let save_token = |token: String| -> Result<()> {
+        config
+            .dist
+            .auth
+            .save_enrollment_token(token)
             .context("Unable to save auth token")?;
         println!("Saved token");
         Ok(())
@@ -981,7 +970,7 @@ fn authenticate_dist(config: &Config) -> Result<()> {
                 Url::parse(auth_url).map_err(|_| anyhow!("Failed to parse URL {auth_url}"))?;
             let token =
                 dist::client_auth::get_token_oauth2_code_grant_pkce(client_id, parsed, token_url)?;
-            save_token(auth_url, token)?;
+            save_token(token)?;
         }
         config::DistAuth::Oauth2Implicit {
             client_id,
@@ -990,7 +979,7 @@ fn authenticate_dist(config: &Config) -> Result<()> {
             let parsed =
                 Url::parse(auth_url).map_err(|_| anyhow!("Failed to parse URL {auth_url}"))?;
             let token = dist::client_auth::get_token_oauth2_implicit(client_id, parsed)?;
-            save_token(auth_url, token)?;
+            save_token(token)?;
         }
     }
     Ok(())
@@ -1133,23 +1122,36 @@ impl<'a> CompileSession<'a> {
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) const fn script_timeout_secs(&self) -> u64 {
+        self.config.compile_limits.execution_timeout_secs
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) fn execute_process(
         &self,
-        command: &mut process::Command,
+        mut command: process::Command,
     ) -> Result<process::ExitStatus> {
         // Only local, non-compiler actions acquire a local process slot here.
         // Compiler requests go through their normal admission/placement path.
         let _token = self.runtime.block_on(self.jobserver.acquire())?;
+        self.jobserver.configure(&mut command);
         if let Some(lease) = self.lease {
-            lease.inherit(command)?;
+            lease
+                .spawn(command)?
+                .wait()
+                .context("wait for leased local build action")
+        } else {
+            command.status().context("execute local build action")
         }
-        self.jobserver.configure(command);
-        command.status().context("execute local build action")
     }
 }
 
 /// Run `cmd` and return the process exit status.
-pub fn run_command(cmd: Command) -> Result<i32> {
+///
+/// # Safety
+/// Internal server startup requires the single-threaded executable entry
+/// point, with no owned descriptors other than standard I/O.
+pub unsafe fn run_command(cmd: Command) -> Result<i32> {
     if matches!(&cmd, Command::Capabilities) {
         for capability in crate::BUILD_CAPABILITIES {
             println!("{capability}");
@@ -1165,7 +1167,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::ShowStats(fmt, advanced) => show_stats(config, fmt, advanced)?,
         Command::ActiveCompiles => show_active_compiles()?,
         Command::CancelCompile(id) => cancel_compile(id)?,
-        Command::InternalStartServer => start_internal_server(config)?,
+        // SAFETY: executable startup is required by the caller's contract.
+        Command::InternalStartServer => unsafe { start_internal_server(config) }?,
         Command::StartServer => start_server_command(startup_timeout)?,
         Command::StopServer => {
             trace!("Command::StopServer");

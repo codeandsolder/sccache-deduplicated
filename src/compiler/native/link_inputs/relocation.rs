@@ -175,11 +175,8 @@ fn observed_path_roles(
     }
     // Driver-only path operands (for example -B) need not survive into
     // the linker invocation. Their relative geometry must still be retained.
-    for arg in ArgsIter::new(
-        capture.arguments.iter().cloned(),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
-    )
-    .with_double_dashes()
+    for arg in ArgsIter::new(capture.arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
     {
         let arg = arg.ok()?;
         if let Some(

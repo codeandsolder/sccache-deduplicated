@@ -27,19 +27,6 @@
       "allowedVersions": "<2.0.0"
     },
     {
-      "description": "The Rust 1.91 workflow entries are an intentional MSRV floor, not update targets",
-      "matchManagers": [
-        "github-actions"
-      ],
-      "matchDepNames": [
-        "rust"
-      ],
-      "matchFileNames": [
-        ".github/workflows/ci.yml"
-      ],
-      "enabled": false
-    },
-    {
       "description": "The Ubuntu 24.04 publication runner is the intentional GLIBC 2.39 ABI floor",
       "matchManagers": [
         "github-actions"

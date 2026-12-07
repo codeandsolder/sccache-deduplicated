@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fs::File, path::Path};
 
 use anyhow::{Result, ensure};
-use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
+use rustix::fs::{CWD, Mode, OFlags, Stat, fstat, openat};
 
 use crate::source::unchanged;
 use crate::{NativeStore, StagedBlob, TreeLease};
@@ -27,7 +27,7 @@ impl NativeStore {
             Mode::empty(),
         )?;
         let mut blobs = BTreeMap::new();
-        let manifest = crate::source::capture_tree(&fd, |_, file, stat| {
+        let manifest = crate::source::capture_tree(&fd, &mut || Ok(()), |_, file, stat, _| {
             let blob = capture_regular(self, &file, stat)?;
             let reference = blob.reference();
             blobs.entry(reference.id).or_insert(blob);
@@ -38,17 +38,14 @@ impl NativeStore {
 }
 
 pub(super) fn capture_regular(store: &NativeStore, file: &File, stat: &Stat) -> Result<StagedBlob> {
-    ensure!(
-        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
-        "capture source is not a regular file"
-    );
+    let file = crate::source::open_pinned_data(file, stat)?;
     let size = u64::try_from(stat.st_size)?;
     let blob = store.stage_compressed_inner(
-        file,
+        &file,
         Some(size),
         crate::store::space::StageBudget::new(store),
     )?;
-    unchanged(stat, &fstat(file)?)?;
+    unchanged(stat, &fstat(&file)?)?;
     ensure!(
         blob.reference().size == size,
         "file size changed during capture"
@@ -68,6 +65,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn symlink_hardlinks_roundtrip_through_cas_and_materialization() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("input");
+        fs::create_dir(&source)?;
+        symlink("absent", source.join("a"))?;
+        fs::hard_link(source.join("a"), source.join("b"))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&source)?;
+        assert!(lease.manifest().blobs()?.is_empty());
+        assert_eq!(
+            lease.manifest().entries[b"b".as_slice()],
+            TreeEntry::Hardlink(crate::TreePath::new(b"a".to_vec())?)
+        );
+        let materialized = lease.materialize(temp.path(), &mut || Ok(()))?;
+        let a = materialized.root().join("a");
+        let b = materialized.root().join("b");
+        assert_eq!(fs::read_link(&a)?, Path::new("absent"));
+        assert_eq!(fs::read_link(&b)?, Path::new("absent"));
+        assert_eq!(
+            fs::symlink_metadata(&a)?.ino(),
+            fs::symlink_metadata(&b)?.ino()
+        );
+        assert_eq!(fs::symlink_metadata(&b)?.nlink(), 2);
+        assert_eq!(store.capture_tree(materialized.root())?.id(), lease.id());
+        Ok(())
+    }
 
     #[test]
     fn captures_nonutf8_links_and_modes_without_following_symlinks() -> Result<()> {

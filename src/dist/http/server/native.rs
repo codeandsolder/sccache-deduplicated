@@ -19,18 +19,19 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
-use super::role_error;
+use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
-        ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
-        NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeStore,
-        NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity,
-        PackageImportLimits, PackagePreparation, PackageSource, Peer, RecomputePreparation,
-        SchedulePreparation, ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
+        ActionMode, AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction,
+        ExecutionSpec, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+        NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog,
+        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
+        RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
+        VerifiedPackage,
         wire::{
             BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
-            ScheduleReply, UploadHeader,
+            ScheduleReply, Ticket, UploadHeader,
         },
     },
     config::scheduler::NativeCacheConfig,
@@ -187,7 +188,7 @@ async fn commit_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
+            .context("native metadata body")?;
         let CommitRequest {
             ticket,
             retained_after_begin_millis,
@@ -257,7 +258,7 @@ pub(super) async fn package_catalog_response<S: crate::dist::ServerIncoming + 's
         let bytes = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package catalog request: {error:?}"))?;
+            .context("package catalog request")?;
         let missing: Vec<BlobRef> = decode_metadata(&bytes, limit)?;
         let catalog =
             tokio::task::spawn_blocking(move || handler.handle_package_catalog(&missing)).await??;
@@ -284,7 +285,7 @@ pub(super) async fn package_response(
             let bytes = request
                 .read_bounded(limit)
                 .await
-                .map_err(|error| anyhow::anyhow!("package identity body: {error:?}"))?;
+                .context("package identity body")?;
             let identity: PackageIdentity = decode_metadata(&bytes, limit)?;
             return tokio::task::spawn_blocking(move || {
                 let package = service
@@ -315,7 +316,7 @@ pub(super) async fn package_response(
             let bytes = request
                 .read_bounded(limit)
                 .await
-                .map_err(|error| anyhow::anyhow!("package locator body: {error:?}"))?;
+                .context("package locator body")?;
             let locator = codec()
                 .with_limit(u64::try_from(limit)?)
                 .deserialize(&bytes)?;
@@ -530,15 +531,18 @@ fn spawn_maintenance(maintenance: std::sync::Weak<NativeSessions>) -> Result<()>
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" | "input_received" => AdmissionClass::Control,
-        "admit" | "status" | "poll_input" | "verify" | "input_prefetch" | "retain_open"
-        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
-            AdmissionClass::Metadata
-        }
+        | "input_unavailable" | "input_received" | "admission_cancel" => AdmissionClass::Control,
+        "admission_open" | "admit" | "status" | "poll_input" | "verify" | "input_prefetch"
+        | "retain_open" | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer"
+        | "tree_open" | "package_discover" | "package_pin" | "package_workers" | "trace_live"
+        | "begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
+
+// Lease transitions carry only fixed-size tickets, blob identities and
+// delivery observations. Keep their input budget independent of manifests.
+const SMALL_CONTROL_BODY_LIMIT: usize = 1024;
 
 fn native_router<F, A, Fut, Q, QuoteFuture>(
     handler: F,
@@ -555,9 +559,7 @@ where
     QuoteFuture: Future<Output = Response> + Send + 'static,
 {
     let admission_sessions = Arc::clone(&commits.sessions);
-    let retention_sessions = Arc::clone(&commits.sessions);
     let recompute_sessions = Arc::clone(&commits.sessions);
-    let package_sessions = Arc::clone(&commits.sessions);
     let router = Router::new()
         .route(
             "/api/v5/native/client/admit",
@@ -566,26 +568,6 @@ where
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_add",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_package",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
                 },
             ),
         )
@@ -624,17 +606,69 @@ where
             path_route(
                 MethodFilter::POST,
                 native_admission_class,
-                move |_, _: &(String, String)| Some(metadata_limit),
+                move |_, path: &(String, String)| {
+                    Some(if native_admission_class(path) == AdmissionClass::Control {
+                        metadata_limit.min(SMALL_CONTROL_BODY_LIMIT)
+                    } else {
+                        metadata_limit
+                    })
+                },
                 |handler: &F, request, (role, operation): (String, String)| {
                     handler(request, &role, &operation)
                 },
             ),
         );
+    let router = native_retention_routes(router, &commits.sessions, metadata_limit);
     let router = native_worker_metadata_routes(router, commits, metadata_limit);
     routes(
         native_tree_routes(router, &commits.sessions, metadata_limit),
         handler,
     )
+}
+
+fn native_retention_routes<F: Send + Sync + 'static>(
+    router: Router<Arc<F>>,
+    sessions: &Arc<NativeSessions>,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
+    let retention_sessions = Arc::clone(sessions);
+    let package_sessions = Arc::clone(sessions);
+    let projection_sessions = Arc::clone(sessions);
+    router
+        .route(
+            "/api/v5/native/client/retain_add",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_package",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_projection",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                move |_: Arc<F>, request| {
+                    retain_projection_response(
+                        request,
+                        Arc::clone(&projection_sessions),
+                        metadata_limit,
+                    )
+                },
+            ),
+        )
 }
 
 fn native_worker_metadata_routes<F: Send + Sync + 'static>(
@@ -735,7 +769,7 @@ pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, network, open, false)
 }
@@ -743,7 +777,7 @@ pub(super) fn serve_peer_blob(
 pub(super) fn serve_peer_archive(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, None, open, true)
 }
@@ -752,9 +786,10 @@ fn serve_peer_content(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
     original: bool,
 ) -> Result<Response> {
+    use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
     let recipient = match request.role() {
         Role::Scheduler => BlobRecipient::Scheduler,
@@ -770,7 +805,7 @@ fn serve_peer_content(
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
     match open(blob)? {
-        Some((file, encoding)) if original => {
+        Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
             let file = if encoding == BlobEncoding::Raw {
                 file
@@ -794,14 +829,46 @@ fn serve_peer_content(
             );
             Ok(response)
         }
-        Some((file, encoding)) => physical_blob_response(
+        Some(WorkerBlobSource::Physical(file, encoding)) => physical_blob_response(
             request,
             file,
             encoding,
             network.map(|meter| (meter, recipient, blob)),
         ),
-        None => Ok(StatusCode::NOT_FOUND.into_response()),
+        Some(WorkerBlobSource::Logical(reader)) if !original => {
+            let meter =
+                network.map(|network| blob_transfer_meter(request, network, recipient, blob, None));
+            let mut response = request.compressed_logical_body(reader, blob.size, meter)?;
+            set_wire_encoding(&mut response);
+            Ok(response)
+        }
+        Some(WorkerBlobSource::Logical(_)) | None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
+}
+
+fn blob_transfer_meter(
+    request: &Request,
+    network: &NetworkMeter,
+    recipient: BlobRecipient,
+    blob: BlobRef,
+    exact: Option<u64>,
+) -> crate::build_runtime::TransferMeter {
+    let peer = match recipient {
+        BlobRecipient::Client(id) => Peer::Client(id),
+        BlobRecipient::Worker(id) => Peer::Worker(id),
+        BlobRecipient::Scheduler => Peer::Other,
+    }
+    .on_path(request.path());
+    network
+        .transfer(Direction::Send, peer, blob.size, exact)
+        .with_blob(blob.id)
+}
+
+fn set_wire_encoding(response: &mut Response) {
+    response.headers_mut().insert(
+        "x-sccache-cas-encoding",
+        http::HeaderValue::from_static(BlobEncoding::ZstdChunks.http_value()),
+    );
 }
 
 pub(super) fn physical_blob_response(
@@ -812,16 +879,8 @@ pub(super) fn physical_blob_response(
 ) -> Result<Response> {
     let length = file.metadata()?.len();
     let meter = trace.map(|(network, recipient, blob)| {
-        let peer = match recipient {
-            BlobRecipient::Client(id) => Peer::Client(id),
-            BlobRecipient::Worker(id) => Peer::Worker(id),
-            BlobRecipient::Scheduler => Peer::Other,
-        }
-        .on_path(request.path());
         let exact = (encoding != BlobEncoding::Raw).then_some(length);
-        network
-            .transfer(Direction::Send, peer, blob.size, exact)
-            .with_blob(blob.id)
+        blob_transfer_meter(request, network, recipient, blob, exact)
     });
     let mut response = if encoding == BlobEncoding::Raw {
         // A raw indexed blob is compressed on demand for the wire, without
@@ -830,11 +889,7 @@ pub(super) fn physical_blob_response(
     } else {
         request.file_body(file, length, meter)
     };
-    let encoding = BlobEncoding::ZstdChunks;
-    response.headers_mut().insert(
-        "x-sccache-cas-encoding",
-        http::HeaderValue::from_static(encoding.http_value()),
-    );
+    set_wire_encoding(&mut response);
     Ok(response)
 }
 
@@ -903,11 +958,16 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
+    let body_limit = if matches!(operation, "renew_input" | "tree_renew" | "tree_close") {
+        limit.min(SMALL_CONTROL_BODY_LIMIT)
+    } else {
+        limit
+    };
     let result = async {
         let data = request
-            .read_bounded(limit)
+            .read_bounded(body_limit)
             .await
-            .map_err(|error| anyhow::anyhow!("remote tree control: {error:?}"))?;
+            .context("remote tree control")?;
         match operation {
             "poll_input" => encode(
                 &sessions
@@ -977,7 +1037,7 @@ pub(super) async fn worker_ingress_control(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("tree ingress control: {error:?}"))?;
+            .context("tree ingress control")?;
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
         ensure!(
@@ -1065,7 +1125,7 @@ async fn package_discover_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package discovery request: {error:?}"))?;
+            .context("package discovery request")?;
         let PackageDiscoverRequest { ticket, missing } = decode_metadata(&data, limit)?;
         let discovery = routes
             .sessions
@@ -1093,7 +1153,7 @@ async fn package_pin_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package pin request: {error:?}"))?;
+            .context("package pin request")?;
         let PackagePinRequest { ticket, selected } = decode_metadata(&data, limit)?;
         let confirmed = routes
             .sessions
@@ -1118,6 +1178,45 @@ async fn package_pin_response(
     native_response("package_pin", result)
 }
 
+fn trace_admission_owner(
+    span: &mut crate::latency_trace::SpanGuard,
+    owner: AdmissionOwnerEvidence,
+) {
+    use crate::build_runtime::ContentId;
+    match owner {
+        AdmissionOwnerEvidence::Hit {
+            result,
+            worker,
+            logical_bytes,
+            blobs,
+        } => {
+            span.attribute("sccache.result_id", ContentId(result.0).to_hex());
+            span.attribute("sccache.owner_worker", worker.to_string());
+            span.attribute("sccache.result_logical_bytes", logical_bytes.to_string());
+            span.attribute("sccache.result_blobs", blobs.to_string());
+        }
+        AdmissionOwnerEvidence::Unavailable { previous, evidence } => {
+            span.attribute("sccache.previous_result_id", ContentId(previous.0).to_hex());
+            if let Some(worker) = evidence.preferred_worker {
+                span.attribute("sccache.owner_preferred_worker", worker.to_string());
+            }
+            for (name, count) in [
+                ("sccache.owner_live_workers", evidence.live_workers),
+                ("sccache.owner_missing_content", evidence.missing_content),
+                ("sccache.owner_capacity", evidence.capacity),
+                ("sccache.owner_expired", evidence.expired),
+                ("sccache.owner_probe_errors", evidence.probe_errors),
+                ("sccache.owner_task_errors", evidence.task_errors),
+            ] {
+                span.attribute(name, count.to_string());
+            }
+            if let Some(live) = evidence.preferred_live {
+                span.attribute("sccache.owner_preferred_live", live.to_string());
+            }
+        }
+    }
+}
+
 async fn admit_response(
     mut request: Request,
     sessions: Arc<NativeSessions>,
@@ -1126,12 +1225,14 @@ async fn admit_response(
     if let Err(response) = request_publisher(&request, "client") {
         return *response;
     }
+    let owner = request.id();
     let result = async {
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native admission body: {error:?}"))?;
-        let (trace, input, mode, declared): (
+            .context("native admission body")?;
+        let (ticket, trace, input, mode, declared): (
+            Ticket,
             Option<crate::latency_trace::TraceContext>,
             ExecutionSpec,
             ActionMode,
@@ -1141,18 +1242,51 @@ async fn admit_response(
             trace.is_none_or(crate::latency_trace::TraceContext::valid),
             "invalid admission trace context"
         );
-        encode(
-            &sessions
-                .admit(
-                    trace,
-                    input.action_request()?,
-                    Publisher::Client,
-                    mode,
-                    declared,
+        let mut span = trace
+            .filter(|_| crate::latency_trace::enabled())
+            .map(|parent| {
+                crate::latency_trace::SpanGuard::new(
+                    parent,
+                    "sccache-scheduler",
+                    "native_admission",
                 )
-                .await?,
-            limit,
-        )
+            });
+        let decision = sessions
+            .admit(
+                ticket,
+                owner,
+                trace,
+                input.action_request()?,
+                mode,
+                declared,
+            )
+            .await;
+        if let Some(span) = &mut span {
+            match &decision {
+                Ok(decision) => {
+                    span.attribute(
+                        "sccache.action_key",
+                        blake3::Hash::from_bytes(decision.action().0)
+                            .to_hex()
+                            .to_string(),
+                    );
+                    span.attribute("sccache.admission_reason", decision.reason().name().into());
+                    if let Some(owner) = decision.owner() {
+                        trace_admission_owner(span, owner);
+                    }
+                    span.succeed();
+                }
+                Err(error) => {
+                    let reason = if error.is::<NativeServiceBusy>() {
+                        "busy"
+                    } else {
+                        "error"
+                    };
+                    span.attribute("sccache.admission_reason", reason.into());
+                }
+            }
+        }
+        encode(decision?.reply(), limit)
     }
     .await;
     native_response("admit", result)
@@ -1171,7 +1305,7 @@ async fn retain_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native retention body: {error:?}"))?;
+            .context("native retention body")?;
         let RetainRequest {
             group,
             action,
@@ -1197,7 +1331,7 @@ async fn retain_package_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native package retention body: {error:?}"))?;
+            .context("native package retention body")?;
         let (group, package) = decode_metadata(&data, limit)?;
         encode(
             &sessions.retain_package(group, package, owner).await?,
@@ -1206,6 +1340,59 @@ async fn retain_package_response(
     }
     .await;
     native_response("retain_package", result)
+}
+
+async fn retain_projection_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_SOURCE_BATCH * 40);
+        let data = request
+            .read_bounded(body_limit)
+            .await
+            .context("archive projection body")?;
+        let (group, originals): (crate::build_runtime::wire::Ticket, Vec<BlobRef>) =
+            decode_metadata(&data, body_limit)?;
+        encode(
+            &sessions
+                .project_retained_archives(group, owner, &originals)
+                .await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("retain_projection", result)
+}
+
+/// Derivation runs in the bulk lane, separately from owner control traffic.
+pub(super) fn owner_projection_response(
+    request: &Request,
+    limit: usize,
+    handle: impl FnOnce(
+        crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<crate::build_runtime::wire::OwnerLeaseReply>,
+) -> Response {
+    use crate::build_runtime::wire::OwnerLeaseRequest;
+    if request.role() != Role::Scheduler {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = (|| {
+        let body_limit =
+            limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+        let operation = metadata(request, body_limit)?;
+        ensure!(
+            matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),
+            "expected archive projection"
+        );
+        encode(&handle(operation)?, limit)
+    })();
+    native_response("owner_projection", result)
 }
 
 async fn reserve_recompute_response(
@@ -1224,10 +1411,13 @@ async fn reserve_recompute_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native recompute reservation body: {error:?}"))?;
-        let reservation: RecomputeReserveRequest = decode_metadata(&data, limit)?;
+            .context("native recompute reservation body")?;
+        let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
+            decode_metadata(&data, limit)?;
         encode(
-            &sessions.reserve_recompute(reservation, requester).await?,
+            &sessions
+                .reserve_recompute(ticket, reservation, requester)
+                .await?,
             limit,
         )
     }
@@ -1255,7 +1445,7 @@ async fn quote_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native quote body: {error:?}"))?;
+            .context("native quote body")?;
         let RecomputeQuoteRequest {
             ticket,
             spec,
@@ -1351,7 +1541,7 @@ where
         let bytes = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native schedule body: {error:?}"))?;
+            .context("native schedule body")?;
         let schedule: ScheduleRequest = codec().with_limit(limit as u64).deserialize(&bytes)?;
         ensure!(
             schedule
@@ -1455,6 +1645,11 @@ fn prepare_schedule(
 }
 
 fn native_response(operation: &str, result: Result<Response>) -> Response {
+    if let Err(error) = &result
+        && let Some(body_error) = error.downcast_ref::<BoundedReadError>()
+    {
+        return body_error.status().into_response();
+    }
     match result {
         Ok(response) => response,
         Err(error) if error.is::<NativeInputRejected>() => (
@@ -1516,6 +1711,14 @@ fn dispatch(
         source_plan,
     } = services;
     match operation {
+        "admission_open" if publisher == Publisher::Client => {
+            let (): () = metadata(request, limit)?;
+            encode(&sessions.open_admission(request.id())?, limit)
+        }
+        "admission_cancel" if publisher == Publisher::Client => {
+            sessions.cancel_admission(metadata(request, limit)?, request.id())?;
+            encode(&(), limit)
+        }
         "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
@@ -1598,8 +1801,7 @@ fn dispatch(
                     .map(Some)
                     .collect::<Vec<_>>()
             } else {
-                let producer = sessions.authorize_blob_sources(ticket, publisher, &blobs)?;
-                vec![producer; blobs.len()]
+                sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
             let recipient = match publisher {
                 Publisher::Client => BlobRecipient::Client(request.id()),
@@ -1641,6 +1843,7 @@ fn dispatch(
         "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
             let ticket = match metadata(request, limit) {
                 Ok(ticket) => ticket,
+                Err(error) if error.is::<BoundedReadError>() => return Err(error),
                 Err(error) => {
                     debug!("invalid native renewal request: {error:#}");
                     return Ok(StatusCode::BAD_REQUEST.into_response());
@@ -1672,7 +1875,7 @@ fn dispatch(
 pub(super) fn metadata<T: DeserializeOwned>(request: &Request, limit: usize) -> Result<T> {
     let data = request
         .read_buffered(limit)
-        .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
+        .context("native metadata body")?;
     decode_metadata(&data, limit)
 }
 

@@ -13,6 +13,9 @@ use anyhow::{Context, Result, ensure};
 
 use super::{LinkInputs, closure, compile::CompileGraph};
 use crate::compiler::discovery::{self, DiscoveryPaths};
+#[cfg(test)]
+use crate::compiler::driver_plan::DriverCommand;
+use crate::compiler::driver_plan::{dry_commands, query_driver};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,64 +46,12 @@ pub(super) struct DriverPlan {
     pub linker: Option<PathBuf>,
     pub plugin_loader: PluginLoader,
     pub native_elf_linker: bool,
+    pub opaque_driver: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
     pub compilation: CompileGraph,
     pub discovery: DiscoveryPaths,
-}
-
-fn linker_program(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    name == "collect2"
-        || name == "ld"
-        || name == "ld.bfd"
-        || name == "ld.gold"
-        || name == "ld.lld"
-        || name == "mold"
-        || name == "rust-lld"
-        || name.ends_with("-ld")
-        || name.ends_with("-ld.bfd")
-        || name.ends_with("-ld.gold")
-        || name.ends_with("-ld.lld")
-}
-
-type DriverCommand = (PathBuf, Vec<OsString>);
-
-fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverCommand>)> {
-    let mut stages = Vec::new();
-    let mut link = None;
-    for line in stderr.split(|byte| *byte == b'\n') {
-        if !line.first().is_some_and(u8::is_ascii_whitespace) {
-            continue;
-        }
-        // Clang prints this annotation before an integrated cc1/cc1as
-        // command. It is not an executable stage.
-        if line.trim_ascii() == b"(in-process)" {
-            continue;
-        }
-        let words = closure::response_words(line)?;
-        let Some((program, arguments)) = words.split_first() else {
-            continue;
-        };
-        let command = (PathBuf::from(program), arguments.to_vec());
-        if linker_program(&command.0) {
-            ensure!(
-                link.replace(command).is_none(),
-                "multiple driver link commands"
-            );
-        } else {
-            ensure!(link.is_none(), "unsupported driver stage after linking");
-            stages.push(command);
-        }
-    }
-    ensure!(
-        link.is_some() || !stages.is_empty(),
-        "driver dry run identified no executable stages"
-    );
-    Ok((link, stages))
 }
 
 #[cfg(test)]
@@ -323,26 +274,6 @@ fn collect2_linker(
     discovery::selected_child_executable(program, &selection, cwd, &query_env, private)
 }
 
-/// Execute the driver's non-compiling planning query and retain its exact
-/// filesystem observations for later toolchain packaging.
-fn query_driver(
-    driver: &Path,
-    arguments: &[OsString],
-    cwd: &Path,
-    environment: &BTreeMap<OsString, OsString>,
-    private: &Path,
-) -> Result<(std::process::Output, DiscoveryPaths)> {
-    let query = std::iter::once(OsString::from("-###"))
-        .chain(arguments.iter().cloned())
-        .collect::<Vec<_>>();
-    let (output, discovery) =
-        DiscoveryPaths::query_driver(driver, &query, cwd, environment, private)?;
-    if !output.status.success() {
-        return Err(crate::errors::ProcessError(output).into());
-    }
-    Ok((output, discovery))
-}
-
 #[derive(Clone, Copy)]
 enum DriverMode<'a> {
     CapturedLink,
@@ -428,13 +359,10 @@ fn resolve_driver(
             program
         };
         let logical = |path: &Path| -> Result<PathBuf> {
-            let mut mapping = crate::dist::PathTransformer::new();
-            for (physical, logical) in input.transformer.path_mappings() {
-                mapping.add_root_mapping(physical, &logical);
-            }
             Ok(PathBuf::from(
-                mapping
-                    .as_dist_abs(path)
+                input
+                    .transformer
+                    .logical_absolute_path(path)
                     .context("driver path has no native mapping")?,
             ))
         };
@@ -556,6 +484,8 @@ impl DriverPlan {
         native: bool,
         mode: DriverMode<'_>,
     ) -> Result<Self> {
+        let opaque_driver =
+            super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
         let ResolvedDriver {
             linker,
             arguments,
@@ -578,6 +508,7 @@ impl DriverPlan {
                 linker: None,
                 plugin_loader: PluginLoader::Deferred,
                 native_elf_linker: false,
+                opaque_driver,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -603,45 +534,34 @@ impl DriverPlan {
         let bfd = version.stdout.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version.stdout);
         let default_search = if bfd {
-            // GNU ld's default script reflects the selected emulation and
-            // sysroot; neither is necessarily the compiler's host default.
-            let mut command = Command::new(&linker);
-            command
-                .current_dir(&cwd)
-                .env_clear()
-                .envs(&environment)
-                .arg("--verbose");
-            let mut args = arguments.iter();
-            while let Some(arg) = args.next() {
-                if arg == "-m" || arg == "--sysroot" {
-                    let value = args
-                        .next()
-                        .context("missing linker emulation/sysroot operand")?;
-                    command
-                        .arg(arg)
-                        .arg(translate_argument(value, &|path| input.physical(path))?);
-                } else if arg.as_bytes().starts_with(b"--sysroot=") {
-                    command.arg(translate_argument(arg, &|path| input.physical(path))?);
-                }
-            }
-            let output = command.output()?;
-            ensure!(output.status.success(), "query GNU ld search directories");
-            closure::default_search_paths(&output.stdout)?
+            gnu_default_search_paths(&linker, &arguments, input, &cwd, &environment)?
         } else {
             // ELF lld uses the explicit search paths supplied by its driver.
             Vec::new()
         };
         let coff = coff_linker(flavor, &linker, &arguments);
+        let information = if coff {
+            closure::InformationOptions::Unknown
+        } else {
+            match plugin_loader {
+                PluginLoader::Bfd => closure::InformationOptions::Bfd,
+                PluginLoader::Gold => closure::InformationOptions::Gold,
+                PluginLoader::Ignored => closure::InformationOptions::Lld,
+                PluginLoader::Deferred => closure::InformationOptions::Unknown,
+            }
+        };
         Ok(Self {
             arguments,
             links: true,
             linker: Some(linker),
             plugin_loader,
             native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
+            opaque_driver,
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,
+                information,
                 coff,
                 coff_library_path: coff_library_path(capture),
                 native,
@@ -659,6 +579,39 @@ impl DriverPlan {
             discovery,
         })
     }
+}
+
+fn gnu_default_search_paths(
+    linker: &Path,
+    arguments: &[OsString],
+    input: &LinkInputs,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<Vec<PathBuf>> {
+    // GNU ld's default script reflects the selected emulation and
+    // sysroot; neither is necessarily the compiler's host default.
+    let mut command = Command::new(linker);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .arg("--verbose");
+    let mut args = arguments.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-m" || arg == "--sysroot" {
+            let value = args
+                .next()
+                .context("missing linker emulation/sysroot operand")?;
+            command
+                .arg(arg)
+                .arg(translate_argument(value, &|path| input.physical(path))?);
+        } else if arg.as_bytes().starts_with(b"--sysroot=") {
+            command.arg(translate_argument(arg, &|path| input.physical(path))?);
+        }
+    }
+    let output = command.output()?;
+    ensure!(output.status.success(), "query GNU ld search directories");
+    closure::default_search_paths(&output.stdout)
 }
 
 #[cfg(test)]

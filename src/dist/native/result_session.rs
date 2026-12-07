@@ -33,11 +33,15 @@ impl NativeResultSession {
             .check()
     }
 
-    pub(super) fn retain(&self, action: Ticket, manifest: &ResultManifest) -> Result<()> {
+    pub(super) fn retain(
+        &self,
+        client: &NativeCacheClient,
+        action: Ticket,
+        manifest: &ResultManifest,
+    ) -> Result<()> {
         self.check()?;
         let blobs = manifest.blobs()?;
-        self.client
-            .retain_result(self.group, action, manifest.id()?)?;
+        client.retain_result(self.group, action, manifest.id()?)?;
         self.record_blobs(blobs)
     }
 
@@ -89,6 +93,31 @@ impl NativeResultSession {
             }
         }
         anyhow::bail!("package owner disappeared before build retention")
+    }
+
+    /// Authorize exact originals before deriving any link-facing view.
+    /// # Errors
+    /// Missing authorization, owner lease failure or invalid projection reply.
+    pub fn project_archives(
+        &self,
+        originals: &[BlobRef],
+    ) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+        self.authorize(originals)?;
+        let outcomes = self
+            .client
+            .project_retained_archives(self.group, originals)?;
+        self.record_blobs(
+            outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    crate::build_runtime::OwnerProjection::Projected(blob) => {
+                        Some((blob.id, blob.size))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )?;
+        Ok(outcomes)
     }
 
     pub fn authorize(&self, blobs: &[BlobRef]) -> Result<()> {

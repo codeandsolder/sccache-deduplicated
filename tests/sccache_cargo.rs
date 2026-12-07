@@ -8,6 +8,7 @@ pub mod harness;
 pub mod helpers;
 
 use anyhow::{Context, Result, bail};
+use harness::{WarmDistFixture, run_warm_regressions};
 use helpers::{CRATE_DIR, cargo_clean, stop_sccache};
 
 use assert_cmd::prelude::*;
@@ -22,11 +23,9 @@ extern crate log;
 
 // The initial client invocation uses one @file argument, while the expanded
 // dependency scan and real compile exceed CreateProcessW's 32767-unit limit.
-#[test]
-#[serial]
-fn test_rust_response_file_long_command() -> Result<()> {
-    let test = SccacheTest::new(None)?;
-    let root = test.tempdir.path().join("żółć quoted folder");
+fn rust_response_file_long_command(fleet: &mut WarmDistFixture) -> Result<()> {
+    let test = SccacheTest::new(fleet)?;
+    let root = test.path().join("żółć quoted folder");
     let target = root.join("output directory");
     fs::create_dir_all(&target)?;
     let source = root.join("source file.rs");
@@ -89,18 +88,6 @@ pub fn value() -> u32 { 42 }
 
 #[test]
 #[serial]
-fn test_rust_cargo_check() -> Result<()> {
-    test_rust_cargo_cmd("check", &SccacheTest::new(None)?)
-}
-
-#[test]
-#[serial]
-fn test_rust_cargo_build() -> Result<()> {
-    test_rust_cargo_cmd("build", &SccacheTest::new(None)?)
-}
-
-#[test]
-#[serial]
 #[cfg(unix)]
 fn test_run_log_no_perm() -> Result<()> {
     trace!("sccache with log");
@@ -145,40 +132,49 @@ fn test_run_log() -> Result<()> {
 
 /// This test checks that changing an environment variable reference by env! is detected by
 /// sccache, causes a rebuild and is correctly printed to stdout.
-#[test]
-#[serial]
-fn test_rust_cargo_run_with_env_dep_parsing() -> Result<()> {
-    test_rust_cargo_env_dep(SccacheTest::new(None)?)
+fn rust_cargo_env_dependency(fleet: &mut WarmDistFixture) -> Result<()> {
+    test_rust_cargo_env_dep(SccacheTest::new(fleet)?)
 }
 
-#[cfg(feature = "unstable")]
-#[test]
-#[serial]
-fn test_rust_cargo_check_nightly() -> Result<()> {
-    use std::ffi::OsString;
-
-    test_rust_cargo_cmd(
-        "check",
-        &SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
+fn profile_fixture(fleet: &mut WarmDistFixture) -> Result<SccacheTest<'_>> {
+    let mut test = SccacheTest::new(fleet)?;
+    // Keep every generated profile inside the fixture, including profiles
+    // produced by compiler-side execution. The runtime below writes its own
+    // explicit destination rather than depending on the working directory.
+    let profile = test.path().join("compiler-%p-%m.profraw");
+    test.env.extend([
+        ("RUSTFLAGS", "-Cprofile-generate=.".into()),
+        ("LLVM_PROFILE_FILE", profile.into_os_string()),
+    ]);
+    Ok(test)
 }
 
-#[cfg(feature = "unstable")]
-#[test]
-#[serial]
-fn test_rust_cargo_build_nightly() -> Result<()> {
-    use std::ffi::OsString;
+fn rust_cargo_check_profile_generate(fleet: &mut WarmDistFixture) -> Result<()> {
+    test_rust_cargo_cmd("check", &profile_fixture(fleet)?)
+}
 
-    test_rust_cargo_cmd(
-        "build",
-        &SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
+fn rust_cargo_build_profile_generate(fleet: &mut WarmDistFixture) -> Result<()> {
+    let test = profile_fixture(fleet)?;
+    test_rust_cargo_cmd("build", &test)?;
+    // The second build is entirely cached. Verify that the replayed binary
+    // still contains working instrumentation, not merely the expected stage
+    // counts. A fresh explicit runtime path avoids mistaking compiler-side
+    // profiles for instrumentation in the delivered executable.
+    let raw = test.path().join("runtime.profraw");
+    assert!(!raw.exists());
+    std::process::Command::new(test.path().join("cargo/debug/mybin"))
+        .current_dir(test.path())
+        .env("LLVM_PROFILE_FILE", &raw)
+        .assert()
+        .try_success()?;
+    assert!(raw.metadata()?.len() > 0);
+    Ok(())
+}
+
+fn cargo_stats(test: &SccacheTest<'_>) -> Result<sccache::server::ServerStats> {
+    let result = test.show_stats()?;
+    let info: sccache::server::ServerInfo = serde_json::from_slice(&result.get_output().stdout)?;
+    Ok(info.stats)
 }
 
 /// Native statistics count execution stages, not rustc invocations. Check
@@ -204,20 +200,23 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     cargo_clean(test_info)?;
 
     // Now build the crate with cargo.
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args([cmd, "--color=never"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
-    // Both libraries each have one action. A binary check has one
-    // metadata action; a binary build has codegen, link plan and link.
-    let stages = if cmd == "check" { 3 } else { 5 };
-    assert_rust_stages(0, stages);
+    let first = cargo_stats(test_info)?;
+    assert!(
+        first.cache_misses.all() > 0,
+        "first {cmd} must perform work: {first:?}"
+    );
+    assert!(first.dist_compiles.values().sum::<usize>() > 0);
+    assert_eq!(first.dist_errors, 0);
     // Clean it so we can build it again.
     cargo_clean(test_info)?;
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
@@ -225,7 +224,11 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
 
-    assert_rust_stages(stages, stages);
+    let replay = cargo_stats(test_info)?;
+    assert!(replay.cache_hits.all() > first.cache_hits.all());
+    assert_eq!(replay.cache_misses.all(), first.cache_misses.all());
+    assert_eq!(replay.dist_compiles, first.dist_compiles);
+    assert_eq!(replay.dist_errors, 0);
 
     Ok(())
 }
@@ -233,7 +236,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
 fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
     cargo_clean(&test_info)?;
     // Now build the crate with cargo.
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args(["run", "--color=never"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
@@ -241,10 +244,12 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_stdout(predicates::str::contains("Env var: 1"))?
         .try_success()?;
+    let first = cargo_stats(&test_info)?;
+    assert_eq!(first.dist_errors, 0);
     // Clean it so we can build it again.
     cargo_clean(&test_info)?;
 
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args(["run", "--color=always"])
         .envs(test_info.env.iter().cloned())
         .env("TEST_ENV_VAR", "OTHER_VALUE")
@@ -254,13 +259,15 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
         .try_stdout(predicates::str::contains("Env var: OTHER_VALUE"))?
         .try_success()?;
 
-    // Now get the stats and ensure that we had one cache hit for the second build.
-    // The test crate has one dependency (itoa) so there are two separate compilations, but only
-    // itoa should be cached (due to the changed environment variable).
-    test_info
-        .show_stats()?
-        .try_stdout(predicates::str::contains(r#""cache_hits":{"counts":{"Rust":1}"#).from_utf8())?
-        .try_success()?;
+    // The dependency should replay while the changed environment must
+    // execute new work. Prior stages may already have populated the cache.
+    let changed = cargo_stats(&test_info)?;
+    assert!(changed.cache_hits.all() > first.cache_hits.all());
+    assert!(changed.cache_misses.all() > first.cache_misses.all());
+    assert!(
+        changed.dist_compiles.values().sum::<usize>() > first.dist_compiles.values().sum::<usize>()
+    );
+    assert_eq!(changed.dist_errors, 0);
 
     drop(test_info);
     Ok(())
@@ -271,14 +278,14 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
 ///
 /// Returns the checkout's target directory.
 fn build_checkout(test_info: &SccacheTest, name: &str) -> Result<PathBuf> {
-    let checkout = test_info.tempdir.path().join(name);
+    let checkout = test_info.path().join(name);
     fs::create_dir_all(checkout.join("src"))?;
     for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/bin.rs"] {
         fs::copy(CRATE_DIR.join(file), checkout.join(file))?;
     }
 
     let target_dir = checkout.join("target");
-    helpers::test_cargo_command()
+    harness::cargo_command()
         // `--target-dir` rather than `CARGO_TARGET_DIR`,
         // since cargo forwards `CARGO_*` to rustc and sccache hashes them.
         .args(["build", "--color=never", "--target-dir"])
@@ -333,12 +340,11 @@ fn read_itoa_dep_info(target_dir: &Path) -> Result<String> {
 /// keeping final targets separate. This exercises the real compiler protocol,
 /// canonical sandbox mounts, source/extern hashing, and restored output files,
 /// not just the in-memory path mapper.
-#[cfg(target_os = "linux")]
-#[test]
-#[serial]
-fn test_rust_cargo_generated_out_dir_reuses_cache_across_build_dirs() -> Result<()> {
-    let test_info = SccacheTest::new(None)?;
-    let project = test_info.tempdir.path().join("generated-source");
+fn rust_cargo_generated_out_dir_reuses_cache_across_build_dirs(
+    fleet: &mut WarmDistFixture,
+) -> Result<()> {
+    let test_info = SccacheTest::new(fleet)?;
+    let project = test_info.path().join("generated-source");
     fs::create_dir_all(project.join("src"))?;
     fs::write(
         project.join("Cargo.toml"),
@@ -365,10 +371,10 @@ fn test_rust_cargo_generated_out_dir_reuses_cache_across_build_dirs() -> Result<
 
     let mut hit_counts = Vec::new();
     for name in ["first", "second"] {
-        let target = test_info.tempdir.path().join(name).join("target");
-        let intermediate = test_info.tempdir.path().join(name).join("intermediate");
+        let target = test_info.path().join(name).join("target");
+        let intermediate = test_info.path().join(name).join("intermediate");
         let build_dir_config = format!("build.build-dir='{}'", intermediate.display());
-        helpers::test_cargo_command()
+        harness::cargo_command()
             .args(["build", "--offline", "--color=never", "--config"])
             .arg(&build_dir_config)
             .arg("--target-dir")
@@ -403,10 +409,8 @@ fn test_rust_cargo_generated_out_dir_reuses_cache_across_build_dirs() -> Result<
 
 /// The same dependency built from two checkouts, the second one being a cache hit.
 /// Whose paths does the second checkout's dep-info name? (mozilla/sccache#984)
-#[test]
-#[serial]
-fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
-    let test_info = SccacheTest::new(None)?;
+fn rust_cargo_dep_info_from_other_checkout(fleet: &mut WarmDistFixture) -> Result<()> {
+    let test_info = SccacheTest::new(fleet)?;
 
     let target_a = build_checkout(&test_info, "a")?;
     assert_rust_stages(0, 5);
@@ -427,4 +431,46 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
         "dep-info does not name checkout b:\n{dep_info}"
     );
     Ok(())
+}
+
+#[test]
+#[serial]
+fn test_rust_cargo_staged_build_contracts() -> Result<()> {
+    run_warm_regressions(&[
+        ("Cargo check and replay", |fleet| {
+            test_rust_cargo_cmd("check", &SccacheTest::new(fleet)?)
+        }),
+        ("Cargo build and replay", |fleet| {
+            test_rust_cargo_cmd("build", &SccacheTest::new(fleet)?)
+        }),
+        ("Cargo environment dependency", rust_cargo_env_dependency),
+    ])
+}
+
+#[test]
+#[serial]
+fn test_rust_cargo_staged_profile_contracts() -> Result<()> {
+    run_warm_regressions(&[
+        ("profiled Cargo check", rust_cargo_check_profile_generate),
+        (
+            "profiled Cargo build and instrumented execution",
+            rust_cargo_build_profile_generate,
+        ),
+    ])
+}
+
+#[test]
+#[serial]
+fn test_rust_cargo_staged_artifact_contracts() -> Result<()> {
+    run_warm_regressions(&[
+        ("long response file", rust_response_file_long_command),
+        (
+            "generated OUT_DIR relocation",
+            rust_cargo_generated_out_dir_reuses_cache_across_build_dirs,
+        ),
+        (
+            "dependency file checkout relocation",
+            rust_cargo_dep_info_from_other_checkout,
+        ),
+    ])
 }

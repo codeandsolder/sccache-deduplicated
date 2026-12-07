@@ -1,27 +1,15 @@
 [package]
-# Should match .rustfmt.toml
-edition = "2024"
 name = "sccache"
-rust-version = "1.100"
 version = "0.18.0"
-
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 categories = ["command-line-utilities", "development-tools::build-utils"]
-description = "Sccache is a ccache-like tool. It is used as a compiler wrapper and avoids compilation when possible. Sccache has the capability to utilize caching in remote storage environments, including various cloud storage options, or alternatively, in local storage."
-keywords = ["ccache"]
-license = "Apache-2.0"
+description = "Native distributed compiler caching with worker-owned content-addressed storage"
+keywords = ["ccache", "distributed", "build-cache"]
 readme = "README.md"
-repository = "https://github.com/mozilla/sccache/"
-
-[package.metadata.binstall]
-bin-dir = "sccache-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-pkg-url = "{ repo }/releases/download/v{ version }/sccache-v{ version }-{ target }{ archive-suffix }"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
-
-[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
-pkg-fmt = "zip"
 
 [[bin]]
 name = "sccache"
@@ -38,6 +26,12 @@ incremental = false
 codegen-units = 1
 lto = true
 strip = true
+
+# Keep optimized objects and embedded bitcode reusable by ordinary test links
+# and final fat-LTO links. CI supplies embed-bitcode=yes on the common target.
+[profile.release-shared]
+inherits = "release"
+lto = "off"
 
 [dependencies]
 anyhow = { version = "1.0", features = ["backtrace"] }
@@ -81,7 +75,7 @@ percent-encoding = "2.3"
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
-sccache-build = { path = "crates/build-runtime", default-features = false }
+sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
 sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11.19"
@@ -113,12 +107,12 @@ zlib-rs-fast = { package = "zlib-rs", version = "=0.6.8", optional = true, defau
 
 # dist-server only
 socket2 = { version = "0.6", optional = true }
-syslog = { version = "7", optional = true }
 
 [build-dependencies]
 sha2 = "0.11"
 
 [dev-dependencies]
+sha2 = "0.11"
 ar = "0.9"
 zstd = "0.14"
 tower = { version = "0.5", features = ["util"] }
@@ -140,12 +134,13 @@ lurkmoar = { workspace = true, optional = true, features = ["static-cxx-runtime"
 jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+sccache-build = { path = "crates/build-runtime", default-features = false, features = ["normalized-discovery"] }
 sccache-rust-build = { path = "crates/rust-build", optional = true }
 # Cargo runtime discovery resolves workspace package URL selectors.
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["net", "process"], optional = true }
+rustix = { version = "1", features = ["net", "process", "event", "fs"], optional = true }
 nix = { version = "0.32.0", optional = true, features = [
   "mount",
   "net",
@@ -175,8 +170,6 @@ native-store = ["sccache-build/async-io", "dep:rayon-core", "tokio-util/io-util"
 # Explicitly configured native CAS encode acceleration; no GPU SDK at build time.
 gpu-cas = ["native-store", "sccache-build/gpu-cas"]
 http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
-# Enable features that require unstable features of Nightly Rust.
-unstable = []
 # Enables distributed support in the sccache client
 dist-client = [
   "dep:sccache-rust-build",
@@ -184,7 +177,6 @@ dist-client = [
   "dep:sccache-cluster-identity",
   "dep:rustix",
   "native-store",
-  "sccache-build/normalized-discovery",
   "zlib-rs-fast",
   "zlib-rs-fast/parallel",
   "axum",
@@ -205,7 +197,6 @@ dist-server = [
   "dep:nix",
   "http-client",
   "axum",
-  "syslog",
   "dep:hostname",
 ]
 # Opt-in local status UI; worker-only builds do not need the web stack.
@@ -215,14 +206,22 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
+members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+
+[workspace.package]
+edition = "2024"
+# Compiler release line of rust-toolchain.toml's pinned nightly; not a stable-toolchain promise.
+rust-version = "1.102"
+license = "Apache-2.0"
+repository = "https://github.com/codeandsolder/sccache-deduplicated"
+publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "5b18d8a0ed7d96a47e0808ebbdb29908ea6979b3" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6943e7b1e4ce3714750d7f1e389c3af2106fce55" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "cc33cee69212e1f7034b2b1b4753e905204941c6", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "253bc74c96d8820149d5de1ec529962c1192c83c", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]

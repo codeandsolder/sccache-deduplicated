@@ -166,7 +166,7 @@ impl ProvenanceGraph {
         action: &ActionProvenance,
         input: &ObservedInput,
     ) -> Result<bool> {
-        let Some(blob) = input.blob else {
+        let Some(blob) = action.producer_blob(input) else {
             return Ok(false);
         };
         let Some(path) = input.location.absolute()? else {
@@ -177,7 +177,9 @@ impl ProvenanceGraph {
         }
         Ok(
             match self.roles.get(&(blob.id, blob.size)).copied().flatten() {
-                Some(ArtifactRole::OrdinaryRustLibrary) => action.is_extern(&path),
+                Some(ArtifactRole::OrdinaryRustLibrary) => {
+                    action.is_extern(&path) || action.archive_projection(input).is_some()
+                }
                 Some(ArtifactRole::RustCodegen) => action
                     .working_input_tree(&path)
                     .is_some_and(|tree| self.codegen_trees.contains(&tree)),
@@ -241,8 +243,8 @@ impl ProvenanceGraph {
                 if !produced_input(record, &input) {
                     return Ok(());
                 }
-                let blob = input
-                    .blob
+                let blob = record
+                    .producer_blob(&input)
                     .context("generated input role requires a regular blob")?;
                 let producers = self
                     .producers
@@ -351,12 +353,11 @@ fn observation(
 ) -> Result<ObservedInput> {
     let blob = match entry {
         TreeEntry::File { blob, .. } => Some(*blob),
-        TreeEntry::Hardlink(target) => {
-            let Some(TreeEntry::File { blob, .. }) = tree.entries.get(target) else {
-                anyhow::bail!("invalid observed hardlink");
-            };
-            Some(*blob)
-        }
+        TreeEntry::Hardlink(target) => match tree.entries.get(target) {
+            Some(TreeEntry::File { blob, .. }) => Some(*blob),
+            Some(TreeEntry::Symlink { .. }) => None,
+            _ => anyhow::bail!("invalid observed hardlink"),
+        },
         _ => None,
     };
     Ok(ObservedInput {

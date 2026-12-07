@@ -68,8 +68,8 @@ fn attr_time(time: Option<TimeOrNow>) -> Result<Timespec> {
 }
 impl IntermediateFs {
     fn lookup_attr(&self, parent: INodeNo, name: &OsStr) -> Result<FileAttr> {
-        let (ino, node) = self.child(parent, name)?;
-        match node.attr(ino) {
+        let (ino, _, metadata) = self.child(parent, name)?;
+        match super::Node::observed_attr(ino, &metadata) {
             Ok(attr) => Ok(attr),
             Err(error) => {
                 lock(&self.namespace)?.forget(ino, 1);
@@ -84,12 +84,14 @@ impl IntermediateFs {
     fn read_file(&self, ino: INodeNo, fh: FileHandle, offset: u64, size: u32) -> Result<Vec<u8>> {
         let node = self.node(ino)?;
         let guard = lock(&node.mutation)?;
-        let file = match node.reference()? {
-            Some(reference) => self.spool(reference)?,
-            None => self.file(fh)?,
-        };
         let mut bytes = vec![0; size as usize];
-        let n = file.read_at(&mut bytes, offset)?;
+        let n = match node.reference()? {
+            Some(reference) => self
+                .pin_spool(ino, fh, reference)?
+                .reader()?
+                .read_at(&mut bytes, offset)?,
+            None => self.file(fh)?.read_at(&mut bytes, offset)?,
+        };
         bytes.truncate(n);
         drop(guard);
         Ok(bytes)
@@ -104,7 +106,7 @@ impl IntermediateFs {
     fn read_xattr(&self, ino: INodeNo, name: &OsStr) -> Result<Vec<u8>> {
         let node = self.node(ino)?;
         let _guard = lock(&node.mutation)?;
-        if name == SESSION_XATTR && node.fd.metadata()?.is_dir() {
+        if name == SESSION_XATTR && node.kind.is_dir() {
             return Ok(self.session.0.to_vec());
         }
         if name == REFERENCE_XATTR {
@@ -113,7 +115,7 @@ impl IntermediateFs {
                 .map(|r| r.encode().to_vec())
                 .ok_or_else(|| rustix::io::Errno::NODATA.into());
         }
-        if name == INTERNAL || node.fd.metadata()?.file_type().is_symlink() {
+        if name == INTERNAL || node.kind.is_symlink() {
             return Err(rustix::io::Errno::NODATA.into());
         }
         let size = rfs::getxattr_query(node.path(), name)?;
@@ -249,8 +251,8 @@ impl Filesystem for IntermediateFs {
                     name,
                     Mode::from_bits_truncate(mode & !umask),
                 )?;
-                let (ino, node) = self.child(parent, name)?;
-                let inherited = node.fd.metadata()?.mode() & libc::S_ISGID;
+                let (ino, node, metadata) = self.child(parent, name)?;
+                let inherited = metadata.mode() & libc::S_ISGID;
                 fs::set_permissions(
                     node.path(),
                     fs::Permissions::from_mode((mode & !umask & 0o7777) | inherited),
@@ -385,20 +387,21 @@ impl Filesystem for IntermediateFs {
             let file = match rfs::openat(&self.node(parent)?.fd, name, open_flags, permissions) {
                 Ok(file) => file,
                 Err(rustix::io::Errno::EXIST) if flags & libc::O_EXCL == 0 => {
-                    let (ino, node) = self.child(parent, name)?;
+                    let (ino, node, _) = self.child(parent, name)?;
                     let fh = self.open_file(ino, flags)?;
                     return Ok((node.attr(ino)?, fh));
                 }
                 Err(error) => return Err(error.into()),
             };
             rfs::fchmod(&file, permissions)?;
-            let (ino, node) = self.child(parent, name)?;
-            let attr = node.attr(ino)?;
+            let (ino, _, metadata) = self.child(parent, name)?;
+            let attr = super::Node::observed_attr(ino, &metadata)?;
             let fh = lock(&self.namespace)?.handle(
                 ino,
                 Handle::File {
                     ino,
                     file: Arc::new(file.into()),
+                    spool: None,
                 },
             )?;
             Ok((attr, fh))
@@ -478,45 +481,39 @@ impl Filesystem for IntermediateFs {
     }
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let result = (|| {
-            let node = self.node(ino)?;
-            let parent: File = rfs::openat(
-                &node.fd,
-                "..",
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?
-            .into();
-            let mut ns = lock(&self.namespace)?;
+            let (node, root_inode) = {
+                let ns = lock(&self.namespace)?;
+                let node = Arc::clone(&ns.nodes.get(&ino).ok_or_else(missing)?.node);
+                (node, ns.root_inode)
+            };
             let parent = if ino == INodeNo::ROOT {
                 ino
             } else {
-                ns.inode(&parent.metadata()?)?
+                let parent: File = rfs::openat(
+                    &node.fd,
+                    "..",
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?
+                .into();
+                super::Namespace::inode_number(root_inode, parent.metadata()?.ino())?
             };
             let mut entries = vec![
                 (ino, FileType::Directory, ".".into()),
                 (parent, FileType::Directory, "..".into()),
             ];
+            // Directory I/O can be slow, and is independent of the namespace
+            // table. The pinned descriptor remains alive throughout the snapshot.
             for entry in fs::read_dir(node.path())? {
                 let entry = entry?;
-                let child = if entry.ino() == ns.root_inode {
-                    INodeNo::ROOT
-                } else {
-                    INodeNo(entry.ino().checked_add(2).context("inode overflow")?)
-                };
                 entries.push((
-                    child,
+                    super::Namespace::inode_number(root_inode, entry.ino())?,
                     FileType::from_std(entry.file_type()?)
                         .context("unknown directory entry type")?,
                     entry.file_name(),
                 ));
             }
-            ns.handle(
-                ino,
-                Handle::Directory {
-                    ino,
-                    entries: Arc::new(entries),
-                },
-            )
+            lock(&self.namespace)?.directory_handle(ino, node, entries)
         })();
         match result {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
@@ -622,9 +619,7 @@ impl Filesystem for IntermediateFs {
                     return self.attach(&node, IntermediateReference::decode(value)?);
                 }
                 ensure!(
-                    name != INTERNAL
-                        && name != SESSION_XATTR
-                        && !node.fd.metadata()?.file_type().is_symlink(),
+                    name != INTERNAL && name != SESSION_XATTR && !node.kind.is_symlink(),
                     "reserved or unsupported xattr"
                 );
                 let _guard = lock(&node.mutation)?;
@@ -644,7 +639,7 @@ impl Filesystem for IntermediateFs {
             size,
             (|| {
                 let node = self.node(ino)?;
-                if node.fd.metadata()?.file_type().is_symlink() {
+                if node.kind.is_symlink() {
                     return Ok(Vec::new());
                 }
                 let mut bytes = vec![0; rfs::listxattr_query(node.path())?];
@@ -670,7 +665,7 @@ impl Filesystem for IntermediateFs {
                     name != INTERNAL
                         && name != SESSION_XATTR
                         && name != REFERENCE_XATTR
-                        && !node.fd.metadata()?.file_type().is_symlink(),
+                        && !node.kind.is_symlink(),
                     "reserved or unsupported xattr"
                 );
                 let _guard = lock(&node.mutation)?;

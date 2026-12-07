@@ -1,7 +1,7 @@
 //! Plan private output files before performing bounded, unique-content fetches.
 use super::{
-    LocalInputs, StagedOutput, StagedResult, delivery_mode, delivery_tree,
-    generated_file_destination, reset_file, validate_manifest,
+    LocalInputs, StageDirectories, StagedFile, StagedOutput, StagedResult, delivery_mode,
+    delivery_tree, generated_file_destination, reset_file, validate_manifest,
 };
 use crate::build_runtime::{
     Artifact, BlobRef, ContentId, ExecutionSpec, OpenedBlob, ResultManifest, TreeEntry,
@@ -16,6 +16,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+#[cfg(test)]
 use tempfile::NamedTempFile;
 
 pub(in crate::dist::native) const RESULT_BATCH_WIDTH: usize = 8;
@@ -73,15 +74,15 @@ struct PendingBlob {
 }
 
 enum PendingOutput<'a> {
-    File(NamedTempFile, Option<u32>),
-    Append(NamedTempFile, u32),
+    File(StagedFile, Option<u32>),
+    Append(StagedFile, u32),
     Tree(crate::build_runtime::TreeStaging<'a>),
 }
 
 impl PendingOutput<'_> {
     fn file(&self) -> Result<fs::File> {
         match self {
-            Self::File(file, _) | Self::Append(file, _) => Ok(file.as_file().try_clone()?),
+            Self::File(file, _) | Self::Append(file, _) => file.open(),
             Self::Tree(_) => bail!("a tree cannot be opened as an output file"),
         }
     }
@@ -90,13 +91,13 @@ impl PendingOutput<'_> {
         Ok(match self {
             Self::File(file, mode) => {
                 if let Some(mode) = mode {
-                    file.as_file()
+                    file.open()?
                         .set_permissions(fs::Permissions::from_mode(mode))?;
                 }
                 StagedOutput::File(file)
             }
             Self::Append(file, mode) => StagedOutput::Append(file, mode),
-            Self::Tree(tree) => StagedOutput::Tree(tree.finish()?),
+            Self::Tree(tree) => StagedOutput::Tree(tree.finish(&mut || Ok(()))?),
         })
     }
 }
@@ -104,6 +105,7 @@ impl PendingOutput<'_> {
 /// A result owns only private staging until every requested byte is verified.
 struct ResultPlan<'a> {
     diagnostics: [Option<fs::File>; 2],
+    directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
 }
@@ -116,6 +118,7 @@ impl<'a> ResultPlan<'a> {
     ) -> Result<Self> {
         let mut plan = Self {
             diagnostics: [None, None],
+            directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
         };
@@ -136,7 +139,7 @@ impl<'a> ResultPlan<'a> {
             let parent = path.parent().context("native output has no parent")?;
             match artifact {
                 Artifact::File { blob, mode } => {
-                    let file = NamedTempFile::new_in(parent)?;
+                    let (file, _) = plan.directories.create(parent)?;
                     plan.file(
                         *blob,
                         path,
@@ -144,7 +147,7 @@ impl<'a> ResultPlan<'a> {
                     );
                 }
                 Artifact::AppendFile { blob, mode } => {
-                    let file = NamedTempFile::new_in(parent)?;
+                    let (file, _) = plan.directories.create(parent)?;
                     plan.file(
                         *blob,
                         path,
@@ -157,7 +160,7 @@ impl<'a> ResultPlan<'a> {
                             bail!("generated result contains a nonregular file");
                         };
                         let destination = generated_file_destination(path, relative)?;
-                        let file = NamedTempFile::new_in(path)?;
+                        let (file, _) = plan.directories.create(path)?;
                         plan.file(
                             *blob,
                             &destination,
@@ -166,8 +169,11 @@ impl<'a> ResultPlan<'a> {
                     }
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
-                    let staging =
-                        crate::build_runtime::TreeStaging::new(delivery_tree(tree, umask), parent)?;
+                    let staging = crate::build_runtime::TreeStaging::new(
+                        delivery_tree(tree, umask),
+                        parent,
+                        &mut || Ok(()),
+                    )?;
                     plan.pending
                         .extend(staging.files().map(|(blob, path)| PendingBlob {
                             blob,
@@ -214,8 +220,8 @@ impl<'a> ResultPlan<'a> {
 }
 
 fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
-    let file = crate::build_runtime::open_input_descriptor(path, false).ok()?;
-    if file.metadata().ok()?.len() != blob.size
+    let file = crate::build_runtime::PinnedInput::open(path, false).ok()?;
+    if file.size().ok()? != blob.size
         || crate::build_runtime::intermediate_fs::intermediate_reference(&file)
             .ok()
             .flatten()
@@ -223,9 +229,7 @@ fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
     {
         return None;
     }
-    Some(OpenedBlob::File(
-        crate::build_runtime::open_input_data(&file).ok()?,
-    ))
+    Some(OpenedBlob::File(file.open_data().ok()?))
 }
 
 /// A local candidate is not yet a trusted result. Verify the actual
@@ -399,9 +403,10 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
-) -> Result<PreparedResult<'a>> {
+) -> Result<(PreparedResult<'a>, BTreeMap<ContentId, u64>)> {
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
-    validate_manifest(spec, manifest, max_result_bytes)?;
+    let selected = destinations.keys().cloned().collect();
+    let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
     let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
     let mut missing = Vec::new();
     for group in group_content(std::mem::take(&mut plan.pending)) {
@@ -409,7 +414,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
             missing.push(content);
         }
     }
-    Ok(PreparedResult { plan, missing })
+    Ok((PreparedResult { plan, missing }, declared))
 }
 
 #[cfg(test)]
@@ -422,15 +427,15 @@ pub(in crate::dist::native) fn fetch_result(
     delivery_umask: Option<u32>,
     download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
 ) -> Result<StagedResult> {
-    prepare_result(
+    let (prepared, _) = prepare_result(
         spec,
         manifest,
         destinations,
         inputs,
         max_result_bytes,
         delivery_umask,
-    )?
-    .download(download)
+    )?;
+    prepared.download(download)
 }
 
 #[cfg(test)]
@@ -483,6 +488,7 @@ mod tests {
             .open(&source)?;
         let plan = ResultPlan {
             diagnostics: [None, None],
+            directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
         };

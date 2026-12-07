@@ -1,0 +1,719 @@
+//! Cache observations of explicit compiler queries, never constructed
+//! compiler/proxy objects. Every reuse verifies the actual filesystem inputs
+//! (including absent lookups and selected executable/interpreter images).
+use crate::build_runtime::ContentId;
+use crate::build_runtime::{DiscoveryMode, discovery::ProbeWitness};
+use crate::server::shared::{
+    digests::MemoTransport,
+    probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+const OUTPUT_LIMIT: usize = 64 * 1024;
+// A successful probe whose observations cannot be reconstructed still
+// teaches us that witnessing the same query may be wasted work. Revisit
+// the decision after the installed-file timestamp race window.
+const CAPTURE_HINT_AGE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ProbeKey([u8; 32]);
+
+/// Only the actual probe operands participate in identity. The private
+/// source has a fixed basename and content; its random scratch root is not
+/// an operand of the compiler-identification contract.
+pub(super) struct Invocation {
+    executable: PathBuf,
+    cwd: PathBuf,
+    environment: BTreeMap<OsString, OsString>,
+    arguments: Vec<OsString>,
+    source: Option<Vec<u8>>,
+}
+
+impl Invocation {
+    pub(super) fn new(
+        executable: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        arguments: Vec<OsString>,
+        source: Option<Vec<u8>>,
+    ) -> Self {
+        Self::from_environment(
+            executable,
+            cwd,
+            environment.iter().cloned().collect(),
+            arguments,
+            source,
+        )
+    }
+
+    pub(super) fn from_environment(
+        executable: &Path,
+        cwd: &Path,
+        environment: BTreeMap<OsString, OsString>,
+        arguments: Vec<OsString>,
+        source: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            executable: executable.to_owned(),
+            cwd: cwd.to_owned(),
+            environment,
+            arguments,
+            source,
+        }
+    }
+
+    fn key(&self) -> ProbeKey {
+        fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v1");
+        field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
+        field(&mut hash, self.cwd.as_os_str().as_encoded_bytes());
+        hash.update(&(self.arguments.len() as u64).to_le_bytes());
+        for argument in &self.arguments {
+            field(&mut hash, argument.as_encoded_bytes());
+        }
+        hash.update(&(self.environment.len() as u64).to_le_bytes());
+        // The entire *effective probe* environment is part of the command
+        // contract. A wrapper or host compiler may read arbitrary variables.
+        // Store only its digest in the retained index, not its values.
+        for (name, value) in &self.environment {
+            field(&mut hash, name.as_encoded_bytes());
+            field(&mut hash, value.as_encoded_bytes());
+        }
+        if let Some(source) = &self.source {
+            hash.update(&[1]);
+            field(&mut hash, source);
+        } else {
+            hash.update(&[0]);
+        }
+        ProbeKey(*hash.finalize().as_bytes())
+    }
+
+    fn witnessable(&self) -> bool {
+        self.executable.is_absolute()
+            && crate::build_runtime::executable::script_interpreter(&self.executable)
+                .is_ok_and(|script| script.is_none())
+    }
+
+    fn execute(self, mode: DiscoveryMode) -> Result<(Output, Option<ProbeWitness>)> {
+        let private = tempfile::Builder::new()
+            .prefix("sccache-probe-")
+            .tempdir()?;
+        let mut command = Command::new(&self.executable);
+        command
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.environment)
+            .args(self.arguments);
+        if let Some(source) = self.source {
+            let path = private.path().join("testfile.c");
+            fs_err::write(&path, source)?;
+            command.arg(path);
+        }
+        let (output, observed) =
+            super::probe::run(command, private.path(), &BTreeSet::new(), None, mode)?;
+        Ok((output, observed.probe_witness))
+    }
+}
+
+/// Successful compiler probe output and its byte-exact lookup evidence.
+/// The shared supervisor only retains encoded bytes. The executor checks
+/// their bounds and witnesses before using anything in the record.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    #[serde(with = "serde_bytes")]
+    stdout: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    stderr: Vec<u8>,
+    witness: ProbeWitness,
+}
+
+impl Entry {
+    fn is_current(&self) -> bool {
+        self.stdout.len().saturating_add(self.stderr.len()) <= OUTPUT_LIMIT
+            && self.witness.is_current()
+    }
+
+    fn output(self) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+}
+
+/// A capture hint is an execution-policy decision, not a cached failure or
+/// a compiler result. Every use performs the original bounded query anew.
+#[derive(Serialize, Deserialize)]
+enum Record {
+    Observed(Entry),
+    CaptureSince(SystemTime),
+}
+
+impl Record {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
+        crate::ipc::decode(bytes).ok()
+    }
+
+    fn publication(output: &Output, witness: Option<ProbeWitness>) -> Update {
+        if !Self::eligible(output) {
+            return Update::Discard;
+        }
+        let record = witness.filter(ProbeWitness::is_current).map_or_else(
+            || Self::CaptureSince(SystemTime::now()),
+            |witness| {
+                Self::Observed(Entry {
+                    stdout: output.stdout.clone(),
+                    stderr: output.stderr.clone(),
+                    witness,
+                })
+            },
+        );
+        match crate::ipc::encode(&record) {
+            Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+            _ => Update::Discard,
+        }
+    }
+
+    fn eligible(output: &Output) -> bool {
+        output.status.success()
+            && output.stdout.len().saturating_add(output.stderr.len()) <= OUTPUT_LIMIT
+    }
+}
+
+enum Backend {
+    Local(ProbeStore),
+    Shared(MemoTransport),
+}
+
+/// Both daemon-local and shared-executor probes use the same bounded
+/// transaction contract. A private executor never accesses other callers'
+/// records, and every hit is validated under its own credentials.
+pub struct ProbeMemo {
+    backend: Backend,
+}
+
+impl Default for ProbeMemo {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Local(ProbeStore::default()),
+        }
+    }
+}
+
+impl ProbeMemo {
+    pub(crate) const fn shared(transport: MemoTransport) -> Self {
+        Self {
+            backend: Backend::Shared(transport),
+        }
+    }
+
+    pub(super) async fn run(
+        self: &Arc<Self>,
+        invocation: Invocation,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Output> {
+        let memo = Arc::clone(self);
+        super::preparation::blocking(pool, move || memo.run_sync(invocation)).await?
+    }
+
+    /// Synchronous queries already running under an admitted blocking
+    /// preparation use exactly the same verified transaction as detection.
+    pub(super) fn run_sync(&self, invocation: Invocation) -> Result<Output> {
+        // An initial PATH search occurs before the tracer attaches.
+        // Opaque scripts may also reenter the managed daemon. Neither
+        // can hold a reusable query slot while executing.
+        if !invocation.witnessable() {
+            return invocation
+                .execute(DiscoveryMode::CaptureOnly)
+                .map(|(output, _)| output);
+        }
+        let key = invocation.key().0;
+        let work = |candidate: Option<&[u8]>| Self::query(invocation, candidate);
+        match &self.backend {
+            Backend::Local(store) => {
+                store.transact(ContentId::of(b"local compiler probes"), key, work)
+            }
+            Backend::Shared(transport) => transport.probe(key, work),
+        }
+    }
+
+    fn query(invocation: Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
+        let (_, _, cancellation) = super::preparation::discovery_limits();
+        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+        match candidate.and_then(Record::decode) {
+            Some(Record::Observed(previous)) if previous.is_current() => {
+                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+                trace!("verified compiler probe memo hit");
+                return Ok((previous.output(), Update::Keep));
+            }
+            Some(Record::CaptureSince(created))
+                if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
+            {
+                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly)?;
+                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+                let update = if Record::eligible(&output) {
+                    Update::Keep
+                } else {
+                    Update::Discard
+                };
+                return Ok((output, update));
+            }
+            _ => {}
+        }
+        let (output, witness) = invocation.execute(DiscoveryMode::Witness)?;
+        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+        let update = Record::publication(&output, witness);
+        ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+        Ok((output, update))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[test]
+    #[ignore = "requires Linux ptrace, GCC and its ELF loader"]
+    fn mature_compiler_probe_contracts() -> Result<()> {
+        use anyhow::Context as _;
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let shared = root.path().join("shared");
+        let selection = root.path().join("selection");
+        let loader = root.path().join("loader");
+        for dir in [&local, &shared] {
+            fs_err::create_dir_all(dir.join("include"))?;
+        }
+        let a = selection.join("a");
+        let b = selection.join("b");
+        fs_err::create_dir_all(&a)?;
+        fs_err::create_dir_all(&b)?;
+        fs_err::write(a.join("selected.h"), b"FIRST_DIRECTORY\n")?;
+        fs_err::write(b.join("selected.h"), b"SECOND_DIRECTORY\n")?;
+        symlink(&a, selection.join("cwd"))?;
+        fs_err::create_dir_all(loader.join("preferred"))?;
+        // Mature all independent probe input trees together. Each probe still
+        // uses its own store, backend, source directories and observations.
+        std::thread::sleep(Duration::from_secs(4));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime
+            .block_on(verify_reuse(&local, false))
+            .context("local probe reuse")?;
+        runtime
+            .block_on(verify_reuse(&shared, true))
+            .context("shared probe reuse")?;
+        reselected_working_directory_invalidates_probe(&selection)
+            .context("working-directory reselection")?;
+        loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(&loader)
+            .context("loader selection")?;
+        Ok(())
+    }
+
+    async fn verify_reuse(root: &Path, shared: bool) -> Result<()> {
+        let include = root.join("include");
+        let environment = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        let query = || {
+            Invocation::new(
+            Path::new("/usr/bin/gcc"), root, &environment,
+            vec!["-E".into(), "-I".into(), include.clone().into_os_string()],
+            Some(b"#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\nMISSING_HEADER\n#endif\n".to_vec()),
+        )
+        };
+        let store = Arc::new(ProbeStore::default());
+        let scope = ContentId::of(b"compiler probe integration caller");
+        let mut brokers = Vec::new();
+        let local = Arc::new(ProbeMemo::default());
+        let mut open = || -> Result<Arc<ProbeMemo>> {
+            if shared {
+                let (transport, broker) =
+                    crate::server::shared::digests::test_transport(scope, Arc::clone(&store))?;
+                brokers.push(broker);
+                Ok(Arc::new(ProbeMemo::shared(transport)))
+            } else {
+                Ok(Arc::clone(&local))
+            }
+        };
+        let first_memo = open()?;
+        let second_memo = open()?;
+        let pool = tokio::runtime::Handle::current();
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(
+            first_memo.run(query(), &pool),
+            second_memo.run(query(), &pool)
+        );
+        let cold = started.elapsed();
+        let first = first?;
+        let second = second?;
+        assert!(first.status.success());
+        assert!(String::from_utf8_lossy(&first.stdout).contains("MISSING_HEADER"));
+        // GCC emits the randomly allocated source path. Equality proves
+        // that both callers obtained the same physical probe result.
+        assert_eq!(first.stdout, second.stdout);
+        drop(first_memo);
+        drop(second_memo);
+        let memo = open()?;
+        let started = std::time::Instant::now();
+        let warm = memo.run(query(), &pool).await?;
+        let warm_elapsed = started.elapsed();
+        assert_eq!(warm.stdout, first.stdout);
+        eprintln!("shared={shared}: concurrent cold pair {cold:?}, warm hit {warm_elapsed:?}");
+        fs_err::write(include.join("optional.h"), b"FOUND_HEADER\n")?;
+        let changed = memo.run(query(), &pool).await?;
+        assert!(changed.status.success());
+        let output = String::from_utf8_lossy(&changed.stdout);
+        assert!(output.contains("FOUND_HEADER"));
+        assert!(!output.contains("MISSING_HEADER"));
+        drop(memo);
+        for broker in brokers {
+            broker
+                .join()
+                .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        }
+        Ok(())
+    }
+
+    fn reselected_working_directory_invalidates_probe(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let b = root.join("b");
+        let cwd = root.join("cwd");
+        let environment = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        let invocation = || {
+            Invocation::new(
+                Path::new("/usr/bin/gcc"),
+                &cwd,
+                &environment,
+                vec!["-E".into(), "-I.".into()],
+                Some(b"#include \"selected.h\"\n".to_vec()),
+            )
+        };
+        let (first, update) = ProbeMemo::query(invocation(), None)?;
+        assert!(first.status.success());
+        assert!(String::from_utf8_lossy(&first.stdout).contains("FIRST_DIRECTORY"));
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("initial directory probe was not retained");
+        };
+        assert!(matches!(Record::decode(&bytes), Some(Record::Observed(_))));
+        let (hit, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        assert_eq!(hit.stdout, first.stdout);
+        assert!(matches!(update, Update::Keep));
+        fs_err::remove_file(&cwd)?;
+        symlink(&b, &cwd)?;
+        let (changed, _) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        assert!(changed.status.success());
+        assert!(String::from_utf8_lossy(&changed.stdout).contains("SECOND_DIRECTORY"));
+        assert_ne!(changed.stdout, first.stdout);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux ptrace and coreutils"]
+    fn capture_hint_runs_the_query_again_without_retaining_its_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input");
+        let invocation = || {
+            Invocation::new(
+                Path::new("/usr/bin/cat"),
+                directory.path(),
+                &[],
+                vec![source.clone().into_os_string()],
+                None,
+            )
+        };
+        let bytes = crate::ipc::encode(&Record::CaptureSince(SystemTime::now()))?;
+        for content in [b"first".as_slice(), b"second".as_slice()] {
+            fs_err::write(&source, content)?;
+            let (output, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, content);
+            assert!(matches!(update, Update::Keep));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_nonreusable_probe_publishes_policy_only() -> Result<()> {
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"not a reusable result".to_vec(),
+            stderr: Vec::new(),
+        };
+        let Update::Publish(bytes) = Record::publication(&output, None) else {
+            anyhow::bail!("missing capture policy");
+        };
+        assert!(matches!(
+            Record::decode(&bytes),
+            Some(Record::CaptureSince(_))
+        ));
+        let failed = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            ..output
+        };
+        assert!(matches!(
+            Record::publication(&failed, None),
+            Update::Discard
+        ));
+        Ok(())
+    }
+
+    fn loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(
+        root: &Path,
+    ) -> Result<()> {
+        use super::super::dynamic_dependencies::{ElfLoader, parse_selection};
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let preferred = root.join("preferred");
+        let executable = Path::new("/usr/bin/gcc");
+        let interpreter = ElfLoader::open(executable.to_owned(), root)?
+            .interpreter
+            .ok_or_else(|| anyhow::anyhow!("GCC has no ELF interpreter"))?;
+        let environment = [("LD_LIBRARY_PATH".into(), preferred.as_os_str().to_owned())];
+        let query = || {
+            Invocation::new(
+                &interpreter,
+                root,
+                &environment,
+                vec!["--list".into(), executable.as_os_str().to_owned()],
+                None,
+            )
+        };
+        let (first, update) = ProbeMemo::query(query(), None)?;
+        ensure!(
+            first.status.success(),
+            "initial loader query: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("loader probe did not publish");
+        };
+        ensure!(
+            matches!(Record::decode(&bytes), Some(Record::Observed(_))),
+            "loader query did not retain a complete witness"
+        );
+        let expected = parse_selection(&first.stdout, root)?;
+        let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert!(matches!(update, Update::Keep));
+        assert_eq!(parse_selection(&hit.stdout, root)?, expected);
+        let name = b"libc.so.6".as_slice();
+        let original = expected
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("GCC loader did not select libc"))?;
+        let candidate = preferred.join(std::ffi::OsStr::from_bytes(name));
+        symlink(original, &candidate)?;
+        let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert!(changed.status.success());
+        assert_eq!(
+            parse_selection(&changed.stdout, root)?.get(name),
+            Some(&candidate)
+        );
+        fs_err::remove_file(candidate)?;
+        let (restored, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert_eq!(parse_selection(&restored.stdout, root)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual timing on installed ELF loaders"]
+    fn benchmark_verified_loader_queries() -> Result<()> {
+        use super::super::dynamic_dependencies::{ElfLoader, loader_prefix, parse_selection};
+        use std::time::Instant;
+
+        let root = tempfile::tempdir()?;
+        let driver = PathBuf::from("/usr/bin/g++");
+        let frontend = Command::new(&driver)
+            .arg("-print-prog-name=cc1plus")
+            .output()?;
+        ensure!(frontend.status.success(), "GCC frontend selection failed");
+        let frontend = PathBuf::from(String::from_utf8(frontend.stdout)?.trim());
+        let environment = [("LC_ALL".into(), "C".into())];
+        for executable in [driver, frontend, PathBuf::from("/usr/bin/as")] {
+            let interpreter = ElfLoader::open(executable.clone(), root.path())?
+                .interpreter
+                .ok_or_else(|| anyhow::anyhow!("compiler helper has no interpreter"))?;
+            for host_cache in [true, false] {
+                let mut arguments = loader_prefix(&interpreter, host_cache);
+                arguments.extend(["--list".into(), executable.as_os_str().to_owned()]);
+                let query = || {
+                    Invocation::new(
+                        &interpreter,
+                        root.path(),
+                        &environment,
+                        arguments.clone(),
+                        None,
+                    )
+                };
+                let start = Instant::now();
+                let (first, update) = ProbeMemo::query(query(), None)?;
+                let cold = start.elapsed();
+                ensure!(first.status.success(), "loader query failed");
+                let Update::Publish(bytes) = update else {
+                    anyhow::bail!("loader probe did not publish");
+                };
+                ensure!(
+                    matches!(Record::decode(&bytes), Some(Record::Observed(_))),
+                    "loader query not reusable: {}",
+                    executable.display()
+                );
+                let expected = parse_selection(&first.stdout, root.path())?;
+                let mut capture = Vec::new();
+                let mut memo = Vec::new();
+                for _ in 0..16 {
+                    let start = Instant::now();
+                    let (fresh, _) = query().execute(DiscoveryMode::CaptureOnly)?;
+                    capture.push(start.elapsed());
+                    let start = Instant::now();
+                    let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+                    memo.push(start.elapsed());
+                    assert!(fresh.status.success());
+                    assert!(matches!(update, Update::Keep));
+                    assert_eq!(parse_selection(&fresh.stdout, root.path())?, expected);
+                    assert_eq!(parse_selection(&hit.stdout, root.path())?, expected);
+                }
+                capture.sort_unstable();
+                memo.sort_unstable();
+                eprintln!(
+                    "{} host_cache={host_cache} witness={cold:?} fresh={:?} verified={:?} record={}B",
+                    executable.display(),
+                    capture[8],
+                    memo[8],
+                    bytes.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual timing on installed GCC, Clang and Rust toolchain"]
+    fn benchmark_probe_modes() -> Result<()> {
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let rustc = Command::new("rustup").args(["which", "rustc"]).output()?;
+        ensure!(rustc.status.success(), "rustup could not locate rustc");
+        let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim());
+        let environment = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        for (executable, args, source) in [
+            (
+                PathBuf::from("/usr/bin/gcc"),
+                vec!["-E".into()],
+                Some(b"PROBE __VERSION__".to_vec()),
+            ),
+            (
+                PathBuf::from("/usr/bin/clang"),
+                vec!["-E".into()],
+                Some(b"PROBE __VERSION__".to_vec()),
+            ),
+            (rustc.clone(), vec!["-vV".into()], None),
+            (rustc, vec!["--print=sysroot".into()], None),
+        ] {
+            let query = || {
+                Invocation::new(
+                    &executable,
+                    root,
+                    &environment,
+                    args.clone(),
+                    source.clone(),
+                )
+            };
+            let mut timings = Vec::new();
+            for mode in [DiscoveryMode::CaptureOnly, DiscoveryMode::Witness] {
+                let mut elapsed = Vec::new();
+                let mut reusable = 0;
+                for _ in 0..7 {
+                    let started = Instant::now();
+                    let (output, witness) = query().execute(mode)?;
+                    ensure!(
+                        output.status.success(),
+                        "probe failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    reusable += usize::from(witness.is_some_and(|witness| witness.is_current()));
+                    elapsed.push(started.elapsed());
+                }
+                elapsed.sort_unstable();
+                timings.push((mode, elapsed[elapsed.len() / 2], reusable));
+            }
+            eprintln!("{} {args:?}: {timings:?}", executable.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_effective_context_and_private_source_identity() {
+        let executable = Path::new("/usr/bin/gcc");
+        let cwd = Path::new("/project");
+        let env = [
+            ("PATH".into(), "/usr/bin".into()),
+            ("CC".into(), "gcc".into()),
+        ];
+        let query = |cwd: &Path, env: &[(OsString, OsString)], args: &[&str], source: &[u8]| {
+            Invocation::new(
+                executable,
+                cwd,
+                env,
+                args.iter().map(OsString::from).collect(),
+                Some(source.to_vec()),
+            )
+            .key()
+        };
+        let key = query(cwd, &env, &["-ccbin=/host/a", "-E"], b"source");
+        assert_eq!(
+            key,
+            query(
+                cwd,
+                &[env[1].clone(), env[0].clone()],
+                &["-ccbin=/host/a", "-E"],
+                b"source"
+            )
+        );
+        assert_ne!(key, query(cwd, &env, &["-ccbin=/host/b", "-E"], b"source"));
+        assert_ne!(
+            key,
+            query(
+                Path::new("/another"),
+                &env,
+                &["-ccbin=/host/a", "-E"],
+                b"source"
+            )
+        );
+        assert_ne!(key, query(cwd, &env, &["-ccbin=/host/a", "-E"], b"changed"));
+        let wrapper_a = query(cwd, &env, &["/toolchains/a/bin/rustc", "-vV"], b"");
+        let wrapper_b = query(cwd, &env, &["/toolchains/b/bin/rustc", "-vV"], b"");
+        assert_ne!(wrapper_a, wrapper_b);
+        let changed_env = [("PATH".into(), "/another/bin".into()), env[1].clone()];
+        assert_ne!(
+            key,
+            query(cwd, &changed_env, &["-ccbin=/host/a", "-E"], b"source")
+        );
+    }
+}

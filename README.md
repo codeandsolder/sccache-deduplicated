@@ -1,8 +1,8 @@
 # sccache-deduplicated
 
 Native distributed compiler caching for managed Linux builds. The scheduler
-owns the content-addressed store and dispatches cache misses to isolated
-workers. Results are restored from verified CAS manifests; compilation never
+owns action metadata and dispatches cache misses to isolated workers. Workers
+own content-addressed payloads. Results are restored from verified CAS manifests; compilation never
 falls back to the local machine. This fork uses native compilation and linking
 actions rather than the upstream archive protocol or storage plugins.
 
@@ -13,7 +13,11 @@ sccache gcc -o foo.o -c foo.c
 ```
 
 For Cargo, configure the installed managed wrapper as `build.rustc-wrapper`.
-The fleet tooling provisions the pinned compiler and runtime inputs.
+The fleet tooling provisions the pinned compiler and runtime inputs. The workspace
+uses the dated nightly in `rust-toolchain.toml` and Rust 2024; its shared
+`rust-version` records the compiler release line, not a separate stable MSRV
+contract. Workspace crates are internal; deploy the verified GitHub release
+bundles, not crates.io packages.
 
 ## Documentation
 

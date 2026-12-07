@@ -1,19 +1,30 @@
 //! Translate the resolved unit graph into compiler, build-script and final
 //! publication actions. The common runtime owns readiness and cache admission.
 use crate::{
-    BuildDomain, DependencyKind, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput,
-    Target, TargetKind, Workspace,
+    BuildDomain, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput, Target,
+    TargetKind, Workspace,
 };
-use crate::{BuildMode as Mode, PlanOptions, Settings, Toolchain};
+use crate::{
+    BuildMode as Mode, PlanOptions, Settings, Toolchain,
+    filenames::{FilenamePattern, validate_compiler_flags, validate_target_name},
+    profile::ProfileResolver,
+};
 use anyhow::{Context, Result, bail, ensure};
-use sccache_build::{BuildGraph, BuildPath, EnvironmentChange, PlanAction, PlanCommand, PlanNode};
+use sccache_build::{
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, PLAN_JOBSERVER_ENV, PlanAction,
+    PlanCompletion, PlanNode, ScriptOutputs,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
-#[derive(Debug, Clone)]
+mod script_inputs;
+use script_inputs::{DependencySet, ScriptInputs, dependency_set};
+
+#[derive(Debug)]
 enum Action {
     Compile {
         unit: usize,
@@ -21,28 +32,34 @@ enum Action {
         test: bool,
         metadata: bool,
         script: bool,
-        tag: String,
-        profile: Profile,
     },
     Script {
         unit: usize,
-        compiler: usize,
-        stdout: PathBuf,
-        stderr: PathBuf,
-        out: PathBuf,
+        execution: ScriptExecution,
     },
     Publish {
-        source: PathBuf,
-        destination: PathBuf,
+        compiler: usize,
     },
     Run {
         unit: usize,
         compiler: usize,
+        publication: Option<usize>,
     },
     Rustdoc {
         unit: usize,
         target: usize,
         test: bool,
+    },
+}
+
+#[derive(Debug)]
+enum ScriptExecution {
+    Process {
+        compiler: usize,
+    },
+    Configured {
+        target: usize,
+        output: Arc<ScriptOutput>,
     },
 }
 
@@ -144,12 +161,36 @@ struct Node {
 
 type SelectedTarget = (usize, usize, usize, bool);
 
+/// Concrete execution state belongs only to actions in the selected closure.
+struct ScriptState {
+    out: PathBuf,
+    capture: Option<ScriptCapture>,
+}
+
+struct ScriptCapture {
+    stdout: PathBuf,
+    stderr: PathBuf,
+    result: OnceLock<Box<ScriptOutput>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FilenameSignature {
+    host: bool,
+    harness: bool,
+    crate_types: Vec<String>,
+}
+
 pub struct Planner<'a> {
     graph: &'a Graph,
     workspace: &'a Workspace,
     settings: &'a Settings,
     toolchain: &'a Toolchain,
     options: &'a PlanOptions,
+    profiles: ProfileResolver,
+    effective_profiles: BTreeMap<(usize, bool), Profile>,
+    compiler_tags: BTreeMap<usize, String>,
+    script_states: BTreeMap<usize, ScriptState>,
+    script_inputs: ScriptInputs,
     intermediate: PathBuf,
     final_root: PathBuf,
     nodes: Vec<Node>,
@@ -159,9 +200,37 @@ pub struct Planner<'a> {
     lto: Vec<LtoPolicy>,
     libraries: Vec<Option<usize>>,
     scripts: Vec<Option<usize>>,
-    binaries: Vec<BTreeMap<String, (usize, PathBuf)>>,
+    binaries: Vec<BTreeMap<String, usize>>,
     binary_publications: Vec<Vec<usize>>,
-    file_names: BTreeMap<(bool, bool, Vec<String>), Vec<String>>,
+    file_names: BTreeMap<FilenameSignature, Vec<FilenamePattern>>,
+    clippy_inputs: BTreeMap<usize, PathBuf>,
+    clippy: Option<PathBuf>,
+    rustdoc: Option<PathBuf>,
+}
+
+/// A validated logical selection. Only lowering may produce an executable planner.
+pub struct SelectedPlan<'a> {
+    planner: Planner<'a>,
+    readiness: BuildGraph,
+}
+
+impl<'a> SelectedPlan<'a> {
+    /// Units selected by the actual dependency closure, without compiler output probes.
+    pub fn active_units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.planner.active_units.iter().copied()
+    }
+
+    /// Lower selected actions to concrete compiler and publication outputs.
+    ///
+    /// # Errors
+    /// Failed compiler output queries or conflicting destinations.
+    pub fn lower(mut self) -> Result<(Planner<'a>, BuildGraph)> {
+        self.planner.prepare_link_inputs(&self.readiness)?;
+        self.planner.resolve_companions(&self.readiness)?;
+        self.planner.lower_outputs(&self.readiness)?;
+        self.planner.resolve_lto(&self.readiness)?;
+        Ok((self.planner, self.readiness))
+    }
 }
 
 fn bytes(value: &OsStr) -> Vec<u8> {
@@ -173,18 +242,12 @@ fn path(value: &Path) -> Result<BuildPath> {
 fn crate_name(name: &str) -> String {
     name.replace('-', "_")
 }
-fn published_filename(filename: &str, target: &Target, tag: &str) -> String {
-    let name = filename.replace(&format!("-{tag}"), "");
-    if matches!(target.kind, TargetKind::Binary | TargetKind::Example) {
-        let crate_name = crate_name(&target.name);
-        if let Some(suffix) = name.strip_prefix(&crate_name) {
-            return format!("{}{suffix}", target.name);
-        }
-    }
-    name
-}
-
-fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsString> {
+fn target_arguments(
+    manifest: &Manifest,
+    target: &Target,
+    source: &Path,
+    test: bool,
+) -> Vec<OsString> {
     vec![
         "--crate-name".into(),
         crate_name(&target.name).into(),
@@ -195,7 +258,7 @@ fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsS
             .unwrap_or(&manifest.package.edition)
             .clone()
             .into(),
-        target.source.clone().into_os_string(),
+        source.as_os_str().to_owned(),
         "--crate-type".into(),
         if test {
             "bin".into()
@@ -205,52 +268,37 @@ fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsS
     ]
 }
 
-const fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
-    if script {
-        &[DependencyKind::Build]
-    } else if test
-        || matches!(
-            target.kind,
-            TargetKind::Example | TargetKind::Test | TargetKind::Bench
-        )
-    {
-        &[DependencyKind::Normal, DependencyKind::Dev]
-    } else {
-        &[DependencyKind::Normal]
-    }
-}
-
 fn envify(value: &str) -> String {
     value.replace('-', "_").to_uppercase()
 }
 
-fn command(
-    exe: &Path,
-    cwd: &Path,
-    args: Vec<OsString>,
-    env: BTreeMap<OsString, OsString>,
-) -> Result<PlanCommand> {
-    Ok(PlanCommand {
-        executable: path(exe)?,
-        cwd: path(cwd)?,
-        arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
-        inherit_environment: false,
-        environment: env
-            .into_iter()
-            .map(|(name, value)| EnvironmentChange {
-                name: bytes(&name),
-                value: Some(bytes(&value)),
-            })
-            .collect(),
-    })
-}
-
 impl<'a> Planner<'a> {
-    /// Construct the selected build action graph and its output locations.
+    fn command(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        args: Vec<OsString>,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<CommandSpec> {
+        Ok(CommandSpec {
+            umask: self.options.umask,
+            stdin: None,
+            executable: path(exe)?,
+            cwd: path(cwd)?,
+            arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
+            environment: env
+                .into_iter()
+                .filter(|(name, _)| !PLAN_JOBSERVER_ENV.iter().any(|key| name == OsStr::new(key)))
+                .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
+                .collect(),
+        })
+    }
+
+    /// Select logical actions and validate the dependency closure, without compiler filename queries.
     ///
     /// # Errors
-    /// Invalid target selection, profile, toolchain output or dependency graph.
-    pub fn new(
+    /// Invalid target selection, profile or dependency graph.
+    pub fn select(
         graph: &'a Graph,
         workspace: &'a Workspace,
         settings: &'a Settings,
@@ -258,13 +306,22 @@ impl<'a> Planner<'a> {
         options: &'a PlanOptions,
         intermediate: PathBuf,
         final_root: PathBuf,
-    ) -> Result<Self> {
+    ) -> Result<SelectedPlan<'a>> {
+        ensure!(options.umask <= 0o777, "invalid plan command umask");
+        if options.mode == Mode::Clippy {
+            validate_compiler_flags(&options.trailing)?;
+        }
         let mut planner = Self {
             graph,
             workspace,
             settings,
             toolchain,
             options,
+            profiles: ProfileResolver::new(&workspace.document, settings, options.profile_name())?,
+            effective_profiles: BTreeMap::new(),
+            compiler_tags: BTreeMap::new(),
+            script_states: BTreeMap::new(),
+            script_inputs: ScriptInputs::default(),
             intermediate,
             final_root,
             nodes: Vec::new(),
@@ -277,11 +334,68 @@ impl<'a> Planner<'a> {
             binaries: vec![BTreeMap::new(); graph.units.len()],
             binary_publications: vec![Vec::new(); graph.units.len()],
             file_names: BTreeMap::new(),
+            clippy_inputs: BTreeMap::new(),
+            clippy: None,
+            rustdoc: None,
         };
         planner.allocate()?;
         planner.dependencies()?;
-        planner.resolve_lto()?;
-        Ok(planner)
+        let readiness = planner.build_graph()?;
+        planner.validate_selected_closure(&readiness)?;
+        Ok(SelectedPlan { planner, readiness })
+    }
+
+    fn uses_clippy(&self, unit: usize, script: bool) -> bool {
+        self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script
+    }
+
+    // Select companions only after the actual reachable action closure is known.
+    // Provisioning and logical selection never need to execute Clippy or rustdoc.
+    fn resolve_companions(&mut self, readiness: &BuildGraph) -> Result<()> {
+        let mut clippy_units = BTreeSet::new();
+        let mut docs = false;
+        for index in readiness.reverse_topological() {
+            match self.nodes[index].action {
+                Action::Compile { unit, script, .. } if self.uses_clippy(unit, script) => {
+                    clippy_units.insert(unit);
+                }
+                Action::Rustdoc { .. } => docs = true,
+                _ => {}
+            }
+        }
+        if docs {
+            self.rustdoc = Some(self.toolchain.rustdoc()?);
+        }
+        if !clippy_units.is_empty() {
+            self.clippy = Some(self.toolchain.clippy()?);
+            self.install_clippy_inputs(clippy_units)?;
+        }
+        Ok(())
+    }
+
+    /// Freeze one content-addressed lint input per active Clippy unit before
+    /// dispatch. Multiple targets of that unit share the same immutable bytes.
+    /// A native driver is never asked to resolve the workspace again.
+    ///
+    /// # Errors
+    /// Missing graph metadata or inability to write the leased input.
+    fn install_clippy_inputs(&mut self, units: BTreeSet<usize>) -> Result<()> {
+        let directory = self.intermediate.join("clippy-inputs");
+        std::fs::create_dir_all(&directory)?;
+        let mut projection = crate::metadata::ClippyProjection::new(self.workspace, self.graph)?;
+        let mut installed = BTreeSet::new();
+        for unit in units {
+            let input = serde_json::to_vec(projection.input(unit)?)?;
+            let digest = blake3::hash(&input);
+            let path = directory.join(format!("{digest}.json"));
+            // Every file is installed before any compiler request can read it.
+            // Identical views within the session share a single leased file.
+            if installed.insert(path.clone()) {
+                std::fs::write(&path, input)?;
+            }
+            self.clippy_inputs.insert(unit, path);
+        }
+        Ok(())
     }
 
     fn unit_manifest(&self, unit: usize) -> &Manifest {
@@ -302,12 +416,30 @@ impl<'a> Planner<'a> {
             .join("deps")
     }
 
-    fn profile(&self, unit: usize, script: bool) -> Result<Profile> {
+    fn profile_key(&self, unit: usize, script: bool) -> (usize, bool) {
+        (self.graph.units[unit].package, self.host(unit, script))
+    }
+
+    fn profile(&self, unit: usize, script: bool) -> Result<&Profile> {
+        self.effective_profiles
+            .get(&self.profile_key(unit, script))
+            .context("missing effective profile for selected action")
+    }
+
+    fn cache_profile(&mut self, unit: usize, script: bool) -> Result<()> {
+        let key = self.profile_key(unit, script);
+        if !self.effective_profiles.contains_key(&key) {
+            let profile = self.resolve_profile(unit, script)?;
+            self.effective_profiles.insert(key, profile);
+        }
+        Ok(())
+    }
+
+    fn resolve_profile(&self, unit: usize, script: bool) -> Result<Profile> {
         let manifest = self.unit_manifest(unit);
-        let mut profile = Profile::load(
-            &self.workspace.document,
-            self.options.profile_name(),
-            &manifest.package.name,
+        let mut profile = self.profiles.resolve(
+            manifest,
+            self.graph.sources[self.graph.units[unit].package].as_deref(),
             self.host(unit, script),
             !self.workspace.members.contains(&manifest.root),
         )?;
@@ -375,19 +507,11 @@ impl<'a> Planner<'a> {
         Ok(blake3::hash(&key).to_hex()[..24].to_owned())
     }
 
-    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> Result<usize> {
+    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> usize {
         let manifest = self.unit_manifest(unit);
-        let target_spec = manifest.targets[target].clone();
+        let target_spec = &manifest.targets[target];
         let host = self.host(unit, script);
         let metadata = !host && matches!(self.options.mode, Mode::Check | Mode::Clippy);
-        let profile = self.profile(unit, script)?;
-        let tag = self.compile_tag(unit, &target_spec, test, metadata, host, &profile)?;
-        let name = crate_name(&target_spec.name);
-        let types = if test {
-            vec!["bin".to_owned()]
-        } else {
-            target_spec.crate_types.clone()
-        };
         let label = format!(
             "{} {} ({})",
             manifest.package.name,
@@ -402,31 +526,6 @@ impl<'a> Planner<'a> {
                 "compile"
             }
         );
-        let output_dir = self.output_dir(host);
-        let outputs = if metadata {
-            vec![output_dir.join(format!("lib{name}-{tag}.rmeta"))]
-        } else {
-            let cache_key = (host, test && target_spec.tests.harness, types.clone());
-            if !self.file_names.contains_key(&cache_key) {
-                let names = self.toolchain.filenames(
-                    &types,
-                    host,
-                    test && target_spec.tests.harness,
-                    self.settings,
-                )?;
-                self.file_names.insert(cache_key.clone(), names);
-            }
-            self.file_names[&cache_key]
-                .iter()
-                .map(|filename| {
-                    output_dir.join(
-                        filename
-                            .replace("sccache_probe", &name)
-                            .replace("sccache_tag", &tag),
-                    )
-                })
-                .collect()
-        };
         let index = self.nodes.len();
         self.nodes.push(Node {
             action: Action::Compile {
@@ -435,14 +534,71 @@ impl<'a> Planner<'a> {
                 test,
                 metadata,
                 script,
-                tag,
-                profile,
             },
             deps: BTreeSet::new(),
-            outputs,
+            outputs: Vec::new(),
             label,
         });
-        Ok(index)
+        index
+    }
+
+    fn naming_signature(
+        &self,
+        unit: usize,
+        target: usize,
+        test: bool,
+        script: bool,
+    ) -> FilenameSignature {
+        let spec = self.target(unit, target);
+        FilenameSignature {
+            host: self.host(unit, script),
+            harness: test && spec.tests.harness,
+            crate_types: if test {
+                vec!["bin".to_owned()]
+            } else {
+                spec.crate_types.clone()
+            },
+        }
+    }
+
+    fn compiler_outputs(&mut self, index: usize, tag: &str) -> Result<Vec<PathBuf>> {
+        let Action::Compile {
+            unit,
+            target,
+            test,
+            metadata,
+            script,
+        } = self.nodes[index].action
+        else {
+            bail!("not a compile action");
+        };
+        let name = crate_name(&self.target(unit, target).name);
+        let signature = self.naming_signature(unit, target, test, script);
+        let directory = self.output_dir(signature.host);
+        if metadata {
+            return Ok(vec![directory.join(format!("lib{name}-{tag}.rmeta"))]);
+        }
+        let patterns = match self.file_names.entry(signature) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let signature = entry.key();
+                let patterns = self.toolchain.filenames(
+                    &signature.crate_types,
+                    signature.host,
+                    signature.harness,
+                    self.settings,
+                )?;
+                ensure!(
+                    !patterns.is_empty(),
+                    "compiler reported no output filenames"
+                );
+                entry.insert(patterns)
+            }
+        };
+        Ok(patterns
+            .iter()
+            .map(|pattern| directory.join(pattern.render(&name, Some(tag))))
+            .collect())
     }
 
     fn allocate(&mut self) -> Result<()> {
@@ -470,6 +626,11 @@ impl<'a> Planner<'a> {
     }
 
     fn allocate_dependency_units(&mut self) -> Result<()> {
+        let host_overrides = self.settings.script_overrides(&self.toolchain.host)?;
+        let distinct_target = (self.toolchain.target.triple != self.toolchain.host.triple)
+            .then(|| self.settings.script_overrides(&self.toolchain.target))
+            .transpose()?;
+        let target_overrides = distinct_target.as_ref().unwrap_or(&host_overrides);
         for unit in 0..self.graph.units.len() {
             let manifest = self.unit_manifest(unit);
             let library = manifest
@@ -481,29 +642,50 @@ impl<'a> Planner<'a> {
                 .iter()
                 .position(|t| t.kind == TargetKind::BuildScript);
             if let Some(target) = library {
-                self.libraries[unit] = Some(self.compile(unit, target, false, false)?);
+                self.libraries[unit] = Some(self.compile(unit, target, false, false));
             }
             if let Some(target) = script {
-                let compiler = self.compile(unit, target, false, true)?;
-                let Action::Compile { tag, .. } = &self.nodes[compiler].action else {
-                    bail!("invalid build script compile action")
+                let overrides = if self.host(unit, false) {
+                    &host_overrides
+                } else {
+                    target_overrides
                 };
-                let directory = self.intermediate.join("scripts").join(tag);
-                let stdout = directory.join("stdout");
-                let stderr = directory.join("stderr");
-                let out = directory.join("out");
-                let index = self.nodes.len();
-                let label = format!("{} build script run", self.unit_manifest(unit).package.name);
-                self.nodes.push(Node {
-                    action: Action::Script {
-                        unit,
-                        compiler,
-                        stdout: stdout.clone(),
-                        stderr: stderr.clone(),
-                        out,
+                let configured = self
+                    .unit_manifest(unit)
+                    .package
+                    .links
+                    .as_ref()
+                    .and_then(|links| overrides.get(links))
+                    .map(Arc::clone);
+                let (execution, deps) = configured.map_or_else(
+                    || {
+                        let compiler = self.compile(unit, target, false, true);
+                        (
+                            ScriptExecution::Process { compiler },
+                            BTreeSet::from([compiler]),
+                        )
                     },
-                    deps: BTreeSet::from([compiler]),
-                    outputs: vec![stdout, stderr],
+                    |output| {
+                        (
+                            ScriptExecution::Configured { target, output },
+                            BTreeSet::new(),
+                        )
+                    },
+                );
+                let index = self.nodes.len();
+                let label = format!(
+                    "{} {}",
+                    self.unit_manifest(unit).package.name,
+                    if matches!(&execution, ScriptExecution::Configured { .. }) {
+                        "configured build script"
+                    } else {
+                        "build script run"
+                    }
+                );
+                self.nodes.push(Node {
+                    action: Action::Script { unit, execution },
+                    deps,
+                    outputs: Vec::new(),
                     label,
                 });
                 self.scripts[unit] = Some(index);
@@ -545,30 +727,14 @@ impl<'a> Planner<'a> {
             }
             let selected = self.selects(unit, target);
             if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
-                let compiled = self.compile(unit, index, false, false)?;
-                let Action::Compile { tag, metadata, .. } = &self.nodes[compiled].action else {
+                let compiled = self.compile(unit, index, false, false);
+                let Action::Compile { metadata, .. } = self.nodes[compiled].action else {
                     bail!("invalid binary compile action")
                 };
-                let destination = if *metadata {
-                    self.final_root.join(&target.name)
-                } else {
-                    let source = self.nodes[compiled]
-                        .outputs
-                        .first()
-                        .context("missing binary output")?;
-                    self.final_root.join(published_filename(
-                        source
-                            .file_name()
-                            .and_then(OsStr::to_str)
-                            .context("invalid binary filename")?,
-                        target,
-                        tag,
-                    ))
-                };
-                self.binaries[unit].insert(target.name.clone(), (compiled, destination));
+                self.binaries[unit].insert(target.name.clone(), compiled);
                 if needs_integration_binaries
                     && !(selected && self.options.mode != Mode::Test)
-                    && !*metadata
+                    && !metadata
                 {
                     roots.push((unit, index, compiled, false));
                 }
@@ -618,9 +784,9 @@ impl<'a> Planner<'a> {
                     let compiled = if target.kind == TargetKind::Library && !test_mode {
                         self.libraries[unit].context("missing library node")?
                     } else if target.kind == TargetKind::Binary && !test_mode {
-                        self.binaries[unit][&target.name].0
+                        self.binaries[unit][&target.name]
                     } else {
-                        self.compile(unit, index, test_mode, false)?
+                        self.compile(unit, index, test_mode, false)
                     };
                     roots.push((unit, index, compiled, test_mode));
                 }
@@ -630,7 +796,7 @@ impl<'a> Planner<'a> {
                     && !harness_target
                     && matches!(target.kind, TargetKind::Library | TargetKind::Binary)
                 {
-                    let compiled = self.compile(unit, index, true, false)?;
+                    let compiled = self.compile(unit, index, true, false);
                     roots.push((unit, index, compiled, true));
                 }
             }
@@ -641,7 +807,7 @@ impl<'a> Planner<'a> {
     fn allocate_publications(&mut self, roots: Vec<SelectedTarget>) -> Result<()> {
         for (unit, target, compiled, test) in roots {
             let spec = self.target(unit, target).clone();
-            let Action::Compile { tag, metadata, .. } = self.nodes[compiled].action.clone() else {
+            let Action::Compile { metadata, .. } = self.nodes[compiled].action else {
                 bail!("invalid root action")
             };
             if metadata {
@@ -655,6 +821,7 @@ impl<'a> Planner<'a> {
                     action: Action::Run {
                         unit,
                         compiler: compiled,
+                        publication: None,
                     },
                     deps: BTreeSet::from([compiled]),
                     outputs: vec![],
@@ -662,54 +829,82 @@ impl<'a> Planner<'a> {
                 });
                 continue;
             }
-            let directory = if test {
-                self.final_root.join("tests")
-            } else if spec.kind == TargetKind::Example {
-                self.final_root.join("examples")
-            } else {
-                self.final_root.clone()
-            };
-            let outputs = self.nodes[compiled].outputs.clone();
-            for source in outputs {
-                let filename = source
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .context("non-UTF8 output name")?;
-                let final_name = if test {
-                    filename.to_owned()
-                } else {
-                    published_filename(filename, &spec, &tag)
-                };
-                let destination = directory.join(final_name);
-                let publication = self.nodes.len();
+            let publication = self.nodes.len();
+            self.nodes.push(Node {
+                action: Action::Publish { compiler: compiled },
+                deps: BTreeSet::from([compiled]),
+                outputs: Vec::new(),
+                label: format!("publish {}", spec.name),
+            });
+            if spec.kind == TargetKind::Binary && !test {
+                self.binary_publications[unit].push(publication);
+            }
+            self.requested.insert(publication);
+            if self.options.mode == Mode::Run {
+                self.requested.insert(self.nodes.len());
                 self.nodes.push(Node {
-                    action: Action::Publish {
-                        source,
-                        destination: destination.clone(),
+                    action: Action::Run {
+                        unit,
+                        compiler: compiled,
+                        publication: Some(publication),
                     },
-                    deps: BTreeSet::from([compiled]),
-                    outputs: vec![destination],
-                    label: format!("publish {}", spec.name),
+                    deps: BTreeSet::from([publication]),
+                    outputs: vec![],
+                    label: format!("run {}", spec.name),
                 });
-                if spec.kind == TargetKind::Binary && !test {
-                    self.binary_publications[unit].push(publication);
-                }
-                self.requested.insert(publication);
-                if self.options.mode == Mode::Run {
-                    self.requested.insert(self.nodes.len());
-                    self.nodes.push(Node {
-                        action: Action::Run {
-                            unit,
-                            compiler: compiled,
-                        },
-                        deps: BTreeSet::from([publication]),
-                        outputs: vec![],
-                        label: format!("run {}", spec.name),
-                    });
-                }
             }
         }
         Ok(())
+    }
+
+    fn publication_destination(&self, compiler: usize, ordinal: usize) -> Result<PathBuf> {
+        let Action::Compile {
+            unit,
+            target,
+            test,
+            script,
+            metadata,
+        } = self.nodes[compiler].action
+        else {
+            bail!("publication requires a compiler action");
+        };
+        ensure!(!metadata, "metadata-only action cannot publish artifacts");
+        let tag = self.compiler_tag(compiler)?;
+        let spec = self.target(unit, target);
+        let directory = if test {
+            self.final_root.join("tests")
+        } else if spec.kind == TargetKind::Example {
+            self.final_root.join("examples")
+        } else {
+            self.final_root.clone()
+        };
+        let pattern = self
+            .file_names
+            .get(&self.naming_signature(unit, target, test, script))
+            .and_then(|patterns| patterns.get(ordinal))
+            .context("missing compiler filename pattern")?;
+        let name = if !test && matches!(spec.kind, TargetKind::Binary | TargetKind::Example) {
+            spec.name.clone()
+        } else {
+            crate_name(&spec.name)
+        };
+        Ok(directory.join(pattern.render(&name, test.then_some(tag))))
+    }
+
+    fn binary_destination(&self, compiler: usize) -> Result<PathBuf> {
+        let Action::Compile {
+            unit,
+            target,
+            metadata,
+            ..
+        } = self.nodes[compiler].action
+        else {
+            bail!("invalid binary compile action");
+        };
+        if metadata {
+            return Ok(self.final_root.join(&self.target(unit, target).name));
+        }
+        self.publication_destination(compiler, 0)
     }
 
     fn allocate_doctests(&mut self) -> Result<()> {
@@ -814,8 +1009,8 @@ impl<'a> Planner<'a> {
                     ..
                 } => {
                     for edge in &self.graph.units[unit].edges {
-                        let required = dependency_kinds(self.target(unit, target), script, test)
-                            .contains(&edge.kind);
+                        let required = dependency_set(self.target(unit, target), script, test)
+                            .contains(edge.kind);
                         if required {
                             deps.insert(
                                 self.libraries[edge.unit].context("dependency has no library")?,
@@ -836,19 +1031,18 @@ impl<'a> Planner<'a> {
                         }
                     }
                 }
-                Action::Script { unit, .. } => {
-                    for edge in &self.graph.units[unit].edges {
-                        if edge.kind != DependencyKind::Dev
-                            && let Some(script) = self.scripts[edge.unit]
-                        {
-                            deps.insert(script);
-                        }
-                    }
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { .. },
+                } => {
+                    let metadata = self.metadata_units(unit);
+                    deps.extend(metadata.iter().filter_map(|&dep| self.scripts[dep]));
+                    self.script_inputs.metadata.insert(unit, metadata);
                 }
                 Action::Rustdoc { unit, target, test } => {
                     for edge in &self.graph.units[unit].edges {
-                        if edge.kind == DependencyKind::Normal
-                            || (test && edge.kind == DependencyKind::Dev)
+                        if dependency_set(self.target(unit, target), false, test)
+                            .contains(edge.kind)
                         {
                             deps.insert(
                                 self.libraries[edge.unit].context("missing rustdoc dependency")?,
@@ -864,22 +1058,21 @@ impl<'a> Planner<'a> {
                         deps.insert(lib);
                     }
                 }
-                Action::Publish { .. } | Action::Run { .. } => {}
+                Action::Script {
+                    execution: ScriptExecution::Configured { .. },
+                    ..
+                }
+                | Action::Publish { .. }
+                | Action::Run { .. } => {}
             }
             self.nodes[index].deps = deps;
         }
-        self.validate_selected_closure()
+        Ok(())
     }
 
-    fn validate_selected_closure(&mut self) -> Result<()> {
-        // Validate destinations only in the actual selected dependency closure.
-        let mut paths = BTreeSet::new();
-        let mut active = BTreeSet::new();
-        let mut pending = self.requested.iter().copied().collect::<Vec<_>>();
-        while let Some(index) = pending.pop() {
-            if !active.insert(index) {
-                continue;
-            }
+    fn validate_selected_closure(&mut self, readiness: &BuildGraph) -> Result<()> {
+        // Use the exact closure already validated by the execution graph.
+        for index in readiness.reverse_topological() {
             let node = &self.nodes[index];
             match node.action {
                 Action::Compile { unit, .. }
@@ -893,15 +1086,112 @@ impl<'a> Planner<'a> {
             if let Action::Compile { unit, target, .. } | Action::Rustdoc { unit, target, .. } =
                 node.action
             {
-                let source = &self.target(unit, target).source;
+                let target = self.target(unit, target);
+                validate_target_name(&target.name)?;
+                let source = &target.source;
                 ensure!(
                     source.is_file(),
                     "missing selected target source {}",
                     source.display()
                 );
             }
-            pending.extend(node.deps.iter().copied());
-            for path in &node.outputs {
+        }
+        self.active_count = readiness.reverse_topological().len();
+        Ok(())
+    }
+
+    fn compiler_tag(&self, index: usize) -> Result<&str> {
+        self.compiler_tags
+            .get(&index)
+            .map(String::as_str)
+            .context("compiler action has not been lowered")
+    }
+
+    fn lower_compiler(&mut self, index: usize) -> Result<Vec<PathBuf>> {
+        let Action::Compile {
+            unit,
+            target,
+            test,
+            metadata,
+            script,
+        } = self.nodes[index].action
+        else {
+            bail!("not a compile action");
+        };
+        self.cache_profile(unit, script)?;
+        let tag = self.compile_tag(
+            unit,
+            self.target(unit, target),
+            test,
+            metadata,
+            self.host(unit, script),
+            self.profile(unit, script)?,
+        )?;
+        let outputs = self.compiler_outputs(index, &tag)?;
+        self.compiler_tags.insert(index, tag);
+        Ok(outputs)
+    }
+
+    fn lower_script(&mut self, index: usize) -> Result<Vec<PathBuf>> {
+        let Action::Script { unit, .. } = self.nodes[index].action else {
+            bail!("not a script action");
+        };
+        self.cache_profile(unit, false)?;
+        let Action::Script { ref execution, .. } = self.nodes[index].action else {
+            bail!("not a script action");
+        };
+        let (tag, process) = match execution {
+            ScriptExecution::Process { compiler } => {
+                (self.compiler_tag(*compiler)?.to_owned(), true)
+            }
+            ScriptExecution::Configured { target, .. } => (
+                self.compile_tag(
+                    unit,
+                    self.target(unit, *target),
+                    false,
+                    false,
+                    self.host(unit, false),
+                    self.profile(unit, false)?,
+                )?,
+                false,
+            ),
+        };
+        let directory = self.intermediate.join("scripts").join(tag);
+        let out = directory.join("out");
+        let mut outputs = vec![out.clone()];
+        let capture = process.then(|| {
+            let capture = ScriptCapture {
+                stdout: directory.join("stdout"),
+                stderr: directory.join("stderr"),
+                result: OnceLock::new(),
+            };
+            outputs.extend([capture.stdout.clone(), capture.stderr.clone()]);
+            capture
+        });
+        let state = ScriptState { out, capture };
+        ensure!(
+            self.script_states.insert(unit, state).is_none(),
+            "duplicate script action for unit {unit}"
+        );
+        Ok(outputs)
+    }
+
+    fn lower_outputs(&mut self, readiness: &BuildGraph) -> Result<()> {
+        // Predecessors before consumers; only selected compiler actions query names.
+        for index in readiness.reverse_topological().rev() {
+            let outputs = match self.nodes[index].action {
+                Action::Compile { .. } => self.lower_compiler(index)?,
+                Action::Script { .. } => self.lower_script(index)?,
+                Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len())
+                    .map(|ordinal| self.publication_destination(compiler, ordinal))
+                    .collect::<Result<_>>()?,
+                _ => continue,
+            };
+            self.nodes[index].outputs = outputs;
+        }
+        let mut paths = BTreeSet::new();
+        for index in readiness.reverse_topological() {
+            for path in &self.nodes[index].outputs {
                 ensure!(
                     paths.insert(path),
                     "multiple build actions produce {}",
@@ -909,34 +1199,25 @@ impl<'a> Planner<'a> {
                 );
             }
         }
-        self.active_count = active.len();
-        self.graph()?;
         Ok(())
     }
 
-    fn resolve_lto(&mut self) -> Result<()> {
-        let mut graph = self.graph()?;
-        let mut order = Vec::new();
-        while let Some(node) = graph.take_ready() {
-            order.push(node);
-            graph.complete(node)?;
-        }
+    fn resolve_lto(&mut self, readiness: &BuildGraph) -> Result<()> {
         let mut demand = vec![0_u8; self.nodes.len()];
         let mut policies = vec![LtoPolicy::Object; self.nodes.len()];
-        for &index in order.iter().rev() {
+        for index in readiness.reverse_topological() {
             let node = &self.nodes[index];
             if let Action::Compile {
                 unit,
                 target,
                 test,
                 script,
-                profile,
                 ..
             } = &node.action
             {
                 let types = &self.target(*unit, *target).crate_types;
                 let policy = choose_lto(
-                    profile,
+                    self.profile(*unit, *script)?,
                     self.host(*unit, *script),
                     *test,
                     types,
@@ -961,11 +1242,7 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    /// Construct the executable dependency frontier.
-    ///
-    /// # Errors
-    /// Invalid selected action dependencies or a cycle.
-    pub fn graph(&self) -> Result<BuildGraph> {
+    fn build_graph(&self) -> Result<BuildGraph> {
         let deps = self
             .nodes
             .iter()
@@ -976,17 +1253,14 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|node| match node.action {
                 Action::Compile { .. } => 10,
-                Action::Script { .. } => 5,
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                } => 5,
                 _ => 1,
             })
             .collect::<Vec<_>>();
         BuildGraph::new_reachable(&deps, &costs, self.requested.iter().copied())
-    }
-
-    /// Resolved units needed by the selected action closure, including host
-    /// build scripts and proc macros.
-    pub fn active_units(&self) -> impl Iterator<Item = usize> + '_ {
-        self.active_units.iter().copied()
     }
 
     /// Return the number of selected actions.
@@ -1001,22 +1275,47 @@ impl<'a> Planner<'a> {
         self.active_count == 0
     }
 
-    fn script_out(&self, unit: usize) -> Option<&Path> {
-        let node = self.scripts[unit]?;
-        match &self.nodes[node].action {
-            Action::Script { out, .. } => Some(out),
-            _ => None,
-        }
+    fn script_state(&self, unit: usize) -> Result<&ScriptState> {
+        self.script_states
+            .get(&unit)
+            .context("build script action has not been lowered")
     }
 
-    fn read_script(&self, unit: usize) -> Result<Option<ScriptOutput>> {
-        let Some(node) = self.scripts[unit] else {
+    fn script_out(&self, unit: usize) -> Option<&Path> {
+        self.script_states
+            .get(&unit)
+            .map(|state| state.out.as_path())
+    }
+
+    fn script_capture(&self, unit: usize) -> Result<&ScriptCapture> {
+        self.script_state(unit)?
+            .capture
+            .as_ref()
+            .context("configured script has no process capture")
+    }
+
+    fn script_result(&self, unit: usize) -> Result<Option<&ScriptOutput>> {
+        let Some(index) = self.scripts[unit] else {
             return Ok(None);
         };
-        let Action::Script { stdout, .. } = &self.nodes[node].action else {
-            bail!("invalid script action")
+        let Action::Script { execution, .. } = &self.nodes[index].action else {
+            bail!("invalid script action");
         };
-        Ok(Some(ScriptOutput::read(stdout)?))
+        match execution {
+            ScriptExecution::Configured { output, .. } => Ok(Some(output)),
+            ScriptExecution::Process { .. } => Ok(Some(
+                self.script_capture(unit)?
+                    .result
+                    .get()
+                    .map(Box::as_ref)
+                    .with_context(|| {
+                        format!(
+                            "build script for {} has not completed",
+                            self.unit_manifest(unit).package.name
+                        )
+                    })?,
+            )),
+        }
     }
 
     fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
@@ -1131,7 +1430,7 @@ impl<'a> Planner<'a> {
         );
         set("CARGO_TARGET_DIR", self.intermediate.as_os_str().to_owned());
         set("RUSTC", self.toolchain.rustc.as_os_str().to_owned());
-        if let Some(rustdoc) = &self.toolchain.rustdoc {
+        if let Some(rustdoc) = &self.rustdoc {
             set("RUSTDOC", rustdoc.as_os_str().to_owned());
         }
         env
@@ -1162,47 +1461,44 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<String>> {
-        let mut seen = BTreeSet::new();
-        let mut stack = self.graph.units[unit]
-            .edges
-            .iter()
-            .filter(|e| kinds.contains(&e.kind))
-            .map(|e| e.unit)
-            .collect::<Vec<_>>();
-        let mut result = Vec::new();
-        while let Some(dep) = stack.pop() {
-            if !seen.insert(dep) {
-                continue;
-            }
-            if let Some(script) = self.read_script(dep)? {
-                for directive in script.links {
-                    if let LinkDirective::Search(value) = directive {
-                        result.push(value);
-                    }
-                }
-            }
-            stack.extend(
-                self.graph.units[dep]
-                    .edges
-                    .iter()
-                    .filter(|e| e.kind == DependencyKind::Normal)
-                    .map(|e| e.unit),
-            );
+    // Cargo compiles path sources inside the invoking workspace with a
+    // workspace-relative source and working directory. Sources outside
+    // that workspace (and immutable registry/Git sources) retain their
+    // package directory. The working directory is part of the command
+    // semantics, including relative search paths and linker arguments.
+    fn compiler_source<'b>(&'b self, unit: usize, target: &'b Target) -> (&'b Path, &'b Path) {
+        if self.graph.sources[self.graph.units[unit].package].is_none()
+            && let Ok(source) = target.source.strip_prefix(&self.workspace.root)
+        {
+            return (source, &self.workspace.root);
         }
-        Ok(result)
+        (&target.source, &self.unit_manifest(unit).root)
     }
 
-    fn compile_action(&self, action: &Action, lto: &LtoPolicy) -> Result<PlanAction> {
+    fn set_compiler_root(&self, unit: usize, cwd: &Path, env: &mut BTreeMap<OsString, OsString>) {
+        let source_root = &self.graph.source_roots[self.graph.units[unit].package];
+        // Preserve the full verified source root when it already contains
+        // the compiler directory. A nested local package compiled from
+        // the invoking workspace needs the enclosing root instead.
+        let root = if cwd.starts_with(source_root) {
+            source_root.as_path()
+        } else {
+            cwd
+        };
+        env.insert(
+            "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+            root.as_os_str().to_owned(),
+        );
+    }
+
+    fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
             target: target_index,
             test,
             metadata,
             script,
-            tag,
-            profile,
-        } = action
+        } = &self.nodes[index].action
         else {
             bail!("expected compiler action");
         };
@@ -1211,21 +1507,24 @@ impl<'a> Planner<'a> {
         let manifest = self.unit_manifest(unit);
         let target = self.target(unit, target_index);
         let host = self.host(unit, script);
+        let tag = self.compiler_tag(index)?;
+        let profile = self.profile(unit, script)?;
         let platform = if host {
             &self.toolchain.host
         } else {
             &self.toolchain.target
         };
         let mut env = self.env(unit, target);
-        let mut args = target_arguments(manifest, target, test);
+        let (source, cwd) = self.compiler_source(unit, target);
+        let mut args = target_arguments(manifest, target, source, test);
         if test && target.tests.harness {
             args.push("--test".into());
         }
         if target.kind == TargetKind::Test {
-            for (name, (_, executable)) in &self.binaries[unit] {
+            for (name, &compiler) in &self.binaries[unit] {
                 env.insert(
                     format!("CARGO_BIN_EXE_{name}").into(),
-                    executable.as_os_str().to_owned(),
+                    self.binary_destination(compiler)?.into_os_string(),
                 );
             }
         }
@@ -1250,7 +1549,7 @@ impl<'a> Planner<'a> {
         }
         args.extend(profile.arguments(test).into_iter().map(OsString::from));
         if !metadata {
-            args.extend(lto.arguments());
+            args.extend(self.lto[index].arguments());
         }
         if let Some(linker) = self.settings.linker(platform)? {
             let mut arg = OsString::from("linker=");
@@ -1260,22 +1559,35 @@ impl<'a> Planner<'a> {
         self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
         args.extend_from_slice(self.toolchain.rustflags(host));
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
-        if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
+        if self.uses_clippy(unit, script) {
             args.extend(self.options.trailing.iter().cloned());
         }
         if !self.graph.units[unit].root {
             args.extend(["--cap-lints".into(), "allow".into()]);
         }
-        let exe = if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
-            self.toolchain
-                .clippy
+        let exe = if self.uses_clippy(unit, script) {
+            let input = self
+                .clippy_inputs
+                .get(&unit)
+                .context("native Clippy input was not installed")?;
+            args.splice(
+                0..0,
+                [
+                    crate::CLIPPY_METADATA_ARGUMENT.into(),
+                    input.as_os_str().to_owned(),
+                ],
+            );
+            self.clippy
                 .as_deref()
                 .context("clippy driver unavailable")?
         } else {
             &self.toolchain.rustc
         };
+        // Canonical path policy is frontend-owned, even after script directives.
+        env.insert("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into());
+        self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
-            command: command(exe, &manifest.root, args, env)?,
+            command: self.command(exe, cwd, args, env)?,
         })
     }
 
@@ -1298,23 +1610,16 @@ impl<'a> Planner<'a> {
         for feature in &self.graph.units[unit].features {
             args.extend(["--cfg".into(), format!("feature={feature:?}").into()]);
         }
-        let mut cfg_features = manifest
-            .features
+        let cfg_features = manifest
+            .effective_features()
             .keys()
             .map(|f| format!("{f:?}"))
             .collect::<Vec<_>>();
-        cfg_features.extend(
-            manifest
-                .dependencies
-                .iter()
-                .filter(|d| d.optional)
-                .map(|d| format!("{:?}", d.alias)),
-        );
-        cfg_features.sort();
-        cfg_features.dedup();
         args.extend([
             "--check-cfg".into(),
-            format!("cfg(feature, values({}))", cfg_features.join(",")).into(),
+            "cfg(docsrs,test)".into(),
+            "--check-cfg".into(),
+            format!("cfg(feature, values({}))", cfg_features.join(", ")).into(),
         ]);
         let mut dependency_dir = OsString::from("dependency=");
         dependency_dir.push(self.output_dir(host));
@@ -1326,7 +1631,7 @@ impl<'a> Planner<'a> {
         }
         let mut aliases = BTreeMap::new();
         for edge in &self.graph.units[unit].edges {
-            if dependency_kinds(target, script, test).contains(&edge.kind) {
+            if dependency_set(target, script, test).contains(edge.kind) {
                 let library = self.libraries[edge.unit].context("missing extern library")?;
                 if let Some(previous) = aliases.insert(crate_name(&edge.alias), library) {
                     ensure!(
@@ -1346,13 +1651,12 @@ impl<'a> Planner<'a> {
         {
             self.extern_arg(args, &self.graph.library(unit)?.name, lib)?;
         }
-        let kinds = dependency_kinds(target, script, test);
-        for value in self.native_search(unit, kinds)? {
-            args.extend(["-L".into(), value.into()]);
-        }
         if !script {
             self.apply_script_output(unit, target, test, args, env)?;
         }
+        self.visit_dependency_searches(unit, dependency_set(target, script, test), |value| {
+            args.extend(["-L".into(), value.into()]);
+        })?;
         Ok(())
     }
 
@@ -1364,16 +1668,16 @@ impl<'a> Planner<'a> {
         args: &mut Vec<OsString>,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
-        if let Some(output) = self.read_script(unit)? {
-            env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
-            for cfg in output.cfg {
+        if let Some(output) = self.script_result(unit)? {
+            env.extend(output.env.iter().map(|(k, v)| (k.into(), v.into())));
+            for cfg in &output.cfg {
                 args.extend(["--cfg".into(), cfg.into()]);
             }
-            for cfg in output.check_cfg {
+            for cfg in &output.check_cfg {
                 args.extend(["--check-cfg".into(), cfg.into()]);
             }
             let has_lib = self.libraries[unit].is_some();
-            for directive in output.links {
+            for directive in &output.links {
                 match directive {
                     LinkDirective::Search(value) => args.extend(["-L".into(), value.into()]),
                     LinkDirective::Library(value)
@@ -1381,7 +1685,7 @@ impl<'a> Planner<'a> {
                     {
                         args.extend(["-l".into(), value.into()]);
                     }
-                    LinkDirective::Argument(scope, value) if applies(&scope, target, test) => {
+                    LinkDirective::Argument(scope, value) if applies(scope, target, test) => {
                         args.extend(["-C".into(), format!("link-arg={value}").into()]);
                     }
                     _ => {}
@@ -1396,7 +1700,8 @@ impl<'a> Planner<'a> {
         let target = self.target(unit, target_index);
         let host = self.host(unit, false);
         let mut env = self.env(unit, target);
-        let mut args = target_arguments(manifest, target, false);
+        let (source, cwd) = self.compiler_source(unit, target);
+        let mut args = target_arguments(manifest, target, source, false);
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
@@ -1434,7 +1739,7 @@ impl<'a> Planner<'a> {
             args.extend(["--out-dir".into(), self.docs_directory().into_os_string()]);
             args.extend(self.options.trailing.iter().cloned());
         }
-        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
+        self.runtime_libraries(unit, host, dependency_set(target, false, test), &mut env)?;
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
         let platform = if host {
             &self.toolchain.host
@@ -1446,18 +1751,14 @@ impl<'a> Planner<'a> {
             host,
             self.toolchain.explicit_target.is_some(),
         )?);
+        self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Process {
-            command: command(
-                self.toolchain
-                    .rustdoc
-                    .as_deref()
-                    .context("missing rustdoc")?,
-                &manifest.root,
+            command: self.command(
+                self.rustdoc.as_deref().context("missing rustdoc")?,
+                cwd,
                 args,
                 env,
             )?,
-            stdout: None,
-            stderr: None,
             inherit_stdin: false,
         })
     }
@@ -1466,29 +1767,20 @@ impl<'a> Planner<'a> {
         &self,
         unit: usize,
         host: bool,
-        kinds: &[DependencyKind],
+        dependencies: DependencySet,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
         let mut directories = vec![self.output_dir(host)];
-        for search in self.native_search(unit, kinds)? {
-            let path = PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
+        let mut add_search = |search: &str| {
+            let path = PathBuf::from(search.split_once('=').map_or(search, |(_, p)| p));
             if path.starts_with(&self.intermediate) {
                 directories.push(path);
             }
+        };
+        if dependencies != DependencySet::Build {
+            self.visit_script_searches(unit, &mut add_search)?;
         }
-        if !kinds.contains(&DependencyKind::Build)
-            && let Some(script) = self.read_script(unit)?
-        {
-            for link in script.links {
-                if let LinkDirective::Search(search) = link {
-                    let path =
-                        PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
-                    if path.starts_with(&self.intermediate) {
-                        directories.push(path);
-                    }
-                }
-            }
-        }
+        self.visit_dependency_searches(unit, dependencies, add_search)?;
         if let Some(sysroot) = self.toolchain.rustc.parent().and_then(Path::parent) {
             directories.push(sysroot.join("lib"));
             let platform = if host {
@@ -1522,38 +1814,43 @@ impl<'a> Planner<'a> {
         unit: usize,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
-        for edge in &self.graph.units[unit].edges {
-            if edge.kind == DependencyKind::Dev {
-                continue;
-            }
-            let dependency = self.unit_manifest(edge.unit);
-            if let Some(links) = &dependency.package.links
-                && let Some(output) = self.read_script(edge.unit)?
-            {
-                for (name, value) in output.metadata {
-                    env.insert(
-                        format!("DEP_{}_{}", envify(links), envify(&name)).into(),
-                        value.into(),
-                    );
-                }
+        let units = self
+            .script_inputs
+            .metadata
+            .get(&unit)
+            .context("missing build script metadata dependencies")?;
+        for &dep in units {
+            let links = self
+                .unit_manifest(dep)
+                .package
+                .links
+                .as_deref()
+                .context("missing metadata links name")?;
+            let output = self
+                .script_result(dep)?
+                .context("missing dependency script result")?;
+            for (name, value) in &output.metadata {
+                env.insert(
+                    format!("DEP_{}_{}", envify(links), envify(name)).into(),
+                    value.into(),
+                );
             }
         }
         Ok(())
     }
 
     fn script_features(&self, unit: usize, env: &mut BTreeMap<OsString, OsString>) {
-        if !self.graph.units[unit].features.is_empty() {
-            env.insert(
-                "CARGO_CFG_FEATURE".into(),
-                self.graph.units[unit]
-                    .features
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
-                    .into(),
-            );
-        }
+        // Cargo exports the feature cfg even for an empty feature set.
+        env.insert(
+            "CARGO_CFG_FEATURE".into(),
+            self.graph.units[unit]
+                .features
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+                .into(),
+        );
         for feature in &self.graph.units[unit].features {
             env.insert(
                 format!("CARGO_FEATURE_{}", envify(feature)).into(),
@@ -1562,14 +1859,10 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn script_action(
-        &self,
-        unit: usize,
-        compiler: usize,
-        stdout: &Path,
-        stderr: &Path,
-        out: &Path,
-    ) -> Result<PlanAction> {
+    fn script_action(&self, unit: usize, compiler: usize) -> Result<PlanAction> {
+        let state = self.script_state(unit)?;
+        let out = &state.out;
+        let ScriptCapture { stdout, stderr, .. } = self.script_capture(unit)?;
         let manifest = self.unit_manifest(unit);
         let target = manifest
             .targets
@@ -1578,30 +1871,23 @@ impl<'a> Planner<'a> {
             .context("missing script target")?;
         let mut env = self.env(unit, target);
         env.remove(OsStr::new("RUSTFLAGS"));
-        let platform = if self.graph.units[unit].domain == BuildDomain::Host {
+        let host = self.graph.units[unit].domain == BuildDomain::Host;
+        let platform = if host {
             &self.toolchain.host
         } else {
             &self.toolchain.target
         };
+        let profile = self.profile(unit, false)?;
         env.extend(
             platform
-                .environment()
-                .into_iter()
+                .script_environment(profile.script_debug_assertions())
                 .map(|(k, v)| (k.into(), v.into())),
         );
         self.script_features(unit, &mut env);
-        let profile = self.profile(unit, false)?;
         for (name, value) in [
             ("HOST", self.toolchain.host.triple.clone()),
             ("TARGET", platform.triple.clone()),
-            (
-                "PROFILE",
-                if self.options.profile_name() == "release" {
-                    "release".into()
-                } else {
-                    "debug".into()
-                },
-            ),
+            ("PROFILE", profile.script_profile().into()),
             (
                 "OPT_LEVEL",
                 profile
@@ -1628,30 +1914,65 @@ impl<'a> Planner<'a> {
             env.insert(name.into(), value.into());
         }
         env.insert("OUT_DIR".into(), out.as_os_str().to_owned());
-        let flags = self
-            .toolchain
-            .rustflags(self.graph.units[unit].domain == BuildDomain::Host);
         env.insert(
             "CARGO_ENCODED_RUSTFLAGS".into(),
-            flags
-                .iter()
-                .map(|v| v.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("\u{1f}")
-                .into(),
+            self.toolchain.encoded_rustflags(host).to_owned(),
         );
         self.script_dependency_metadata(unit, &mut env)?;
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
-        self.runtime_libraries(unit, true, &[DependencyKind::Build], &mut env)?;
+        self.runtime_libraries(unit, true, DependencySet::Build, &mut env)?;
         let executable = self.nodes[compiler]
             .outputs
             .first()
             .context("build script has no executable")?;
+        Ok(PlanAction::BuildScript {
+            command: self.command(executable, &manifest.root, vec![], env)?,
+            outputs: ScriptOutputs {
+                tree: path(out)?,
+                stdout: path(stdout)?,
+                stderr: path(stderr)?,
+            },
+        })
+    }
+
+    fn run_action(
+        &self,
+        unit: usize,
+        compiler: usize,
+        publication: Option<usize>,
+    ) -> Result<PlanAction> {
+        let executable = self.nodes[publication.unwrap_or(compiler)]
+            .outputs
+            .first()
+            .context("missing executable")?;
+        let Action::Compile { target, test, .. } = self.nodes[compiler].action else {
+            bail!("invalid test compiler")
+        };
+        let target = self.target(unit, target);
+        let mut env = self.env(unit, target);
+        if let Some(output) = self.script_result(unit)? {
+            env.extend(output.env.iter().map(|(k, v)| (k.into(), v.into())));
+        }
+        env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
+        let host = self.host(unit, false);
+        self.runtime_libraries(unit, host, dependency_set(target, false, test), &mut env)?;
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        let cwd = &self.unit_manifest(unit).root;
+        let (executable, arguments) =
+            if let Some((runner, mut arguments)) = self.settings.runner(platform, cwd)? {
+                arguments.push(executable.as_os_str().to_owned());
+                arguments.extend(self.options.trailing.iter().cloned());
+                (runner, arguments)
+            } else {
+                (executable.clone(), self.options.trailing.clone())
+            };
         Ok(PlanAction::Process {
-            command: command(executable, &manifest.root, vec![], env)?,
-            stdout: Some(path(stdout)?),
-            stderr: Some(path(stderr)?),
-            inherit_stdin: false,
+            command: self.command(&executable, cwd, arguments, env)?,
+            inherit_stdin: self.options.mode == Mode::Run,
         })
     }
 
@@ -1662,70 +1983,36 @@ impl<'a> Planner<'a> {
     pub fn prepare(&self, index: usize) -> Result<PlanNode> {
         let node = self.nodes.get(index).context("unknown build action")?;
         let action = match &node.action {
-            action @ Action::Compile { .. } => self.compile_action(action, &self.lto[index])?,
+            Action::Compile { .. } => self.compile_action(index)?,
             Action::Script {
                 unit,
-                compiler,
-                stdout,
-                stderr,
-                out,
-            } => self.script_action(*unit, *compiler, stdout, stderr, out)?,
-            Action::Publish {
-                source,
-                destination,
-            } => PlanAction::Publish {
-                source: path(source)?,
-                destination: path(destination)?,
+                execution: ScriptExecution::Process { compiler },
+            } => self.script_action(*unit, *compiler)?,
+            Action::Script {
+                unit,
+                execution: ScriptExecution::Configured { .. },
+            } => PlanAction::CreateDirectory {
+                path: path(&self.script_state(*unit)?.out)?,
+            },
+            Action::Publish { compiler } => PlanAction::Publish {
+                artifacts: self.nodes[*compiler]
+                    .outputs
+                    .iter()
+                    .zip(&node.outputs)
+                    .map(|(source, destination)| {
+                        Ok(ArtifactPublication {
+                            source: path(source)?,
+                            destination: path(destination)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
             },
             Action::Rustdoc { unit, target, test } => self.rustdoc_action(*unit, *target, *test)?,
-            Action::Run { unit, compiler } => {
-                let executable = self.nodes[*compiler]
-                    .outputs
-                    .first()
-                    .context("missing test executable")?;
-                let Action::Compile { target, test, .. } = self.nodes[*compiler].action else {
-                    bail!("invalid test compiler")
-                };
-                let target = self.target(*unit, target);
-                let executable =
-                    if self.options.mode == Mode::Run && target.kind == TargetKind::Binary {
-                        &self.binaries[*unit][&target.name].1
-                    } else {
-                        executable
-                    };
-                let mut env = self.env(*unit, target);
-                if let Some(output) = self.read_script(*unit)? {
-                    env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
-                }
-                env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
-                let host = self.host(*unit, false);
-                self.runtime_libraries(
-                    *unit,
-                    host,
-                    dependency_kinds(target, false, test),
-                    &mut env,
-                )?;
-                let platform = if host {
-                    &self.toolchain.host
-                } else {
-                    &self.toolchain.target
-                };
-                let cwd = &self.unit_manifest(*unit).root;
-                let (executable, arguments) =
-                    if let Some((runner, mut arguments)) = self.settings.runner(platform, cwd)? {
-                        arguments.push(executable.as_os_str().to_owned());
-                        arguments.extend(self.options.trailing.iter().cloned());
-                        (runner, arguments)
-                    } else {
-                        (executable.clone(), self.options.trailing.clone())
-                    };
-                PlanAction::Process {
-                    command: command(&executable, cwd, arguments, env)?,
-                    stdout: None,
-                    stderr: None,
-                    inherit_stdin: self.options.mode == Mode::Run,
-                }
-            }
+            Action::Run {
+                unit,
+                compiler,
+                publication,
+            } => self.run_action(*unit, *compiler, *publication)?,
         };
         let mut directories = node
             .outputs
@@ -1740,9 +2027,6 @@ impl<'a> Planner<'a> {
             )
         {
             directories.push(path(&self.intermediate.join("test-tmp"))?);
-        }
-        if let Action::Script { out, .. } = &node.action {
-            directories.push(path(out)?);
         }
         Ok(PlanNode {
             label: node.label.clone(),
@@ -1762,13 +2046,47 @@ impl<'a> Planner<'a> {
     ///
     /// # Errors
     /// Invalid action ID or unreadable or malformed build-script output.
-    pub fn complete(&self, index: usize) -> Result<()> {
+    pub fn complete(&self, index: usize, completion: PlanCompletion) -> Result<()> {
         let node = self.nodes.get(index).context("unknown build action")?;
-        if let Action::Script { stdout, .. } = &node.action {
-            let output = ScriptOutput::read(stdout)?;
-            for warning in output.warnings {
-                eprintln!("warning: {}: {warning}", node.label);
+        match (&node.action, completion) {
+            (
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { .. },
+                },
+                PlanCompletion::BuildScript(completed),
+            ) => {
+                let result = &self.script_capture(*unit)?.result;
+                ensure!(
+                    result.get().is_none(),
+                    "build script completed twice: {}",
+                    node.label
+                );
+                let output = completed
+                    .read_stdout(|reader| ScriptOutput::read(reader))
+                    .with_context(|| format!("parse completed {}", node.label))?;
+                result
+                    .set(Box::new(output))
+                    .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
+                for warning in &result
+                    .get()
+                    .context("missing completed build script result")?
+                    .warnings
+                {
+                    eprintln!("warning: {}: {warning}", node.label);
+                }
             }
+            (
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                },
+                PlanCompletion::Finished,
+            )
+            | (_, PlanCompletion::BuildScript(_)) => {
+                bail!("completion does not match {}", node.label)
+            }
+            (_, PlanCompletion::Finished) => {}
         }
         Ok(())
     }
@@ -1787,6 +2105,15 @@ fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
 }
 
 #[cfg(test)]
+mod configured_scripts_tests;
+#[cfg(test)]
+mod script_inputs_tests;
+#[cfg(test)]
+mod script_profile_tests;
+#[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Lockfile, ResolveOptions, Sources};
@@ -1796,6 +2123,7 @@ mod tests {
     fn lto_policy_distinguishes_final_links_and_library_consumers() {
         let profile = Profile {
             name: "release".into(),
+            release: true,
             options: BTreeMap::from([("lto".into(), "thin".into())]),
         };
         let lib = ["rlib".to_owned()];
@@ -1818,6 +2146,178 @@ mod tests {
             choose_lto(&profile, true, false, &lib, 2),
             LtoPolicy::Object
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_selection_follows_reachable_actions_not_invocation_mode() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let installation = root.join("installation");
+        fs::create_dir_all(installation.join("bin"))?;
+        let compiler = installation.join("bin/rustc");
+        fs::write(
+            &compiler,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n--print=sysroot) printf '%s\\n' '{}' ;;\n-vV) printf 'rustc fixture\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.100.0-nightly\\n' ;;\n'--print cfg') printf 'unix\\n' ;;\n*) exit 42 ;;\nesac\n",
+                installation.display()
+            ),
+        )?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n[lib]\ndoctest=false\n",
+        )?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain =
+            crate::CompilerIdentity::from_root(&root, &installation)?.platforms(None, &settings)?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: true,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        for mode in [Mode::Build, Mode::Test, Mode::Doc, Mode::Clippy] {
+            let options = PlanOptions {
+                mode,
+                ..PlanOptions::default()
+            };
+            let mut selected = Planner::select(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                root.join("intermediate"),
+                root.join("target"),
+            )?;
+            assert_eq!(selected.active_units().collect::<Vec<_>>(), [0]);
+            assert!(selected.planner.clippy.is_none());
+            assert!(selected.planner.rustdoc.is_none());
+            match mode {
+                Mode::Build | Mode::Test => {
+                    selected.planner.resolve_companions(&selected.readiness)?;
+                }
+                Mode::Doc | Mode::Clippy => {
+                    let error = selected
+                        .planner
+                        .resolve_companions(&selected.readiness)
+                        .err()
+                        .context("missing execution companion accepted")?;
+                    let expected = if mode == Mode::Doc {
+                        "rustdoc"
+                    } else {
+                        "native Clippy"
+                    };
+                    assert!(format!("{error:#}").contains(expected));
+                }
+                _ => bail!("unexpected fixture mode"),
+            }
+        }
+        assert!(!root.join("intermediate/clippy-inputs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn selection_is_independent_of_filename_probes_and_publication_cardinality() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[package]
+name = "sccache-tag"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["rlib", "staticlib"]
+"#,
+        )?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let mut toolchain =
+            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        let options = PlanOptions::default();
+        let rustc = std::mem::replace(&mut toolchain.rustc, root.join("nonexistent-rustc"));
+        let selected = Planner::select(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target"),
+        )?;
+        assert_eq!(selected.active_units().collect::<Vec<_>>(), [0]);
+        assert_eq!(selected.readiness.reverse_topological().len(), 2);
+        assert!(selected.planner.file_names.is_empty());
+        assert!(selected.lower().is_err());
+        toolchain.rustc = rustc;
+        let (planner, mut readiness) = Planner::select(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target"),
+        )?
+        .lower()?;
+        let compiler = readiness.take_ready().context("missing compile action")?;
+        readiness.complete(compiler)?;
+        let publication = readiness.take_ready().context("missing publication")?;
+        let prepared = planner.prepare(publication)?;
+        let PlanAction::Publish { artifacts } = &prepared.action else {
+            bail!("expected publication");
+        };
+        assert_eq!(artifacts.len(), 2);
+        for artifact in artifacts {
+            assert!(
+                artifact
+                    .source
+                    .as_bytes()
+                    .windows(b"sccache_tag-".len())
+                    .any(|name| name == b"sccache_tag-")
+            );
+            assert!(
+                artifact
+                    .destination
+                    .as_bytes()
+                    .windows(b"sccache_tag.".len())
+                    .any(|name| name == b"sccache_tag.")
+            );
+        }
+        prepared.validate()?;
+        readiness.complete(publication)?;
+        assert!(readiness.is_complete());
+        Ok(())
     }
 
     #[test]
@@ -1846,7 +2346,8 @@ default-run = "shared"
         }
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let toolchain = Toolchain::discover(&root, None, None, None, false, false, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::default(),
@@ -1872,7 +2373,7 @@ default-run = "shared"
             flags: BTreeSet::from([crate::PlanFlag::AllTargets]),
             ..PlanOptions::default()
         };
-        let planner = Planner::new(
+        let (planner, _) = Planner::select(
             &graph,
             &workspace,
             &settings,
@@ -1880,7 +2381,8 @@ default-run = "shared"
             &all,
             intermediate.clone(),
             final_root.clone(),
-        )?;
+        )?
+        .lower()?;
         let outputs = planner
             .nodes
             .iter()
@@ -1899,7 +2401,7 @@ default-run = "shared"
             mode: Mode::Run,
             ..PlanOptions::default()
         };
-        let planner = Planner::new(
+        let (planner, _) = Planner::select(
             &graph,
             &workspace,
             &settings,
@@ -1907,7 +2409,8 @@ default-run = "shared"
             &run,
             intermediate,
             final_root,
-        )?;
+        )?
+        .lower()?;
         let runs = planner
             .nodes
             .iter()
@@ -1918,15 +2421,278 @@ default-run = "shared"
         Ok(())
     }
 
+    fn assert_thin_lto(planner: &Planner<'_>, ready: &BuildGraph) {
+        let policy = |package: &str, kind: TargetKind| {
+            ready.reverse_topological().find_map(|index| {
+                if let Action::Compile { unit, target, .. } = planner.nodes[index].action
+                    && planner.unit_manifest(unit).package.name == package
+                    && planner.target(unit, target).kind == kind
+                {
+                    Some(&planner.lto[index])
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(
+            policy("native-plan-fixture", TargetKind::Binary),
+            Some(&LtoPolicy::Run("thin".into()))
+        );
+        assert_eq!(
+            policy("native-lib", TargetKind::Library),
+            Some(&LtoPolicy::Bitcode)
+        );
+        assert_eq!(
+            policy("fixture-derive", TargetKind::Library),
+            Some(&LtoPolicy::Object)
+        );
+    }
+
+    fn assert_script_completion(planner: &Planner<'_>, index: usize) -> Result<()> {
+        let Action::Script { unit, .. } = &planner.nodes[index].action else {
+            bail!("not a script action");
+        };
+        let state = planner.script_state(*unit)?;
+        let capture = planner.script_capture(*unit)?;
+        let stdout = &capture.stdout;
+        fs::create_dir_all(&state.out)?;
+        fs::write(&capture.stderr, b"")?;
+        let completion = || -> Result<PlanCompletion> {
+            Ok(PlanCompletion::BuildScript(
+                sccache_build::ScriptCompletion {
+                    tree: fs::File::open(&state.out)?,
+                    stdout: fs::File::open(stdout)?,
+                    stderr: fs::File::open(&capture.stderr)?,
+                },
+            ))
+        };
+        assert!(planner.script_result(*unit).is_err());
+        fs::write(stdout, b"cargo::error=broken\n")?;
+        assert!(planner.complete(index, PlanCompletion::Finished).is_err());
+        assert!(planner.complete(index, completion()?).is_err());
+        assert!(planner.script_result(*unit).is_err());
+        fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-env=SCCACHE_EXPERIMENTAL_CANONICAL_RUST=0\ncargo::rustc-env=CARGO_MAKEFLAGS=stale\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
+        let completed = completion()?;
+        let duplicate = completion()?;
+        fs::remove_file(stdout)?;
+        planner.complete(index, completed)?;
+        let output = planner.script_result(*unit)?.context("missing result")?;
+        assert_eq!(output.env["TEST_VALUE"], "123");
+        assert!(planner.complete(index, duplicate).is_err());
+        let output = planner
+            .script_result(*unit)?
+            .context("result disappeared")?;
+        assert_eq!(output.env["TEST_VALUE"], "123");
+        assert!(
+            matches!(output.links.as_slice(), [LinkDirective::Search(a),LinkDirective::Search(b)] if a == "native=/a" && b == "native=/b")
+        );
+        Ok(())
+    }
+
+    fn assert_script_consumer(
+        planner: &Planner<'_>,
+        index: usize,
+        command: &CommandSpec,
+    ) -> Result<()> {
+        let Action::Compile {
+            unit,
+            script: false,
+            ..
+        } = planner.nodes[index].action
+        else {
+            return Ok(());
+        };
+        if planner.script_result(unit)?.is_some() {
+            assert_eq!(
+                command
+                    .environment
+                    .get(b"TEST_VALUE".as_slice())
+                    .map(Vec::as_slice),
+                Some(b"123".as_slice())
+            );
+            assert_eq!(
+                command
+                    .environment
+                    .get(b"SCCACHE_EXPERIMENTAL_CANONICAL_RUST".as_slice())
+                    .map(Vec::as_slice),
+                Some(b"1".as_slice())
+            );
+            assert!(
+                !command
+                    .environment
+                    .contains_key(b"CARGO_MAKEFLAGS".as_slice())
+            );
+            let searches = command
+                .arguments
+                .windows(2)
+                .filter_map(|pair| {
+                    (pair[0] == b"-L" && matches!(pair[1].as_slice(), b"native=/a" | b"native=/b"))
+                        .then_some(pair[1].as_slice())
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                searches
+                    .windows(2)
+                    .any(|pair| pair == [b"native=/a", b"native=/b"])
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_dispatch(
+        planner: &Planner<'_>,
+        mut ready: BuildGraph,
+        active: &BTreeSet<usize>,
+    ) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        while let Some(index) = ready.take_ready() {
+            let node = &planner.nodes[index];
+            assert!(node.deps.iter().all(|dep| seen.contains(dep)));
+            if let Action::Script {
+                unit,
+                execution: ScriptExecution::Process { .. },
+            } = node.action
+            {
+                let stdout = &planner.script_capture(unit)?.stdout;
+                fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
+                fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
+            }
+            let prepared = planner.prepare(index)?;
+            prepared.validate()?;
+            if let PlanAction::Compile { command }
+            | PlanAction::BuildScript { command, .. }
+            | PlanAction::Process { command, .. } = &prepared.action
+            {
+                assert_eq!(command.umask, planner.options.umask);
+                assert!(command.stdin.is_none());
+            }
+            if let PlanAction::Compile { command } = &prepared.action {
+                assert_script_consumer(planner, index, command)?;
+                assert!(
+                    command
+                        .arguments
+                        .windows(2)
+                        .any(|pair| pair[0] == b"--check-cfg" && pair[1] == b"cfg(docsrs,test)")
+                );
+            }
+            assert_eq!(
+                prepared.dependencies,
+                node.deps.iter().copied().collect::<Vec<_>>()
+            );
+            if let Action::Compile { unit, target, .. } = &node.action
+                && planner.target(*unit, *target).kind == TargetKind::Test
+            {
+                assert!(
+                    planner.binary_publications[*unit]
+                        .iter()
+                        .all(|p| seen.contains(p))
+                );
+            }
+            if matches!(
+                node.action,
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                }
+            ) {
+                assert_script_completion(planner, index)?;
+            } else {
+                planner.complete(index, PlanCompletion::Finished)?;
+            }
+            seen.insert(index);
+            ready.complete(index)?;
+        }
+        assert!(ready.is_complete());
+        assert_eq!(&seen, active);
+        Ok(())
+    }
+
+    fn assert_lowered_state(planner: &Planner<'_>, active: &BTreeSet<usize>) -> Result<()> {
+        let mut profiles = BTreeSet::new();
+        let mut scripts = BTreeSet::new();
+        let mut compilers = BTreeSet::new();
+        for &index in active {
+            match planner.nodes[index].action {
+                Action::Compile {
+                    unit,
+                    target,
+                    test,
+                    metadata,
+                    script,
+                } => {
+                    compilers.insert(index);
+                    profiles.insert(planner.profile_key(unit, script));
+                    // Independently resolve the same effective profile rather than consulting the cache.
+                    let expected = planner.resolve_profile(unit, script)?;
+                    let actual = planner.profile(unit, script)?;
+                    assert_eq!(actual.options, expected.options);
+                    assert_eq!(actual.name, expected.name);
+                    assert_eq!(actual.release, expected.release);
+                    assert_eq!(
+                        planner.compiler_tag(index)?,
+                        planner.compile_tag(
+                            unit,
+                            planner.target(unit, target),
+                            test,
+                            metadata,
+                            planner.host(unit, script),
+                            &expected
+                        )?
+                    );
+                }
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { compiler },
+                } => {
+                    profiles.insert(planner.profile_key(unit, false));
+                    scripts.insert(unit);
+                    let expected = planner
+                        .intermediate
+                        .join("scripts")
+                        .join(planner.compiler_tag(compiler)?);
+                    assert_eq!(planner.script_state(unit)?.out, expected.join("out"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            planner
+                .compiler_tags
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            compilers
+        );
+        assert_eq!(
+            planner
+                .script_states
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            scripts
+        );
+        assert_eq!(
+            planner
+                .effective_profiles
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            profiles
+        );
+        Ok(())
+    }
+
     #[test]
     fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = Path::new(".")
             .join("../../tests/fixtures/native-plan")
             .canonicalize()?;
         let temp = tempfile::tempdir()?;
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
-        let settings = Settings::default();
-        let toolchain = Toolchain::discover(&fixture, None, None, None, false, false, &settings)?;
+        let mut settings = Settings::default();
+        settings.document = toml::from_str("[profile.dev]\nlto = \"thin\"\n")?;
+        let toolchain =
+            crate::CompilerIdentity::discover(&fixture, None, None)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,
@@ -1950,6 +2716,7 @@ default-run = "shared"
             let final_root = temp.path().join("target");
             let options = PlanOptions {
                 mode,
+                umask: 0o027,
                 flags: if mode == Mode::Check {
                     BTreeSet::from([crate::PlanFlag::NoDoc, crate::PlanFlag::AllTargets])
                 } else {
@@ -1965,7 +2732,7 @@ default-run = "shared"
                 },
                 ..PlanOptions::default()
             };
-            let planner = Planner::new(
+            let selected = Planner::select(
                 &graph,
                 &workspace,
                 &settings,
@@ -1974,37 +2741,24 @@ default-run = "shared"
                 temp.path().join("intermediate"),
                 final_root.clone(),
             )?;
-            let mut ready = planner.graph()?;
-            let mut seen = BTreeSet::new();
-            while let Some(index) = ready.take_ready() {
-                let node = &planner.nodes[index];
-                assert!(node.deps.iter().all(|dep| seen.contains(dep)));
-                if let Action::Script { stdout, .. } = &node.action {
-                    fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
-                    fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
-                }
-                let prepared = planner.prepare(index)?;
-                assert_eq!(
-                    prepared.dependencies,
-                    node.deps.iter().copied().collect::<Vec<_>>()
-                );
-                if let Action::Compile { unit, target, .. } = &node.action
-                    && planner.target(*unit, *target).kind == TargetKind::Test
-                {
-                    assert!(
-                        planner.binary_publications[*unit]
-                            .iter()
-                            .all(|p| seen.contains(p))
-                    );
-                }
-                planner.complete(index)?;
-                seen.insert(index);
-                ready.complete(index)?;
+            assert!(selected.planner.effective_profiles.is_empty());
+            assert!(selected.planner.compiler_tags.is_empty());
+            assert!(selected.planner.script_states.is_empty());
+            let (planner, ready) = selected.lower()?;
+            let active = ready.reverse_topological().collect::<BTreeSet<_>>();
+            assert_eq!(active.len(), planner.len());
+            assert_lowered_state(&planner, &active)?;
+            if mode == Mode::Build {
+                assert_thin_lto(&planner, &ready);
             }
-            assert!(ready.is_complete());
+            assert_dispatch(&planner, ready, &active)?;
             if mode != Mode::Check {
-                assert!(planner.nodes.iter().any(|node| matches!(&node.action,
-                    Action::Publish { destination, .. } if destination == &final_root.join("native-plan-fixture"))));
+                assert!(planner.nodes.iter().any(|node| {
+                    matches!(node.action, Action::Publish { .. })
+                        && node
+                            .outputs
+                            .contains(&final_root.join("native-plan-fixture"))
+                }));
             }
         }
         Ok(())

@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::build_runtime::ContentId;
 use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
 use crate::compiler::gcc::ArgData::{
     ClangModuleOutput, ClangProfileUse, DepArgumentPath, DepTarget, DiagnosticsColorFlag,
@@ -26,8 +26,7 @@ use crate::compiler::gcc::ArgData::{
     PreprocessorArgumentFlag, PreprocessorArgumentPath, ProfileGenerate, TooHard, TooHardFlag,
     Unhashed, XClang,
 };
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
-use crate::counted_array;
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::mock_command::CommandCreatorSync;
 use async_trait::async_trait;
 use semver::{BuildMetadata, Prerelease, Version};
@@ -47,7 +46,7 @@ pub struct Clang {
     /// String from __VERSION__ macro.
     pub version: Option<String>,
     /// Identity of the assembler used with -fno-integrated-as.
-    pub assembler_digest: Option<String>,
+    pub assembler_digest: Option<ContentId>,
 }
 
 impl Clang {
@@ -82,8 +81,6 @@ impl Clang {
 
 #[async_trait]
 impl CCompilerImpl for Clang {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Clang
     }
@@ -93,8 +90,8 @@ impl CCompilerImpl for Clang {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
-    fn assembler_digest(&self) -> Option<String> {
-        self.assembler_digest.clone()
+    fn assembler_digest(&self) -> Option<ContentId> {
+        self.assembler_digest
     }
     fn parse_arguments(
         &self,
@@ -105,7 +102,7 @@ impl CCompilerImpl for Clang {
         gcc::parse_arguments(
             arguments,
             cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
+            (gcc::ARGS, ARGS),
             self.clangplusplus,
             self.kind(),
         )
@@ -115,7 +112,6 @@ impl CCompilerImpl for Clang {
     where
         T: CommandCreatorSync,
     {
-        let rewrite_includes_only = context.rewrite_includes_only;
         let mut ignorable_whitespace_flags = vec!["-P".to_string()];
 
         // Clang 14 and later support -fminimize-whitespace, which normalizes away non-semantic whitespace which in turn increases cache hit rate.
@@ -128,8 +124,6 @@ impl CCompilerImpl for Clang {
         gcc::preprocess(
             context,
             gcc::GccPreprocessConfig {
-                kind: self.kind(),
-                rewrite_includes_only,
                 ignorable_whitespace_flags,
                 language_to_arg: language_to_clang_arg,
             },
@@ -137,11 +131,11 @@ impl CCompilerImpl for Clang {
         .await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        gcc::generate_compile_commands(context, self.kind(), language_to_clang_arg)
+    ) -> Result<crate::compiler::NativeCommand> {
+        gcc::generate_native_command(context, self.kind(), language_to_clang_arg)
     }
 }
 
@@ -149,15 +143,25 @@ pub const fn language_to_clang_arg(lang: Language) -> Option<&'static str> {
     lang.to_clang_arg()
 }
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     flag!("--analyze", TooHardFlag),
     take_arg!("--analyzer-output", OsString, Separated, TooHard),
     // Config files can include other files; refuse rather than hashing one layer.
     take_arg!("--config", OsString, CanBeSeparated(b'='), TooHard),
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
     take_arg!("--embed-dir", OsString, Concatenated(b'='), TooHard),
-    take_arg!("--extract-api-ignores", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("--hip-device-lib-path", PathBuf, Concatenated(b'='), PassThroughPath),
+    take_arg!(
+        "--extract-api-ignores",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "--hip-device-lib-path",
+        PathBuf,
+        Concatenated(b'='),
+        PassThroughPath
+    ),
     take_arg!("--hip-path", PathBuf, Concatenated(b'='), PassThroughPath),
     flag!("--precompile", ModuleOnlyFlag),
     flag!("--precompile-reduced-bmi", ModuleOnlyFlag),
@@ -166,8 +170,18 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--serialize-diagnostics", OsString, Separated, PassThrough),
     take_arg!("--symbol-graph-dir", OsString, Concatenated(b'='), TooHard),
     take_arg!("--target", OsString, Separated, PassThrough),
-    take_arg!("--vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
-    take_arg!("--warning-suppression-mappings", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "--vfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ), // same as -ivfsoverlay
+    take_arg!(
+        "--warning-suppression-mappings",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     // Note: for clang we must override the dep options from gcc.rs with `CanBeSeparated`.
     take_arg!("-MF", PathBuf, CanBeSeparated, DepArgumentPath),
     take_arg!("-MJ", OsString, CanBeSeparated, TooHard),
@@ -178,67 +192,192 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-Xclang", OsString, Separated, XClang),
     take_arg!("-Xclangas", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
-    take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-debug-info-kind",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
     take_arg!("-dependency-file", PathBuf, Separated, DepArgumentPath),
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
     flag!("-fbuiltin-module-map", TooHardFlag),
-    take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fcodegen-data-generate",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     flag!("-fcolor-diagnostics", DiagnosticsColorFlag),
     flag!("-fcuda-allow-variadic-functions", PassThroughFlag),
     flag!("-fcxx-modules", TooHardFlag),
     take_arg!("-fdebug-compilation-dir", OsString, Separated, PassThrough),
-    take_arg!("-fembed-offload-object", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fexperimental-assignment-tracking", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-fembed-offload-object",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fexperimental-assignment-tracking",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     flag!("-fimplicit-modules", TooHardFlag),
     flag!("-fintegrated-as", IntegratedAs),
     flag!("-fmemory-profile", TooHardFlag),
-    take_arg!("-fmemory-profile-use", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fmemory-profile-use",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-fmemory-profile=", OsString, Concatenated, TooHard),
-    take_arg!("-fmodule-file", OsString, Concatenated(b'='), ExtraHashFileClangModuleFile),
+    take_arg!(
+        "-fmodule-file",
+        OsString,
+        Concatenated(b'='),
+        ExtraHashFileClangModuleFile
+    ),
     take_arg!("-fmodule-header", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-fmodule-map-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fmodule-map-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-fmodule-output", OsString, Concatenated, ClangModuleOutput),
-    take_arg!("-fmodules-cache-path", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fmodules-cache-path",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     flag!("-fmodules-reduced-bmi", PassThroughFlag),
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
-    take_arg!("-fms-secure-hotpatch-functions-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fms-secure-hotpatch-functions-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     flag!("-fno-color-diagnostics", NoDiagnosticsColorFlag),
     flag!("-fno-integrated-as", NoIntegratedAs),
     flag!("-fno-pch-timestamp", PassThroughFlag),
     flag!("-fno-profile-instr-generate", TooHardFlag),
     flag!("-fno-profile-instr-use", TooHardFlag),
-    take_arg!("-fobjc-dispatch-method", OsString, Concatenated(b'='), PassThrough),
-    take_arg!("-foptimization-record-file", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-foptimization-record-passes", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-fobjc-dispatch-method",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "-foptimization-record-file",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
+    take_arg!(
+        "-foptimization-record-passes",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     take_arg!("-fpass-plugin", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fplugin", PathBuf, CanBeConcatenated(b'='), ExtraHashFile),
     flag!("-fprebuilt-implicit-modules", TooHardFlag),
     take_arg!("-fprebuilt-module-path", OsString, Concatenated, TooHard),
     flag!("-fprofile-instr-generate", ProfileGenerate),
     // Note: the PathBuf argument is optional
-    take_arg!("-fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
-    take_arg!("-fprofile-remapping-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fprofile-instr-use",
+        PathBuf,
+        Concatenated(b'='),
+        ClangProfileUse
+    ),
+    take_arg!(
+        "-fprofile-remapping-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     // Note: this overrides the -fprofile-use option in gcc.rs.
-    take_arg!("-fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
-    take_arg!("-frandomize-layout-seed-file", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-blacklist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-system-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsave-optimization-record", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fprofile-use",
+        PathBuf,
+        Concatenated(b'='),
+        ClangProfileUse
+    ),
+    take_arg!(
+        "-frandomize-layout-seed-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-blacklist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-ignorelist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-system-ignorelist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsave-optimization-record",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     take_arg!("-fthin-link-bitcode", OsString, Concatenated(b'='), TooHard),
     take_arg!("-ftime-trace", OsString, Concatenated(b'='), TooHard),
     flag!("-fuse-ctor-homing", PassThroughFlag),
-    take_arg!("-fxray-always-instrument", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fxray-attr-list", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fxray-never-instrument", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fxray-always-instrument",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fxray-attr-list",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fxray-never-instrument",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-gcc-toolchain", OsString, Separated, PassThrough),
     flag!("-gcodeview", PassThroughFlag),
-    take_arg!("-include-pch", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-include-pch",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     flag!("-integrated-as", IntegratedAs),
-    take_arg!("-ivfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-ivfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-load", PathBuf, Separated, ExtraHashFile),
     flag!("-mconstructor-aliases", PassThroughFlag),
     take_arg!("-meabi", OsString, Separated, PassThrough),
@@ -251,15 +390,30 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
     take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),
-    take_arg!("-resource-dir", PathBuf, CanBeSeparated(b'='), PassThroughPath),
+    take_arg!(
+        "-resource-dir",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PassThroughPath
+    ),
     take_arg!("-save-stats", OsString, Concatenated(b'='), TooHard),
     take_arg!("-target", OsString, Separated, PassThrough),
     flag!("-verify", PreprocessorArgumentFlag),
     flag!("-verify-pch", PassThroughFlag),
-    take_arg!("-vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
-    take_arg!("-working-directory", OsString, CanBeSeparated(b'='), TooHard),
+    take_arg!(
+        "-vfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ), // same as -ivfsoverlay
+    take_arg!(
+        "-working-directory",
+        OsString,
+        CanBeSeparated(b'='),
+        TooHard
+    ),
     take_arg!("/winsysroot", PathBuf, CanBeSeparated, PassThroughPath),
-]);
+];
 
 // Maps the `-fprofile-use` argument to the actual path of the
 // .profdata file Clang will try to use.
@@ -1659,30 +1813,24 @@ mod test {
     }
 
     #[test]
-    fn test_compile_clang_cuda_does_not_dist_compile() -> Result<()> {
+    fn test_compile_clang_cuda_does_not_dist_compile() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.cu", "foo.cu.o", Language::Cuda);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, cacheable) = gcc::generate_compile_commands(
+        let command = gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut path_transformer,
                 executable: compiler,
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             },
             CCompilerKind::Clang,
             language_to_clang_arg,
-        )
-        .unwrap();
-        // ClangCUDA cannot be dist-compiled
-        assert!(dist_command.is_none());
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
+        );
+        assert!(command.unwrap_err().to_string().contains("Clang CUDA"));
     }
 }

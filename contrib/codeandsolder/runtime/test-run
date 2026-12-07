@@ -21,4 +21,59 @@ reject --image "$digest" --bind /tmp -- true
 reject --image "$digest" --unknown -- true
 reject --image "$digest" --bind
 reject --image "$digest" --
-echo 'runtime CLI rejects mutable images, protected binds and invalid arguments'
+# No managed host or Docker daemon is required to exercise the asynchronous
+# engine gate. Failure must precede any image selection or launch.
+mkdir "$root/bin" "$root/scratch"
+export PATH="$root/bin:$PATH" TMPDIR="$root/scratch" TEST_ROOT=$root
+cat > "$root/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$1" >> "$TEST_ROOT/docker-calls"
+[[ $1 == info ]] || exit 99
+case $(<"$TEST_ROOT/engine-mode") in
+    rootless) printf '["name=rootless"]\n' ;;
+    failed) exit 42 ;;
+    blocked)
+        printf '%s\n' "$$" > "$TEST_ROOT/probe-pid"
+        exec sleep 60 ;;
+    *) exit 99 ;;
+esac
+MOCK
+chmod +x "$root/bin/docker"
+reject_engine() {
+    local expected=$1 status=0
+    : > "$root/docker-calls"
+    "$here/run" --image "$digest" -- true > "$root/log" 2>&1 || status=$?
+    [[ $status == "$expected" ]] || { cat "$root/log" >&2; exit 1; }
+    [[ $(<"$root/docker-calls") == info ]]
+    [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
+}
+printf 'rootless\n' > "$root/engine-mode"
+reject_engine 69
+rg -q 'Rootful Docker is required' "$root/log"
+printf 'failed\n' > "$root/engine-mode"
+reject_engine 42
+
+# Ensure a planning failure cannot leave a blocked engine probe or scratch
+# behind. The mock profile discovery synchronizes on the started probe,
+# rather than relying on a delay or a particular scheduling order.
+mkdir "$root/runner"
+cp "$here/run" "$root/runner/run"
+cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == manifest ]]
+for _ in {1..100}; do
+    if [[ -s $TEST_ROOT/probe-pid ]]; then exit 43; fi
+    sleep 0.02
+done
+exit 99
+MOCK
+chmod +x "$root/runner/sccache-runtime-profile"
+printf 'blocked\n' > "$root/engine-mode"
+status=0
+timeout 10 "$root/runner/run" --image "$digest" -- true > "$root/log" 2>&1 || status=$?
+[[ $status == 43 ]] || { cat "$root/log" >&2; exit 1; }
+if kill -0 "$(<"$root/probe-pid")" 2>/dev/null; then exit 1; fi
+[[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
+echo 'runtime CLI and engine gate reject invalid arguments, rootless engines, failed probes and clean up on planning failure'

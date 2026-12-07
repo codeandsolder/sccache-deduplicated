@@ -17,18 +17,16 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg, IntoArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
+#[cfg(test)]
+use crate::compiler::cicc;
 use crate::compiler::gcc::ArgData::{
     DepArgumentPath, DoCompilation, ExtraHashFile, Language as LanguageArg, NeedDepTarget,
     PassThrough, PreprocessorArgument, PreprocessorArgumentFlag, PreprocessorArgumentPath, TooHard,
     Unhashed, UnhashedFlag,
 };
-#[cfg(test)]
-use crate::compiler::{Cacheable, cicc};
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
-use crate::counted_array;
+use crate::compiler::{CompilerArguments, Language, gcc};
 #[cfg(test)]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
@@ -88,8 +86,6 @@ pub struct Nvcc {
 
 #[async_trait]
 impl CCompilerImpl for Nvcc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Nvcc
     }
@@ -143,13 +139,8 @@ impl CCompilerImpl for Nvcc {
             );
         }
 
-        let parsed_args = gcc::parse_arguments(
-            &arguments,
-            cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
-            false,
-            self.kind(),
-        );
+        let parsed_args =
+            gcc::parse_arguments(&arguments, cwd, (gcc::ARGS, ARGS), false, self.kind());
 
         match parsed_args {
             CompilerArguments::Ok(mut parsed_args) => {
@@ -275,10 +266,10 @@ impl CCompilerImpl for Nvcc {
         run_input_output(preprocessor_command(), None).await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         Err(anyhow!("NVCC requires a native multi-stage task planner"))
     }
 }
@@ -325,13 +316,20 @@ fn extract_nvcc_threads(args: &mut Vec<OsString>) -> Result<usize> {
     Ok(threads)
 }
 #[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NvccStageCacheability {
+    Yes,
+    No,
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct NvccGeneratedSubcommand {
     pub exe: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
-    pub cacheable: Cacheable,
+    pub cacheable: NvccStageCacheability,
 }
 
 #[cfg(test)]
@@ -473,7 +471,7 @@ where
             // fatbinary and nvlink are not cacheable
             Some("fatbinary" | "nvlink") => (
                 env_vars.clone(),
-                Cacheable::No,
+                NvccStageCacheability::No,
                 Some(&mut final_assembly_group),
             ),
             // cicc and ptxas are cacheable
@@ -492,7 +490,7 @@ where
                     .iter()
                     .find(|arg| cicc::is_cicc_input(OsStr::new(arg)))
                     .and_then(|input| device_compile_groups.get_mut(input));
-                (env_vars.clone(), Cacheable::Yes, group)
+                (env_vars.clone(), NvccStageCacheability::Yes, group)
             }
             Some("ptxas") => {
                 let group = device_compile_groups.values_mut().find(|cmds| {
@@ -513,9 +511,9 @@ where
                         || arg.starts_with("-o=")
                         || arg.starts_with("--output-file=")
                 }) {
-                    Cacheable::Yes
+                    NvccStageCacheability::Yes
                 } else {
-                    Cacheable::No
+                    NvccStageCacheability::No
                 };
                 (env_vars.clone(), cacheable, group)
             }
@@ -531,7 +529,7 @@ where
                 }
                 (
                     env_vars.clone(),
-                    Cacheable::Yes,
+                    NvccStageCacheability::Yes,
                     Some(&mut cuda_front_end_group),
                 )
             }
@@ -574,7 +572,7 @@ where
                         || {
                             (
                                 env_vars.clone(),
-                                Cacheable::No,
+                                NvccStageCacheability::No,
                                 Some(&mut cuda_front_end_group),
                             )
                         },
@@ -584,7 +582,7 @@ where
                                 .insert(out_file.clone(), new_device_compile_group);
                             (
                                 env_vars.clone(),
-                                Cacheable::No,
+                                NvccStageCacheability::No,
                                 device_compile_groups.get_mut(&out_file),
                             )
                         },
@@ -615,7 +613,7 @@ where
                             )))
                             .cloned()
                             .collect::<Vec<_>>(),
-                        Cacheable::Yes,
+                        NvccStageCacheability::Yes,
                         Some(&mut final_assembly_group),
                     )
                 }
@@ -970,20 +968,50 @@ fn remap_generated_filenames(
         .collect::<Vec<_>>()
 }
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     //todo: refactor show_includes into dependency_args
-    take_arg!("--Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
-    take_arg!("--archive-options options", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--Werror",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
+    take_arg!(
+        "--archive-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     flag!("--compile", DoCompilation),
-    take_arg!("--compiler-bindir", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--compiler-options", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "--compiler-bindir",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--compiler-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     flag!("--cubin", DoCompilation),
-    take_arg!("--default-stream", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--default-stream",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--dependency-output", PathBuf, Separated, DepArgumentPath),
     flag!("--device-c", DoCompilation),
     flag!("--device-w", DoCompilation),
     take_arg!("--diag-error", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--diag-suppress", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--diag-suppress",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--diag-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("--expt-extended-lambda", PreprocessorArgumentFlag),
     flag!("--expt-relaxed-constexpr", PreprocessorArgumentFlag),
@@ -991,33 +1019,98 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("--fatbin", DoCompilation),
     take_arg!("--fdevice-time-trace", OsString, CanBeSeparated, TooHard),
     take_arg!("--fdevice-time-trace=", OsString, Concatenated, TooHard),
-    take_arg!("--generate-code", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--generate-code",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     flag!("--generate-dependencies-with-compile", NeedDepTarget),
-    flag!("--generate-nonsystem-dependencies-with-compile", NeedDepTarget),
-    take_arg!("--gpu-architecture", OsString, CanBeSeparated(b'='), PassThrough),
+    flag!(
+        "--generate-nonsystem-dependencies-with-compile",
+        NeedDepTarget
+    ),
+    take_arg!(
+        "--gpu-architecture",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--gpu-code", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--include-path", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "--include-path",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     flag!("--keep", UnhashedFlag),
     take_arg!("--keep-dir", OsString, CanBeSeparated(b'='), Unhashed),
-    take_arg!("--linker-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--maxrregcount", OsString, CanBeSeparated(b'='), PassThrough),
-    flag!("--no-host-device-initializer-list", PreprocessorArgumentFlag),
-    take_arg!("--nvlink-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--options-file", PathBuf, CanBeSeparated(b'='), ExtraHashFile),
+    take_arg!(
+        "--linker-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--maxrregcount",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    flag!(
+        "--no-host-device-initializer-list",
+        PreprocessorArgumentFlag
+    ),
+    take_arg!(
+        "--nvlink-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--options-file",
+        PathBuf,
+        CanBeSeparated(b'='),
+        ExtraHashFile
+    ),
     flag!("--optix-ir", DoCompilation),
     flag!("--ptx", DoCompilation),
-    take_arg!("--ptxas-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--relocatable-device-code", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "--ptxas-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--relocatable-device-code",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     flag!("--save-temps", UnhashedFlag),
-    take_arg!("--system-include", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "--system-include",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     take_arg!("--threads", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("--time", OsString, CanBeSeparated, TooHard),
     take_arg!("--time=", OsString, Concatenated, TooHard),
     take_arg!("--x", OsString, CanBeSeparated(b'='), LanguageArg),
-
-    take_arg!("-Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Werror",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xarchive", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Xcompiler",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xlinker", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xnvlink", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xptxas", OsString, CanBeSeparated(b'='), PassThrough),
@@ -1026,9 +1119,19 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-code", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-cubin", DoCompilation),
     flag!("-dc", DoCompilation),
-    take_arg!("-default-stream", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "-default-stream",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("-diag-error", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-diag-suppress", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "-diag-suppress",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("-diag-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-dw", DoCompilation),
     flag!("-expt-extended-lambda", PreprocessorArgumentFlag),
@@ -1038,7 +1141,12 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-fdevice-time-trace", OsString, CanBeSeparated, TooHard),
     take_arg!("-fdevice-time-trace=", OsString, Concatenated, TooHard),
     take_arg!("-gencode", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-isystem", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "-isystem",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     flag!("-keep", UnhashedFlag),
     take_arg!("-keep-dir", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("-maxrregcount", OsString, CanBeSeparated(b'='), PassThrough),
@@ -1052,7 +1160,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-time", OsString, CanBeSeparated, TooHard),
     take_arg!("-time=", OsString, Concatenated, TooHard),
     take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg),
-]);
+];
 
 #[cfg(test)]
 mod test {
@@ -1459,7 +1567,7 @@ mod test {
             .find(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas"))
             .unwrap();
         assert!(ptxas.args.iter().any(cicc::is_ptxas_input));
-        assert_eq!(Cacheable::Yes, ptxas.cacheable);
+        assert_eq!(NvccStageCacheability::Yes, ptxas.cacheable);
 
         let virtual_ptxas = groups
             .iter()
@@ -1469,7 +1577,7 @@ mod test {
                     && cmd.args.iter().any(|arg| arg == "kernel.compute_120.ptx")
             })
             .expect("missing virtual-only ptxas command");
-        assert_eq!(Cacheable::No, virtual_ptxas.cacheable);
+        assert_eq!(NvccStageCacheability::No, virtual_ptxas.cacheable);
     }
 
     #[test]
@@ -1693,13 +1801,12 @@ mod test {
             host_compiler_version: None,
             version: None,
         }
-        .generate_compile_commands(CCompileContext {
+        .generate_native_command(CCompileContext {
             path_transformer: &mut dist::PathTransformer::new(),
             executable: Path::new("nvcc"),
             parsed_args: &parsed,
             cwd: tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         });

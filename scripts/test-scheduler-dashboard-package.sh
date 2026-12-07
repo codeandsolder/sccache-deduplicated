@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Real compiled executable and optimized WASM; no fake binary or sidecar.
 set -euo pipefail
-(( $# == 2 )) || { echo "usage: $0 <scheduler> <pkg>" >&2; exit 2; }
-binary="$(realpath "$1")"
-assets="$(realpath "$2")"
+(( $# == 1 )) || { echo "usage: $0 <unpacked published dashboard bundle>" >&2; exit 2; }
+bundle="$(realpath "$1")"
+binary="$bundle/sccache"
+assets="$bundle/pkg"
 cd "$(dirname "$0")/.."
 root="$(mktemp -d "$(dirname "$assets")/package-test.XXXXXXXX")"
 trap 'rm -rf "$root"' EXIT
@@ -12,11 +13,13 @@ reject() {
 }
 generation="$("$binary" --peer verify-dashboard --assets "$assets" --source "$PWD")"
 [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]]
-scripts/package-scheduler-dashboard.sh "$binary" "$assets" "$root/dashboard.tar.gz"
-mkdir "$root/unpacked"
-tar -xzf "$root/dashboard.tar.gz" -C "$root/unpacked"
-(cd "$root/unpacked" && sha256sum --strict -c SHA256SUMS)
-test "$("$root/unpacked/sccache" --peer verify-dashboard --assets "$root/unpacked/pkg")" = "$generation"
+# The release build already exercised the successful packaging operation.
+# Qualify its exact transferred bytes, rather than rebuilding an archive
+# with a different optimized test executable on the execution runner.
+(cd "$bundle" && sha256sum --strict -c SHA256SUMS)
+rg -Fxq "dashboard_generation=$generation" "$bundle/build.txt"
+rg -Fxq "source_sha=$(git rev-parse HEAD)" "$bundle/build.txt"
+[[ "$("$binary" --version)" == *"($(git rev-parse HEAD))" ]]
 
 cp -a "$assets" "$root/corrupt"
 printf '\ncorruption' >> "$root/corrupt/sccache-dashboard.css"

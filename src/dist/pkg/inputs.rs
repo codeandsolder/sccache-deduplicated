@@ -7,28 +7,50 @@ use std::{
 
 use fs_err as fs;
 
-use super::InputArchivePaths;
+use super::{InputSource, InputTreePaths};
 use crate::{
     dist::PathTransformer,
-    errors::{Result, anyhow},
+    errors::{Context, Result, anyhow},
 };
 
-#[derive(PartialEq, Eq)]
+/// Independent link consumption wins over any narrower frontend role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputRole {
+    CodegenOnly,
+    RustMetadata,
+    RustArchive,
+    Shared,
+}
+
+impl InputRole {
+    const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Shared, _) | (_, Self::Shared) => Self::Shared,
+            (Self::RustMetadata, Self::RustArchive) | (Self::RustArchive, Self::RustMetadata) => {
+                Self::Shared
+            }
+            (Self::RustMetadata, _) | (_, Self::RustMetadata) => Self::RustMetadata,
+            (Self::RustArchive, _) | (_, Self::RustArchive) => Self::RustArchive,
+            (Self::CodegenOnly, Self::CodegenOnly) => Self::CodegenOnly,
+        }
+    }
+}
+
 struct InputFile {
-    source: PathBuf,
+    source: InputSource,
     generated: Option<Vec<u8>>,
-    codegen_only: bool,
+    role: InputRole,
 }
 
 pub struct CompilerInputs {
-    paths: InputArchivePaths,
+    paths: InputTreePaths,
     files: BTreeMap<String, InputFile>,
 }
 
 impl CompilerInputs {
     pub fn new(transformer: PathTransformer) -> Self {
         Self {
-            paths: InputArchivePaths::new(transformer),
+            paths: InputTreePaths::new(transformer),
             files: BTreeMap::new(),
         }
     }
@@ -38,40 +60,47 @@ impl CompilerInputs {
     }
 
     pub fn file(&mut self, path: &Path, generated: Option<Vec<u8>>) -> Result<()> {
-        self.file_with_role(path, generated, false)
+        self.file_with_role(path, |_| generated, InputRole::Shared)
     }
 
     /// The frontend discovered this file through codegen-only dependency
     /// discovery. Any independent declaration as a link input overrides
     /// this role, even when two spellings resolve to the same file.
     pub fn codegen_file(&mut self, path: &Path) -> Result<()> {
-        self.file_with_role(path, None, true)
+        self.file_with_role(path, |_| None, InputRole::CodegenOnly)
     }
 
     pub(crate) fn file_with_role(
         &mut self,
         path: &Path,
-        generated: Option<Vec<u8>>,
-        codegen_only: bool,
+        generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
+        role: InputRole,
     ) -> Result<()> {
         let (source, destination) = self.paths.file(path)?;
         let input = InputFile {
+            generated: generated(&source.resolved),
             source,
-            generated,
-            codegen_only,
+            role,
         };
         match self.files.entry(destination) {
             Entry::Vacant(entry) => {
                 entry.insert(input);
             }
             Entry::Occupied(mut entry) => {
-                if entry.get().source != input.source || entry.get().generated != input.generated {
+                if entry.get().generated != input.generated {
                     return Err(anyhow!(
                         "conflicting compiler input paths at {}",
                         entry.key()
                     ));
                 }
-                entry.get_mut().codegen_only &= codegen_only;
+                entry
+                    .get_mut()
+                    .source
+                    .merge(input.source)
+                    .with_context(|| {
+                        format!("conflicting compiler input paths at {}", entry.key())
+                    })?;
+                entry.get_mut().role = entry.get().role.merge(role);
             }
         }
         Ok(())
@@ -93,11 +122,13 @@ impl CompilerInputs {
             let path = SandboxPath::new(path)?;
             Ok(root.join(path.as_path().strip_prefix("/")?))
         };
+        self.paths.validate_mapped_directories()?;
+        self.paths.physical.validate_topology()?;
         let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
         for directory in self
             .paths
             .directories
-            .keys()
+            .iter()
             .map(Path::new)
             .chain(self.paths.physical.directories.iter().map(PathBuf::as_path))
             .chain(["/tmp/home", "/proc", "/dev"].map(Path::new))
@@ -112,6 +143,7 @@ impl CompilerInputs {
             MountAccess::Writable,
         )?;
         for (logical, input) in self.files {
+            let source = input.source.resolve()?;
             let path = Path::new(&logical);
             let local = destination(path)?;
             fs::create_dir_all(
@@ -127,11 +159,7 @@ impl CompilerInputs {
                 use std::io::Write as _;
                 placeholder.write_all(&bytes)?;
             } else {
-                plan.bind(
-                    &input.source,
-                    SandboxPath::new(path)?,
-                    MountAccess::ReadOnly,
-                )?;
+                plan.bind(&source, SandboxPath::new(path)?, MountAccess::ReadOnly)?;
             }
         }
         // Install links only after all regular-file and directory creation.
@@ -166,19 +194,31 @@ impl CompilerInputs {
         use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+        self.paths.validate_mapped_directories()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
+        let mut link_metadata = std::collections::BTreeSet::new();
+        let mut link_archives = std::collections::BTreeSet::new();
         let relative = |path: &Path| -> Result<TreePath> {
             TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
         };
         for (destination, input) in self.files {
             let logical = Path::new(&destination);
             let path = relative(logical)?;
-            if input.codegen_only {
-                codegen_only.insert(path.clone());
+            match input.role {
+                InputRole::CodegenOnly => {
+                    codegen_only.insert(path.clone());
+                }
+                InputRole::RustMetadata => {
+                    link_metadata.insert(path.clone());
+                }
+                InputRole::RustArchive => {
+                    link_archives.insert(path.clone());
+                }
+                InputRole::Shared => {}
             }
-            let source = input.source.canonicalize()?;
+            let source = input.source.resolve()?;
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
                 mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
@@ -190,22 +230,17 @@ impl CompilerInputs {
                 )?;
             }
         }
-        for directory in self.paths.directories.keys() {
+        for directory in &self.paths.directories {
             mapping.add_directory(relative(Path::new(directory))?)?;
         }
-        for directory in self.paths.physical.directories {
-            mapping.add_directory(relative(&directory)?)?;
-        }
-        for (path, target) in self.paths.physical.links {
-            mapping.add_symlink(
-                relative(&path)?,
-                target.as_os_str().as_bytes().to_vec(),
-                directories.modified,
-            )?;
-        }
+        self.paths
+            .physical
+            .append_native_topology(&mut mapping, None)?;
         Ok(super::NativeInputPlan {
             mapping,
             codegen_only,
+            link_metadata,
+            link_archives,
             source_prefix_maps: None,
         })
     }
@@ -230,7 +265,23 @@ mod tests {
         inputs.codegen_file(&root.join("sub/../shared"))?;
         inputs.file(&root.join("shared"), None)?;
         inputs.codegen_file(&root.join("shared"))?;
+        inputs.file_with_role(
+            &root.join("sub/../shared"),
+            |_| None,
+            InputRole::RustMetadata,
+        )?;
+        fs::write(root.join("metadata.rmeta"), b"metadata")?;
+        inputs.file_with_role(
+            &root.join("metadata.rmeta"),
+            |_| None,
+            InputRole::RustMetadata,
+        )?;
+        inputs.codegen_file(&root.join("metadata.rmeta"))?;
         let plan = inputs.into_native_input_plan()?;
+        assert_eq!(
+            plan.link_metadata,
+            std::iter::once(TreePath::new(b"workspace/metadata.rmeta".to_vec())?).collect()
+        );
         assert_eq!(
             plan.codegen_only,
             std::iter::once(TreePath::new(b"workspace/source.rs".to_vec())?).collect()
@@ -244,6 +295,32 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn independently_declared_native_input_overrides_rust_archive_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let archive = root.join("lib.rlib");
+        let ordinary = root.join("ordinary.rlib");
+        let alias = root.join("alias");
+        fs::write(&archive, b"same")?;
+        fs::write(&ordinary, b"same")?;
+        std::os::unix::fs::symlink(&archive, &alias)?;
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        inputs.file_with_role(&archive, |_| None, InputRole::RustArchive)?;
+        inputs.file_with_role(&ordinary, |_| None, InputRole::RustArchive)?;
+        inputs.file(&alias, None)?;
+        let plan = inputs.into_native_input_plan()?;
+        let path = TreePath::new(
+            ordinary
+                .strip_prefix("/")?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )?;
+        assert_eq!(plan.link_archives, std::collections::BTreeSet::from([path]));
+        Ok(())
+    }
+
     #[test]
     fn relocated_inputs_preserve_unmapped_symlink_topology() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -294,6 +371,265 @@ mod tests {
             Some(crate::build_runtime::TreeEntry::Symlink { target, .. })
                 if target == workspace.join("source.rs").as_os_str().as_encoded_bytes()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_parent_traversal_preserves_the_workers_actual_coordinates() -> Result<()> {
+        use crate::build_runtime::NativeStore;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let nested = workspace.join("sub/deep");
+        fs::create_dir_all(&nested)?;
+        let source = workspace.join("source");
+        fs::write(&source, b"source")?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/build");
+        transformer.add_root_mapping(workspace.join("sub"), "/other/nested");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&nested.join("../../source"), None)?;
+        inputs.file(&source, None)?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let entries = &prepared.manifest().entries;
+        for path in [
+            "other/nested/deep",
+            "other/nested",
+            "other/source",
+            "build/source",
+        ] {
+            assert!(entries.contains_key(path.as_bytes()), "missing {path}");
+        }
+        let store = NativeStore::open(&root.join("store"))?;
+        let view = prepared
+            .import(&store)?
+            .materialize(&root, &mut || Ok(()))?;
+        assert_eq!(
+            fs::read(view.root().join("other/nested/deep/../../source"))?,
+            b"source"
+        );
+        assert_eq!(fs::read(view.root().join("build/source"))?, b"source");
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_parent_traversal_across_root_keeps_logical_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("project");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(root.join("sibling"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/nested/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        assert_eq!(
+            inputs.directory(&workspace.join("../sibling"))?,
+            "/nested/sibling"
+        );
+        let tree = inputs.into_native_mapping()?.prepare()?;
+        assert!(
+            tree.manifest()
+                .entries
+                .contains_key(b"nested/build".as_slice())
+        );
+        assert!(
+            tree.manifest()
+                .entries
+                .contains_key(b"nested/sibling".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_parent_traversal_uses_kernel_resolution_before_logical_placement() -> Result<()> {
+        use crate::build_runtime::NativeStore;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let target = root.join("outside/deep");
+        fs::create_dir(&workspace)?;
+        fs::create_dir_all(&target)?;
+        fs::write(root.join("outside/source"), b"through symlink")?;
+        fs::write(workspace.join("source"), b"direct path")?;
+        symlink(&target, workspace.join("alias"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/build");
+
+        let mut inputs = CompilerInputs::new(transformer.fork_layout());
+        assert!(
+            inputs
+                .file(&workspace.join("missing/../source"), None)
+                .is_err()
+        );
+        inputs.file(&workspace.join("alias/../source"), None)?;
+        let tree = inputs.into_native_mapping()?.prepare()?;
+        let store = NativeStore::open(&root.join("store"))?;
+        let view = tree.import(&store)?.materialize(&root, &mut || Ok(()))?;
+        assert_eq!(
+            fs::read(view.root().join("build/alias/../source"))?,
+            b"through symlink"
+        );
+
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("alias/../source"), None)?;
+        assert!(inputs.file(&workspace.join("source"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_input_lookup_uses_the_captured_physical_source() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::write(&source, b"original")?;
+        symlink(&source, root.join("alias"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(root.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file_with_role(
+            &root.join("alias"),
+            |resolved| {
+                assert_eq!(resolved, source);
+                Some(b"normalized".to_vec())
+            },
+            InputRole::Shared,
+        )?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let store = crate::build_runtime::NativeStore::open(&root.join("store"))?;
+        let view = prepared
+            .import(&store)?
+            .materialize(&root, &mut || Ok(()))?;
+        assert_eq!(fs::read(view.root().join("build/alias"))?, b"normalized");
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_aliases_are_merged_and_all_observed_spellings_validated() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let first = root.join("first");
+        let second = root.join("second");
+        let actual = root.join("actual");
+        let other = root.join("other");
+        for directory in [&actual, &other] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("file"), b"data")?;
+        }
+        symlink(&actual, &first)?;
+        symlink(&actual, &second)?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(first.clone(), "/build");
+        transformer.add_root_mapping(second.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer.fork_layout());
+        inputs.codegen_file(&first.join("file"))?;
+        inputs.file(&second.join("file"), None)?;
+        assert_eq!(inputs.files.len(), 1);
+        let source = &inputs
+            .files
+            .values()
+            .next()
+            .context("missing merged source")?
+            .source;
+        assert_eq!(source.aliases.len(), 2);
+
+        let mut directories = CompilerInputs::new(transformer);
+        directories.directory(&first)?;
+        directories.directory(&second)?;
+        fs::remove_file(&second)?;
+        symlink(&other, &second)?;
+        for inventory in [inputs, directories] {
+            let error = inventory
+                .into_native_mapping()
+                .err()
+                .context("changed alias accepted")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("input source changed after discovery")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_and_identity_relocated_declarations_share_a_source() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace)?;
+        let file = workspace.join("source");
+        fs::write(&file, b"source")?;
+        let alias = root.join("alias");
+        symlink(&file, &alias)?;
+        for physical_first in [false, true] {
+            let mut transformer = PathTransformer::new();
+            transformer.add_root_mapping(
+                workspace.clone(),
+                workspace.to_str().context("fixture path")?,
+            );
+            let mut inputs = CompilerInputs::new(transformer);
+            let order = if physical_first {
+                [&alias, &file]
+            } else {
+                [&file, &alias]
+            };
+            inputs.codegen_file(order[0])?;
+            inputs.file(order[1], None)?;
+            assert_eq!(inputs.files.len(), 1);
+            let entry = inputs
+                .files
+                .values()
+                .next()
+                .context("missing merged source")?;
+            assert_eq!(entry.source.resolved, file);
+            let plan = inputs.into_native_input_plan()?;
+            assert!(plan.codegen_only.is_empty());
+            let prepared = plan.mapping.prepare()?;
+            let relative = file.strip_prefix("/")?.as_os_str().as_encoded_bytes();
+            assert!(prepared.manifest().entries.contains_key(relative));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_compiler_file_cannot_turn_into_an_unobserved_symlink() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let file = root.join("source");
+        let other = root.join("other");
+        fs::write(&file, b"source")?;
+        fs::write(&other, b"replacement")?;
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        inputs.file(&file, None)?;
+        let mut probe = CompilerInputs::new(PathTransformer::new());
+        probe.file(&file, None)?;
+        fs::remove_file(&file)?;
+        symlink(&other, &file)?;
+        let error = inputs
+            .into_native_mapping()
+            .err()
+            .ok_or_else(|| anyhow!("stale physical file accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("input source changed after discovery")
+        );
+        let probe_root = root.join("probe");
+        fs::create_dir(&probe_root)?;
+        let error = probe
+            .discovery_sandbox(&probe_root)
+            .err()
+            .ok_or_else(|| anyhow!("stale physical probe accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("input source changed after discovery")
+        );
         Ok(())
     }
 

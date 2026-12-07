@@ -12,20 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::FileObjectSource;
-#[cfg(feature = "dist-client")]
-use crate::compiler::DistPackagers;
+use crate::build_runtime::ContentId;
+use crate::compiler::FileObjectSource;
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
-    CompileTransport, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher, CompilerKind,
-    GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
+    ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
+    CompilerKind, GenerateHashKeyContext, HashResult, Language,
 };
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::compiler::{NativePackaging, packaging::CToolchainScope};
 use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{
-    Digest, decode_path, hash_all, run_input_output, strip_basedirs, strip_basedirs_from_arg,
+    CompilerKeyHasher, decode_path, hash_all, run_input_output, strip_basedirs,
+    strip_basedirs_from_arg,
 };
 use async_trait::async_trait;
 use fs_err as fs;
@@ -40,8 +41,11 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
-use super::CacheControl;
-use super::canonical_native::{NativeCargoPaths, relocatable_object};
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use super::DiscoveryIntent;
+use super::NativeEligibility;
+use super::c_tokens::{identifier_continue, word_at, word_len};
+use super::canonical_native::{NativeCargoPaths, PreprocessedAnalysis, relocatable_object};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -50,7 +54,7 @@ where
     I: CCompilerImpl,
 {
     executable: PathBuf,
-    executable_digest: String,
+    executable_digest: ContentId,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     script_driver: bool,
     compiler: I,
@@ -67,7 +71,7 @@ where
     original_arguments: Vec<OsString>,
     stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
-    executable_digest: String,
+    executable_digest: ContentId,
     compiler: I,
 }
 
@@ -123,8 +127,6 @@ pub struct ParsedArguments {
     pub profile_generate: bool,
     /// The color mode.
     pub color_mode: ColorMode,
-    /// arguments are incompatible with `rewrite_includes_only`
-    pub suppress_rewrite_includes_only: bool,
 }
 
 #[cfg(test)]
@@ -155,7 +157,6 @@ impl ParsedArguments {
             msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
-            suppress_rewrite_includes_only: false,
         }
     }
 }
@@ -180,8 +181,7 @@ fn native_codegen_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
 /// that received the compile request, independent of its chosen worker.
 #[derive(Debug, Clone)]
 pub struct NativeCodegenResolution {
-    fingerprint: String,
-    #[cfg(feature = "dist-client")]
+    fingerprint: ContentId,
     /// Exact compiler-observed target state, not merely a CPU model name.
     /// Apply after the original non-native options so user overrides survive
     /// Clang's driver-to-cc1 argument reordering.
@@ -189,7 +189,6 @@ pub struct NativeCodegenResolution {
 }
 
 impl NativeCodegenResolution {
-    #[cfg(feature = "dist-client")]
     pub fn rewrite_arguments(&self, args: Vec<OsString>) -> Vec<OsString> {
         let mut resolved = args
             .into_iter()
@@ -652,11 +651,8 @@ impl DirectTargetArguments {
             probe: Vec::new(),
             separator: None,
         };
-        for arg in ArgsIter::new(
-            result.original.iter().cloned(),
-            (&gcc::ARGS[..], &clang::ARGS[..]),
-        )
-        .with_double_dashes()
+        for arg in ArgsIter::new(result.original.iter().cloned(), (gcc::ARGS, clang::ARGS))
+            .with_double_dashes()
         {
             let arg = arg?;
             if let Argument::UnknownFlag(flag) = &arg
@@ -1078,16 +1074,13 @@ where
     let flags = native_driver_replacement(driver_line, kind, &native_args)?;
     // The resolved effective CPU switches are the input. Driver transcript
     // paths, including -fdebug-compilation-dir, are not CPU information.
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.update(b"sccache-native-target-resolution-v5\0");
     for flag in &flags {
         digest.delimiter(flag.as_encoded_bytes());
     }
-    #[cfg(not(feature = "dist-client"))]
-    let _ = flags;
     Ok(Some(NativeCodegenResolution {
         fingerprint: digest.finish(),
-        #[cfg(feature = "dist-client")]
         explicit_args: flags,
     }))
 }
@@ -1103,25 +1096,73 @@ impl ParsedArguments {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 struct SourceReplay {
-    opaque_executable: bool,
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
     prefix_maps: pkg::SourcePrefixMaps,
 }
 
+/// Retain only the payload the selected execution path actually consumes.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+enum CSourceInput {
+    Replay {
+        files: std::collections::BTreeSet<PathBuf>,
+        directories: std::collections::BTreeSet<PathBuf>,
+        stdin: Option<Arc<[u8]>>,
+        prefix_maps: pkg::SourcePrefixMaps,
+    },
+    File {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Stdin(Arc<[u8]>),
+    CanonicalAssembly(Vec<u8>),
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CSourceInput {
+    fn new(
+        replay: Option<SourceReplay>,
+        assembly: Option<Vec<u8>>,
+        preprocessed: Vec<u8>,
+        cwd: &Path,
+        input: &Path,
+    ) -> Self {
+        match (replay, assembly) {
+            (Some(replay), _) => Self::Replay {
+                files: replay.paths.files,
+                directories: replay.paths.directories,
+                stdin: replay.stdin,
+                prefix_maps: replay.prefix_maps,
+            },
+            (None, Some(assembly)) => Self::CanonicalAssembly(assembly),
+            (None, None) if input == Path::new("-") => Self::Stdin(preprocessed.into()),
+            (None, None) => Self::File {
+                path: cwd.join(input),
+                bytes: preprocessed,
+            },
+        }
+    }
+
+    fn stdin(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Replay { stdin, .. } => stdin.clone(),
+            Self::Stdin(bytes) => Some(Arc::clone(bytes)),
+            Self::File { .. } | Self::CanonicalAssembly(_) => None,
+        }
+    }
+}
+
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
-    allow_dist: bool,
+    eligibility: NativeEligibility,
     native_resolution: Option<NativeCodegenResolution>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
-    #[cfg(feature = "dist-client")]
-    canonical_section_assembly: bool,
-    #[cfg(feature = "dist-client")]
-    preprocessed_input: Vec<u8>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    source_replay: Option<SourceReplay>,
+    source: CSourceInput,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    known_executables: Option<HashSet<PathBuf>>,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -1153,6 +1194,34 @@ pub enum CCompilerKind {
     TaskingVX,
 }
 
+impl CCompilerKind {
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Gcc,
+        Self::Clang,
+        Self::Diab,
+        Self::Msvc,
+        Self::Nvcc,
+        Self::CudaFE,
+        Self::Cicc,
+        Self::Ptxas,
+        Self::Nvhpc,
+        Self::TaskingVX,
+    ];
+}
+
+/// Line markers are part of the executable preprocessed input contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreprocessMode {
+    PreserveSourceLocations,
+    NormalizeForKey,
+}
+
+impl PreprocessMode {
+    pub(super) const fn preserves_locations(self, profile_generate: bool) -> bool {
+        matches!(self, Self::PreserveSourceLocations) || profile_generate
+    }
+}
+
 pub struct CPreprocessContext<'a, T> {
     pub stdin: Option<&'a [u8]>,
     pub creator: &'a T,
@@ -1160,8 +1229,7 @@ pub struct CPreprocessContext<'a, T> {
     pub parsed_args: &'a ParsedArguments,
     pub cwd: &'a Path,
     pub env_vars: &'a [(OsString, OsString)],
-    pub may_dist: bool,
-    pub rewrite_includes_only: bool,
+    pub(super) mode: PreprocessMode,
 }
 
 pub struct CCompileContext<'a> {
@@ -1170,50 +1238,13 @@ pub struct CCompileContext<'a> {
     pub parsed_args: &'a ParsedArguments,
     pub cwd: &'a Path,
     pub env_vars: &'a [(OsString, OsString)],
-    pub rewrite_includes_only: bool,
     pub native_resolution: Option<&'a NativeCodegenResolution>,
     pub native_source: bool,
-}
-
-impl CCompileContext<'_> {
-    pub(super) fn local_command(&self, arguments: Vec<OsString>) -> SingleCompileCommand {
-        SingleCompileCommand {
-            executable: self.executable.to_owned(),
-            arguments,
-            env_vars: self.env_vars.to_owned(),
-            cwd: self.cwd.to_owned(),
-        }
-    }
-}
-
-pub type CCompileCommands<C> = Result<(C, Option<dist::CompileCommand>, Cacheable)>;
-
-/// Construct a local-only frontend command using the shared -o convention.
-pub(super) fn local_dash_o_compile_commands(
-    context: &CCompileContext<'_>,
-) -> CCompileCommands<SingleCompileCommand> {
-    trace!("compile");
-    let parsed = context.parsed_args;
-    let output = parsed
-        .outputs
-        .get("obj")
-        .context("Missing object file output")?;
-    let mut arguments = vec![
-        parsed.compilation_flag.clone(),
-        parsed.input.clone().into(),
-        "-o".into(),
-        output.path.as_os_str().into(),
-    ];
-    arguments.extend_from_slice(&parsed.preprocessor_args);
-    arguments.extend_from_slice(&parsed.unhashed_args);
-    arguments.extend_from_slice(&parsed.common_args);
-    Ok((context.local_command(arguments), None, Cacheable::Yes))
 }
 
 /// An interface to a specific C compiler.
 #[async_trait]
 pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
-    type LocalCommand: CompileCommandImpl;
     /// Return the kind of compiler.
     fn kind(&self) -> CCompilerKind;
     /// Return true iff this is g++ or clang++.
@@ -1222,7 +1253,7 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn version(&self) -> Option<String>;
     /// Return the identity of the assembler the compiler would run, when it
     /// runs one at all.
-    fn assembler_digest(&self) -> Option<String> {
+    fn assembler_digest(&self) -> Option<ContentId> {
         None
     }
     /// Determine whether `arguments` are supported by this compiler.
@@ -1238,10 +1269,10 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         T: CommandCreatorSync;
     /// Generate a command that can be used to invoke the C compiler to perform
     /// the compilation.
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand>;
+    ) -> Result<crate::compiler::NativeCommand>;
 }
 
 impl<I> CCompiler<I>
@@ -1262,16 +1293,12 @@ where
 
         Ok(Self {
             executable,
-            executable_digest: {
-                if let Some(version) = compiler.version() {
-                    let mut m = Digest::new();
-                    m.update(digest.as_bytes());
-                    m.update(version.as_bytes());
-                    m.finish()
-                } else {
-                    digest
-                }
-            },
+            executable_digest: compiler.version().map_or(digest, |version| {
+                let mut m = CompilerKeyHasher::new();
+                m.update(digest.as_bytes());
+                m.update(version.as_bytes());
+                m.finish()
+            }),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             script_driver,
             compiler,
@@ -1327,13 +1354,60 @@ where
     }
 }
 
+// GCC accepts a dependency operand across forwarding wrappers. Clang
+// translates a comma -MD/-MMD pair at driver level; other forwarded
+// dependency options reach its frontend. The original argv is never
+// reconstructed, so driver-specific target and sidecar behavior survives.
+fn dependency_forwarding_only(kind: CCompilerKind, forwarded: &[(OsString, bool)]) -> bool {
+    use super::gcc::{ForwardedDependencyOption, forwarded_dependency_option};
+    let gcc = kind == CCompilerKind::Gcc;
+    let mut operand = None;
+    for (value, comma) in forwarded {
+        let bytes = value.as_encoded_bytes();
+        let mut tokens = bytes.split(|&byte| *comma && byte == b',');
+        let mut first = true;
+        while let Some(token) = tokens.next() {
+            if let Some(accept_option_like) = operand.take() {
+                // A response file can be expanded before a frontend sees
+                // the operand, and an ambiguous option must not become
+                // an unclassified frontend switch.
+                if token.is_empty()
+                    || token.starts_with(b"@")
+                    || (!accept_option_like && token.starts_with(b"-") && token != b"-")
+                {
+                    return false;
+                }
+            } else {
+                match forwarded_dependency_option(token, gcc, *comma) {
+                    Some(ForwardedDependencyOption::Flag) => {}
+                    Some(ForwardedDependencyOption::Operand) => {
+                        operand = Some(
+                            (gcc && token != b"-dependency-file")
+                                || (!gcc && matches!(token, b"-MT" | b"-MQ" | b"-dependency-file"))
+                                || (!gcc
+                                    && *comma
+                                    && first
+                                    && matches!(token, b"-MD" | b"-MMD")
+                                    && tokens.clone().count() == 1),
+                        );
+                    }
+                    None => return false,
+                }
+            }
+            first = false;
+        }
+    }
+    operand.is_none()
+}
+
 /// Recognize explicit no-codegen driver queries before the compilation
 /// parser rejects them. Parse option operands, so an output filename or
 /// a forwarded option named "-E" is not mistaken for preprocessing.
 pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
     use super::{
         args::{ArgsIter, Argument},
-        clang, gcc,
+        clang,
+        gcc::{self, ArgData},
     };
     if args.len() == 1 {
         let arg = args[0].to_string_lossy();
@@ -1351,14 +1425,22 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         return false;
     }
     let mut query = false;
-    for arg in
-        ArgsIter::new(args.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..])).with_double_dashes()
-    {
+    let mut preprocessing = false;
+    let mut dependency_forwarding = Vec::new();
+    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
         let Ok(arg) = arg else {
             return false;
         };
-        let spelling = arg.to_os_string();
-        let bytes = spelling.as_encoded_bytes();
+        if let Argument::WithValue(
+            flag @ ("-Wp" | "-Xpreprocessor"),
+            ArgData::PreprocessorArgument(value),
+            _,
+        ) = arg
+        {
+            dependency_forwarding.push((value, flag == "-Wp"));
+            continue;
+        }
+        let bytes = arg.flag_or_raw().as_encoded_bytes();
         // These options allow an invocation to select a different frontend,
         // rewrite driver arguments or run an arbitrary compiler plugin.
         if [
@@ -1377,11 +1459,12 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         ]
         .iter()
         .any(|prefix| bytes.starts_with(prefix))
+            && !matches!(&arg, Argument::Raw(_))
         {
             return false;
         }
         match arg {
-            Argument::Flag("-E" | "-M" | "-MM", _) => query = true,
+            Argument::Flag("-E" | "-M" | "-MM", _) => preprocessing = true,
             Argument::UnknownFlag(flag)
                 if flag == "-###"
                     || matches!(
@@ -1395,7 +1478,11 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
             _ => {}
         }
     }
-    query
+    if preprocessing {
+        dependency_forwarding_only(kind, &dependency_forwarding)
+    } else {
+        query && dependency_forwarding.is_empty()
+    }
 }
 
 // A forwarded assembler version query is still a driver action. Run the
@@ -1411,7 +1498,7 @@ fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
     let mut forwarded = Vec::new();
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     {
@@ -1471,7 +1558,7 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     let mut inputs = 0;
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     {
@@ -1555,7 +1642,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        policy: super::CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let kind = self.compiler.kind();
         if is_driver_query(kind, arguments) {
@@ -1563,17 +1649,15 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         }
         let parsed = self.compiler.parse_arguments(arguments, cwd, env_vars);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if policy == super::CompilerCachePolicy::Native
-            && matches!(
-                self.compiler.kind(),
-                CCompilerKind::Gcc | CCompilerKind::Clang
-            )
-            && (self.script_driver
-                || matches!(parsed, CompilerArguments::NotCompilation)
-                || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
-                || assembler_information_query(arguments, cwd)
-                || requires_exact_driver(arguments, cwd)
-                || matches!(&parsed, CompilerArguments::Ok(args) if
+        if matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && (self.script_driver
+            || matches!(parsed, CompilerArguments::NotCompilation)
+            || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
+            || assembler_information_query(arguments, cwd)
+            || requires_exact_driver(arguments, cwd)
+            || matches!(&parsed, CompilerArguments::Ok(args) if
                     args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
                     || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
                         && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
@@ -1586,7 +1670,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 kind,
             )));
         }
-        let _ = policy;
         match parsed {
             CompilerArguments::Ok(mut args) => {
                 // Handle SCCACHE_EXTRAFILES
@@ -1618,7 +1701,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                     original_arguments: arguments.to_vec(),
                     stdin: None,
                     executable: self.executable.clone(),
-                    executable_digest: self.executable_digest.clone(),
+                    executable_digest: self.executable_digest,
                     compiler: self.compiler.clone(),
                 }))
             }
@@ -1663,33 +1746,28 @@ where
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>> {
+    ) -> Result<HashResult> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_digests = context
-            .native
-            .as_ref()
-            .map(super::native::NativePreparation::toolchain_digests);
+        let native = match &context.intent {
+            DiscoveryIntent::Native(preparation) => Some(preparation.clone()),
+            #[cfg(test)]
+            DiscoveryIntent::PlanFixture | DiscoveryIntent::KeyOnly => None,
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_identity = native_digests.is_some();
+        let native_identity = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
         let GenerateHashKeyContext {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native,
+            intent,
             creator,
             cwd,
             env_vars,
-            may_dist,
             pool,
-            rewrite_includes_only,
-            storage,
-            cache_control,
+            session,
             ..
         } = context;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let original_environment = native_identity.then(|| env_vars.clone());
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let original_cache_control = cache_control;
         let env_vars = if native_identity {
             super::c_driver_environment::normalize(
                 creator,
@@ -1725,9 +1803,6 @@ where
         } else {
             false
         };
-        if native_identity {
-            parsed_args.suppress_rewrite_includes_only = true;
-        }
         let canonical_native = NativeCargoPaths::discover(
             &env_vars,
             self.compiler.kind(),
@@ -1736,19 +1811,24 @@ where
         );
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
-            // The native canonical key must see the expanded macro values,
-            // including filename builtins. Send that exact preprocessed stream
-            // to the worker rather than a second, directive-only interpretation.
-            parsed_args.suppress_rewrite_includes_only = true;
         }
 
-        let mut extra_hashes = hash_all(&parsed_args.extra_hash_files, &pool.clone()).await?;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let mut extra_hashes = if let Some(native) = &native {
+            native
+                .hash_files(&parsed_args.extra_hash_files, pool)
+                .await?
+        } else {
+            hash_all(&parsed_args.extra_hash_files, pool).await?
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let mut extra_hashes = hash_all(&parsed_args.extra_hash_files, pool).await?;
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(digests) = native_digests
+        let native_toolchain = if let Some(preparation) = native
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
@@ -1758,6 +1838,7 @@ where
                 kind: self.compiler.kind(),
                 cwd: cwd.clone(),
                 env_vars: env_vars.clone(),
+                known_executables: None,
                 driver_args: parsed_args
                     .common_args
                     .iter()
@@ -1768,8 +1849,10 @@ where
             let language = parsed_args.language;
             let external_assembler = parsed_args.uses_external_assembler;
             Some(
-                pool.spawn_blocking(move || {
-                    packager.compiler_identity(language, external_assembler, &digests)
+                super::preparation::blocking(pool, move || {
+                    use crate::server::activity::{IntervalKind, TraceInterval};
+                    let _interval = TraceInterval::new(IntervalKind::CCompilerIdentity);
+                    packager.compiler_identity(language, external_assembler, &preparation)
                 })
                 .await??,
             )
@@ -1789,7 +1872,7 @@ where
         let (compiler_digest, assembler_digest) = native_toolchain.map_or_else(
             || {
                 (
-                    Cow::Borrowed(self.executable_digest.as_str()),
+                    self.executable_digest,
                     parsed_args
                         .uses_external_assembler
                         .then(|| self.compiler.assembler_digest())
@@ -1798,7 +1881,7 @@ where
             },
             |identity| {
                 extra_hashes.extend(identity.implementation);
-                (Cow::Owned(identity.driver), identity.assembler)
+                (identity.driver, identity.assembler)
             },
         );
         let native_resolution = native_codegen_resolution(
@@ -1810,16 +1893,18 @@ where
             self.compiler.kind(),
         )
         .await;
-        let mut cache_control = cache_control;
+        let mut eligibility = NativeEligibility::Ready;
         if let Ok(Some(resolution)) = &native_resolution {
             if !native_identity {
-                extra_hashes.push(resolution.fingerprint.clone());
+                extra_hashes.push(resolution.fingerprint);
             }
         } else if let Err(error) = &native_resolution {
             warn!(
                 "Failed to resolve native C/C++ codegen identity; native action cannot be prepared: {error:#}"
             );
-            cache_control = CacheControl::ForceNoCache;
+            eligibility.reject(format!(
+                "unresolved native C/C++ codegen identity: {error:#}"
+            ));
         }
         let native_resolution = native_resolution.ok().flatten();
         let absolute_input_path: Cow<'_, _> = if parsed_args.input.is_absolute() {
@@ -1850,7 +1935,7 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let (source_result, source_replay, env_vars) = if native_source {
+        let (source_result, source_observation, env_vars) = if native_source {
             let arguments = parsed_args
                 .preprocessor_args
                 .iter()
@@ -1867,18 +1952,17 @@ where
             let directory = cwd.clone();
             let query_environment = environment.clone();
             let stdin = self.stdin.clone();
-            let (output, paths) = pool
-                .spawn_blocking(move || {
-                    super::gcc::trace_source_preprocessing(
-                        kind,
-                        &executable,
-                        &args,
-                        &directory,
-                        &query_environment,
-                        stdin.as_deref(),
-                    )
-                })
-                .await??;
+            let (output, paths) = super::preparation::blocking(pool, move || {
+                super::gcc::trace_source_preprocessing(
+                    kind,
+                    &executable,
+                    &args,
+                    &directory,
+                    &query_environment,
+                    stdin.as_deref(),
+                )
+            })
+            .await??;
             let opaque_executable = known_executables.as_ref().is_some_and(|known| {
                 paths.executed_files.iter().any(|path| {
                     path.canonicalize()
@@ -1898,27 +1982,15 @@ where
                 || arguments
                     .iter()
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
-            let prefix_maps = if absolute_identity {
-                Vec::new()
-            } else {
-                let mut maps = NativeCargoPaths::relative_source_maps(
-                    &cwd,
-                    &parsed_args.input,
-                    &paths,
-                    &output.stdout,
-                );
-                if let Some(paths) = &canonical_native {
-                    maps.extend(paths.source_prefix_maps());
-                }
-                maps
-            };
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::audited("c-source-preprocessor-v2");
+            digest.audit_field("options/cwd");
             digest.delimiter(b"native-source-preprocessor-options-v2");
             if absolute_identity {
                 hash_length_prefixed(&mut digest, cwd.as_os_str().as_encoded_bytes());
             }
+            digest.audit_field("options/arguments");
             let options = super::native::source_preprocessor_arguments(
                 &parsed_args.preprocessor_args,
                 &cwd,
@@ -1926,7 +1998,7 @@ where
             )?;
             for arg in super::args::ArgsIter::new(
                 options.iter().cloned(),
-                (&super::gcc::ARGS[..], &super::clang::ARGS[..]),
+                (super::gcc::ARGS, super::clang::ARGS),
             )
             .with_double_dashes()
             {
@@ -1947,6 +2019,7 @@ where
             }
             // PATH and loader selection are represented by the actual
             // compiler implementation and source observation closure.
+            digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
                     || (!opaque && name == "SOURCE_DATE_EPOCH")
@@ -1981,18 +2054,14 @@ where
                     hash_length_prefixed(&mut digest, value.as_encoded_bytes());
                 }
             }
+            digest.audit_field("options/stdin");
             if let Some(stdin) = &self.stdin {
                 hash_length_prefixed(&mut digest, stdin);
             }
             extra_hashes.push(digest.finish());
             (
                 Some(output),
-                Some(SourceReplay {
-                    opaque_executable,
-                    paths,
-                    stdin: self.stdin.clone(),
-                    prefix_maps,
-                }),
+                Some((opaque_executable, paths, absolute_identity)),
                 environment,
             )
         } else if native_identity
@@ -2004,18 +2073,17 @@ where
             let directory = cwd.clone();
             let query_environment = env_vars.clone();
             let stdin = self.stdin.clone();
-            let (output, _) = pool
-                .spawn_blocking(move || {
-                    super::gcc::trace_source_preprocessing(
-                        CCompilerKind::Gcc,
-                        &executable,
-                        &args,
-                        &directory,
-                        &query_environment,
-                        stdin.as_deref(),
-                    )
-                })
-                .await??;
+            let (output, _) = super::preparation::blocking(pool, move || {
+                super::gcc::trace_source_preprocessing(
+                    CCompilerKind::Gcc,
+                    &executable,
+                    &args,
+                    &directory,
+                    &query_environment,
+                    stdin.as_deref(),
+                )
+            })
+            .await??;
             (Some(output), None, env_vars)
         } else {
             (None, None, env_vars)
@@ -2039,8 +2107,11 @@ where
                         parsed_args: &parsed_args,
                         cwd: &cwd,
                         env_vars: &env_vars,
-                        may_dist: may_dist || canonical_native.is_some(),
-                        rewrite_includes_only,
+                        mode: if intent.prepares_native_plan() || canonical_native.is_some() {
+                            PreprocessMode::PreserveSourceLocations
+                        } else {
+                            PreprocessMode::NormalizeForKey
+                        },
                     })
                     .await
             };
@@ -2102,19 +2173,24 @@ where
             std::fs::read(absolute_input_path.as_path())?
         };
 
-        let mut allow_dist = true;
-        let has_assembler_external_input = if matches!(
-            parsed_args.language,
-            Language::Assembler | Language::AssemblerToPreprocess
-        ) {
-            contains_assembler_file_directive(&preprocessor_output)
-        } else {
-            contains_inline_assembler_file_directive(&preprocessor_output)
+        let has_assembler_external_input = {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CInlineAssemblyScan,
+            );
+            if matches!(
+                parsed_args.language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            ) {
+                contains_assembler_file_directive(&preprocessor_output)
+            } else {
+                contains_inline_assembler_file_directive(&preprocessor_output)
+            }
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let additional_executable = source_replay
+        let additional_executable = source_observation
             .as_ref()
-            .is_some_and(|source| source.opaque_executable);
+            .is_some_and(|(opaque, _, _)| *opaque);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
             && (has_assembler_external_input || additional_executable)
@@ -2139,15 +2215,12 @@ where
             )?;
             return hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    native,
+                    intent,
                     creator,
                     cwd,
                     env_vars: original_environment.context("missing native driver environment")?,
-                    may_dist,
                     pool,
-                    rewrite_includes_only,
-                    storage,
-                    cache_control: original_cache_control,
+                    session,
                 })
                 .await;
         }
@@ -2162,7 +2235,7 @@ where
             // same files are available to distributed workers. Other languages can
             // contain assembler directives inside inline-asm strings; decoding those
             // through the front-end is intentionally left to the compiler, so keep
-            // such compilations local and uncached rather than risking stale objects.
+            // such plans rejected rather than risking stale objects.
             if matches!(
                 parsed_args.language,
                 Language::Assembler | Language::AssemblerToPreprocess
@@ -2178,16 +2251,18 @@ where
                     }
                     AssemblerDependencyScan::Incomplete(reason) => {
                         debug!("assembler external-input scan incomplete: {reason}");
-                        cache_control = CacheControl::ForceNoCache;
-                        allow_dist = false;
+                        eligibility.reject(format!(
+                            "assembler external input discovery incomplete: {reason}"
+                        ));
                     }
                 }
             } else {
                 debug!(
-                    "assembler file directive outside an assembly input; disabling cache and dist"
+                    "assembler file directive outside an assembly input; rejecting unresolved native plan"
                 );
-                cache_control = CacheControl::ForceNoCache;
-                allow_dist = false;
+                eligibility.reject(
+                    "inline assembly references external files without a resolved input closure",
+                );
             }
         }
 
@@ -2278,19 +2353,48 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
-        let mapped_input = canonical_native
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relative = source_observation
             .as_ref()
-            .map_or(Cow::Borrowed(preprocessor_output.as_slice()), |paths| {
-                paths.preprocessed_key_bytes(&preprocessor_output)
-            });
-        let key_input = if native_identity {
-            if relocate_native_object {
-                extra_hashes.push("native-relocatable-object-v2".into());
+            .is_some_and(|(_, _, absolute)| !absolute);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let relative = false;
+        let analysis = {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CSourceAnalysis,
+            );
+            PreprocessedAnalysis::new(&preprocessor_output, canonical_native.as_ref(), relative)
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source_replay = source_observation.map(|(_, paths, absolute_identity)| {
+            let prefix_maps = if absolute_identity {
+                Vec::new()
             } else {
+                let mut maps = NativeCargoPaths::relative_source_maps(
+                    &cwd,
+                    &parsed_args.input,
+                    &paths,
+                    analysis.relative_parents,
+                );
+                if let Some(paths) = &canonical_native {
+                    maps.extend(paths.source_prefix_maps());
+                }
+                maps
+            };
+            SourceReplay {
+                paths,
+                stdin: self.stdin.clone(),
+                prefix_maps,
+            }
+        });
+        let mapped_input = analysis.key_bytes;
+        let key_input = if native_identity {
+            if !relocate_native_object {
                 // Some outputs reference a companion by name, or encode the
                 // runtime profiling destination. Preserve only that actual
                 // relationship, never arbitrary source/debug directories.
-                let mut digest = Digest::new();
+                let mut digest = CompilerKeyHasher::new();
                 digest.delimiter(b"native-output-relationships-v1");
                 let mut outputs = parsed_args
                     .outputs
@@ -2308,9 +2412,6 @@ where
                     digest.delimiter(path.as_os_str().as_encoded_bytes());
                 }
                 extra_hashes.push(digest.finish());
-            }
-            if canonical_assembly.is_some() {
-                extra_hashes.push("native-empty-assembly-v1".into());
             }
             canonical_assembly.as_deref().map_or_else(
                 || {
@@ -2336,11 +2437,11 @@ where
         let basedirs = if canonical_native.is_some() || native_identity {
             &[][..]
         } else {
-            storage.basedirs()
+            session.basedirs()
         };
 
         let key = HashKeyParams::new(
-            &compiler_digest,
+            compiler_digest,
             parsed_args.language,
             &common_and_arch_args,
             &key_input,
@@ -2349,7 +2450,10 @@ where
         .with_env_vars(&env_vars)
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(basedirs)
-        .with_assembler_digest(assembler_digest.as_deref())
+        .with_assembler_digest(assembler_digest)
+        .with_native_output_policy(
+            native_identity.then_some((relocate_native_object, canonical_section_assembly)),
+        )
         .with_input_file_name(if canonical_section_assembly {
             None
         } else {
@@ -2358,35 +2462,31 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
-        // A compiler binary may be a symlink to another and so has the same digest, but that means
-        // the toolchain will not contain the correct path to invoke the compiler! Add the compiler
-        // executable path to try and prevent this
-        let weak_toolchain_key = format!(
-            "{}-{}",
-            self.executable.to_string_lossy(),
-            self.executable_digest
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source = CSourceInput::new(
+            source_replay,
+            canonical_assembly,
+            preprocessor_output,
+            &cwd,
+            &parsed_args.input,
         );
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
                 parsed_args,
-                allow_dist,
+                eligibility,
                 native_resolution,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
-                #[cfg(feature = "dist-client")]
-                canonical_section_assembly,
-                #[cfg(feature = "dist-client")]
-                preprocessed_input: canonical_assembly.unwrap_or(preprocessor_output),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                source_replay,
+                source,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                known_executables,
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
                 env_vars,
             }),
-            weak_toolchain_key,
-            cache_control,
         })
     }
 
@@ -2591,31 +2691,19 @@ fn contains_assembler_file_directive(bytes: &[u8]) -> bool {
     !assembler_dependencies_in(bytes).is_empty()
 }
 
-const fn is_c_identifier_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
             pos += 1;
         }
         if bytes.get(pos..pos + 2) == Some(b"/*") {
-            pos += 2;
-            while pos + 1 < bytes.len() && bytes.get(pos..pos + 2) != Some(b"*/") {
-                pos += 1;
-            }
-            pos = (pos + 2).min(bytes.len());
-            continue;
+            pos = memchr::memmem::find(&bytes[pos + 2..], b"*/")
+                .map_or(bytes.len(), |end| pos + end + 4);
+        } else if bytes.get(pos..pos + 2) == Some(b"//") {
+            pos = memchr::memchr(b'\n', &bytes[pos + 2..]).map_or(bytes.len(), |end| pos + end + 2);
+        } else {
+            return pos;
         }
-        if bytes.get(pos..pos + 2) == Some(b"//") {
-            pos += 2;
-            while bytes.get(pos).is_some_and(|byte| *byte != b'\n') {
-                pos += 1;
-            }
-            continue;
-        }
-        return pos;
     }
 }
 
@@ -2652,17 +2740,17 @@ fn skip_c_quoted(bytes: &[u8], pos: usize, quote: u8) -> usize {
 
 fn skip_plain_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
     pos += 1;
-    while let Some(&byte) = bytes.get(pos) {
-        if byte == b'\\' {
-            pos = (pos + 2).min(bytes.len());
-        } else {
-            pos += 1;
-            if byte == quote {
-                break;
-            }
+    while let Some(tail) = bytes.get(pos..) {
+        let Some(next) = memchr::memchr2(b'\\', quote, tail) else {
+            break;
+        };
+        pos += next + 1;
+        if bytes[pos - 1] == quote {
+            return pos;
         }
+        pos += 1;
     }
-    pos
+    bytes.len()
 }
 
 fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
@@ -2688,7 +2776,7 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
                 }
                 pos += 1;
             }
-            _ => pos += 1,
+            _ => pos += word_len(&bytes[pos..]).max(1),
         }
     }
     None
@@ -2822,75 +2910,85 @@ pub(super) fn inline_assembler_file_dependencies(
     Ok(files)
 }
 
+fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, usize)> {
+    let mut cursor = skip_c_space_and_comments(bytes, after_ident);
+    loop {
+        let start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| identifier_continue(*byte))
+        {
+            cursor += 1;
+        }
+        if matches!(
+            &bytes[start..cursor],
+            b"volatile"
+                | b"__volatile"
+                | b"__volatile__"
+                | b"inline"
+                | b"__inline"
+                | b"__inline__"
+                | b"goto"
+        ) {
+            cursor = skip_c_space_and_comments(bytes, cursor);
+        } else {
+            cursor = start;
+            break;
+        }
+    }
+    Some((cursor + 1, matching_c_paren(bytes, cursor)?))
+}
+
+/// Skip comments and literals before a potential assembly keyword.
+/// Return the first unexamined byte, which can be past the candidate.
+fn inline_assembly_code_before(bytes: &[u8], mut pos: usize, candidate: usize) -> usize {
+    while pos < candidate {
+        let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate]) else {
+            return pos;
+        };
+        let event = pos + next;
+        pos = match bytes[event] {
+            b'\'' => word_at(bytes, pos, event)
+                .map_or_else(|| skip_c_quoted(bytes, event, b'\''), |word| word.end),
+            b'"' => skip_c_quoted(bytes, event, b'"'),
+            b'/' if matches!(bytes.get(event + 1), Some(b'*' | b'/')) => {
+                skip_c_space_and_comments(bytes, event)
+            }
+            _ => event + 1,
+        };
+    }
+    pos
+}
+
 /// A GNU inline-assembly operand can contain assembler directives as well as
-/// instructions. Inspect its operand rather than searching unrelated C++ text.
+/// instructions. Search for keyword candidates and inspect lexical context
+/// only up to the last candidate, rather than tokenize unrelated C++ text.
 pub(super) fn inline_assembly_matches(
     bytes: &[u8],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     let mut pos = 0;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'"' | b'\'' => {
-                pos = skip_c_quoted(bytes, pos, bytes[pos]);
+    for candidate in memchr::memmem::find_iter(bytes, b"asm") {
+        if candidate < pos {
+            continue;
+        }
+        pos = inline_assembly_code_before(bytes, pos, candidate);
+        if pos > candidate {
+            continue;
+        }
+        let Some(word) = word_at(bytes, pos, candidate) else {
+            pos = candidate + b"asm".len();
+            continue;
+        };
+        pos = word.end;
+        if !matches!(&bytes[word], b"asm" | b"__asm" | b"__asm__") {
+            continue;
+        }
+        if let Some((start, close)) = inline_assembly_operand(bytes, pos) {
+            if predicate(&bytes[start..close]) {
+                return true;
             }
-            b'/' if bytes.get(pos + 1) == Some(&b'*') || bytes.get(pos + 1) == Some(&b'/') => {
-                pos = skip_c_space_and_comments(bytes, pos);
-            }
-            byte if byte == b'_' || byte.is_ascii_alphabetic() => {
-                let start = pos;
-                pos += 1;
-                while bytes
-                    .get(pos)
-                    .is_some_and(|byte| is_c_identifier_char(*byte))
-                {
-                    pos += 1;
-                }
-                let ident = &bytes[start..pos];
-                if !matches!(ident, b"asm" | b"__asm" | b"__asm__") {
-                    continue;
-                }
-
-                let mut cursor = skip_c_space_and_comments(bytes, pos);
-                loop {
-                    let qualifier_start = cursor;
-                    while bytes
-                        .get(cursor)
-                        .is_some_and(|byte| is_c_identifier_char(*byte))
-                    {
-                        cursor += 1;
-                    }
-                    let qualifier = &bytes[qualifier_start..cursor];
-                    if matches!(
-                        qualifier,
-                        b"volatile"
-                            | b"__volatile"
-                            | b"__volatile__"
-                            | b"inline"
-                            | b"__inline"
-                            | b"__inline__"
-                            | b"goto"
-                    ) {
-                        cursor = skip_c_space_and_comments(bytes, cursor);
-                    } else {
-                        cursor = qualifier_start;
-                        break;
-                    }
-                }
-                if bytes.get(cursor) != Some(&b'(') {
-                    continue;
-                }
-                let Some(close) = matching_c_paren(bytes, cursor) else {
-                    // Malformed C is the compiler's problem; it cannot yield a valid
-                    // stale cache entry, so there is no external-input dependency to track.
-                    continue;
-                };
-                if predicate(&bytes[cursor + 1..close]) {
-                    return true;
-                }
-                pos = close + 1;
-            }
-            _ => pos += 1,
+            pos = close + 1;
         }
     }
     false
@@ -3024,7 +3122,7 @@ fn assembler_dependency_include_dirs(
     // vectors, so their original interleaving is no longer recoverable. If both
     // forms contribute assembler search paths, choosing either concatenation could
     // resolve a duplicate file name differently from the compiler. Preserve
-    // correctness by keeping such a translation unit local and uncached.
+    // correctness by rejecting such an unresolved translation unit.
     if !preprocessor_dirs.is_empty() && !driver_dirs.is_empty() {
         return Err(
             "assembler include path mixes -I with -Wa/-Xassembler -I; original search order is unavailable"
@@ -3143,32 +3241,10 @@ pub(super) fn assembler_file_dependencies_in_dirs(
 const INCBIN_DIRECTIVE: &[u8] = b".incbin";
 const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
-impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I> {
+impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
-        if let Some(source) = &self.source_replay {
-            return source.stdin.clone();
-        }
-        (self.parsed_args.input == Path::new("-") && !self.canonical_section_assembly)
-            .then(|| Arc::from(self.preprocessed_input.as_slice()))
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
-        use super::native::CompilerPackagingPolicy;
-        if self.source_replay.is_some() {
-            return CompilerPackagingPolicy::SourceC;
-        }
-        if matches!(
-            self.compiler.kind(),
-            CCompilerKind::Gcc | CCompilerKind::Clang
-        ) && !self.parsed_args.profile_generate
-            && !self.parsed_args.language.is_c_like_header()
-        {
-            CompilerPackagingPolicy::PreprocessedC
-        } else {
-            CompilerPackagingPolicy::Default
-        }
+        self.source.stdin()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3176,19 +3252,14 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.relocate_native_object
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
-    ) -> Result<(
-        Box<dyn CompileCommand<T>>,
-        Option<dist::CompileCommand>,
-        Cacheable,
-    )> {
-        #[cfg(feature = "dist-client")]
+    ) -> Result<crate::compiler::NativeCommand> {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let canonical;
-        #[cfg(feature = "dist-client")]
-        let parsed = if self.canonical_section_assembly {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let parsed = if matches!(self.source, CSourceInput::CanonicalAssembly(_)) {
             canonical = ParsedArguments {
                 input: PathBuf::from(EMPTY_ASSEMBLY_PATH),
                 ..self.parsed_args.clone()
@@ -3197,100 +3268,87 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         } else {
             &self.parsed_args
         };
-        #[cfg(not(feature = "dist-client"))]
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let parsed = &self.parsed_args;
-        let (command, mut dist_command, cacheable) =
-            self.compiler.generate_compile_commands(CCompileContext {
-                path_transformer,
-                executable: &self.executable,
-                parsed_args: parsed,
-                cwd: &self.cwd,
-                env_vars: &self.env_vars,
-                rewrite_includes_only: transport.rewrite_includes_only(),
-                native_resolution: self.native_resolution.as_ref(),
-                native_source: {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    {
-                        matches!(transport, CompileTransport::Native)
-                            && self.source_replay.is_some()
-                    }
-                    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-                    {
-                        false
-                    }
-                },
-            })?;
-        if !self.allow_dist {
-            dist_command = None;
-        }
-        Ok((CCompileCommand::boxed(command), dist_command, cacheable))
+        self.eligibility.require_ready()?;
+        self.compiler.generate_native_command(CCompileContext {
+            path_transformer,
+            executable: &self.executable,
+            parsed_args: parsed,
+            cwd: &self.cwd,
+            env_vars: &self.env_vars,
+            native_resolution: self.native_resolution.as_ref(),
+            native_source: {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                {
+                    matches!(self.source, CSourceInput::Replay { .. })
+                }
+                #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+                {
+                    false
+                }
+            },
+        })
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn automatic_dist_toolchain_is_ready(&self) -> bool {
-        use std::io::Read as _;
-
-        if self.env_vars.iter().any(|(name, value)| {
-            matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
-        }) {
-            return false;
-        }
-        // A script's transitive execution environment is not automatically
-        // discoverable by ELF dependency analysis. A custom archive may
-        // still explicitly provide the wrapper and its dependencies.
-        let mut magic = [0; 2];
-        !fs::File::open(&self.executable)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok_and(|()| magic == *b"#!")
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(
+    fn into_native_packaging(
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
-    ) -> Result<DistPackagers> {
+    ) -> Result<NativePackaging> {
+        use super::packaging::CPackagingPolicy;
+        validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
+        let policy = if matches!(self.source, CSourceInput::Replay { .. }) {
+            CPackagingPolicy::SourceReplay
+        } else if matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && !self.parsed_args.profile_generate
+            && !self.parsed_args.language.is_c_like_header()
+        {
+            CPackagingPolicy::Preprocessed
+        } else {
+            CPackagingPolicy::Full
+        };
         let Self {
             parsed_args,
             cwd,
-            preprocessed_input,
-            canonical_section_assembly,
-            #[cfg(target_os = "linux")]
-            source_replay,
+            source,
+            known_executables,
             executable,
             compiler,
             env_vars,
             ..
         } = *self;
         trace!(
-            "Dist inputs: {}",
+            "Native C inputs: {}",
             crate::util::debug_display(&parsed_args.input)
         );
 
-        let input_path =
-            (parsed_args.input != Path::new("-")).then(|| cwd.join(&parsed_args.input));
-        let inputs_packager = Box::new(CInputsPackager {
-            input_path,
-            preprocessed_input,
-            canonical_section_assembly,
-            #[cfg(target_os = "linux")]
-            source_replay,
+        let inputs_packager = CInputsPackager {
+            source,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
-        });
+        };
         let driver_args = parsed_args
             .common_args
             .into_iter()
             .chain(parsed_args.arch_args)
             .collect();
-        let toolchain_packager = Box::new(CToolchainPackager {
+        let toolchain_packager = CToolchainPackager {
             executable,
             kind: compiler.kind(),
             cwd,
             env_vars,
             driver_args,
-        });
-        Ok((inputs_packager, toolchain_packager))
+            known_executables,
+        };
+        Ok(NativePackaging::c(
+            inputs_packager,
+            toolchain_packager,
+            policy,
+        ))
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
@@ -3307,33 +3365,107 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
     }
 }
 
-#[cfg(feature = "dist-client")]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn validate_automatic_c_toolchain(
+    executable: &Path,
+    env_vars: &[(OsString, OsString)],
+) -> Result<()> {
+    use std::io::Read as _;
+    for (name, value) in env_vars {
+        ensure!(
+            !matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) || value.is_empty(),
+            "native C toolchain cannot automatically capture {}",
+            name.to_string_lossy()
+        );
+    }
+    let mut magic = [0; 2];
+    fs::File::open(executable)?.read_exact(&mut magic)?;
+    ensure!(
+        magic != *b"#!",
+        "native C compiler script requires direct driver discovery: {}",
+        executable.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn automatic_c_toolchain_reports_unresolved_execution_contracts() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let compiler = directory.path().join("compiler");
+    fs::write(&compiler, b"\x7fELF")?;
+    validate_automatic_c_toolchain(&compiler, &[])?;
+    for variable in ["LD_PRELOAD", "LD_AUDIT"] {
+        validate_automatic_c_toolchain(&compiler, &[(variable.into(), "".into())])?;
+        let error =
+            validate_automatic_c_toolchain(&compiler, &[(variable.into(), "extension.so".into())])
+                .expect_err("unresolved loader override must be rejected");
+        assert!(error.to_string().contains(variable));
+    }
+    fs::write(&compiler, b"#!/bin/sh\n")?;
+    let error = validate_automatic_c_toolchain(&compiler, &[])
+        .expect_err("script requires driver discovery");
+    assert!(error.to_string().contains("direct driver discovery"));
+    fs::remove_file(&compiler)?;
+    assert!(validate_automatic_c_toolchain(&compiler, &[]).is_err());
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 const EMPTY_ASSEMBLY_PATH: &str = "/sccache/empty-assembly.s";
 
-#[cfg(feature = "dist-client")]
-struct CInputsPackager {
-    input_path: Option<PathBuf>,
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct CInputsPackager {
+    source: CSourceInput,
     path_transformer: dist::PathTransformer,
-    preprocessed_input: Vec<u8>,
-    canonical_section_assembly: bool,
-    #[cfg(target_os = "linux")]
-    source_replay: Option<SourceReplay>,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
 
-#[cfg(feature = "dist-client")]
-impl pkg::InputsPackager for CInputsPackager {
-    #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        let canonical = self
-            .canonical_section_assembly
-            .then(|| self.preprocessed_input.clone());
-        let source_prefix_maps = self
-            .source_replay
-            .as_ref()
-            .map(|source| source.prefix_maps.clone());
-        let mut plan = (*self).discover()?.into_native_input_plan()?;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CInputsPackager {
+    pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
+        let Self {
+            source,
+            path_transformer,
+            extra_dist_files,
+            extra_hash_files,
+        } = self;
+        let mut inputs = pkg::CompilerInputs::new(path_transformer);
+        let mut canonical = None;
+        let mut source_prefix_maps = None;
+        match source {
+            CSourceInput::File { path, bytes } => {
+                if super::discovery::sandbox_null_input(&path)? {
+                    ensure!(
+                        bytes.is_empty(),
+                        "cannot overlay compiler source bytes on the sandbox null device"
+                    );
+                } else {
+                    inputs.file(&path, Some(bytes))?;
+                }
+            }
+            CSourceInput::Replay {
+                files,
+                directories,
+                prefix_maps,
+                ..
+            } => {
+                for directory in directories {
+                    inputs.directory(&directory)?;
+                }
+                for file in files {
+                    inputs.file(&file, None)?;
+                }
+                source_prefix_maps = Some(prefix_maps);
+            }
+            CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
+            CSourceInput::Stdin(_) => {}
+        }
+        for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
+            inputs.file(input_path, None)?;
+        }
+        let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
@@ -3342,69 +3474,11 @@ impl pkg::InputsPackager for CInputsPackager {
                 assembly,
                 TreeMetadata {
                     mode: 0o444,
-                    modified: crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY.modified,
+                    modified: TreeMetadata::COMPILER_DIRECTORY.modified,
                 },
             )?;
         }
         Ok(plan)
-    }
-}
-
-#[cfg(feature = "dist-client")]
-impl CInputsPackager {
-    fn discover(self) -> Result<pkg::CompilerInputs> {
-        let Self {
-            input_path,
-            path_transformer,
-            preprocessed_input,
-            canonical_section_assembly,
-            #[cfg(target_os = "linux")]
-            source_replay,
-            extra_dist_files,
-            extra_hash_files,
-        } = self;
-        let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        #[cfg(target_os = "linux")]
-        let replay = source_replay.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let replay = false;
-        if !canonical_section_assembly
-            && !replay
-            && let Some(input_path) = input_path
-        {
-            #[cfg(target_os = "linux")]
-            let null = super::discovery::sandbox_null_input(&input_path)?;
-            #[cfg(not(target_os = "linux"))]
-            let null = false;
-            if null {
-                anyhow::ensure!(
-                    preprocessed_input.is_empty(),
-                    "cannot overlay compiler source bytes on the sandbox null device"
-                );
-            } else {
-                inputs.file(&input_path, Some(preprocessed_input))?;
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(source) = source_replay {
-            for directory in source.paths.directories {
-                inputs.directory(&directory)?;
-            }
-            for file in source.paths.files {
-                inputs.file(&file, None)?;
-            }
-        }
-        for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
-            if !super::CAN_DIST_DYLIBS
-                && input_path
-                    .extension()
-                    .is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION)
-            {
-                bail!("Cannot distribute dylib input {}", input_path.display());
-            }
-            inputs.file(input_path, None)?;
-        }
-        Ok(inputs)
     }
 }
 
@@ -3413,18 +3487,61 @@ impl CInputsPackager {
 struct CCompilerIdentity {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     executables: HashSet<PathBuf>,
-    driver: String,
-    implementation: Vec<String>,
-    assembler: Option<String>,
+    driver: ContentId,
+    implementation: Vec<ContentId>,
+    assembler: Option<ContentId>,
 }
 
-#[cfg(feature = "dist-client")]
-struct CToolchainPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct CToolchainPackager {
     executable: PathBuf,
     kind: CCompilerKind,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
     driver_args: Vec<OsString>,
+    known_executables: Option<HashSet<PathBuf>>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct CExecutionInventory {
+    executables: Vec<PathBuf>,
+    helpers: Vec<(OsString, PathBuf)>,
+    planned: bool,
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct AdditionalStageCode<'a> {
+    known: Option<&'a HashSet<PathBuf>>,
+    files: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl AdditionalStageCode<'_> {
+    fn observe(&mut self, executable: &Path, libraries: &[PathBuf]) -> Result<()> {
+        let Some(known) = self.known else {
+            return Ok(());
+        };
+        let executable = executable.canonicalize()?;
+        if !known.contains(&executable) {
+            for path in std::iter::once(executable)
+                .chain(super::c_toolchain::compiler_code_paths(libraries, None)?)
+            {
+                if self.seen.insert(path.clone()) {
+                    self.files.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(
@@ -3457,14 +3574,17 @@ fn real_cross_gcc_package_preserves_executable_helper_search_path() -> Result<()
         cwd: temp.path().to_owned(),
         env_vars: Vec::new(),
         driver_args: Vec::new(),
+        known_executables: None,
     };
     let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
-    let tree =
-        pkg::ToolchainPackager::native_mapping(Box::new(packager), pkg::ToolchainScope::Default)?
-            .mapping
-            .prepare()?
-            .import(&store)?;
-    let view = tree.materialize(temp.path())?;
+    let tree = packager
+        .package_builder(CToolchainScope::Full, None)?
+        .0
+        .into_native_toolchain()?
+        .mapping
+        .prepare()?
+        .import(&store)?;
+    let view = tree.materialize(temp.path(), &mut || Ok(()))?;
     let root = view.root();
     assert!(
         root.join(assembler.strip_prefix("/")?).is_file(),
@@ -3483,12 +3603,14 @@ impl CToolchainPackager {
         &self,
         language: Language,
         external_assembler: bool,
-        digests: &crate::build_runtime::SourceDigestCache,
+        preparation: &super::native::NativePreparation,
     ) -> Result<CCompilerIdentity> {
-        let hash_file = |path: &Path| -> Result<String> {
-            Ok(crate::util::hex(&digests.file_digest(path)?.id.0))
-        };
-        let driver = hash_file(&self.executable)?;
+        let driver = preparation
+            .installed_file_digests(std::slice::from_ref(&self.executable))?
+            .into_iter()
+            .next()
+            .context("missing driver digest")?;
+        let driver = driver.id;
         let mut executables = HashSet::from([self.executable.canonicalize()?]);
         let mut files = super::c_toolchain::selected_compiler_libraries(
             &self.executable,
@@ -3513,7 +3635,7 @@ impl CToolchainPackager {
             };
             if let Some(name) = frontend {
                 let path = self
-                    .named_tool("prog", name, pkg::ToolchainScope::PreprocessedC)?
+                    .named_tool("prog", name, CToolchainScope::Preprocessed)?
                     .context("GCC selected frontend unavailable")?;
                 files.extend(super::c_toolchain::selected_compiler_libraries(
                     &path,
@@ -3524,9 +3646,7 @@ impl CToolchainPackager {
                 executables.insert(path.canonicalize()?);
                 files.push(path);
             }
-            if let Some(path) =
-                self.named_tool("file", "specs", pkg::ToolchainScope::PreprocessedC)?
-            {
+            if let Some(path) = self.named_tool("file", "specs", CToolchainScope::Preprocessed)? {
                 files.push(path);
             }
         }
@@ -3539,17 +3659,17 @@ impl CToolchainPackager {
                 selected.push(path);
             }
         }
-        let implementation = digests
-            .file_digests(&selected, None)?
+        let implementation = preparation
+            .installed_file_digests(&selected)?
             .into_iter()
-            .map(|blob| crate::util::hex(&blob.id.0))
+            .map(|blob| blob.id)
             .collect();
         let assembler = if external_assembler {
             let path = self
-                .named_tool("prog", "as", pkg::ToolchainScope::PreprocessedC)?
+                .named_tool("prog", "as", CToolchainScope::Preprocessed)?
                 .context("selected assembler unavailable")?;
             executables.insert(path.canonicalize()?);
-            let mut identity = Digest::new();
+            let mut identity = CompilerKeyHasher::new();
             identity.delimiter(b"c-selected-assembler-v1");
             let libraries = super::c_toolchain::selected_compiler_libraries(
                 &path,
@@ -3558,8 +3678,8 @@ impl CToolchainPackager {
                 None,
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
-            for blob in digests.file_digests(&selected, None)? {
-                identity.update(crate::util::hex(&blob.id.0).as_bytes());
+            for blob in preparation.installed_file_digests(&selected)? {
+                identity.update(blob.id.as_bytes());
             }
             Some(identity.finish())
         } else {
@@ -3577,7 +3697,7 @@ impl CToolchainPackager {
         &self,
         kind: &str,
         name: &str,
-        scope: pkg::ToolchainScope,
+        scope: CToolchainScope,
     ) -> Result<Option<PathBuf>> {
         use std::os::unix::ffi::OsStringExt;
         let output = process::Command::new(&self.executable)
@@ -3619,7 +3739,7 @@ impl CToolchainPackager {
         };
         // PATH aliases are not execution inputs. Package the selected
         // executable, rather than the spelling of the caller's search dir.
-        if scope == pkg::ToolchainScope::PreprocessedC {
+        if scope == CToolchainScope::Preprocessed {
             Ok(Some(path.canonicalize()?))
         } else {
             Ok(Some(path))
@@ -3632,23 +3752,128 @@ impl CToolchainPackager {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-impl pkg::DiscoverToolchain for CToolchainPackager {
-    fn package_builder(self, scope: pkg::ToolchainScope) -> Result<pkg::ToolchainPackageBuilder> {
-        info!("Generating toolchain {}", self.executable.display());
-        let mut package_builder = pkg::ToolchainPackageBuilder::new();
-        package_builder.add_common()?;
-        let mut executables = vec![self.executable.clone()];
-        let mut helpers = Vec::new();
+impl CToolchainPackager {
+    pub(super) fn supports_stage_planning(&self) -> bool {
+        matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+            && !self
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+    }
 
-        let mut add_named_prog = |name: &str| -> Result<()> {
-            if let Some(path) = self.named_tool("prog", name, scope)? {
-                if scope == pkg::ToolchainScope::PreprocessedC {
-                    helpers.push((OsString::from(name), path.clone()));
-                }
-                executables.push(path);
+    fn planned_helpers(
+        &self,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<Vec<(OsString, PathBuf)>> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let arguments = command
+            .arguments
+            .iter()
+            .cloned()
+            .map(OsString::from_vec)
+            .collect::<Vec<_>>();
+        let environment = self.env_vars.iter().cloned().collect::<BTreeMap<_, _>>();
+        let private = tempfile::Builder::new()
+            .prefix("sccache-c-stage-plan-")
+            .tempdir()?;
+        let (output, _) = super::driver_plan::query_driver(
+            &self.executable,
+            &arguments,
+            &self.cwd,
+            &environment,
+            private.path(),
+        )?;
+        let (link, stages) = super::driver_plan::dry_commands(&output.stderr)?;
+        ensure!(link.is_none(), "C compile plan contains a linker stage");
+        let path = environment
+            .get(OsStr::new("PATH"))
+            .map_or_else(|| OsStr::new("/bin:/usr/bin"), OsString::as_os_str);
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for (program, _) in stages {
+            let name = program
+                .file_name()
+                .context("driver stage has no executable name")?
+                .to_owned();
+            let physical = if program.is_absolute() {
+                program
+            } else if program.as_os_str().as_bytes().contains(&b'/') {
+                self.cwd.join(program)
+            } else {
+                which::which_in(&program, Some(path), &self.cwd).with_context(|| {
+                    format!(
+                        "selected C driver helper unavailable: {}",
+                        program.display()
+                    )
+                })?
+            };
+            ensure!(
+                physical.is_file(),
+                "selected C driver helper unavailable: {}",
+                physical.display()
+            );
+            if seen.insert((name.clone(), physical.clone())) {
+                selected.push((name, physical));
             }
-            Ok(())
+        }
+        Ok(selected)
+    }
+
+    fn execution_inventory(
+        &self,
+        scope: CToolchainScope,
+        command: Option<&crate::build_runtime::CommandSpec>,
+    ) -> Result<CExecutionInventory> {
+        let planned = command.is_some();
+        let selected = if let Some(command) = command {
+            self.planned_helpers(command)?
+        } else {
+            // Opaque driver extensions and other compiler families do not
+            // expose a proven non-executing stage graph.
+            let programs: &[&str] = match self.kind {
+                CCompilerKind::Gcc => &[
+                    "as",
+                    "objcopy",
+                    "ld",
+                    "collect2",
+                    "lto-wrapper",
+                    "lto1",
+                    "cc1",
+                    "cc1plus",
+                ],
+                CCompilerKind::Nvhpc => &["as", "objcopy", "llc", "acclnk"],
+                _ => &["as", "objcopy"],
+            };
+            let mut selected = Vec::new();
+            for name in programs {
+                if let Some(path) = self.named_tool("prog", name, scope)? {
+                    selected.push((OsString::from(name), path));
+                }
+            }
+            selected
         };
+        let mut executables = vec![self.executable.clone()];
+        executables.extend(selected.iter().map(|(_, path)| path.clone()));
+        Ok(CExecutionInventory {
+            executables,
+            helpers: selected,
+            planned,
+        })
+    }
+
+    fn add_driver_files(
+        &self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        scope: CToolchainScope,
+        planned: bool,
+    ) -> Result<()> {
+        if Path::new("/etc/ld.so.conf").is_file() {
+            builder.add_file("/etc/ld.so.conf".into())?;
+        }
+        let ld_conf_dir = Path::new("/etc/ld.so.conf.d");
+        if ld_conf_dir.is_dir() {
+            builder.add_dir_contents(ld_conf_dir)?;
+        }
         let add_named_file =
             |builder: &mut pkg::ToolchainPackageBuilder, name: &str| -> Result<()> {
                 if let Some(path) = self.named_tool("file", name, scope)? {
@@ -3656,59 +3881,30 @@ impl pkg::DiscoverToolchain for CToolchainPackager {
                 }
                 Ok(())
             };
-
-        // Add basic |as| and |objcopy| programs.
-        add_named_prog("as")?;
-        add_named_prog("objcopy")?;
-
-        // Linker configuration.
-        if Path::new("/etc/ld.so.conf").is_file() {
-            package_builder.add_file("/etc/ld.so.conf".into())?;
-        }
-        let ld_conf_dir = Path::new("/etc/ld.so.conf.d");
-        if ld_conf_dir.is_dir() {
-            package_builder.add_dir_contents(ld_conf_dir)?;
-        }
-
-        // Compiler-specific handling
         match self.kind {
             CCompilerKind::Clang => {
-                // Clang uses internal header files, so add them.
                 if let Some(limits_h) = self.named_tool("file", "include/limits.h", scope)? {
-                    info!("limits_h = {}", limits_h.display());
                     let include_dir = limits_h
                         .parent()
                         .context("clang builtin limits.h path has no parent directory")?;
-                    package_builder.add_dir_contents(include_dir)?;
+                    builder.add_dir_contents(include_dir)?;
                 }
             }
-
             CCompilerKind::Gcc => {
-                // Various external programs / files which may be needed by gcc
-                add_named_prog("ld")?;
-                add_named_prog("collect2")?;
-                add_named_prog("lto-wrapper")?;
-                add_named_prog("lto1")?;
-                add_named_prog("cc1")?;
-                add_named_prog("cc1plus")?;
-                add_named_file(&mut package_builder, "specs")?;
-                add_named_file(&mut package_builder, "liblto_plugin.so")?;
+                add_named_file(builder, "specs")?;
+                if !planned {
+                    add_named_file(builder, "liblto_plugin.so")?;
+                }
             }
-
             CCompilerKind::Cicc
             | CCompilerKind::CudaFE
             | CCompilerKind::Ptxas
             | CCompilerKind::Nvcc => {}
-
             CCompilerKind::Nvhpc => {
-                // Various programs called by the nvc nvc++ front end.
-                add_named_file(&mut package_builder, "cpp1")?;
-                add_named_file(&mut package_builder, "cpp2")?;
-                add_named_file(&mut package_builder, "opt")?;
-                add_named_prog("llc")?;
-                add_named_prog("acclnk")?;
+                for name in ["cpp1", "cpp2", "opt"] {
+                    add_named_file(builder, name)?;
+                }
             }
-
             CCompilerKind::Diab | CCompilerKind::Msvc | CCompilerKind::TaskingVX => {
                 bail!(
                     "distributed toolchain packaging is not implemented for {:?}",
@@ -3716,22 +3912,276 @@ impl pkg::DiscoverToolchain for CToolchainPackager {
                 );
             }
         }
+        Ok(())
+    }
 
-        if scope == pkg::ToolchainScope::PreprocessedC {
+    pub(super) fn package_builder(
+        &self,
+        scope: CToolchainScope,
+        command: Option<&crate::build_runtime::CommandSpec>,
+    ) -> Result<(pkg::ToolchainPackageBuilder, Vec<PathBuf>)> {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let inventory_span = TraceInterval::new(IntervalKind::CToolchainInventory);
+        info!("Generating toolchain {}", self.executable.display());
+        let inventory = self.execution_inventory(scope, command)?;
+        let mut builder = pkg::ToolchainPackageBuilder::new();
+        builder.add_common()?;
+        self.add_driver_files(&mut builder, scope, inventory.planned)?;
+        drop(inventory_span);
+        // Bind additional actual stages to the very same selected runtime
+        // closure used to construct the immutable toolchain, not another probe.
+        let mut additional = AdditionalStageCode {
+            known: if inventory.planned {
+                self.known_executables.as_ref()
+            } else {
+                None
+            },
+            files: Vec::new(),
+            seen: HashSet::new(),
+        };
+        if scope == CToolchainScope::Preprocessed {
             super::c_toolchain::prepare_search(
-                &mut package_builder,
-                &executables,
-                &helpers,
+                &mut builder,
+                &inventory.executables,
+                &inventory.helpers,
                 &self.env_vars,
                 &self.cwd,
+                &mut |executable, libraries| additional.observe(executable, libraries),
             )?;
+        } else if inventory.planned {
+            let mut seen = HashSet::new();
+            for executable in inventory.executables {
+                if !seen.insert(executable.clone()) {
+                    continue;
+                }
+                let libraries = super::dynamic_dependencies::selected_runtime_files(
+                    &executable,
+                    &self.env_vars,
+                    &self.cwd,
+                )?;
+                additional.observe(&executable, &libraries)?;
+                builder.add_resolved_executable(&executable, &libraries)?;
+            }
         } else {
-            for executable in executables {
-                package_builder.add_executable_and_deps(executable)?;
+            for executable in inventory.executables {
+                builder.add_executable_and_deps(executable, &self.env_vars, &self.cwd)?;
             }
         }
-        // Bundle into a compressed tarfile.
-        Ok(package_builder)
+        Ok((builder, additional.files))
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod reachable_stage_tests {
+    use super::*;
+    use crate::build_runtime::{CommandSpec, PreparedTree, SourceDigestCache, TreeEntry, TreePath};
+    use std::{
+        collections::BTreeSet,
+        os::unix::ffi::OsStrExt,
+        time::{Duration, Instant},
+    };
+
+    fn gcc_packager(cwd: &Path) -> Result<CToolchainPackager> {
+        Ok(CToolchainPackager {
+            executable: which::which("gcc")?,
+            kind: CCompilerKind::Gcc,
+            cwd: cwd.canonicalize()?,
+            env_vars: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LC_ALL".into(), "C".into()),
+            ],
+            driver_args: Vec::new(),
+            known_executables: None,
+        })
+    }
+
+    fn command(
+        packager: &CToolchainPackager,
+        language: &str,
+        extra: &[&str],
+    ) -> Result<CommandSpec> {
+        crate::compiler::NativeCommand {
+            executable: packager
+                .executable
+                .to_str()
+                .context("non-UTF8 compiler")?
+                .into(),
+            arguments: ["-x", language, "-c", "/dev/null", "-o", "/out/object.o"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+            env_vars: Vec::new(),
+            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
+        }
+        .into_spec()
+    }
+
+    fn select_known(packager: &mut CToolchainPackager, command: &CommandSpec) -> Result<()> {
+        let known = packager
+            .planned_helpers(command)?
+            .into_iter()
+            .map(|(_, path)| path.canonicalize())
+            .chain(std::iter::once(packager.executable.canonicalize()))
+            .collect::<std::io::Result<HashSet<_>>>()?;
+        packager.known_executables = Some(known);
+        Ok(())
+    }
+
+    fn capture(
+        packager: &CToolchainPackager,
+        cache: &SourceDigestCache,
+        planned: Option<&CommandSpec>,
+    ) -> Result<(PreparedTree, Vec<PathBuf>)> {
+        let (builder, additional) =
+            packager.package_builder(CToolchainScope::Preprocessed, planned)?;
+        let tree = builder
+            .into_native_toolchain()?
+            .mapping
+            .prepare_with_cache(cache, None)?;
+        Ok((tree, additional))
+    }
+
+    fn tree_path(path: &Path) -> Result<TreePath> {
+        TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
+    }
+
+    // GCC installations may emit target-prefixed binutils names, unqualified
+    // names or absolute paths. Compare the selected physical executable,
+    // not the distribution-specific spelling of the driver's program.
+    fn gcc_selected_tool(packager: &CToolchainPackager, name: &str) -> Result<PathBuf> {
+        Ok(packager
+            .named_tool("prog", name, CToolchainScope::Preprocessed)?
+            .with_context(|| format!("missing installed GCC tool {name}"))?
+            .canonicalize()?)
+    }
+
+    #[test]
+    #[ignore = "requires installed GCC C and C++ frontends"]
+    fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let packager = gcc_packager(temp.path())?;
+        for (language, extra, expected) in [
+            ("c", &[][..], &["cc1", "as"][..]),
+            (
+                "c++",
+                &["-g", "-gsplit-dwarf"][..],
+                &["cc1plus", "as", "objcopy"][..],
+            ),
+            ("c", &["-flto"][..], &["cc1", "as"][..]),
+            ("c-header", &[][..], &["cc1"][..]),
+            ("assembler", &[][..], &["as"][..]),
+            ("assembler-with-cpp", &[][..], &["cc1", "as"][..]),
+        ] {
+            let selected = packager.planned_helpers(&command(&packager, language, extra)?)?;
+            let actual = selected
+                .iter()
+                .map(|(_, path)| path.canonicalize())
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let expected = expected
+                .iter()
+                .map(|name| gcc_selected_tool(&packager, name))
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(actual, expected, "{language} {extra:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GCC C and C++ frontends"]
+    fn gcc_execution_inventory_excludes_unreachable_and_binds_split_dwarf_code() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut packager = gcc_packager(temp.path())?;
+        let ordinary = command(&packager, "c", &[])?;
+        let unreachable = packager
+            .named_tool("prog", "collect2", CToolchainScope::Preprocessed)?
+            .context("missing installed collect2")?
+            .canonicalize()?;
+        select_known(&mut packager, &ordinary)?;
+        let cache = SourceDigestCache::default();
+        let (tree, extra) = capture(&packager, &cache, Some(&ordinary))?;
+        assert_eq!(extra, [] as [PathBuf; 0]);
+        assert!(
+            !tree
+                .manifest()
+                .entries
+                .contains_key(&tree_path(&unreachable)?)
+        );
+        let cxx = command(&packager, "c++", &[])?;
+        select_known(&mut packager, &cxx)?;
+        let split = command(&packager, "c++", &["-g", "-gsplit-dwarf"])?;
+        let objcopy = gcc_selected_tool(&packager, "objcopy")?;
+        let (tree, additional) = capture(&packager, &cache, Some(&split))?;
+        assert_eq!(additional.first(), Some(&objcopy));
+        for file in additional {
+            assert!(
+                tree.manifest().entries.contains_key(&tree_path(&file)?),
+                "{file:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn measure(
+        packager: &CToolchainPackager,
+        cache: &SourceDigestCache,
+        planned: Option<&CommandSpec>,
+    ) -> Result<(Duration, usize, u64)> {
+        let start = Instant::now();
+        let (tree, _) = capture(packager, cache, planned)?;
+        let elapsed = start.elapsed();
+        let mut blobs = BTreeSet::new();
+        let mut bytes = 0;
+        for entry in tree.manifest().entries.values() {
+            if let TreeEntry::File { blob, .. } = entry
+                && blobs.insert(blob.id)
+            {
+                bytes += blob.size;
+            }
+        }
+        Ok((elapsed, blobs.len(), bytes))
+    }
+
+    #[test]
+    #[ignore = "requires installed GCC; compares broad and action-specific capture"]
+    fn gcc_reachable_toolchain_capture_benchmark() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let packager = gcc_packager(temp.path())?;
+        let cache = SourceDigestCache::default();
+        for (language, extra) in [
+            ("c", &[][..]),
+            ("c++", &["-g", "-gsplit-dwarf"][..]),
+            ("assembler", &[][..]),
+        ] {
+            let command = command(&packager, language, extra)?;
+            let _ = measure(&packager, &cache, None)?;
+            let _ = measure(&packager, &cache, Some(&command))?;
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for index in 0..7 {
+                if index % 2 == 0 {
+                    old.push(measure(&packager, &cache, None)?);
+                    new.push(measure(&packager, &cache, Some(&command))?);
+                } else {
+                    new.push(measure(&packager, &cache, Some(&command))?);
+                    old.push(measure(&packager, &cache, None)?);
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            println!(
+                "{language} {extra:?}: broad {:?}, reachable {:?}",
+                old[3], new[3]
+            );
+            assert!(new[3].1 < old[3].1);
+            assert!(new[3].2 < old[3].2);
+        }
+        Ok(())
     }
 }
 
@@ -3849,7 +4299,7 @@ pub(super) fn hashed_input_file_name(language: Language, input: &Path) -> Option
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"19";
+pub const CACHE_VERSION: &[u8] = b"20";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -3866,7 +4316,7 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 /// C compiler argv may contain non-UTF-8 bytes, including 0xff on Unix.
 /// A one-byte separator therefore aliases a single argument containing that
 /// byte with two distinct arguments. Frame both count and byte lengths.
-pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8>]) {
+pub fn hash_arguments(m: &mut CompilerKeyHasher, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     m.delimiter(b"c-argv-v1");
     m.update(&(arguments.len() as u128).to_le_bytes());
     for arg in arguments {
@@ -3876,7 +4326,7 @@ pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8
 }
 
 /// Distinguish length and payload even when arbitrary, non-UTF8 bytes occur.
-pub(super) fn hash_length_prefixed(m: &mut Digest, bytes: &[u8]) {
+pub(super) fn hash_length_prefixed(m: &mut CompilerKeyHasher, bytes: &[u8]) {
     m.update(&(bytes.len() as u128).to_le_bytes());
     m.update(bytes);
 }
@@ -3884,11 +4334,11 @@ pub(super) fn hash_length_prefixed(m: &mut Digest, bytes: &[u8]) {
 /// Preserve the identity and cardinality of auxiliary inputs separately from
 /// the optional external assembler. They may coincidentally have equal digests.
 pub(super) fn hash_auxiliary_inputs(
-    m: &mut Digest,
-    extra_hashes: &[String],
-    assembler_digest: Option<&str>,
+    m: &mut CompilerKeyHasher,
+    extra_hashes: &[ContentId],
+    assembler_digest: Option<ContentId>,
 ) {
-    m.delimiter(b"c-auxiliary-inputs-v1");
+    m.delimiter(b"c-auxiliary-inputs-v2");
     m.update(&(extra_hashes.len() as u128).to_le_bytes());
     for hash in extra_hashes {
         hash_length_prefixed(m, hash.as_bytes());
@@ -3903,7 +4353,7 @@ pub(super) fn hash_auxiliary_inputs(
 
 /// A source filename is embedded in some C objects but not in others.
 /// Keep presence distinct from the next hash field, even for empty names.
-pub(super) fn hash_input_file_name_marker(m: &mut Digest, present: bool) {
+pub(super) fn hash_input_file_name_marker(m: &mut CompilerKeyHasher, present: bool) {
     m.delimiter(INPUT_FILE_NAME_DOMAIN);
     m.update(&[u8::from(present)]);
 }
@@ -3911,7 +4361,7 @@ pub(super) fn hash_input_file_name_marker(m: &mut Digest, present: bool) {
 /// Hash the effective compiler environment dependencies, not the order
 /// of the caller's environment vector or superseded assignments.
 pub(super) fn hash_cached_env_vars(
-    m: &mut Digest,
+    m: &mut CompilerKeyHasher,
     env_vars: &[(OsString, OsString)],
     dependencies: &HashSet<&'static OsStr>,
 ) {
@@ -3936,7 +4386,7 @@ pub(super) fn hash_cached_env_vars(
 /// # Example
 /// ```ignore
 /// let hash = HashKeyParams::new(
-///     "abc123",          // compiler_digest
+///     ContentId::of(b"compiler"),          // compiler_digest
 ///     Language::C,        // language
 ///     &args,             // arguments
 ///     output             // preprocessor_output
@@ -3947,15 +4397,16 @@ pub(super) fn hash_cached_env_vars(
 /// ```
 #[derive(Debug, Clone)]
 pub struct HashKeyParams<'a> {
-    compiler_digest: &'a str,
+    compiler_digest: ContentId,
     language: Language,
     arguments: &'a [OsString],
-    extra_hashes: &'a [String],
+    extra_hashes: &'a [ContentId],
     env_vars: &'a [(OsString, OsString)],
     preprocessor_output: &'a [u8],
     plusplus: bool,
     basedirs: &'a [Vec<u8>],
-    assembler_digest: Option<&'a str>,
+    assembler_digest: Option<ContentId>,
+    native_output_policy: Option<(bool, bool)>,
     input_file_name: Option<&'a OsStr>,
     debug_compilation_dir: Option<&'a [u8]>,
 }
@@ -3971,7 +4422,7 @@ impl<'a> HashKeyParams<'a> {
     /// * `arguments` - Compiler arguments
     /// * `preprocessor_output` - Preprocessed source to hash
     pub const fn new(
-        compiler_digest: &'a str,
+        compiler_digest: ContentId,
         language: Language,
         arguments: &'a [OsString],
         preprocessor_output: &'a [u8],
@@ -3986,13 +4437,14 @@ impl<'a> HashKeyParams<'a> {
             plusplus: false,
             basedirs: &[],
             assembler_digest: None,
+            native_output_policy: None,
             input_file_name: None,
             debug_compilation_dir: None,
         }
     }
 
     /// Sets additional hash data to include in the cache key.
-    pub const fn with_extra_hashes(mut self, extra_hashes: &'a [String]) -> Self {
+    pub const fn with_extra_hashes(mut self, extra_hashes: &'a [ContentId]) -> Self {
         self.extra_hashes = extra_hashes;
         self
     }
@@ -4016,8 +4468,14 @@ impl<'a> HashKeyParams<'a> {
     }
 
     /// Sets the identity of the assembler the compiler will run, if any.
-    pub const fn with_assembler_digest(mut self, assembler_digest: Option<&'a str>) -> Self {
+    pub const fn with_assembler_digest(mut self, assembler_digest: Option<ContentId>) -> Self {
         self.assembler_digest = assembler_digest;
+        self
+    }
+
+    /// Distinguish native output policies from real auxiliary file identities.
+    const fn with_native_output_policy(mut self, policy: Option<(bool, bool)>) -> Self {
+        self.native_output_policy = policy;
         self
     }
 
@@ -4042,8 +4500,8 @@ impl<'a> HashKeyParams<'a> {
     ///
     /// # Note
     /// If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
-    pub fn compute(&self) -> String {
-        let mut m = Digest::audited("c-frontend");
+    pub fn compute(&self) -> ContentId {
+        let mut m = CompilerKeyHasher::audited("c-frontend");
         m.audit_field("sccache.key.compiler");
         m.update(self.compiler_digest.as_bytes());
         // clang and clang++ have different behavior despite being byte-for-byte identical binaries, so
@@ -4058,6 +4516,12 @@ impl<'a> HashKeyParams<'a> {
         hash_arguments(&mut m, self.arguments, self.basedirs);
         m.audit_field("sccache.key.auxiliary");
         hash_auxiliary_inputs(&mut m, self.extra_hashes, self.assembler_digest);
+        m.audit_field("sccache.key.native_output_policy");
+        if let Some((relocatable, canonical_assembly)) = self.native_output_policy {
+            m.update(&[1, u8::from(relocatable), u8::from(canonical_assembly)]);
+        } else {
+            m.update(&[0]);
+        }
         // The compiler writes the source's file name into the object (the
         // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
         // output, so two sources that preprocess the same would share an
@@ -4087,7 +4551,28 @@ impl<'a> HashKeyParams<'a> {
 
         m.audit_field("sccache.key.preprocessed");
         m.update(&preprocessor_output_to_hash);
-        m.finish()
+        let digest = m.finish();
+        if crate::server::activity::trace_context().is_some() {
+            let fields = self.input_evidence();
+            super::input_evidence::emit("c-input-details-v3", digest, fields);
+        }
+        digest
+    }
+
+    fn input_evidence(&self) -> Vec<(String, ContentId)> {
+        use super::input_evidence::indexed_fields;
+        let digest = ContentId::of;
+        let arguments = self.arguments.iter().map(|argument| {
+            digest(&strip_basedirs_from_arg(
+                argument.as_encoded_bytes(),
+                self.basedirs,
+            ))
+        });
+        let auxiliary = self.extra_hashes.iter().copied();
+        indexed_fields("arguments", arguments)
+            .into_iter()
+            .chain(indexed_fields("auxiliary", auxiliary))
+            .collect()
     }
 }
 
@@ -4097,12 +4582,32 @@ mod test {
     use crate::mock_command::*;
     use crate::test::utils::*;
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_evidence_separates_argument_and_auxiliary_changes() {
+        let arguments = ovec!["-Wall", "-O2"];
+        let changed_arguments = ovec!["-Wall", "-O3"];
+        let auxiliary = [ContentId::of(b"source")];
+        let changed_auxiliary = [ContentId::of(b"header")];
+        let evidence = |args: &[OsString], aux: &[ContentId]| {
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, args, b"source")
+                .with_extra_hashes(aux)
+                .input_evidence()
+        };
+        let original = evidence(&arguments, &auxiliary);
+        let different_args = evidence(&changed_arguments, &auxiliary);
+        let different_aux = evidence(&arguments, &changed_auxiliary);
+        assert_eq!(original[0], different_args[0]);
+        assert_ne!(original[1], different_args[1]);
+        assert_eq!(original[2], different_args[2]);
+        assert_eq!(&original[..2], &different_aux[..2]);
+        assert_ne!(original[2], different_aux[2]);
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
     fn cargo_native_paths_reuse_real_compiler_keys_and_preserve_depfiles() -> Result<()> {
         use crate::compiler::gcc::Gcc;
-        use crate::test::mock_storage::MockStorage;
-        use std::sync::Arc;
+        use crate::session::CompilationSession;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -4113,7 +4618,7 @@ mod test {
         let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
             &crate::jobserver::Client::new_num(2),
         );
-        let storage = Arc::new(MockStorage::new());
+        let session = CompilationSession::for_test();
         let work = tempfile::tempdir()?;
 
         for (name, source) in [
@@ -4127,8 +4632,8 @@ mod test {
             ),
         ] {
             let mut first = None;
-            for (session, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
-                let tree = work.path().join(session);
+            for (session_name, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
+                let tree = work.path().join(session_name);
                 let out = tree.join("debug/build").join(fingerprint).join("out");
                 let cwd = out.join("cmake");
                 std::fs::create_dir_all(&cwd)?;
@@ -4166,27 +4671,24 @@ mod test {
                     original_arguments: arguments,
                     stdin: None,
                     executable: compiler_path.clone(),
-                    executable_digest: "same-compiler".into(),
+                    executable_digest: ContentId::of(b"same-compiler"),
                     compiler: compiler.clone(),
                 };
                 let hash = runtime.block_on(
                     <CCompilerHasher<Gcc> as CompilerHasher<ProcessCommandCreator>>::generate_hash_key(
                         &mut hasher,
                         GenerateHashKeyContext {
-                            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                            native: None,
+                            intent: DiscoveryIntent::PlanFixture,
                             creator: &creator,
                             cwd,
                             env_vars: env,
-                            may_dist: true,
                             pool: runtime.handle(),
-                            rewrite_includes_only: false,
-                            storage: storage.clone(),
-                            cache_control: CacheControl::Default,
+                            session: session.clone(),
+
                         },
                     ),
                 )?;
-                verify_c_native_command(hash.compilation.as_ref(), &depfile, &input)?;
+                verify_c_native_command(hash.compilation, &depfile, &input)?;
                 let bytes = std::fs::read(&object)?;
                 if let Some((expected_key, expected_object)) = &first {
                     assert_eq!(&hash.key, expected_key, "cache key differed for {name}");
@@ -4199,7 +4701,7 @@ mod test {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_gcc_fixture(compiler_path: &Path) -> Result<crate::compiler::gcc::Gcc> {
         let version = std::process::Command::new(compiler_path)
             .arg("-dumpfullversion")
@@ -4208,46 +4710,55 @@ mod test {
         Ok(crate::compiler::gcc::Gcc {
             gplusplus: true,
             version: Some(version),
-            assembler_digest: Some("same-assembler".into()),
+            assembler_digest: Some(ContentId::of(b"same-assembler")),
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn verify_c_native_command(
-        compilation: &dyn Compilation<ProcessCommandCreator>,
+        compilation: Box<dyn Compilation>,
         depfile: &Path,
         input: &Path,
     ) -> Result<()> {
         let deps = std::fs::read_to_string(depfile)?;
         assert!(deps.contains(input.to_str().context("UTF-8 input")?));
         assert!(!deps.contains("/__sccache/"));
-        let (command, remote, _) = compilation.generate_compile_commands(
-            &mut dist::PathTransformer::new(),
-            CompileTransport::Archive {
-                rewrite_includes_only: false,
-            },
-        )?;
-        #[cfg(feature = "dist-client")]
+        let mut transformer = dist::PathTransformer::new();
+        let command = compilation.generate_native_command(&mut transformer)?;
         assert!(
-            remote
-                .context("distributed command")?
+            command
                 .arguments
                 .iter()
                 .any(|arg| arg.starts_with("-ffile-prefix-map="))
         );
-        #[cfg(not(feature = "dist-client"))]
-        let _ = remote;
-        assert!(
-            command
-                .get_arguments()
-                .iter()
-                .any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map="))
-        );
-        let output = std::process::Command::new(command.get_executable())
-            .args(command.get_arguments())
+        let logical = transformer
+            .as_dist_abs(input)
+            .context("fixture input mapping")?;
+        assert_eq!(Path::new(&logical), input);
+        let (inputs, _) = compilation
+            .into_native_packaging(transformer)?
+            .discover_inputs()?;
+        let prepared = inputs.mapping.prepare()?;
+        let path = logical
+            .strip_prefix('/')
+            .context("absolute fixture input")?;
+        let crate::build_runtime::TreeEntry::File { blob, .. } = prepared
+            .manifest()
+            .entries
+            .get(path.as_bytes())
+            .context("fixture input missing")?
+        else {
+            bail!("fixture input is not a regular file");
+        };
+        let mut reader = prepared.open_blob(blob.id)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        std::fs::write(input, bytes)?;
+        let output = std::process::Command::new(command.executable)
+            .args(command.arguments)
             .env_clear()
-            .envs(command.get_env_vars())
-            .current_dir(command.get_cwd())
+            .envs(command.env_vars)
+            .current_dir(command.cwd)
             .output()?;
         assert!(
             output.status.success(),
@@ -4277,7 +4788,6 @@ mod test {
             msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
-            suppress_rewrite_includes_only: false,
         }
     }
 
@@ -4287,6 +4797,68 @@ mod test {
         args.common_args.clear();
         args.preprocessor_args = preprocessor_args;
         args
+    }
+
+    #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
+    #[test]
+    fn native_source_replay_preserves_observed_files_and_coordinates() -> Result<()> {
+        use crate::build_runtime::NativeStore;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        fs::create_dir_all(&root)?;
+        let file = root.join("original.c");
+        fs::write(&file, b"#include \"dependency.h\"")?;
+        let stdin: Arc<[u8]> = Arc::from(b"original stdin".as_slice());
+        let prefix_maps = vec![(b"/physical/".to_vec(), b"".to_vec())];
+        let source = CSourceInput::Replay {
+            files: std::collections::BTreeSet::from([file]),
+            directories: std::collections::BTreeSet::from([root.clone()]),
+            stdin: Some(Arc::clone(&stdin)),
+            prefix_maps: prefix_maps.clone(),
+        };
+        assert_eq!(
+            source.stdin().context("missing replay stdin")?.as_ref(),
+            stdin.as_ref()
+        );
+        let mut path_transformer = dist::PathTransformer::new();
+        path_transformer.add_root_mapping(root, "/work");
+        let plan = CInputsPackager {
+            source,
+            path_transformer,
+            extra_dist_files: Vec::new(),
+            extra_hash_files: Vec::new(),
+        }
+        .native_mapping()?;
+        assert_eq!(plan.source_prefix_maps, Some(prefix_maps));
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let tree = plan.mapping.prepare()?.import(&store)?;
+        let view = tree.materialize(temp.path(), &mut || Ok(()))?;
+        assert_eq!(
+            fs::read(view.root().join("work/original.c"))?,
+            b"#include \"dependency.h\""
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_preprocessed_stdin_retains_one_shared_payload() -> Result<()> {
+        let bytes = vec![b'x'; 1024 * 1024];
+        let source = CSourceInput::new(None, None, bytes, Path::new("/work"), Path::new("-"));
+        let first = source.stdin().context("missing stdin")?;
+        let second = source.stdin().context("missing stdin")?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 1024 * 1024);
+        assert!(first.iter().all(|&byte| byte == b'x'));
+        let assembly = CSourceInput::new(
+            None,
+            Some(b".text\n".to_vec()),
+            vec![b'x'; 1024 * 1024],
+            Path::new("/work"),
+            Path::new("-"),
+        );
+        assert!(matches!(assembly, CSourceInput::CanonicalAssembly(bytes) if bytes == b".text\n"));
+        Ok(())
     }
 
     #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
@@ -4301,20 +4873,21 @@ mod test {
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(root.clone(), "/work");
         let packager = CInputsPackager {
-            input_path: Some(root.join("empty/deep/../../source.c")),
+            source: CSourceInput::File {
+                path: root.join("empty/deep/../../source.c"),
+                bytes: b"int f(void) { return 42; }".to_vec(),
+            },
             path_transformer: transformer,
-            preprocessed_input: b"int f(void) { return 42; }".to_vec(),
-            canonical_section_assembly: false,
-            source_replay: None,
             extra_dist_files: vec![root.join("empty/../data.bin")],
             extra_hash_files: Vec::new(),
         };
         let store = NativeStore::open(&temp.path().join("store"))?;
-        let tree = pkg::InputsPackager::native_mapping(Box::new(packager))?
+        let tree = packager
+            .native_mapping()?
             .mapping
             .prepare()?
             .import(&store)?;
-        let view = tree.materialize(temp.path())?;
+        let view = tree.materialize(temp.path(), &mut || Ok(()))?;
         assert_eq!(
             std::fs::read(view.root().join("work/empty/deep/../../source.c"))?,
             b"int f(void) { return 42; }"
@@ -4323,6 +4896,261 @@ mod test {
             std::fs::read(view.root().join("work/empty/../data.bin"))?,
             b"binary dependency"
         );
+        Ok(())
+    }
+
+    // Scalar lexical traversal is the independent candidate-discovery
+    // reference, not an alternative production path.
+    fn scalar_inline_operands(bytes: &[u8], mut visit: impl FnMut(&[u8])) {
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' | b'\'' => pos = skip_c_quoted(bytes, pos, bytes[pos]),
+                b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
+                    pos = skip_c_space_and_comments(bytes, pos);
+                }
+                _ => {
+                    let start = pos;
+                    pos += word_len(&bytes[pos..]).max(1);
+                    if matches!(&bytes[start..pos], b"asm" | b"__asm" | b"__asm__")
+                        && let Some((start, close)) = inline_assembly_operand(bytes, pos)
+                    {
+                        visit(&bytes[start..close]);
+                        pos = close + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_inline_candidate_equivalence(bytes: &[u8]) {
+        let mut expected = Vec::new();
+        scalar_inline_operands(bytes, |operand| expected.push(operand.to_vec()));
+        let mut actual = Vec::new();
+        assert!(!inline_assembly_matches(bytes, |operand| {
+            actual.push(operand.to_vec());
+            false
+        }));
+        assert_eq!(
+            actual,
+            expected,
+            "source: {}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert_eq!(
+            inline_assembly_matches(bytes, |_| true),
+            !expected.is_empty()
+        );
+    }
+
+    #[test]
+    fn inline_assembly_candidates_match_scalar_lexical_traversal() {
+        let fragments: &[&[u8]] = &[
+            b"asm",
+            b"__asm",
+            b"__asm__",
+            b"fooasm",
+            b"__asm_suffix",
+            b"99",
+            b"1'000",
+            b"1e+",
+            b".5e-",
+            b"x$",
+            b"(",
+            b")",
+            b" volatile ",
+            b" goto ",
+            b"inline",
+            b"\n",
+            b";",
+            br#""asm(ignored)""#,
+            br#"R"delim(asm("x"))delim""#,
+            b"'a'",
+            b"/* asm */",
+            b"// asm\n",
+            b"/",
+            b"*",
+            b"\\",
+            b"\"",
+            br#"asm("nop")"#,
+            br#"asm(".incbin \"data.bin\"")"#,
+            b"\xff",
+            b"\0",
+        ];
+        for first in fragments {
+            for second in fragments {
+                for third in fragments {
+                    let input = [*first, *second, *third].concat();
+                    assert_inline_candidate_equivalence(&input);
+                }
+            }
+        }
+        let source = br#"
+            int asm_suffix;
+            asm volatile("nop");
+            const char *literal = "asm(\"ignored\")";
+            /* asm("ignored"); */
+            __asm__ goto ("branch" : : : : target);
+            __asm__("final");
+        "#;
+        let mut operands = Vec::new();
+        inline_assembly_matches(source, |operand| {
+            operands.push(operand.to_vec());
+            false
+        });
+        assert_eq!(
+            operands,
+            [
+                br#""nop""#.to_vec(),
+                br#""branch" : : : : target"#.to_vec(),
+                br#""final""#.to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn preprocessing_numbers_do_not_hide_inline_assembly() {
+        let source = br#"
+            constexpr auto decimal = 1'000;
+            constexpr auto binary = 0b1010'0011;
+            constexpr auto exponent = 0x1'f.fp+2;
+            constexpr auto fraction = .5e-1'0;
+            const char ch = 'a';
+            asm(".incbin \"payload.bin\"");
+            asm volatile("nop" : : "i" (1'000));
+            __asm__("last");
+        "#;
+        let mut operands = Vec::new();
+        inline_assembly_matches(source, |operand| {
+            operands.push(operand.to_vec());
+            false
+        });
+        assert_eq!(
+            operands,
+            [
+                br#"".incbin \"payload.bin\"""#.to_vec(),
+                br#""nop" : : "i" (1'000)"#.to_vec(),
+                br#""last""#.to_vec(),
+            ]
+        );
+        assert!(contains_inline_assembler_file_directive(source));
+        assert!(!inline_assembly_matches(
+            br#"1e+asm("not a keyword"); 0x1p-asm("not a keyword"); x$asm("not a keyword");"#,
+            |_| true,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preprocessed_numeric_separators_preserve_real_file_dependencies() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.cc");
+        let dependency = directory.path().join("payload.bin");
+        fs::write(&dependency, b"external assembler data")?;
+        fs::write(
+            &source,
+            br#"constexpr auto count = 1'000;
+asm(".incbin \"payload.bin\"");
+"#,
+        )?;
+        let output = process::Command::new("c++")
+            .args(["-std=c++14", "-E"])
+            .arg(&source)
+            .output()?;
+        ensure!(output.status.success(), "C++ preprocessing failed");
+        assert!(contains_inline_assembler_file_directive(&output.stdout));
+        assert_eq!(
+            inline_assembler_file_dependencies(&output.stdout, directory.path(), &[])?,
+            vec![dependency],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quoted_and_comment_skip_handles_escapes_and_unterminated_input() {
+        for input in [
+            br#""ordinary" rest"#.as_slice(),
+            br#""escaped \" quote and \\ slash" end"#,
+            br#""unterminated"#,
+            b"\"trailing escape\\",
+        ] {
+            let mut end = 1;
+            while let Some(&byte) = input.get(end) {
+                end += 1;
+                if byte == b'\\' {
+                    end = (end + 1).min(input.len());
+                } else if byte == b'"' {
+                    break;
+                }
+            }
+            assert_eq!(skip_plain_quoted(input, 0, b'"'), end);
+        }
+        for (input, rest) in [
+            (
+                b" /* text */ // text\n token".as_slice(),
+                b"token".as_slice(),
+            ),
+            (b"/* unterminated", b""),
+            (b"// unterminated", b""),
+            (b"/operator", b"/operator"),
+        ] {
+            assert_eq!(&input[skip_c_space_and_comments(input, 0)..], rest);
+        }
+    }
+
+    #[test]
+    #[ignore = "controlled lexical traversal benchmark"]
+    fn inline_assembly_candidate_benchmark() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+
+        let template = br#"
+            namespace example { template<class T> struct container {
+                T value; T get() const { return value; }
+            }; }
+            const char *text = "ordinary text with \"escaped quotes\"";
+            // harmless comment
+        "#;
+        let no_candidates = template.repeat(32_768);
+        let mut sparse = no_candidates.clone();
+        sparse.extend_from_slice(br#"__asm__("nop");"#);
+        let dense = [template.as_slice(), br#"__asm__("nop");"#]
+            .concat()
+            .repeat(32_768);
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("headers.cc");
+        fs::write(&source, b"#include <iostream>\n#include <vector>\n#include <map>\n#include <ranges>\n#include <thread>\n")?;
+        let preprocessed = process::Command::new("c++")
+            .args(["-std=c++23", "-E"])
+            .arg(&source)
+            .output()?;
+        ensure!(preprocessed.status.success(), "C++ preprocessing failed");
+        for (label, bytes) in [
+            ("no candidates", no_candidates.as_slice()),
+            ("sparse candidate", sparse.as_slice()),
+            ("dense candidates", dense.as_slice()),
+            ("real standard headers", preprocessed.stdout.as_slice()),
+        ] {
+            assert_inline_candidate_equivalence(bytes);
+            let start = Instant::now();
+            for _ in 0..4 {
+                scalar_inline_operands(black_box(bytes), |operand| {
+                    black_box(operand);
+                });
+            }
+            let scalar = start.elapsed() / 4;
+            let start = Instant::now();
+            for _ in 0..4 {
+                black_box(inline_assembly_matches(black_box(bytes), |operand| {
+                    black_box(operand);
+                    false
+                }));
+            }
+            let candidates = start.elapsed() / 4;
+            println!(
+                "{label}, {} bytes: scalar {scalar:?}, candidate scan {candidates:?}",
+                bytes.len()
+            );
+        }
         Ok(())
     }
 
@@ -4600,28 +5428,24 @@ mod test {
             },
         );
         let resolution = NativeCodegenResolution {
-            fingerprint: "test-native".to_owned(),
+            fingerprint: ContentId::of(b"test-native"),
             explicit_args: ovec!["-march=znver2", "-mno-avx2", "-mno-xsaves", "-mtune=znver2"],
         };
         let mut transformer = dist::PathTransformer::new();
-        let (local, remote, _) = crate::compiler::gcc::generate_compile_commands(
+        let remote = crate::compiler::gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut transformer,
                 executable: Path::new("/usr/bin/gcc"),
                 parsed_args: &parsed_args,
                 cwd: Path::new("/work"),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
                 native_source: false,
             },
             CCompilerKind::Gcc,
             crate::compiler::gcc::language_to_gcc_arg,
         )?;
-        assert!(local.arguments.contains(&OsString::from("-march=native")));
-        let remote_args = remote
-            .context("expected explicit distributed native target")?
-            .arguments;
+        let remote_args = remote.arguments;
         let arch = remote_args
             .iter()
             .position(|arg| arg == "-march=znver2")
@@ -4639,8 +5463,9 @@ mod test {
             "-mno-xsaves",
             "-mtune=znver2"
         ];
-        let key =
-            |args: &[OsString]| HashKeyParams::new("gcc", Language::C, args, b"input").compute();
+        let key = |args: &[OsString]| {
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, args, b"input").compute()
+        };
         assert_eq!(key(&lowered), key(&explicit));
         let mut different = explicit;
         different.push("-mavx2".into());
@@ -4660,7 +5485,7 @@ mod test {
             },
         );
         let resolution = NativeCodegenResolution {
-            fingerprint: "clang-native".to_owned(),
+            fingerprint: ContentId::of(b"clang-native"),
             explicit_args: ovec![
                 "-march=znver2",
                 "-Xclang",
@@ -4670,24 +5495,20 @@ mod test {
             ],
         };
         let mut transformer = dist::PathTransformer::new();
-        let (local, remote, _) = crate::compiler::gcc::generate_compile_commands(
+        let remote = crate::compiler::gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut transformer,
                 executable: Path::new("/usr/bin/clang"),
                 parsed_args: &parsed_args,
                 cwd: Path::new("/work"),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
                 native_source: false,
             },
             CCompilerKind::Clang,
             crate::compiler::clang::language_to_clang_arg,
         )?;
-        assert!(local.arguments.contains(&OsString::from("-march=native")));
-        let arguments = remote
-            .context("expected distributed native Clang job")?
-            .arguments;
+        let arguments = remote.arguments;
         assert!(arguments.iter().any(|arg| arg == "-march=znver2"));
         assert!(
             arguments
@@ -4738,7 +5559,7 @@ mod test {
 
     #[test]
     fn test_native_codegen_fingerprint_tracks_effective_cpu_state() {
-        fn fingerprint(driver_line: &str) -> String {
+        fn fingerprint(driver_line: &str) -> ContentId {
             let creator = new_creator();
             next_command(
                 &creator,
@@ -4932,7 +5753,7 @@ mod test {
                 crate::compiler::gcc::parse_arguments(
                     &arguments,
                     Path::new("/build/a"),
-                    &crate::compiler::gcc::ARGS[..],
+                    crate::compiler::gcc::ARGS,
                     false,
                     CCompilerKind::Gcc,
                 ),
@@ -4942,10 +5763,7 @@ mod test {
                 crate::compiler::gcc::parse_arguments(
                     &arguments,
                     Path::new("/build/a"),
-                    (
-                        &crate::compiler::gcc::ARGS[..],
-                        &crate::compiler::clang::ARGS[..],
-                    ),
+                    (crate::compiler::gcc::ARGS, crate::compiler::clang::ARGS),
                     false,
                     CCompilerKind::Clang,
                 ),
@@ -4968,31 +5786,45 @@ mod test {
     fn debug_compilation_directory_changes_only_debug_dependent_cache_keys() {
         let args = ovec!["-g"];
         let key = |directory: Option<&[u8]>| {
-            HashKeyParams::new("cc", Language::C, &args, b"same-preprocessed-source")
-                .with_debug_compilation_dir(directory)
-                .compute()
+            HashKeyParams::new(
+                ContentId::of(b"cc"),
+                Language::C,
+                &args,
+                b"same-preprocessed-source",
+            )
+            .with_debug_compilation_dir(directory)
+            .compute()
         };
         assert_ne!(key(Some(b"/build/a")), key(Some(b"/build/b")));
         assert_eq!(key(Some(b"/virtual")), key(Some(b"/virtual")));
         assert_eq!(
             key(None),
-            HashKeyParams::new("cc", Language::C, &args, b"same-preprocessed-source").compute(),
+            HashKeyParams::new(
+                ContentId::of(b"cc"),
+                Language::C,
+                &args,
+                b"same-preprocessed-source"
+            )
+            .compute(),
         );
     }
 
     #[test]
     fn test_same_content() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
         assert_eq!(h1, h2);
     }
 
     #[test]
     fn test_plusplus_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_plusplus(true)
             .compute();
         assert_neq!(h1, h2);
@@ -5001,18 +5833,19 @@ mod test {
     #[test]
     fn test_assembler_digest_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
-            .with_assembler_digest(Some("abcd"))
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .compute();
-        let h3 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
-            .with_assembler_digest(Some("efgh"))
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .with_assembler_digest(Some(ContentId::of(b"abcd")))
+            .compute();
+        let h3 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .with_assembler_digest(Some(ContentId::of(b"efgh")))
             .compute();
         assert_neq!(h1, h2);
         assert_neq!(h2, h3);
         // Not knowing the assembler must keep the key the compiler alone would give,
         // so that caches predating assembler tracking stay usable.
-        let h4 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h4 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_assembler_digest(None)
             .compute();
         assert_eq!(h1, h4);
@@ -5022,7 +5855,7 @@ mod test {
     fn test_input_file_name_differs() {
         let args = ovec!["a", "b", "c"];
         let hash_for = |input: &str| {
-            HashKeyParams::new("abcd", Language::C, &args, b"")
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"")
                 .with_input_file_name(Path::new(input).file_name())
                 .compute()
         };
@@ -5035,7 +5868,7 @@ mod test {
     fn test_device_code_input_file_name_ignored() {
         let args = ovec!["a", "b", "c"];
         let hash_for = |language: Language, input: &str| {
-            HashKeyParams::new("abcd", language, &args, b"device code")
+            HashKeyParams::new(ContentId::of(b"abcd"), language, &args, b"device code")
                 .with_input_file_name(hashed_input_file_name(language, Path::new(input)))
                 .compute()
         };
@@ -5067,28 +5900,42 @@ mod test {
     #[test]
     fn test_header_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::CHeader, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::CHeader,
+            &args,
+            b"hello world",
+        )
+        .compute();
         assert_neq!(h1, h2);
     }
 
     #[test]
     fn test_plusplus_header_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::Cxx, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::Cxx, &args, b"hello world")
             .with_plusplus(true)
             .compute();
-        let h2 = HashKeyParams::new("abcd", Language::CxxHeader, &args, b"hello world")
-            .with_plusplus(true)
-            .compute();
+        let h2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::CxxHeader,
+            &args,
+            b"hello world",
+        )
+        .with_plusplus(true)
+        .compute();
         assert_neq!(h1, h2);
     }
 
     #[test]
     fn test_hash_key_executable_contents_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("wxyz", Language::C, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"wxyz"), Language::C, &args, b"hello world")
+            .compute();
         assert_neq!(h1, h2);
     }
 
@@ -5099,10 +5946,14 @@ mod test {
         let ab = ovec!["a", "b"];
         let a = ovec!["a"];
 
-        let h_abc = HashKeyParams::new("abcd", Language::C, &abc, b"hello world").compute();
-        let h_xyz = HashKeyParams::new("abcd", Language::C, &xyz, b"hello world").compute();
-        let h_ab = HashKeyParams::new("abcd", Language::C, &ab, b"hello world").compute();
-        let h_a = HashKeyParams::new("abcd", Language::C, &a, b"hello world").compute();
+        let h_abc =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &abc, b"hello world").compute();
+        let h_xyz =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &xyz, b"hello world").compute();
+        let h_ab =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &ab, b"hello world").compute();
+        let h_a =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &a, b"hello world").compute();
 
         assert_neq!(h_abc, h_xyz);
         assert_neq!(h_abc, h_ab);
@@ -5114,7 +5965,7 @@ mod test {
         let key = |args: &[&str]| {
             let arguments: Vec<_> = args.iter().map(OsString::from).collect();
             HashKeyParams::new(
-                "gcc-toolchain-digest",
+                ContentId::of(b"gcc-toolchain-digest"),
                 Language::C,
                 &arguments,
                 b"same preprocessed C source",
@@ -5134,19 +5985,16 @@ mod test {
 
         let merged = [OsString::from_vec(b"-DVALUE=a\xff-DOTHER=b".to_vec())];
         let split = [OsString::from("-DVALUE=a"), OsString::from("-DOTHER=b")];
-        let old_hash = |args: &[OsString]| {
-            let mut digest = Digest::new();
-            for arg in args {
-                digest.update(arg.as_encoded_bytes());
-                digest.update(&[0xff]);
-            }
-            digest.finish()
-        };
-        assert_eq!(old_hash(&merged), old_hash(&split));
-
+        // A non-UTF8 byte inside an argument cannot be interpreted as a
+        // separator between two distinct arguments.
         let key = |args: &[OsString]| {
-            HashKeyParams::new("compiler", Language::C, args, b"same preprocessed content")
-                .compute()
+            HashKeyParams::new(
+                ContentId::of(b"compiler"),
+                Language::C,
+                args,
+                b"same preprocessed content",
+            )
+            .compute()
         };
         assert_ne!(key(&merged), key(&split));
     }
@@ -5154,22 +6002,25 @@ mod test {
     #[test]
     fn test_hash_key_separates_auxiliary_hashes_from_external_assembler() {
         let compiler_args = [OsString::from("-c")];
-        let digest = "1234567890abcdef".repeat(4);
-        let hashes = [digest.clone()];
-        // The former raw-concatenation scheme cannot tell these apart:
-        // a single extra input and the same digest for the assembler.
-        let mut old_extra = Digest::new();
-        old_extra.update(digest.as_bytes());
-        let mut old_assembler = Digest::new();
-        old_assembler.update(digest.as_bytes());
-        assert_eq!(old_extra.finish(), old_assembler.finish());
-
-        let extra = HashKeyParams::new("compiler", Language::C, &compiler_args, b"input")
-            .with_extra_hashes(&hashes)
-            .compute();
-        let assembler = HashKeyParams::new("compiler", Language::C, &compiler_args, b"input")
-            .with_assembler_digest(Some(&digest))
-            .compute();
+        let digest = ContentId::of(b"shared digest");
+        let hashes = [digest];
+        // Identical contents in different semantic roles must not alias.
+        let extra = HashKeyParams::new(
+            ContentId::of(b"compiler"),
+            Language::C,
+            &compiler_args,
+            b"input",
+        )
+        .with_extra_hashes(&hashes)
+        .compute();
+        let assembler = HashKeyParams::new(
+            ContentId::of(b"compiler"),
+            Language::C,
+            &compiler_args,
+            b"input",
+        )
+        .with_assembler_digest(Some(digest))
+        .compute();
         assert_ne!(extra, assembler);
     }
 
@@ -5187,7 +6038,7 @@ mod test {
         let split = [(name, OsString::from("a")), (other, OsString::from("b"))];
         let args = [OsString::from("-c")];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &args, b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &args, b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -5207,7 +6058,7 @@ mod test {
             base[0].clone(),
         ];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &[], b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &[], b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -5223,7 +6074,7 @@ mod test {
             OsString::from("arbitrary"),
         )];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &[], b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &[], b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -5233,8 +6084,10 @@ mod test {
     #[test]
     fn test_hash_key_preprocessed_content_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"goodbye").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"goodbye").compute();
         assert_neq!(h1, h2);
     }
 
@@ -5242,15 +6095,16 @@ mod test {
     fn test_hash_key_env_var_differs() {
         let args = ovec!["a", "b", "c"];
         for var in CACHED_ENV_VARS.iter() {
-            let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+            let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+                .compute();
 
             let vars1 = vec![(OsString::from(var), OsString::from("something"))];
-            let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+            let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
                 .with_env_vars(&vars1)
                 .compute();
 
             let vars2 = vec![(OsString::from(var), OsString::from("something else"))];
-            let h3 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+            let h3 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
                 .with_env_vars(&vars2)
                 .compute();
 
@@ -5262,12 +6116,13 @@ mod test {
     #[test]
     fn test_extra_hash_data() {
         let args = ovec!["a", "b", "c"];
-        let extra_data = stringvec!["hello", "world"];
+        let extra_data = [ContentId::of(b"hello"), ContentId::of(b"world")];
 
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_extra_hashes(&extra_data)
             .compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
 
         assert_neq!(h1, h2);
     }
@@ -5284,7 +6139,7 @@ mod test {
 
         // Helper to compute with basedirs
         let hash_with_basedirs = |output: &[u8], dirs: &[Vec<u8>]| {
-            HashKeyParams::new("abcd", Language::C, &args, output)
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, output)
                 .with_basedirs(dirs)
                 .compute()
         };
@@ -5302,8 +6157,8 @@ mod test {
 
         // Test 3: Different hashes without basedir
         assert_neq!(
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed1).compute(),
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed2).compute()
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed1).compute(),
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed2).compute()
         );
 
         // Test 4: Works for C++ files too
@@ -5311,14 +6166,24 @@ mod test {
             b"# 1 \"/home/user1/project/src/main.cpp\"\nint main() { return 0; }";
         let preprocessed_cpp2 =
             b"# 1 \"/home/user2/project/src/main.cpp\"\nint main() { return 0; }";
-        let h_cpp1 = HashKeyParams::new("abcd", Language::Cxx, &args, preprocessed_cpp1)
-            .with_plusplus(true)
-            .with_basedirs(&basedirs)
-            .compute();
-        let h_cpp2 = HashKeyParams::new("abcd", Language::Cxx, &args, preprocessed_cpp2)
-            .with_plusplus(true)
-            .with_basedirs(&basedirs)
-            .compute();
+        let h_cpp1 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::Cxx,
+            &args,
+            preprocessed_cpp1,
+        )
+        .with_plusplus(true)
+        .with_basedirs(&basedirs)
+        .compute();
+        let h_cpp2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::Cxx,
+            &args,
+            preprocessed_cpp2,
+        )
+        .with_plusplus(true)
+        .with_basedirs(&basedirs)
+        .compute();
         assert_eq!(h_cpp1, h_cpp2);
 
         // Test 5: Doesn't work with trailing slash in basedir, they must be normalized in config
@@ -5353,7 +6218,7 @@ mod test {
         ];
 
         let hash_with_basedirs = |output: &[u8], dirs: &[Vec<u8>]| {
-            HashKeyParams::new("abcd", Language::C, &args, output)
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, output)
                 .with_basedirs(dirs)
                 .compute()
         };
@@ -5365,8 +6230,8 @@ mod test {
 
         // Different hashes without basedirs
         assert_neq!(
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed1).compute(),
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed2).compute()
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed1).compute(),
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed2).compute()
         );
     }
 

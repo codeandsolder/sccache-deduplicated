@@ -1,25 +1,44 @@
-use crate::Platform;
+use crate::{
+    Platform,
+    filenames::{FilenamePattern, PROBE_NAME, PROBE_TAG, validate_compiler_flags},
+    workspace_io::Reader,
+};
 use anyhow::{Context, Result, bail, ensure};
+use semver::Version;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 use toml::{Table, Value};
 
 #[derive(Debug)]
 pub struct Toolchain {
     pub rustc: PathBuf,
-    pub clippy: Option<PathBuf>,
-    pub rustdoc: Option<PathBuf>,
+    sysroot: Option<PathBuf>,
+    probe_cwd: PathBuf,
     pub host: Platform,
     pub target: Platform,
     pub version: String,
+    pub release: Version,
     pub explicit_target: Option<OsString>,
-    host_flags: Vec<OsString>,
-    target_flags: Vec<OsString>,
+    host_flags: Arc<CompilerFlags>,
+    target_flags: Arc<CompilerFlags>,
+}
+
+#[derive(Debug)]
+struct CompilerFlags {
+    arguments: Vec<OsString>,
+    encoded: OsString,
+}
+
+impl CompilerFlags {
+    fn new(arguments: Vec<OsString>) -> Self {
+        let encoded = arguments.join(OsStr::new("\u{1f}"));
+        Self { arguments, encoded }
+    }
 }
 
 fn output(command: &mut Command) -> Result<String> {
@@ -86,53 +105,98 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-impl Toolchain {
-    /// Inspect the active compiler and its host and target configurations.
+/// Native Clippy is a companion of the exact selected Rust installation.
+/// Never select the stock driver or another toolchain as a fallback.
+fn native_clippy(sysroot: &Path, cwd: &Path, version: &str) -> Result<PathBuf> {
+    let driver = installation_tool(sysroot, "sccache-clippy-driver")
+        .context("install the native Clippy companion for the selected Rust toolchain")?;
+    let probe = |argument: &str| output(Command::new(&driver).current_dir(cwd).arg(argument));
+    ensure!(
+        probe("--sccache-clippy-metadata-version")? == crate::CLIPPY_METADATA_CAPABILITY,
+        "unsupported native Clippy metadata contract"
+    );
+    ensure!(
+        probe("-vV")? == version,
+        "native Clippy compiler version mismatch"
+    );
+    ensure!(
+        PathBuf::from(probe("--print=sysroot")?).canonicalize()? == sysroot,
+        "native Clippy reported a different sysroot"
+    );
+    Ok(driver)
+}
+
+/// Compiler identity is sufficient for dependency version resolution. Target
+/// normalization, cfg fixed points and companion tools belong to execution.
+pub struct CompilerIdentity {
+    rustc: PathBuf,
+    cwd: PathBuf,
+    sysroot: Option<PathBuf>,
+    version: String,
+    release: Version,
+}
+
+impl CompilerIdentity {
+    /// Select the compiler and read its version without target probes.
     ///
     /// # Errors
-    /// Missing tools, failed compiler probes or invalid target configuration.
-    pub fn discover(
-        cwd: &Path,
-        rustc: Option<&Path>,
-        toolchain: Option<&str>,
-        target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
-        settings: &Settings,
-    ) -> Result<Self> {
-        let rustc = tool("rustc", rustc, toolchain, cwd)?;
-        Self::from_compiler(cwd, rustc, target, clippy, docs, None, settings)
+    /// Missing compiler or invalid version response.
+    pub fn discover(cwd: &Path, rustc: Option<&Path>, toolchain: Option<&str>) -> Result<Self> {
+        Self::inspect(cwd, tool("rustc", rustc, toolchain, cwd)?, None)
     }
 
-    /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
-    /// Never pick companion executables from an unrelated live rustup tree.
+    /// Select a compiler in an explicitly pinned installation.
     ///
     /// # Errors
-    /// Invalid installation, missing tools or failed compiler probes.
-    pub fn from_root(
-        cwd: &Path,
-        root: &Path,
-        target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
-        settings: &Settings,
-    ) -> Result<Self> {
+    /// Invalid installation, escaping executable or incompatible sysroot.
+    pub fn from_root(cwd: &Path, root: &Path) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
-        let compiler = root
-            .join("bin")
-            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        Self::from_compiler(cwd, compiler, target, clippy, docs, Some(&root), settings)
+        let compiler = installation_tool(&root, "rustc")?;
+        let sysroot = compiler_sysroot(&compiler, cwd)?;
+        ensure!(
+            sysroot == root,
+            "rustc reported a different sysroot: {}",
+            sysroot.display()
+        );
+        Self::inspect(cwd, compiler, Some(sysroot))
     }
 
-    fn from_compiler(
-        cwd: &Path,
-        rustc: PathBuf,
-        target: Option<&OsStr>,
-        clippy: bool,
-        docs: bool,
-        root: Option<&Path>,
-        settings: &Settings,
-    ) -> Result<Self> {
+    fn inspect(cwd: &Path, rustc: PathBuf, sysroot: Option<PathBuf>) -> Result<Self> {
+        let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
+        let release = Version::parse(
+            version
+                .lines()
+                .find_map(|line| line.strip_prefix("release: "))
+                .context("rustc release is missing")?,
+        )?;
+        Ok(Self {
+            rustc,
+            cwd: cwd.to_owned(),
+            sysroot,
+            version,
+            release,
+        })
+    }
+
+    /// The compiler release used for minimum Rust version constraints.
+    #[must_use = "use the selected compiler release for dependency resolution"]
+    pub const fn release(&self) -> &Version {
+        &self.release
+    }
+
+    /// Extend the selected compiler identity with the actual build platforms.
+    ///
+    /// # Errors
+    /// Invalid target, host or cfg response.
+    pub fn platforms(self, target: Option<&OsStr>, settings: &Settings) -> Result<Toolchain> {
+        let Self {
+            rustc,
+            cwd,
+            sysroot,
+            version,
+            release,
+        } = self;
+        let cwd = cwd.as_path();
         let target = target
             .map(|target| -> Result<OsString> {
                 let path = Path::new(target);
@@ -144,22 +208,6 @@ impl Toolchain {
             })
             .transpose()?;
         let target = target.as_deref();
-        let sysroot = PathBuf::from(output(
-            Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"),
-        )?)
-        .canonicalize()?;
-        if let Some(root) = root {
-            ensure!(
-                rustc.canonicalize()?.starts_with(root),
-                "rustc escapes the selected installation"
-            );
-            ensure!(
-                sysroot == root,
-                "rustc reported a different sysroot: {}",
-                sysroot.display()
-            );
-        }
-        let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
         let host = version
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
@@ -167,34 +215,67 @@ impl Toolchain {
             .to_owned();
         let (host, host_flags) =
             resolve_platform(&rustc, cwd, settings, &host, None, target.is_some())?;
+        let host_flags = Arc::new(CompilerFlags::new(host_flags));
         let (target_platform, target_flags) = if let Some(target) = target {
             let triple = target_name(target)?;
-            resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?
+            let (platform, flags) =
+                resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?;
+            (platform, Arc::new(CompilerFlags::new(flags)))
         } else {
-            (host.clone(), host_flags.clone())
+            (host.clone(), Arc::clone(&host_flags))
         };
-        let clippy = clippy
-            .then(|| installation_tool(&sysroot, "clippy-driver"))
-            .transpose()?;
-        let rustdoc = docs
-            .then(|| installation_tool(&sysroot, "rustdoc"))
-            .transpose()?;
-        Ok(Self {
+        Ok(Toolchain {
             rustc,
-            clippy,
-            rustdoc,
+            sysroot,
+            probe_cwd: cwd.to_owned(),
             host,
             target: target_platform,
             version,
+            release,
             explicit_target: target.map(OsStr::to_owned),
             host_flags,
             target_flags,
         })
     }
+}
+
+fn compiler_sysroot(rustc: &Path, cwd: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(output(
+        Command::new(rustc).current_dir(cwd).arg("--print=sysroot"),
+    )?)
+    .canonicalize()?)
+}
+
+impl Toolchain {
+    // Platform resolution does not use a companion installation. Only
+    // concrete companion selection needs the sysroot, and explicitly pinned
+    // installations have already been verified by CompilerIdentity.
+    fn companion_root(&self) -> Result<std::borrow::Cow<'_, Path>> {
+        self.sysroot.as_deref().map_or_else(
+            || compiler_sysroot(&self.rustc, &self.probe_cwd).map(std::borrow::Cow::Owned),
+            |root| Ok(std::borrow::Cow::Borrowed(root)),
+        )
+    }
+
+    pub(crate) fn clippy(&self) -> Result<PathBuf> {
+        native_clippy(&self.companion_root()?, &self.probe_cwd, &self.version)
+    }
+
+    pub(crate) fn rustdoc(&self) -> Result<PathBuf> {
+        installation_tool(&self.companion_root()?, "rustdoc")
+    }
 
     /// Compiler flags used to derive this exact platform configuration.
     #[must_use = "use the flags belonging to the selected platform"]
     pub fn rustflags(&self, host: bool) -> &[OsString] {
+        &self.compiler_flags(host).arguments
+    }
+
+    pub(crate) fn encoded_rustflags(&self, host: bool) -> &OsStr {
+        &self.compiler_flags(host).encoded
+    }
+
+    fn compiler_flags(&self, host: bool) -> &CompilerFlags {
         if host {
             &self.host_flags
         } else {
@@ -206,13 +287,13 @@ impl Toolchain {
     ///
     /// # Errors
     /// Unsupported crate types, target or failed compiler query.
-    pub fn filenames(
+    pub(crate) fn filenames(
         &self,
         crate_types: &[String],
         host: bool,
         test: bool,
         settings: &Settings,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<FilenamePattern>> {
         let mut command = Command::new(&self.rustc);
         command
             .env_clear()
@@ -221,11 +302,13 @@ impl Toolchain {
             .args([
                 "--print=file-names",
                 "--crate-name",
-                "sccache_probe",
+                PROBE_NAME,
                 "--crate-type",
             ])
             .arg(crate_types.join(","));
-        command.args(["-C", "extra-filename=-sccache_tag"]);
+        command
+            .arg("-C")
+            .arg(format!("extra-filename=-{PROBE_TAG}"));
         if test {
             command.arg("--test");
         }
@@ -233,7 +316,10 @@ impl Toolchain {
             command.arg("--target").arg(target);
         }
         command.arg("-").stdin(std::process::Stdio::null());
-        Ok(output(&mut command)?.lines().map(str::to_owned).collect())
+        output(&mut command)?
+            .lines()
+            .map(FilenamePattern::parse)
+            .collect()
     }
 }
 
@@ -269,6 +355,7 @@ fn resolve_platform(
     let mut selected = settings.extra_flags(triple, None, host, explicit_target, "rustflags")?;
     let mut seen = BTreeSet::new();
     loop {
+        validate_compiler_flags(&selected)?;
         ensure!(
             seen.insert(selected.clone()),
             "cyclic target cfg and rustflags for {triple}"
@@ -469,7 +556,20 @@ impl Settings {
     /// # Errors
     /// Unreadable or malformed configuration.
     pub fn load(cwd: &Path, import_root: Option<&Path>) -> Result<Self> {
-        let invocation_environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        Self::load_with(
+            &mut Reader::default(),
+            cwd,
+            import_root,
+            std::env::vars_os().collect(),
+        )
+    }
+
+    pub(crate) fn load_with(
+        reader: &mut Reader,
+        cwd: &Path,
+        import_root: Option<&Path>,
+        invocation_environment: BTreeMap<OsString, OsString>,
+    ) -> Result<Self> {
         let mut result = Self {
             environment: invocation_environment.clone(),
             invocation_environment,
@@ -486,32 +586,43 @@ impl Settings {
         let mut env_origins = BTreeMap::new();
         for dir in paths {
             let path = dir.join("config");
-            let path = if path.exists() {
+            let path = if reader.exists(&path)? {
                 path
             } else {
                 dir.join("config.toml")
             };
-            if !path.is_file() || !loaded.insert(path.canonicalize()?) {
+            if !reader.is_file(&path)? || !loaded.insert(reader.canonicalize(&path)?) {
                 continue;
             }
-            let mut table: Table = toml::from_str(&fs::read_to_string(&path)?)
-                .with_context(|| format!("parse {}", path.display()))?;
+            let mut table = reader.document(&path)?;
             normalize_layer(&mut table, &dir, &mut env_origins)?;
             merge(&mut result.document, table)
                 .with_context(|| format!("merge {}", path.display()))?;
         }
+        if let Some(targets) = result.document.get("target") {
+            for selector in targets
+                .as_table()
+                .context("target configuration must be a table")?
+                .keys()
+            {
+                crate::TargetSelector::parse(selector)?;
+            }
+        }
         apply_configured_environment(&result.document, &env_origins, &mut result.environment)?;
         // Never inherit another tool's jobserver or incremental policy.
-        for key in [
-            "CARGO_MAKEFLAGS",
-            "MAKEFLAGS",
-            "MFLAGS",
-            "CARGO_INCREMENTAL",
-            "CARGO_BUILD_INCREMENTAL",
-        ] {
+        for key in sccache_build::PLAN_JOBSERVER_ENV
+            .into_iter()
+            .chain(["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"])
+        {
             result.environment.remove(OsStr::new(key));
         }
         Ok(result)
+    }
+
+    pub(crate) fn invocation_variable(&self, name: &str) -> Option<&OsStr> {
+        self.invocation_environment
+            .get(OsStr::new(name))
+            .map(OsString::as_os_str)
     }
 
     /// Return the configured installation root, when present.
@@ -652,6 +763,42 @@ impl Settings {
         )
     }
 
+    /// Parse each explicit target/links result once, independently of cfg
+    /// selectors or environment overlays. The caller shares the immutable
+    /// result between units using the same platform.
+    pub(crate) fn script_overrides(
+        &self,
+        platform: &Platform,
+    ) -> Result<BTreeMap<String, Arc<crate::ScriptOutput>>> {
+        let Some(target) = self
+            .document
+            .get("target")
+            .map(|value| value.as_table().context("expected target table"))
+            .transpose()?
+            .and_then(|targets| targets.get(&platform.triple))
+        else {
+            return Ok(BTreeMap::new());
+        };
+        target
+            .as_table()
+            .context("expected target platform table")?
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "ar" | "linker" | "runner" | "rustflags" | "rustdocflags"
+                )
+            })
+            .map(|(links, value)| {
+                let output = crate::ScriptOutput::from_override(
+                    value.as_table().context("expected links override table")?,
+                )
+                .with_context(|| format!("target.{}.{links}", platform.triple))?;
+                Ok((links.clone(), Arc::new(output)))
+            })
+            .collect()
+    }
+
     fn target_setting(&self, platform: &Platform, name: &str) -> Result<Option<Value>> {
         let Some(targets) = self.document.get("target").and_then(Value::as_table) else {
             return Ok(None);
@@ -729,7 +876,86 @@ impl Settings {
 #[cfg(all(test, unix))]
 mod installation_tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn native_clippy_requires_the_selected_compiler_and_contract() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let driver = bin.join("sccache-clippy-driver");
+        let fixture = |capability: &str, version: &str, sysroot: &Path| -> Result<()> {
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n--sccache-clippy-metadata-version) printf '%s\\n' {capability:?};;\n-vV) printf '%s\\n' {version:?};;\n--print=sysroot) printf '%s\\n' {sysroot:?};;\n*) exit 1;;\nesac\n"
+            );
+            fs::write(&driver, script)?;
+            fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+        fs::write(bin.join("clippy-driver"), b"stock driver")?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture("unknown ABI", "selected version", &root)?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(
+            crate::CLIPPY_METADATA_CAPABILITY,
+            "different version",
+            &root,
+        )?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &bin)?;
+        assert!(native_clippy(&root, &root, "selected version").is_err());
+        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &root)?;
+        assert_eq!(native_clippy(&root, &root, "selected version")?, driver);
+        assert_eq!(fs::read(bin.join("clippy-driver"))?, b"stock driver");
+        Ok(())
+    }
+
+    #[test]
+    fn platform_selection_does_not_query_companion_sysroot() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let rustc = bin.join("rustc");
+        let probe_log = root.join("probes");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {probe_log:?}
+case "$*" in
+-vV) printf 'rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n' ;;
+'--print cfg') printf 'unix\n' ;;
+--print=sysroot) printf '%s\n' {root:?} ;;
+*) exit 1 ;;
+esac
+"#,
+        );
+        fs::write(&rustc, script)?;
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
+        let settings = Settings::default();
+        let toolchain =
+            CompilerIdentity::discover(&root, Some(&rustc), None)?.platforms(None, &settings)?;
+        assert_eq!(fs::read_to_string(&probe_log)?, "-vV\n--print cfg\n");
+        assert!(toolchain.rustdoc().is_err());
+        assert_eq!(
+            fs::read_to_string(&probe_log)?,
+            "-vV\n--print cfg\n--print=sysroot\n"
+        );
+        fs::write(bin.join("rustdoc"), b"selected companion")?;
+        assert_eq!(toolchain.rustdoc()?, bin.join("rustdoc"));
+        fs::write(&probe_log, b"")?;
+        let pinned = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
+        assert_eq!(pinned.rustdoc()?, bin.join("rustdoc"));
+        // Pinned installations verify once up front, not again at lowering.
+        assert_eq!(
+            fs::read_to_string(&probe_log)?,
+            "--print=sysroot\n-vV\n--print cfg\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn companion_must_belong_to_selected_installation() -> Result<()> {
@@ -754,6 +980,7 @@ mod installation_tests {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn config_layers_merge_flags_and_resolve_environment_and_paths() -> Result<()> {
@@ -976,6 +1203,18 @@ rustflags = ["--cfg", "cycle"]
             ..Settings::default()
         };
         assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe", None, false).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_malformed_target_configuration_at_load() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join(".cargo");
+        fs::create_dir(&config)?;
+        fs::write(
+            config.join("config.toml"),
+            "[target.'cfg (unix)']\nrustflags=[]\n",
+        )?;
+        assert!(Settings::load(temp.path(), None).is_err());
         Ok(())
     }
 }

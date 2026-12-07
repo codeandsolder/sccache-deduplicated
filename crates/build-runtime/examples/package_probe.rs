@@ -94,7 +94,7 @@ mod unix {
                 .lookup_tree(composed)?
                 .context("composed tree missing")?;
             let start = Instant::now();
-            let materialized = lease.materialize(scratch.path())?;
+            let materialized = lease.materialize(scratch.path(), &mut || Ok(()))?;
             println!(
                 "materialized in {:?}: {:?}",
                 start.elapsed(),

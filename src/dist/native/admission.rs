@@ -1,0 +1,101 @@
+//! The client acquires a bounded inert ticket before admission work. Dropping
+//! this guard cancels that exact ticket, including an in-flight owner lookup
+//! or an unknown response. A terminal reply hands ownership to the action Pin.
+use super::{NativeAdmission, NativeCacheClient, Ticket};
+use crate::build_runtime::{
+    ActionMode, ExecutionSpec, TreeId, TreeManifest,
+    wire::{RecomputeReserveReply, RecomputeReserveRequest, TraceContext},
+};
+use anyhow::{Context, Result, ensure};
+use std::{collections::BTreeMap, time::Duration};
+
+pub(in crate::dist) struct Reservation<'a> {
+    client: &'a NativeCacheClient,
+    ticket: Option<Ticket>,
+}
+
+impl<'a> Reservation<'a> {
+    pub(in crate::dist) fn open(client: &'a NativeCacheClient, timeout: Duration) -> Result<Self> {
+        let timeout = client.action_timeout(timeout.min(client.timeout))?;
+        let ticket = crate::http_client::io_runtime()?.block_on(client.action_wait(Box::pin(
+            super::retry_busy(timeout, || {
+                client.control_with_timeout_async("admission_open", &(), timeout)
+            }),
+        )))?;
+        Ok(Self {
+            client,
+            ticket: Some(ticket),
+        })
+    }
+
+    fn ticket(&self) -> Result<Ticket> {
+        self.ticket.context("native admission already transferred")
+    }
+
+    pub(super) fn admit(
+        &self,
+        trace: Option<TraceContext>,
+        spec: &ExecutionSpec,
+        mode: ActionMode,
+        declared: &BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<NativeAdmission> {
+        self.client
+            .admission_control("admit", &(self.ticket()?, trace, spec, mode, declared))
+    }
+
+    pub(in crate::dist) fn reserve_recompute(
+        &self,
+        request: &RecomputeReserveRequest,
+        timeout: Duration,
+    ) -> Result<RecomputeReserveReply> {
+        self.client
+            .control_with_timeout("reserve_recompute", &(self.ticket()?, request), timeout)
+    }
+
+    pub(in crate::dist) fn transfer(&mut self, ticket: Ticket) -> Result<()> {
+        ensure!(
+            self.ticket()? == ticket,
+            "native admission returned a different ticket"
+        );
+        self.ticket.take();
+        Ok(())
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take()
+            && let Err(error) = self
+                .client
+                .cleanup_control::<_, ()>("admission_cancel", &ticket)
+        {
+            debug!("native admission cleanup failed: {error:#}");
+        }
+    }
+}
+
+impl NativeCacheClient {
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(super) fn reserve_alternate(
+        &self,
+        mut request: RecomputeReserveRequest,
+    ) -> Result<Option<Ticket>> {
+        let started = std::time::Instant::now();
+        let budget = request.max_cost.saturating_sub(request.quote.cost);
+        let mut reservation = Reservation::open(self, budget)?;
+        // The extra control exchange is part of the measured recomputation
+        // budget, not free time added to an otherwise unprofitable quote.
+        request.max_cost = request.max_cost.saturating_sub(started.elapsed());
+        let remaining = request.max_cost.saturating_sub(request.quote.cost);
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let RecomputeReserveReply::Reserved(ticket) =
+            reservation.reserve_recompute(&request, remaining)?
+        else {
+            return Ok(None);
+        };
+        reservation.transfer(ticket)?;
+        Ok(Some(ticket))
+    }
+}

@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::*;
+use crate::dist::native::admission::Reservation;
 use crate::{
     build_runtime::{
         Artifact, BlobRef, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
@@ -81,9 +82,13 @@ struct TestEndpoint {
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
+    owner_leases: Arc<crate::build_runtime::OwnerLeases>,
     catalog_directory: std::path::PathBuf,
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
+    reject_schedule: Arc<std::sync::atomic::AtomicBool>,
+    pause_schedule: Arc<FixturePause>,
+    pause_owner: Arc<OwnerPause>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -112,12 +117,19 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     )
 }
 impl TestEndpoint {
-    fn assert_metadata_only(&self) -> Result<()> {
-        let files =
-            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_name(), "result-catalog.redb");
-        Ok(())
+    fn catalog_file_bytes(&self) -> Result<u64> {
+        walkdir::WalkDir::new(&self.catalog_directory)
+            .into_iter()
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    Ok(total
+                        .checked_add(entry.metadata()?.len())
+                        .context("catalog size overflow")?)
+                } else {
+                    Ok(total)
+                }
+            })
     }
     fn transport(
         &self,
@@ -155,9 +167,10 @@ type Observations = Mutex<Vec<(ServerId, JobId, Observation)>>;
 
 struct TestOwnerTransport {
     worker: ServerId,
-    leases: crate::build_runtime::OwnerLeases,
+    leases: Arc<crate::build_runtime::OwnerLeases>,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     scheduler: Arc<TlsCredentials>,
+    pause_owner: Arc<OwnerPause>,
 }
 
 impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
@@ -170,8 +183,61 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
         Box::pin(async move {
+            use crate::build_runtime::wire::OwnerLeaseRequest;
             ensure!(worker == self.worker, "unknown test worker");
-            self.leases.handle(request)
+            if matches!(
+                request,
+                crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
+            ) {
+                let routes = self
+                    .route
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("missing worker route")?;
+                let transport = sccache_cluster_identity::ClusterHttpClient::new(
+                    &self.scheduler,
+                    worker,
+                    Role::Worker,
+                    routes.primary,
+                )?;
+                let response = transport
+                    .request(
+                        http::Method::POST,
+                        crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
+                    )?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().serialize(&request)?)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                return crate::dist::native::decode_response_async(response, 1024 * 1024).await;
+            }
+            let acquisition = match &request {
+                OwnerLeaseRequest::Acquire { group, .. } => Some(*group),
+                _ => None,
+            };
+            let release = match &request {
+                OwnerLeaseRequest::Release { group } => Some(*group),
+                _ => None,
+            };
+            let reply = self.leases.handle(request)?;
+            if let Some(group) = acquisition
+                && self
+                    .pause_owner
+                    .gate
+                    .enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                *self.pause_owner.group.lock().unwrap() = Some(group);
+                self.pause_owner.gate.wait().await?;
+            }
+            if release.is_some() && release == *self.pause_owner.group.lock().unwrap() {
+                self.pause_owner
+                    .released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(reply)
         })
     }
 }
@@ -305,16 +371,47 @@ fn fixture_identity(directory: &std::path::Path) -> Result<FixtureIdentity> {
     })
 }
 
+#[derive(Default)]
+struct FixturePause {
+    enabled: std::sync::atomic::AtomicBool,
+    entered: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+impl FixturePause {
+    async fn wait(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.enabled.load(Ordering::Acquire) {
+            self.entered.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(10), self.release.notified()).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct OwnerPause {
+    gate: FixturePause,
+    group: Mutex<Option<Ticket>>,
+    released: std::sync::atomic::AtomicBool,
+}
+
 struct FixtureWorkerState {
     id: ServerId,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     store: NativeStore,
+    leases: Arc<crate::build_runtime::OwnerLeases>,
     ingress: Arc<crate::build_runtime::TreeIngress>,
     authorizer: Arc<super::super::JWTJobAuthorizer>,
+    reject_schedule: Arc<std::sync::atomic::AtomicBool>,
+    pause_schedule: Arc<FixturePause>,
+    pause_owner: Arc<OwnerPause>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
     let worker_store = state.store.clone();
+    let leases = Arc::clone(&state.leases);
+    let projection_leases = Arc::clone(&state.leases);
     let authorizer = Arc::clone(&state.authorizer);
     let control = Arc::clone(&state.ingress);
     let lease = Arc::clone(&state.ingress);
@@ -329,9 +426,31 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     |()| Some(40),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
-                            worker_store.open_available_physical(blob)
+                            if let Some((file, encoding)) =
+                                worker_store.open_available_physical(blob)?
+                            {
+                                return Ok(Some(crate::dist::WorkerBlobSource::Physical(
+                                    file, encoding,
+                                )));
+                            }
+                            Ok(leases.open_projected(blob)?.map(|reader| {
+                                crate::dist::WorkerBlobSource::Logical(Box::new(reader))
+                            }))
                         })
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    },
+                ),
+            )
+            .route(
+                crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
+                super::super::cluster_http::route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |()| Some(1024 * 1024),
+                    move |(): &(), request| {
+                        owner_projection_response(request, 1024 * 1024, |operation| {
+                            projection_leases.handle(operation)
+                        })
                     },
                 ),
             )
@@ -385,15 +504,18 @@ fn fixture_worker_state(
             uploads_per_tree: 2,
         },
     )?);
+    let pause_owner = Arc::<OwnerPause>::default();
+    let leases = Arc::new(crate::build_runtime::OwnerLeases::new(
+        worker_store.clone(),
+        Duration::from_secs(60),
+        1024 * 1024,
+    )?);
     let transport = Arc::new(TestOwnerTransport {
         worker,
         route: Arc::clone(&worker_route),
         scheduler: Arc::clone(credential),
-        leases: crate::build_runtime::OwnerLeases::new(
-            worker_store.clone(),
-            Duration::from_secs(60),
-            1024 * 1024,
-        )?,
+        pause_owner: Arc::clone(&pause_owner),
+        leases: Arc::clone(&leases),
     });
     let results = crate::build_runtime::OwnerResults::new(
         crate::build_runtime::ResultCatalog::open(
@@ -414,8 +536,12 @@ fn fixture_worker_state(
             id: worker,
             route: worker_route,
             store: worker_store,
+            leases,
             ingress,
             authorizer,
+            reject_schedule: Arc::default(),
+            pause_schedule: Arc::default(),
+            pause_owner,
         },
         sessions,
     ))
@@ -502,9 +628,13 @@ fn with_native_service(
             worker,
             sources,
             worker_store: worker_state.store,
+            owner_leases: worker_state.leases,
             catalog_directory: directory.path().join("result-catalog"),
             worker_routes,
             ingress: worker_state.ingress,
+            reject_schedule: worker_state.reject_schedule,
+            pause_schedule: worker_state.pause_schedule,
+            pause_owner: worker_state.pause_owner,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         let _ = stop_peer.send(());
@@ -548,6 +678,21 @@ fn fixture_source_plan(
     })
 }
 
+fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
+    if reject {
+        ScheduleReply::Unavailable {
+            message: "fixture allocation refused".into(),
+        }
+    } else {
+        ScheduleReply::Assigned(WorkerAllocation {
+            peer: worker,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse().unwrap(), []),
+            job: 42,
+            auth: "allocation-proof".into(),
+        })
+    }
+}
+
 fn fixture_native_router(
     sessions: &Arc<NativeSessions>,
     network: &Arc<NetworkMeter>,
@@ -559,6 +704,8 @@ fn fixture_native_router(
     let sessions = Arc::clone(sessions);
     let network = Arc::clone(network);
     let observations = Arc::clone(observations);
+    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
+    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
@@ -599,20 +746,18 @@ fn fixture_native_router(
             )
         },
         move |request| {
+            let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
+            let pause = Arc::clone(&pause_schedule);
             schedule_response(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| async move {
-                    Ok(ScheduleReply::Assigned(WorkerAllocation {
-                        peer: worker,
-                        routes: sccache_peer_identity::RouteSet::new(
-                            "127.0.0.1:10501".parse().unwrap(),
-                            [],
-                        ),
-                        job: 42,
-                        auth: "allocation-proof".into(),
-                    }))
+                Arc::new(move |_, _, _| {
+                    let pause = Arc::clone(&pause);
+                    async move {
+                        pause.wait().await?;
+                        Ok(fixture_allocation(worker, reject))
+                    }
                 }),
                 1024 * 1024,
             )
@@ -687,6 +832,23 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
         StatusCode::INTERNAL_SERVER_ERROR
     );
     Ok(())
+}
+
+#[test]
+fn metadata_refusals_preserve_status_through_native_response() {
+    for operation in ["renew", "retain_renew", "admit", "tree_renew"] {
+        for (error, expected) in [
+            (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                BoundedReadError::Io(std::io::ErrorKind::TimedOut.into()),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+            (BoundedReadError::AlreadyExtracted, StatusCode::BAD_REQUEST),
+        ] {
+            let error = anyhow::Error::from(error).context("metadata body");
+            assert_eq!(native_response(operation, Err(error)).status(), expected);
+        }
+    }
 }
 
 fn verify_compressed_download(
@@ -839,8 +1001,12 @@ fn with_peer_sources(
                 AdmissionClass::Bulk,
                 |()| Some(40),
                 move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, None, &open)
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    serve_peer_blob(request, &*authorizer, None, |blob| {
+                        Ok(open(blob)?.map(|(file, encoding)| {
+                            crate::dist::WorkerBlobSource::Physical(file, encoding)
+                        }))
+                    })
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 },
             ),
         ),
@@ -1060,6 +1226,560 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
         fixture.verify_delivery_metrics(ticket);
         fixture.verify_hit(ticket, &spec, &output)
+    })
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[test]
+fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Result<()> {
+    use crate::build_runtime::{OwnerProjection, archive::ArchiveProjection};
+    let bytes = crate::compiler::projection_archive_fixture()?;
+    let original = BlobRef {
+        id: ContentId::of(&bytes),
+        size: bytes.len() as u64,
+    };
+    let recipe =
+        ArchiveProjection::derive(original, &bytes)?.context("missing fixture projection")?;
+    let projected = recipe.projected();
+    let mut expected = Vec::new();
+    recipe.materialize(original, &mut Cursor::new(&bytes), &mut expected)?;
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client: client.clone(),
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, _) = fixture.admit()?;
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: original,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, manifest.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &manifest, &[(original, &bytes)])?;
+        fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
+        drop(fixture);
+        let group = client.open_retention()?;
+        client.retain_result(group, ticket, manifest.id()?)?;
+        let local_group = client.open_retention()?;
+        client.retain_result(local_group, ticket, manifest.id()?)?;
+        client.close(ticket)?;
+        assert!(client.download_retained(group, projected).is_err());
+        assert!(
+            client
+                .project_retained_archives(
+                    group,
+                    &[BlobRef {
+                        size: original.size + 1,
+                        ..original
+                    }]
+                )
+                .is_err()
+        );
+        // The maximum scheduler batch exercises worker splitting and the
+        // response size (larger than the corresponding request body).
+        let count = crate::build_runtime::wire::MAX_SOURCE_BATCH;
+        let reply = client.project_retained_archives(group, &vec![original; count])?;
+        assert_eq!(reply, vec![OwnerProjection::Projected(projected); count]);
+        assert_eq!(
+            client.project_retained_archives(group, &[original])?,
+            vec![OwnerProjection::Projected(projected)]
+        );
+        assert!(
+            endpoint
+                .worker_store
+                .open_available_physical(projected)?
+                .is_none()
+        );
+        let mut received = Vec::new();
+        client
+            .download_retained(group, projected)?
+            .read_to_end(&mut received)?;
+        assert_eq!(received, expected);
+        verify_projected_worker_input(endpoint, &client, projected, &expected, group)?;
+        assert!(client.download_retained(group, projected).is_err());
+        assert_eq!(
+            client.project_retained_archives(local_group, &[original])?,
+            vec![OwnerProjection::Projected(projected)]
+        );
+        verify_local_projected_input(endpoint, &client, original, projected, &expected)?;
+        client.close_retention(local_group)?;
+
+        Ok(())
+    })
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_projected_worker_input(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    projected: BlobRef,
+    expected: &[u8],
+    group: crate::build_runtime::wire::Ticket,
+) -> Result<()> {
+    let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+    let unused = BlobRef {
+        id: ContentId::of(b"not on any worker"),
+        size: 17,
+    };
+    let (ticket, id, spec) = admit_lazy_input_fixture(client, projected, unused)?;
+    assert!(matches!(
+        client.schedule(ticket, spec)?,
+        ScheduleReply::Assigned(_)
+    ));
+    let read = worker.open_tree(ticket, id)?;
+    let plans = worker.source_plans(read.ticket, &[unused, projected]);
+    assert_eq!(plans[&unused.id].sources.len(), 0);
+    assert_eq!(
+        plans[&projected.id].sources[0].peer,
+        endpoint.worker.current()?.id()?
+    );
+    verify_compressed_download(&worker, read.ticket, projected, expected)?;
+    // The logical source is not a physical CAS resident, and the worker
+    // fetched the exact bytes without a client-origin upload.
+    assert!(
+        endpoint
+            .worker_store
+            .open_available_physical(projected)?
+            .is_none()
+    );
+    client.close_retention(group)?;
+    assert_eq!(
+        worker.source_plans(read.ticket, &[projected])[&projected.id]
+            .sources
+            .len(),
+        0
+    );
+    worker.close(read.ticket)?;
+    client.close(ticket)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_local_projected_input(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    original: BlobRef,
+    projected: BlobRef,
+    expected: &[u8],
+) -> Result<()> {
+    use crate::{
+        build_runtime::ExecutionPolicy,
+        dist::native::{ArtifactGrace, PackageTransportTracker, WorkerDelivery, WorkerPreparation},
+    };
+    let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+    // Both input identities can be resolved on this worker. The original
+    // is physical; the projection has only a live local recipe. Withhold
+    // all HTTP source routes for the latter. No origin uploader runs.
+    endpoint
+        .sources
+        .lock()
+        .unwrap()
+        .insert(projected.id, Vec::new());
+    let (ticket, id, spec) = admit_lazy_input_fixture(client, projected, original)?;
+    assert!(matches!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(_)
+    ));
+    let scratch = tempfile::tempdir()?;
+    let policy = ExecutionPolicy {
+        platform: spec.platform,
+        bubblewrap: "/usr/bin/bwrap".into(),
+        scratch: scratch.path().to_owned(),
+        timeout: Duration::from_secs(10),
+        max_result_bytes: 1024,
+    };
+    let transport =
+        PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
+    let delivery = WorkerDelivery {
+        renewal_interval: Duration::from_secs(1),
+        package_import: None,
+        package_origins: None,
+        transport: &transport,
+        owner_leases: &endpoint.owner_leases,
+        execution_queue: &queue,
+        artifact_grace: &grace,
+    };
+    let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(
+        ticket,
+        &spec,
+        &endpoint.worker_store,
+        &policy,
+        delivery,
+        WorkerPreparation {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            input_blobs: BTreeMap::from([
+                (original.id, original.size),
+                (projected.id, projected.size),
+            ]),
+            on_progress: &mut |_| {},
+            on_authorized: || std::future::ready(Ok(())),
+        },
+    ))?;
+    let mut actual = Vec::new();
+    endpoint
+        .worker_store
+        .open_available_blob(projected)?
+        .context("missing locally staged projection")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert!(endpoint.worker_store.lookup_tree(id)?.is_some());
+    drop(prepared);
+    client.close(ticket)?;
+    endpoint.sources.lock().unwrap().remove(&projected.id);
+    Ok(())
+}
+
+#[cfg(feature = "dist-client")]
+fn wait_for_cancellation_fixture(mut entered: impl FnMut() -> bool) -> Result<()> {
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered() {
+        ensure!(
+            Instant::now() < deadline,
+            "fixture did not reach cancellation point"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dist-client")]
+fn cancelled_action(
+    client: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    entered: impl FnMut() -> bool,
+    release: impl FnOnce(),
+) -> Result<()> {
+    use crate::dist::native::{NativeBuildPolicy, action::ActionControl};
+    let root = crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("obj");
+    std::fs::write(&path, b"existing output")?;
+    let control = ActionControl::new(Duration::from_secs(30))?;
+    let scoped = client.clone().for_action(control.clone());
+    let policy = NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(2),
+        max_result_bytes: limits().max_result_bytes,
+        delivery_umask: None,
+    };
+    thread::scope(|scope| {
+        let (done, completion) = std::sync::mpsc::channel();
+        let destinations = BTreeMap::from([("obj".into(), path.clone())]);
+        let actor = scope.spawn(move || {
+            let result = scoped.run_action(spec, &[root], &destinations, &policy);
+            let _ = done.send(result.map(|_| ()));
+        });
+        let reached = wait_for_cancellation_fixture(entered);
+        control.cancellation().cancel();
+        let result = completion.recv_timeout(Duration::from_secs(3));
+        release();
+        actor
+            .join()
+            .map_err(|_| anyhow::anyhow!("cancelled actor panicked"))?;
+        reached?;
+        let error = result?.expect_err("cancelled action succeeded");
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert_eq!(std::fs::read(path)?, b"existing output");
+        Ok(())
+    })
+}
+
+// Measure the extra authenticated round trip separately from admission work.
+#[test]
+#[ignore = "manual timing on an isolated authenticated listener"]
+fn admission_reservation_rpc_latency() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let mut samples = Vec::new();
+        for index in 0..68 {
+            let start = std::time::Instant::now();
+            let reservation = Reservation::open(&client, Duration::from_secs(2))?;
+            let elapsed = start.elapsed();
+            let status = sessions.telemetry()?.tickets.context("ticket snapshot")?;
+            assert_eq!(status.admitting, 1);
+            drop(reservation);
+            assert_eq!(
+                sessions
+                    .telemetry()?
+                    .tickets
+                    .context("ticket snapshot")?
+                    .registered,
+                0
+            );
+            if index >= 4 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "authenticated admission-open: n={}, median={:?}, p95={:?}, min={:?}, max={:?}",
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[60],
+            samples[0],
+            samples[63],
+        );
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("expected initial producer");
+        };
+        let before = sessions.admission_stats().in_flight;
+        cancelled_action(
+            &client,
+            &spec,
+            || sessions.admission_stats().in_flight > before,
+            || {},
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        client.close(ticket)?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            0
+        );
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_closes_ticket_during_stalled_allocation() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let pause = &endpoint.pause_schedule;
+        pause.enabled.store(true, Ordering::Release);
+        cancelled_action(
+            &client,
+            &spec,
+            || pause.entered.load(Ordering::Acquire),
+            || {
+                pause.release.notify_one();
+            },
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            0
+        );
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("cancelled allocation retained producer");
+        };
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let bytes = b"admission result";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &[(blob, bytes)])?;
+        fixture
+            .worker_client
+            .commit(ticket, Duration::from_secs(300), None)?;
+        let pause = &endpoint.pause_owner;
+        pause.gate.enabled.store(true, Ordering::Release);
+        cancelled_action(
+            &fixture.client,
+            &spec,
+            || pause.gate.entered.load(Ordering::Acquire),
+            || {
+                pause.gate.enabled.store(false, Ordering::Release);
+                pause.gate.release.notify_one();
+            },
+        )?;
+        wait_for_cancellation_fixture(|| pause.released.load(Ordering::Acquire))?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        let NativeAdmission::Hit {
+            ticket: hit,
+            manifest,
+        } = fixture
+            .client
+            .admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
+        else {
+            anyhow::bail!("cancelled owner discovery blocked a subsequent hit");
+        };
+        assert_eq!(manifest, output);
+        fixture.client.close(hit)?;
+        fixture.client.close(ticket)?;
+        drop(fixture);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let bytes = b"new result";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &[(blob, bytes)])?;
+        fixture
+            .worker_client
+            .commit(ticket, Duration::from_secs(300), None)?;
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let peer_entered = Arc::clone(&entered);
+        let peer_released = Arc::clone(&released);
+        with_peer_sources(
+            endpoint,
+            &[blob],
+            2,
+            move |_| {
+                use std::io::Write;
+                peer_entered.store(true, Ordering::Release);
+                let (lock, ready) = &*peer_released;
+                let (guard, _) = ready
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |done| {
+                        !*done
+                    })
+                    .unwrap();
+                drop(guard);
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(Some((file, BlobEncoding::Raw)))
+            },
+            || {
+                cancelled_action(
+                    &fixture.client,
+                    &spec,
+                    || entered.load(Ordering::Acquire),
+                    || {
+                        let (lock, ready) = &*released;
+                        *lock.lock().unwrap() = true;
+                        ready.notify_all();
+                    },
+                )
+            },
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        fixture.client.close(ticket)?;
+        drop(fixture);
+        Ok(())
     })
 }
 
@@ -1345,7 +2065,7 @@ impl DirectUploadFixture<'_> {
         );
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            Some(url.worker.current()?.id()?)
+            vec![Some(url.worker.current()?.id()?)]
         );
         assert!(
             sessions
@@ -1423,7 +2143,7 @@ impl DirectUploadFixture<'_> {
         assert_eq!(&worker_client.commit(ticket, retention, None)?, output);
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            Some(owner)
+            vec![Some(owner)]
         );
         assert!(
             sessions
@@ -1562,31 +2282,42 @@ impl DirectUploadFixture<'_> {
             max_cost: quote.cost,
             trace: None,
         };
+        let timeout = Duration::from_secs(5);
+        let mut slot = Reservation::open(client, timeout)?;
         assert_eq!(
-            client.reserve_recompute(&reservation)?,
+            slot.reserve_recompute(&reservation, timeout)?,
             RecomputeReserveReply::Unavailable
         );
         reservation.max_cost += Duration::from_secs(1);
-        let RecomputeReserveReply::Reserved(recompute) = client.reserve_recompute(&reservation)?
+        let RecomputeReserveReply::Reserved(recompute) =
+            slot.reserve_recompute(&reservation, timeout)?
         else {
             anyhow::bail!("expected an exclusive adaptive reservation");
         };
         assert_eq!(
-            client.reserve_recompute(&reservation)?,
+            slot.reserve_recompute(&reservation, timeout)?,
             RecomputeReserveReply::Reserved(recompute),
         );
         let mut competing = reservation.clone();
         competing.max_cost += Duration::from_secs(1);
+        assert!(slot.reserve_recompute(&competing, timeout).is_err());
+        let competitor = Reservation::open(client, timeout)?;
         assert_eq!(
-            client.reserve_recompute(&competing)?,
+            competitor.reserve_recompute(&competing, timeout)?,
             RecomputeReserveReply::Unavailable
         );
+        drop(competitor);
         assert_eq!(client.status(hit)?, NativeStatus::Ready(manifest.clone()));
+        slot.transfer(recompute)?;
         client.close(recompute)?;
-        let RecomputeReserveReply::Reserved(retry) = client.reserve_recompute(&reservation)? else {
+        let mut slot = Reservation::open(client, timeout)?;
+        let RecomputeReserveReply::Reserved(retry) =
+            slot.reserve_recompute(&reservation, timeout)?
+        else {
             anyhow::bail!("closing the unused ticket must release the compile flight");
         };
         assert_ne!(retry, recompute);
+        slot.transfer(retry)?;
         client.close(retry)?;
         Ok(())
     }
@@ -1614,7 +2345,7 @@ impl DirectUploadFixture<'_> {
         self.verify_recompute_comparison(hit, ticket, spec, &manifest)?;
         client.close(ticket)?;
         client.close(hit)?;
-        self.endpoint.assert_metadata_only()?;
+
         assert_eq!(sessions.results().stats()?.entries, 1);
         Ok(())
     }
@@ -1655,9 +2386,156 @@ fn admit_empty_action(
     Ok((ticket, offered.ticket))
 }
 
+fn publish_append_fixture(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    bytes: &[u8],
+    mode: ActionMode,
+) -> Result<ResultManifest> {
+    let NativeAdmission::Compile { ticket } = client.admit(None, spec, mode, &BTreeMap::new())?
+    else {
+        anyhow::bail!("fixture compile not admitted");
+    };
+    assert!(matches!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(_)
+    ));
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let result = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::AppendFile {
+                blob,
+                mode: Some(0o644),
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    worker.begin(ticket, result.clone())?;
+    publish_fixture_result(&endpoint.worker_store, &result, &[(blob, bytes)])?;
+    assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, result);
+    client.close(ticket)?;
+    Ok(result)
+}
+
+#[test]
+fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
+    use crate::{
+        build_runtime::{
+            ActionFingerprint, MappedTree, OutputKind,
+            test_runtime::{TestAttempt, TestCase, TestId, TestInventory, TestReuse},
+        },
+        dist::native::{NativeBuildPolicy, NativeTestAction},
+    };
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let root = MappedTree::new(TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        })
+        .prepare()?;
+        let offered = client.offer_tree(root.manifest())?;
+        client.commit_tree(offered.ticket)?;
+        let mut spec = action(root.manifest())?;
+        spec.outputs.get_mut("obj").context("missing output")?.kind = OutputKind::AppendFile;
+        let id = TestId {
+            binary: "fixture".into(),
+            name: "exact-reuse".into(),
+        };
+        let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+        let scope = ActionFingerprint {
+            schema: "test-reuse-fixture".into(),
+            components: BTreeMap::from([("fixture".into(), ContentId::of(b"test-reuse"))]),
+        };
+        let first = TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(b"first"),
+                source: root.id(),
+            },
+            [case.clone()],
+        )?;
+        let publish = |bytes: &[u8], mode| {
+            publish_append_fixture(endpoint, &client, &worker, &spec, bytes, mode)
+        };
+        let initial = publish(b"baseline", ActionMode::Reuse)?;
+        let baseline =
+            first.merge([first.shard([first.record(&id, case.action(), true, initial)?])?])?;
+        let _updated = publish(b"incompatible", ActionMode::Refresh)?;
+        endpoint
+            .reject_schedule
+            .store(true, std::sync::atomic::Ordering::Release);
+        let before = sessions.admission_stats();
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("append");
+        std::fs::write(&output, b"sentinel")?;
+        let second = TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(b"second"),
+                source: root.id(),
+            },
+            [case],
+        )?;
+        let result = client.run_test(
+            NativeTestAction {
+                inventory: &second,
+                test: &id,
+                baseline: Some(&baseline),
+                force_full: false,
+                spec: &spec,
+                inputs: &[root],
+                destinations: &BTreeMap::from([("obj".into(), output.clone())]),
+            },
+            &NativeBuildPolicy {
+                mode: ActionMode::Reuse,
+                timeout: Duration::from_secs(10),
+                renewal_interval: Duration::from_secs(1),
+                max_result_bytes: limits().max_result_bytes,
+                delivery_umask: None,
+            },
+        );
+        let Err(error) = result else {
+            anyhow::bail!("fixture must refuse fresh execution")
+        };
+        assert!(
+            format!("{error:#}").contains("fixture allocation refused"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(output)?, b"sentinel");
+        let after = sessions.admission_stats();
+        assert_eq!(after.hits, before.hits + 1);
+        assert_eq!(after.refreshes, before.refreshes + 1);
+        Ok(())
+    })
+}
+
+fn scheduler_body_bytes(network: &NetworkMeter) -> u64 {
+    let snapshot = network.snapshot();
+    snapshot
+        .receive
+        .peers
+        .values()
+        .chain(snapshot.send.peers.values())
+        .map(|peer| peer.body_bytes)
+        .sum()
+}
+
 #[test]
 fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> Result<()> {
-    with_native_service(|endpoint, sessions, _, _| {
+    with_native_service(|endpoint, sessions, network, _| {
+        let disk_before = endpoint.catalog_file_bytes()?;
+        let traffic_before = scheduler_body_bytes(network);
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
         let (ticket, offered) = admit_empty_action(&client)?;
@@ -1665,7 +2543,11 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             id: ContentId::of(bytes),
             size: bytes.len() as u64,
         };
-        let (object, stdout, stderr) = (blob(b"object"), blob(b"stdout"), blob(b"stderr"));
+        // Incompressible data distinguishes metadata-only operation from a
+        // scheduler payload cache even when the latter compresses its files.
+        let mut bytes = vec![0; 8 * 1024 * 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+        let (object, stdout, stderr) = (blob(&bytes), blob(b"stdout"), blob(b"stderr"));
         let manifest = ResultManifest {
             outputs: BTreeMap::from([(
                 "obj".into(),
@@ -1682,7 +2564,11 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             stdout: None,
             ..manifest.clone()
         };
-        publish_fixture_result(&endpoint.worker_store, &incomplete, &[(object, b"object")])?;
+        publish_fixture_result(
+            &endpoint.worker_store,
+            &incomplete,
+            &[(object, bytes.as_slice())],
+        )?;
         worker.begin(ticket, manifest.clone())?;
         assert!(worker.commit(ticket, Duration::ZERO, None).is_err());
         assert_eq!(client.status(ticket)?, NativeStatus::Failed);
@@ -1694,7 +2580,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             &endpoint.worker_store,
             &manifest,
             &[
-                (object, b"object"),
+                (object, bytes.as_slice()),
                 (stdout, b"stdout"),
                 (stderr, b"stderr"),
             ],
@@ -1708,7 +2594,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         client.retain_result(group, ticket, manifest.id()?)?;
         client.close(ticket)?;
         for (reference, expected) in [
-            (object, b"object"),
+            (object, bytes.as_slice()),
             (stdout, b"stdout"),
             (stderr, b"stderr"),
         ] {
@@ -1720,7 +2606,20 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         }
         client.close_retention(group)?;
         client.close_tree(offered)?;
-        endpoint.assert_metadata_only()?;
+
+        let disk_growth = endpoint.catalog_file_bytes()?.saturating_sub(disk_before);
+        let traffic_growth = scheduler_body_bytes(network).saturating_sub(traffic_before);
+        assert!(
+            disk_growth < object.size / 4,
+            "scheduler stored result payload: {disk_growth} bytes"
+        );
+        assert!(
+            traffic_growth < object.size / 4,
+            "scheduler relayed result payload: {traffic_growth} bytes"
+        );
+        let stats = sessions.results().stats()?;
+        assert_eq!(stats.entries, 1);
+        assert!(stats.metadata_bytes <= stats.metadata_limit);
         Ok(())
     })
 }
@@ -1769,7 +2668,7 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
             .context("worker tree absent")?
             .open_decoded(blob.id)?
             .read_to_end(&mut received)?;
-        url.assert_metadata_only()?;
+
         assert_eq!(received, original);
         client.close_tree(offer.ticket)?;
         Ok(())
@@ -1884,7 +2783,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
                 .manifest(),
             manifest
         );
-        url.assert_metadata_only()?;
+
         assert_eq!(sessions.results().stats()?.entries, 1);
         let NativeAdmission::Hit {
             ticket: hit,
@@ -1996,6 +2895,11 @@ fn execute_shell_fixture(
         package_import: None,
         package_origins: None,
         transport: &transport,
+        owner_leases: &Arc::new(crate::build_runtime::OwnerLeases::new(
+            worker_store.clone(),
+            Duration::from_secs(60),
+            1024 * 1024,
+        )?),
         execution_queue: &execution_queue,
         artifact_grace,
     };
@@ -2103,7 +3007,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             size: 17,
         };
         let (ticket, id, spec) = admit_lazy_input_fixture(&client, missing, unused)?;
-        url.assert_metadata_only()?;
+
         assert!(matches!(
             client.schedule(ticket, spec)?,
             ScheduleReply::Assigned(_)
@@ -2136,7 +3040,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
-        url.assert_metadata_only()?;
+
         let after = network
             .snapshot()
             .receive

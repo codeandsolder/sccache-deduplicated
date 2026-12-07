@@ -153,12 +153,6 @@ impl Publisher {
     ) -> Result<(), String> {
         self.force_heartbeat = force_heartbeat;
         self.set("sccache_info", 1.0, [("version", info.version.as_str())])?;
-        if let Some(value) = info.cache_size {
-            self.set_u64("sccache_cache_size_bytes", value, [("kind", "current")])?;
-        }
-        if let Some(value) = info.max_cache_size {
-            self.set_u64("sccache_cache_size_bytes", value, [("kind", "max")])?;
-        }
         self.set_u64(
             "sccache_basedirs",
             usize_to_u64(info.basedirs.len()),
@@ -301,32 +295,22 @@ impl Publisher {
             [("kind", "connected")],
         )?;
         #[cfg(feature = "dist-client")]
-        if let Some(status) = scheduler {
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.num_servers),
-                [("kind", "servers")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.num_cpus),
-                [("kind", "cpus")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.in_progress),
-                [("kind", "in_progress")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.max_jobs),
-                [("kind", "max_jobs")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.available_jobs),
-                [("kind", "available_jobs")],
-            )?;
+        {
+            for (kind, value) in [
+                ("servers", scheduler.map_or(0, |status| status.num_servers)),
+                ("cpus", scheduler.map_or(0, |status| status.num_cpus)),
+                (
+                    "in_progress",
+                    scheduler.map_or(0, |status| status.in_progress),
+                ),
+                ("max_jobs", scheduler.map_or(0, |status| status.max_jobs)),
+                (
+                    "available_jobs",
+                    scheduler.map_or(0, |status| status.available_jobs),
+                ),
+            ] {
+                self.set_u64("sccache_dist_status", usize_to_u64(value), [("kind", kind)])?;
+            }
         }
         Ok(())
     }
@@ -357,22 +341,13 @@ where
             if force_heartbeat {
                 next_heartbeat = now + heartbeat_duration;
             }
-            let info = match service.get_info().await {
-                Ok(info) => info,
-                Err(error) => {
-                    warn!("direct metrics stats snapshot failed: {error:#}");
-                    continue;
-                }
-            };
+            let info = service.lifetime_info().await;
 
             // Scheduler status is a network request. Cache it between heartbeat
             // refreshes instead of turning a 2.5 s local statistics sampler into
             // a permanent scheduler polling loop.
             if force_heartbeat || dist.is_none() {
-                match service.get_dist_status().await {
-                    Ok(status) => dist = Some(status),
-                    Err(error) => warn!("direct metrics dist snapshot failed: {error:#}"),
-                }
+                dist = Some(service.get_dist_status().await);
             }
             if let Err(error) = publisher.update(&info, dist.as_ref(), force_heartbeat) {
                 warn!("direct metrics update failed: {error}");
@@ -451,6 +426,58 @@ fn usize_to_u64(value: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_INTERVAL_MS, env_u64};
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn disconnection_clears_previously_published_capacity_gauges() -> Result<(), String> {
+        use super::{Publisher, SeriesKey};
+        use crate::{dist::SchedulerStatusResult, server::DistInfo};
+        use lurkmoar::ClientBuilder;
+        use std::{collections::HashMap, time::Duration};
+
+        let mut publisher = Publisher {
+            client: ClientBuilder::new("http://127.0.0.1:9")
+                .timeout(Duration::from_millis(50))
+                .build()
+                .map_err(|error| error.to_string())?,
+            gauges: HashMap::new(),
+            force_heartbeat: false,
+        };
+        publisher.update_dist(&DistInfo::SchedulerStatus(
+            None,
+            SchedulerStatusResult {
+                num_servers: 3,
+                num_cpus: 24,
+                in_progress: 8,
+                max_jobs: 48,
+                available_jobs: 40,
+            },
+        ))?;
+        publisher.update_dist(&DistInfo::NotConnected(None, "test disconnect".into()))?;
+        for kind in [
+            "connected",
+            "servers",
+            "cpus",
+            "in_progress",
+            "max_jobs",
+            "available_jobs",
+        ] {
+            let key = SeriesKey {
+                name: "sccache_dist_status",
+                labels: vec![("kind".into(), kind.into())],
+            };
+            // Gauge::set returns false when the value is already admitted.
+            let changed = publisher
+                .gauges
+                .get(&key)
+                .ok_or_else(|| format!("missing status gauge {kind}"))?
+                .set(0.0)
+                .map_err(|error| error.to_string())?;
+            assert!(!changed, "{kind} retained stale capacity");
+        }
+        drop(publisher);
+        Ok(())
+    }
 
     #[test]
     fn missing_numeric_environment_uses_default() {

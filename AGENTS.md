@@ -15,14 +15,21 @@ New behavior or a bug fix comes with a test:
 
 - compiler argument parsing, hashing, cache key computation: a unit test in the
   `mod test` block of the file you changed (`src/compiler/gcc.rs`,
-  `src/compiler/nvcc.rs`, `src/cache/storage.rs`, ...)
+  `src/compiler/nvcc.rs`, `src/compiler/native.rs`, ...)
 - end-to-end behavior (real compiler invocation, cache hit/miss, server
-  lifecycle): `tests/system.rs`, `tests/sccache_args.rs`,
+  lifecycle): `tests/system.rs`, `tests/native_dist.rs`,
   `tests/sccache_cargo.rs`, `tests/dist.rs`, ...
 
 A new compiler flag is not "just a one-liner": if it changes what ends up in the
 cache key, it needs a test that would catch getting it wrong. A wrong cache key
 silently hands users someone else's object file.
+
+Tests should assert externally meaningful behavior and contractual resource
+bounds, not incidental implementation details. Do not freeze private field
+layouts, pipeline stage counts, exact reference counts, or storage filenames
+unless they are themselves required contracts. Prefer artifact comparisons,
+semantic cache outcomes, and observable failure and recovery behavior.
+Consolidate redundant coverage while retaining distinct edge cases.
 
 No tests, no merge.
 
@@ -44,22 +51,22 @@ restate the function signature. Match the density of the surrounding file.
 
 ## 4. Run what CI runs
 
-Before sending anything:
-
-```sh
-cargo fmt -- --check
-cargo clippy --locked --all-targets -- -D warnings -A unknown-lints \
-    -A clippy::type_complexity -A clippy::new-without-default
-cargo test --locked --lib --bins --tests
-```
+Use the dated nightly in `rust-toolchain.toml` and the existing managed sccache.
+Run formatting and the relevant regression tests locally; the required shared
+single-pass checks are defined in `.github/workflows/rust-skills2-strict.yml`
+and `.github/workflows/ci.yml`. Use their exact feature/target scopes for
+whole-workspace validation. Do not add blanket lint overrides or independent
+redundant compile lanes. Fix strict lint diagnostics or document a narrow
+`#[expect]` when a specific exception is justified.
 
 Also keep in mind:
 
-- MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
-  the CI toolchain). Do not use newer language or std features.
-- Storage backends are cargo features (`s3`, `gcs`, `azure`, `redis`,
-  `memcached`, `gha`, `webdav`, `oss`, `cos`, `dist-client`). Code must still
-  build with `--no-default-features --features <one>`; CI checks each one.
+- All product workspace crates inherit edition and compiler-release metadata.
+  The dated nightly is the supported toolchain; no independent stable MSRV is
+  promised. Advance the workspace compiler release line with a toolchain bump.
+- Native execution is mandatory for compilation. Preserve the supported
+  client/peer feature combinations and the Windows response-file tests.
+  The scheduler catalog and worker CAS are not interchangeable stores.
 - New dependencies need a reason in the PR description. `Cargo.lock` is
   committed and CI builds `--locked`.
 - Some tests need real compilers (gcc, clang, msvc, nvcc) or a running server;
@@ -70,16 +77,12 @@ Also keep in mind:
 Before changing anything, look at the Markdown files here - they are the actual
 rules, this file is only a pointer:
 
-- `README.md` - usage, supported compilers, build and install, MSRV
+- `README.md` - usage, supported compilers, build and install, toolchain
 - `docs/Architecture.md` - client/server split, how a compilation is cached
-- `docs/Caching.md`, `docs/Configuration.md`, `docs/Local.md` - cache layout and
-  configuration; update these when you add or change a config knob
+- `docs/Caching.md`, `docs/Configuration.md`, `docs/NativeCache.md` - cache
+  layout and configuration; update these when you add or change a config knob
 - `docs/Distributed.md`, `docs/DistributedQuickstart.md` - the scheduler/server
   side, read before touching `src/dist`
-- the per-backend docs (`docs/S3.md`, `docs/Gcs.md`, `docs/Azure.md`,
-  `docs/Redis.md`, `docs/Memcached.md`, `docs/Webdav.md`, `docs/GHA.md`,
-  `docs/OSS.md`, `docs/COS.md`, `docs/MultiLevel.md`) when touching
-  `src/cache/*`
 - `docs/Rust.md`, `docs/Xcode.md`, `docs/ResponseFiles.md` - compiler-specific
   behavior
 - `docs/Releasing.md`

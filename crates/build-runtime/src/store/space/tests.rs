@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, io::Cursor};
 
 use super::*;
+use crate::store::{ACTIONS, ActionRecord};
 use crate::{
     ActionFingerprint, Artifact, BlobRef, ContentId, ResultManifest, TreeEntry, TreeManifest,
     TreeMetadata, TreePath, TreeTimestamp,
@@ -67,6 +68,14 @@ fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
         .action)
 }
 
+fn result_usage(store: &NativeStore, action: ActionKey) -> Result<UsageRoot> {
+    let read = store.inner.db.begin_read()?;
+    let actions = read.open_table(ACTIONS)?;
+    let value = actions.get(&action.0)?.context("missing action")?;
+    let record: ActionRecord = encoding().deserialize(value.value())?;
+    Ok(UsageRoot::Result(record.result))
+}
+
 fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<Root>> {
     Ok(store
         .eviction_candidates(count)?
@@ -95,6 +104,12 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
         },
         vec![],
     )?;
+    let result = store
+        .lookup(newer)?
+        .context("missing newer result")?
+        .manifest()
+        .id()?;
+    let mut evictions = Vec::new();
     // Simulate physical pressure which is relieved by reclaiming the newer
     // action, not by assuming its logical length equals reclaimed disk space.
     let report = store.reclaim(
@@ -108,9 +123,17 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
                 250
             })
         },
+        |event| evictions.push(event),
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(report.minimum_satisfied);
+    assert_eq!(
+        evictions,
+        vec![EvictionObservation {
+            target: EvictionTarget::Action(newer, result),
+            unreferenced_logical_bytes: 5,
+        }]
+    );
     assert!(store.lookup(newer)?.is_none());
     assert!(store.lookup(old)?.is_some());
     assert!(store.lookup_tree(root)?.is_some());
@@ -126,7 +149,13 @@ fn unreclaimable_space_rejects_admission_and_work_is_bounded() -> Result<()> {
     let new = publish(&store, "new")?;
     let mut p = policy();
     p.max_evictions_per_pass = 1;
-    let report = store.reclaim(p, || Ok(forecast(50)), incoming_forecast(50), || Ok(10))?;
+    let report = store.reclaim(
+        p,
+        || Ok(forecast(50)),
+        incoming_forecast(50),
+        || Ok(10),
+        |_| {},
+    )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(!report.minimum_satisfied);
     assert!(store.lookup(old)?.is_none());
@@ -167,6 +196,228 @@ fn managed_staging_reservations_are_released_and_oversize_rejected() -> Result<(
     Ok(())
 }
 
+fn remote_access(
+    owners: &crate::OwnerLeases,
+    object: &crate::wire::OwnerObject,
+    count: usize,
+) -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, Ticket};
+    for _ in 0..count {
+        let group = Ticket(rand::random());
+        assert!(matches!(
+            owners.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: true,
+                object: object.clone(),
+            })?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert_eq!(
+            owners.handle(OwnerLeaseRequest::Release { group })?,
+            OwnerLeaseReply::Released
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn distributed_reuse_survives_alias_eviction_and_restart() -> Result<()> {
+    use crate::wire::OwnerObject;
+    let temp = tempfile::tempdir()?;
+    let (hot, cold, result) = {
+        let store = NativeStore::open(temp.path())?;
+        let (first, manifest) = crate::owner_test_support::publish(&store, "hot", b"hot")?;
+        let alias = ActionFingerprint {
+            schema: "test".into(),
+            components: BTreeMap::from([("source".into(), ContentId::of(b"alias"))]),
+        };
+        let hot = store
+            .publish(&alias, &manifest, vec![], crate::ActionMode::Reuse)?
+            .action;
+        let result = manifest.id()?;
+        let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+        remote_access(
+            &owners,
+            &OwnerObject::Result {
+                id: result,
+                manifest: Arc::new(manifest),
+            },
+            32,
+        )?;
+        // Both aliases describe the same immutable output, so dropping the
+        // original must not lose the reuse evidence.
+        assert!(matches!(
+            store.evict(first.key()?)?,
+            Eviction::Removed {
+                unreferenced_logical_bytes: 0
+            }
+        ));
+        let cold = publish(&store, "cold")?;
+        // A little local use should not outscore the many genuine remote hits.
+        for _ in 0..4 {
+            drop(store.lookup(cold)?.context("missing cold action")?);
+        }
+        store.checkpoint_usage()?;
+        (hot, cold, result)
+    };
+    let store = NativeStore::open(temp.path())?;
+    let mut limit = policy();
+    limit.max_evictions_per_pass = 1;
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
+    )?;
+    assert_eq!(report.evicted_roots, 1);
+    assert!(store.lookup(hot)?.is_some());
+    assert!(store.lookup(cold)?.is_none());
+    store.evict(hot)?;
+    store.checkpoint_usage()?;
+    drop(store);
+    let restored = NativeStore::open(temp.path())?;
+    assert!(
+        !restored
+            .inner
+            .lock_pins()?
+            .usage
+            .contains_key(&UsageRoot::Result(result))
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_remote_tree_reuse_keeps_hot_tree_under_pressure() -> Result<()> {
+    use crate::wire::OwnerObject;
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let metadata = TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        },
+    };
+    let publish_tree = |data: &[u8]| -> Result<(TreeId, TreeManifest)> {
+        let staged = store.stage(data)?;
+        let manifest = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([(
+                TreePath::new(b"file".to_vec())?,
+                TreeEntry::File {
+                    blob: staged.reference(),
+                    metadata,
+                },
+            )]),
+        };
+        let id = store.publish_tree(&manifest, vec![staged])?;
+        Ok((id, manifest))
+    };
+    let (hot, manifest) = publish_tree(b"hot")?;
+    let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+    remote_access(
+        &owners,
+        &OwnerObject::Tree {
+            id: hot,
+            manifest: Arc::new(manifest),
+        },
+        32,
+    )?;
+    let (cold, _) = publish_tree(b"cold")?;
+    for _ in 0..4 {
+        drop(store.lookup_tree(cold)?.context("missing cold tree")?);
+    }
+    let mut limit = policy();
+    limit.max_evictions_per_pass = 1;
+    assert_eq!(
+        store
+            .reclaim(
+                limit,
+                || Ok(forecast(0)),
+                incoming_forecast(0),
+                || Ok(if store.stats()?.trees == 2 { 0 } else { 300 }),
+                |_| {},
+            )?
+            .evicted_roots,
+        1
+    );
+    assert!(store.lookup_tree(hot)?.is_some());
+    assert!(store.lookup_tree(cold)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn remote_usage_counts_distinct_admissions_without_ghost_roots() -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket};
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let (action, manifest) = crate::owner_test_support::publish(&store, "original", b"old")?;
+    let original = manifest.id()?;
+    let object = OwnerObject::Result {
+        id: original,
+        manifest: Arc::new(manifest),
+    };
+    let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+    let group = Ticket(rand::random());
+    let request = OwnerLeaseRequest::Acquire {
+        group,
+        create: true,
+        object: object.clone(),
+    };
+    let before = store.cache_distribution()?.total.touches;
+    for _ in 0..4 {
+        assert!(matches!(
+            owners.handle(request.clone())?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+    }
+    assert!(matches!(
+        owners.handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Renewed(_)
+    ));
+    assert_eq!(store.cache_distribution()?.total.touches, before + 1);
+    // Capacity refusal does not establish reuse.
+    let limited = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 1024)?;
+    assert_eq!(
+        limited.handle(OwnerLeaseRequest::Acquire {
+            group: Ticket(rand::random()),
+            create: true,
+            object: object.clone(),
+        })?,
+        OwnerLeaseReply::Capacity
+    );
+    assert_eq!(store.cache_distribution()?.total.touches, before + 1);
+
+    // Refresh removes the old last indexed result, but the group still
+    // pins its bytes. Another authorized group can acquire those bytes
+    // without recreating a retired usage root.
+    crate::owner_test_support::publish(&store, "original", b"new")?;
+    remote_access(&owners, &object, 2)?;
+    store.checkpoint_usage()?;
+    let current = store
+        .lookup(action.key()?)?
+        .context("missing refreshed action")?;
+    assert_eq!(
+        current.manifest().outputs["obj"].test_file_blob().id,
+        ContentId::of(b"new")
+    );
+    assert!(
+        !store
+            .inner
+            .lock_pins()?
+            .usage
+            .contains_key(&UsageRoot::Result(original))
+    );
+    assert_eq!(
+        owners.handle(OwnerLeaseRequest::Release { group })?,
+        OwnerLeaseReply::Released
+    );
+    store.collect_garbage(32)?;
+    assert_eq!(store.stats()?.results, 1);
+    Ok(())
+}
+
 #[test]
 fn reuse_favors_a_hot_root_over_a_newer_cold_root() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -183,6 +434,7 @@ fn reuse_favors_a_hot_root_over_a_newer_cold_root() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(store.lookup(hot)?.is_some());
@@ -218,7 +470,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
             .inner
             .lock_pins()?
             .dirty_usage
-            .contains(&Root::Action(key))
+            .contains(&result_usage(&store, key)?)
     );
     store.maintain_space()?;
     assert!(store.inner.lock_pins()?.dirty_usage.is_empty());
@@ -238,8 +490,8 @@ fn usage_checkpoint_preserves_touches_after_its_snapshot() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let key = publish(&store, "data")?;
-    let root = Root::Action(key);
-    let unchanged = Root::Action(publish(&store, "unchanged")?);
+    let root = result_usage(&store, key)?;
+    let unchanged = result_usage(&store, publish(&store, "unchanged")?)?;
     let snapshot = store.inner.lock_pins()?.usage_snapshot();
     let before = store.inner.lock_pins()?.usage[&root];
     drop(store.lookup(key)?.context("missing result")?);
@@ -279,15 +531,10 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
         (hot, cold)
     };
     let store = NativeStore::open(temp.path())?;
+    let hot_usage = result_usage(&store, hot)?;
+    let cold_usage = result_usage(&store, cold)?;
     let usage = store.inner.lock_pins()?;
-    assert!(
-        usage
-            .usage
-            .get(&Root::Action(hot))
-            .context("usage lost")?
-            .hits
-            > 32
-    );
+    assert!(usage.usage.get(&hot_usage).context("usage lost")?.hits > 32);
     drop(usage);
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
@@ -296,19 +543,14 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(store.lookup(hot)?.is_some());
     assert!(store.lookup(cold)?.is_none());
     drop(store);
     let restored = NativeStore::open(temp.path())?;
-    assert!(
-        !restored
-            .inner
-            .lock_pins()?
-            .usage
-            .contains_key(&Root::Action(cold))
-    );
+    assert!(!restored.inner.lock_pins()?.usage.contains_key(&cold_usage));
     Ok(())
 }
 
@@ -331,6 +573,7 @@ fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
@@ -358,6 +601,7 @@ fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 0);
     assert!(!report.minimum_satisfied);
@@ -367,6 +611,7 @@ fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.resident_bytes, 0);
@@ -386,10 +631,11 @@ fn clean_shutdown_checkpoints_unflushed_accesses() -> Result<()> {
         key
     };
     let reopened = NativeStore::open(temp.path())?;
+    let root = result_usage(&reopened, hot)?;
     let pins = reopened.inner.lock_pins()?;
     assert!(
         pins.usage
-            .get(&Root::Action(hot))
+            .get(&root)
             .context("orderly shutdown lost usage")?
             .hits
             >= 7
@@ -846,7 +1092,8 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
     let mut limit = policy();
     let input_bytes = allocation_for(temp.path(), b"abc")?;
     let result_bytes = allocation_for(temp.path(), b"result!")?;
-    let output_forecast = 7;
+    let output_forecast = super::super::allocation::Forecast::new(temp.path())?
+        .file(7, crate::BlobEncoding::ZstdChunks)?;
     let ceiling = input_bytes.max(3) + result_bytes.max(output_forecast);
     limit.max_resident_bytes = Some(ceiling);
     limit.target_resident_bytes = Some(ceiling);
@@ -928,7 +1175,8 @@ fn rejected_reserved_upload_releases_its_charge() -> Result<()> {
     limit.max_resident_bytes = Some(10);
     limit.target_resident_bytes = Some(10);
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
-    let mut budget = store.reserve_staging(10)?;
+    let blob_forecast = store.staging_forecast(3, crate::BlobEncoding::ZstdChunks)?;
+    let mut budget = store.reserve_staging(blob_forecast + 7)?;
     assert!(
         budget
             .stage_expected(
@@ -1023,6 +1271,7 @@ fn maintenance_replenishes_headroom_before_admission_pressure() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(1),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
@@ -1042,25 +1291,49 @@ fn productive_reclamation_accelerates_as_the_buffer_fills_and_stalls_back_off() 
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
 
-    let moderate = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(160))?;
+    let moderate = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(160),
+        |_| {},
+    )?;
     assert_eq!(moderate.evicted_roots, 1);
     assert!(moderate.minimum_satisfied);
     assert!(!moderate.target_satisfied);
     assert_eq!(moderate.next_pass_after, Duration::from_millis(525));
 
-    let urgent = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(110))?;
+    let urgent = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(110),
+        |_| {},
+    )?;
     assert_eq!(urgent.evicted_roots, 1);
     assert!(urgent.minimum_satisfied);
     assert!(!urgent.target_satisfied);
     assert_eq!(urgent.next_pass_after, URGENT_MAINTENANCE);
 
-    let stalled = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(90))?;
+    let stalled = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(90),
+        |_| {},
+    )?;
     assert_eq!(stalled.evicted_roots, 0);
     assert!(!stalled.minimum_satisfied);
     assert_eq!(stalled.next_pass_after, IDLE_MAINTENANCE);
     assert!(store.lookup(pinned)?.is_some());
 
-    let healthy = store.reclaim(limit, || Ok(forecast(0)), incoming_forecast(0), || Ok(200))?;
+    let healthy = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(200),
+        |_| {},
+    )?;
     assert!(healthy.target_satisfied);
     assert_eq!(healthy.next_pass_after, IDLE_MAINTENANCE);
     Ok(())
@@ -1159,6 +1432,7 @@ fn quota_only_policy_retains_logical_content_until_physical_pressure() -> Result
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 0);
     assert_eq!(store.stats()?.actions, 3);
@@ -1213,7 +1487,7 @@ fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() ->
         size: u64::try_from(payload.len())?,
     };
     let staged = store.stage_expected(expected, payload.as_slice())?;
-    assert_eq!(staged.allocated_bytes()?, actual);
+    assert_eq!(staged.allocated_bytes(), actual);
     let status = store.space_status()?;
     assert_eq!(status.forecast_bytes, Some(0));
     assert_eq!(status.staged_bytes, Some(actual));
@@ -1246,5 +1520,59 @@ fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() ->
     assert_eq!(report.forecast_bytes, 0);
     assert!(report.minimum_satisfied);
     assert_eq!(lease.manifest(), &manifest);
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
+    use crate::BlobEncoding;
+    let dir = tempfile::tempdir_in("/dev/shm")?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    for size in [0, 1, 4056, 4057, 262_144, 262_145] {
+        let mut input = vec![0; size];
+        blake3::Hasher::new().finalize_xof().fill(&mut input);
+        let expected = BlobRef {
+            id: ContentId::of(&input),
+            size: size as u64,
+        };
+        let forecast = store.staging_forecast(expected.size, NativeStore::physical_encoding())?;
+        let mut stage = store.prepare_physical(expected, BlobEncoding::Raw)?;
+        assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+        stage.read_from(input.as_slice())?;
+        assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+        let staged = stage.finish()?;
+        assert!(staged.allocated_bytes() <= forecast);
+        assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+        drop(staged);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Result<()> {
+    struct FailingReader<'a>(&'a NativeStore);
+    impl std::io::Read for FailingReader<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let forecast = self
+                .0
+                .staging_forecast(0, NativeStore::physical_encoding())
+                .map_err(std::io::Error::other)?;
+            let status = self.0.space_status().map_err(std::io::Error::other)?;
+            assert_eq!(status.forecast_bytes, Some(forecast));
+            Err(std::io::Error::other("cancelled unknown stream"))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let error = store
+        .stage(FailingReader(&store))
+        .err()
+        .context("unexpected staged result")?;
+    assert!(format!("{error:#}").contains("cancelled unknown stream"));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert_eq!(std::fs::read_dir(dir.path().join("staging"))?.count(), 0);
     Ok(())
 }

@@ -3,7 +3,10 @@
 
 use crate::{
     latency_trace::{LatencySpan, TraceContext, nanos, unix_nanos},
-    protocol::{Compile, CompileFinished, CompileIdentity, NativeBuildSource},
+    protocol::{
+        Compile, CompileFinished, CompileIdentity, NativeBuildSource, NativeCompileReport,
+        NativeStage,
+    },
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -182,6 +185,16 @@ pub(crate) enum IntervalKind {
     RustCompilerClosure,
     CargoMetadataDiscovery,
     CargoMetadataProjection,
+    RustDiscoveryCompiler,
+    RustDiscoveryParse,
+    CCompilerIdentity,
+    CPreprocessor,
+    CInlineAssemblyScan,
+    CSourceAnalysis,
+    NativeLoaderSearch,
+    CToolchainInventory,
+    ToolchainDigestCapture,
+    RetainedArchiveProjection,
 }
 
 impl IntervalKind {
@@ -202,6 +215,16 @@ impl IntervalKind {
             Self::RustCompilerClosure => "rust_compiler_closure",
             Self::CargoMetadataDiscovery => "cargo_metadata_discovery",
             Self::CargoMetadataProjection => "cargo_metadata_projection",
+            Self::RustDiscoveryCompiler => "rust_discovery_compiler",
+            Self::RustDiscoveryParse => "rust_discovery_parse",
+            Self::CCompilerIdentity => "c_compiler_identity",
+            Self::CPreprocessor => "c_preprocessor",
+            Self::CInlineAssemblyScan => "c_inline_assembly_scan",
+            Self::CSourceAnalysis => "c_source_analysis",
+            Self::NativeLoaderSearch => "native_loader_search",
+            Self::CToolchainInventory => "c_toolchain_inventory",
+            Self::ToolchainDigestCapture => "toolchain_digest_capture",
+            Self::RetainedArchiveProjection => "retained_archive_projection",
         }
     }
 }
@@ -239,6 +262,62 @@ impl KeyEvidence {
     }
 }
 
+const MAX_NATIVE_STAGES: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StageEvidence {
+    report: NativeCompileReport,
+    end: u64,
+}
+
+impl StageEvidence {
+    fn append_span(
+        self,
+        parent: TraceContext,
+        origin: u64,
+        start: u64,
+        end: u64,
+        spans: &mut Vec<LatencySpan>,
+    ) {
+        use crate::build_runtime::ActionMode;
+        let report = self.report;
+        let until = origin.saturating_add(self.end).clamp(start, end);
+        let from = origin
+            .saturating_add(self.end.saturating_sub(nanos(report.duration)))
+            .clamp(start, until);
+        let mut span = LatencySpan::child(parent, "sccache-client", "native_stage", from, until);
+        let stage = match report.stage {
+            NativeStage::Compile => "compile",
+            NativeStage::Codegen => "codegen",
+            NativeStage::LinkPlan => "link_plan",
+            NativeStage::Link => "link",
+        };
+        let mode = match report.mode {
+            ActionMode::Reuse => "reuse",
+            ActionMode::Refresh => "refresh",
+        };
+        let outcome = match report.source {
+            NativeBuildSource::Hit => "hit",
+            NativeBuildSource::Worker(peer) => {
+                span.attributes.push(("sccache.worker", peer.to_string()));
+                "worker"
+            }
+        };
+        span.attributes.extend([
+            ("sccache.span_kind", "interval".into()),
+            (
+                "sccache.action_key",
+                blake3::Hash::from_bytes(report.key.0).to_hex().to_string(),
+            ),
+            ("sccache.stage", stage.into()),
+            ("sccache.mode", mode.into()),
+            ("sccache.outcome", outcome.into()),
+        ]);
+        span.error = !report.successful;
+        spans.push(span);
+    }
+}
+
 /// Complete, bounded history from the process that owns the compilation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceHistory {
@@ -251,6 +330,7 @@ pub struct TraceHistory {
     outcome: Option<TraceOutcome>,
     action: Option<crate::build_runtime::ActionKey>,
     key_evidence: Vec<KeyEvidence>,
+    native_stages: Vec<StageEvidence>,
 }
 
 impl TraceHistory {
@@ -269,6 +349,7 @@ impl TraceHistory {
             outcome: None,
             action: None,
             key_evidence: Vec::new(),
+            native_stages: Vec::new(),
         }
     }
 
@@ -295,6 +376,15 @@ impl TraceHistory {
     fn valid(&self) -> bool {
         self.transitions.len() <= MAX_TRACE_INTERVALS
             && self.intervals.len() <= MAX_TRACE_INTERVALS
+            && self.native_stages.len() <= MAX_NATIVE_STAGES
+            && self
+                .native_stages
+                .iter()
+                .all(|stage| stage.end <= self.elapsed && nanos(stage.report.duration) <= stage.end)
+            && self
+                .native_stages
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].end)
             && self.key_evidence.len() <= 8
             && self
                 .key_evidence
@@ -368,6 +458,9 @@ impl TraceHistory {
             span.attributes
                 .push(("sccache.span_kind", "interval".into()));
             spans.push(span);
+        }
+        for stage in &self.native_stages {
+            stage.append_span(parent, self.start, start, end, spans);
         }
         for evidence in &self.key_evidence {
             let at = self.start.saturating_add(evidence.offset).clamp(start, end);
@@ -571,6 +664,10 @@ impl Activity {
                     && sample.trace.intervals.starts_with(&previous.intervals)
                     && sample
                         .trace
+                        .native_stages
+                        .starts_with(&previous.native_stages)
+                    && sample
+                        .trace
                         .key_evidence
                         .starts_with(&previous.key_evidence),
                 "inconsistent remote trace history"
@@ -677,6 +774,7 @@ impl Activity {
                 blake3::Hash::from_bytes(action.0).to_hex().to_string(),
             ));
         }
+        let output = state.output.clone();
         drop(state);
         let omitted = history
             .omitted_transitions
@@ -701,6 +799,13 @@ impl Activity {
             error: outcome.error(),
         }];
         append_request_spans(&history, remote.as_ref(), context, start, end, &mut spans);
+        for span in spans.iter_mut().filter(|span| span.name == "native_stage") {
+            span.attributes
+                .push(("sccache.compiler", self.compiler.clone()));
+            if let Some(output) = &output {
+                span.attributes.push(("sccache.output", output.clone()));
+            }
+        }
         crate::latency_trace::submit(spans);
     }
 }
@@ -1020,7 +1125,7 @@ pub fn wait_for_producer(producer: Option<TraceContext>) {
 
 /// Record independently comparable input digests, not the original values.
 /// The bounded observation travels back to the daemon with the request trace.
-pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(&str, String)>) {
+pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<String>, String)>) {
     let _ = CURRENT.try_with(|current| {
         if let Some(activity) = current {
             let mut state = lock(&activity.state);
@@ -1041,6 +1146,28 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(&str, String)>
             }
         }
     });
+}
+
+/// Retain the completed stage in the executor's bounded observation history,
+/// including successful stages of a request that later fails.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+#[must_use = "retain the recorded stage in the compiler result"]
+pub(crate) fn native_stage(report: NativeCompileReport) -> NativeCompileReport {
+    let _ = CURRENT.try_with(|current| {
+        if let Some(activity) = current {
+            let mut state = lock(&activity.state);
+            let end = nanos(activity.started.elapsed());
+            if state.history.native_stages.len() < MAX_NATIVE_STAGES
+                && nanos(report.duration) <= end
+            {
+                state
+                    .history
+                    .native_stages
+                    .push(StageEvidence { report, end });
+            }
+        }
+    });
+    report
 }
 
 pub fn phase(phase: Phase) {
@@ -1208,6 +1335,87 @@ mod tests {
         assert_eq!(waiting[1].end - waiting[1].start, 7_000_000_000);
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[tokio::test(start_paused = true)]
+    async fn split_stage_evidence_preserves_each_action_and_outcome() -> Result<()> {
+        use crate::build_runtime::{ActionKey, ActionMode, PeerId};
+        let identity = CompileIdentity {
+            client_pid: 42,
+            exe: "/usr/bin/rustc".into(),
+            cwd: "/build".into(),
+        };
+        let parent = Activity::new("stage-audit".into(), &identity, CompileOwner::Daemon);
+        let child = Arc::new(Activity::new(
+            parent.snapshot().id,
+            &identity,
+            CompileOwner::Daemon,
+        ));
+        let codegen = NativeCompileReport {
+            key: ActionKey([1; 32]),
+            mode: ActionMode::Reuse,
+            source: NativeBuildSource::Worker(PeerId::from_digest([3; 32])),
+            stage: NativeStage::Codegen,
+            successful: true,
+            duration: Duration::from_secs(2),
+        };
+        let link = NativeCompileReport {
+            key: ActionKey([2; 32]),
+            mode: ActionMode::Reuse,
+            source: NativeBuildSource::Hit,
+            stage: NativeStage::Link,
+            successful: true,
+            duration: Duration::from_secs(1),
+        };
+        scope(&child, async {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_eq!(native_stage(codegen), codegen);
+            parent.observe_executor(child.snapshot())?;
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert_eq!(native_stage(link), link);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+        parent.observe_executor(child.snapshot())?;
+        let history = parent.snapshot().trace;
+        let mut spans = Vec::new();
+        history.append_spans(
+            TraceContext::request("stage-audit"),
+            history.start,
+            history.start + history.elapsed,
+            &mut spans,
+        );
+        let stages = spans
+            .iter()
+            .filter(|span| span.name == "native_stage")
+            .collect::<Vec<_>>();
+        assert_eq!(stages.len(), 2);
+        for (span, report, outcome) in [(stages[0], codegen, "worker"), (stages[1], link, "hit")] {
+            assert_eq!(span.end - span.start, nanos(report.duration));
+            assert!(span.attributes.contains(&(
+                "sccache.action_key",
+                blake3::Hash::from_bytes(report.key.0).to_hex().to_string()
+            )));
+            assert!(
+                span.attributes
+                    .contains(&("sccache.outcome", outcome.into()))
+            );
+        }
+        assert!(
+            stages[0]
+                .attributes
+                .contains(&("sccache.stage", "codegen".into()))
+        );
+        assert!(
+            stages[1]
+                .attributes
+                .contains(&("sccache.stage", "link".into()))
+        );
+        let mut invalid = child.snapshot();
+        invalid.trace.native_stages.remove(0);
+        assert!(parent.observe_executor(invalid).is_err());
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn key_audit_preserves_digest_and_reaches_daemon() -> Result<()> {
@@ -1222,13 +1430,9 @@ mod tests {
             &identity,
             CompileOwner::Daemon,
         ));
-        let hash = |bytes: &[u8]| {
-            let mut digest = crate::util::Digest::new();
-            digest.update(bytes);
-            digest.finish()
-        };
+        let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
         let key = scope(&child, async {
-            let mut digest = crate::util::Digest::audited("test-key");
+            let mut digest = crate::util::CompilerKeyHasher::audited("test-key");
             digest.audit_field("first");
             digest.update(b"one");
             digest.audit_field("second");
@@ -1236,11 +1440,12 @@ mod tests {
             digest.finish()
         })
         .await;
-        assert_eq!(key, hash(b"onetwo"));
+        assert_eq!(key, crate::build_runtime::ContentId::of(b"onetwo"));
         parent.observe_executor(child.snapshot())?;
         let history = parent.snapshot().trace;
         let evidence = &history.key_evidence[0];
-        assert_eq!(evidence.digest, key);
+        assert_eq!(evidence.digest, hash(b"onetwo"));
+        assert_eq!(evidence.kind, "test-key-canonical-hex-v1");
         assert_eq!(
             evidence.fields,
             vec![

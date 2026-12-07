@@ -17,15 +17,10 @@ use crate::compiler::args::{
     NormalizedDisposition, PathTransformerFn,
 };
 use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-    CPreprocessContext, ParsedArguments,
+    ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+    ParsedArguments, PreprocessMode,
 };
-use crate::compiler::{
-    Cacheable, ColorMode, CompilerArguments, Language, SingleCompileCommand, clang, gcc,
-    write_temp_file,
-};
-use crate::counted_array;
-#[cfg(any(feature = "dist-client", test))]
+use crate::compiler::{ColorMode, CompilerArguments, Language, clang, gcc, write_temp_file};
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, encode_path, run_input_output};
@@ -54,8 +49,6 @@ pub struct Msvc {
 
 #[async_trait]
 impl CCompilerImpl for Msvc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Msvc
     }
@@ -84,8 +77,7 @@ impl CCompilerImpl for Msvc {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
-            rewrite_includes_only,
+            mode,
             ..
         } = context;
         preprocess(
@@ -94,21 +86,20 @@ impl CCompilerImpl for Msvc {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
+            mode,
             MsvcPreprocessConfig {
                 includes_prefix: &self.includes_prefix,
-                rewrite_includes_only,
                 is_clang: self.is_clang,
             },
         )
         .await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        generate_compile_commands(context)
+    ) -> Result<crate::compiler::NativeCommand> {
+        generate_native_command(context)
     }
 }
 
@@ -246,8 +237,8 @@ use self::ArgData::{
 
 macro_rules! msvc_args {
     (static ARGS: [$t:ty; _] = [$($macro:ident ! ($($v:tt)*),)*]) => {
-        counted_array!(static ARGS: [$t; _] = [$(msvc_args!(@one "-", $macro!($($v)*)),)*]);
-        counted_array!(static SLASH_ARGS: [$t; _] = [$(msvc_args!(@one "/", $macro!($($v)*)),)*]);
+        static ARGS: &[$t] = &[$(msvc_args!(@one "-", $macro!($($v)*)),)*];
+        static SLASH_ARGS: &[$t] = &[$(msvc_args!(@one "/", $macro!($($v)*)),)*];
     };
     (@one $prefix:expr, msvc_take_arg!($s:expr, $($t:tt)*)) => {
         take_arg!(concat!($prefix, $s), $($t)+)
@@ -570,7 +561,7 @@ pub fn parse_arguments(
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
     let it = ExpandIncludeFile::new(cwd, arguments);
-    let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
+    let mut it = ArgsIter::new(it, (ARGS, SLASH_ARGS));
     if is_clang {
         it = it.with_double_dashes();
     }
@@ -592,7 +583,7 @@ pub fn parse_arguments(
             }
             Some(ShowIncludes) => {
                 show_includes = true;
-                dependency_args.push(arg.to_os_string());
+                dependency_args.push(arg.flag_or_raw().to_owned());
             }
             Some(Output(out)) => {
                 output_arg = Some(out.clone());
@@ -726,7 +717,7 @@ pub fn parse_arguments(
             &[xclang_append, dash_clang_append],
         ) {
             let it = gcc::ExpandIncludeFile::new(cwd, args);
-            for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
+            for arg in ArgsIter::new(it, (gcc::ARGS, clang::ARGS)) {
                 let arg = try_or_cannot_cache!(arg, "argument parse");
                 // Eagerly bail if it looks like we need to do more complicated work
                 let args = match arg.get_data() {
@@ -964,39 +955,44 @@ pub fn parse_arguments(
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
+}
+
+// Canonicalization uses the standard library's checked Windows handle API;
+// only recognized absolute disk/UNC prefixes are converted to depfile syntax.
+#[cfg(any(windows, test))]
+fn normalize_windows_final_path(path: &str) -> Option<String> {
+    use typed_path::{Utf8WindowsComponent, Utf8WindowsPath, Utf8WindowsPrefix};
+
+    let typed = Utf8WindowsPath::new(path);
+    if path.contains('\0') || !typed.is_absolute() {
+        return None;
+    }
+    let Utf8WindowsComponent::Prefix(prefix) = typed.components().next()? else {
+        return None;
+    };
+    let suffix = path.strip_prefix(prefix.as_str())?.replace('\\', "/");
+    match prefix.kind() {
+        Utf8WindowsPrefix::Disk(drive) | Utf8WindowsPrefix::VerbatimDisk(drive)
+            if suffix.starts_with('/') =>
+        {
+            Some(format!("{drive}:{suffix}"))
+        }
+        Utf8WindowsPrefix::UNC(server, share) | Utf8WindowsPrefix::VerbatimUNC(server, share)
+            if !server.is_empty() && !share.is_empty() =>
+        {
+            Some(format!("//{server}/{share}{suffix}"))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
 fn normpath(path: &str) -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    File::open(path)
-        .and_then(|f| {
-            let handle = f.as_raw_handle();
-            // SAFETY: `handle` belongs to the live `File`; a null output buffer with
-            // length zero is the documented size-query form and stores no pointer.
-            let size = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, 0) };
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut wchars = vec![0; size as usize];
-            // SAFETY: `wchars` is writable for exactly `size` UTF-16 code units,
-            // `handle` remains live for the call, and Windows does not retain either pointer.
-            if unsafe { GetFinalPathNameByHandleW(handle, wchars.as_mut_ptr(), size, 0) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // The return value of GetFinalPathNameByHandleW uses the
-            // '\\?\' prefix.
-            let o = OsString::from_wide(&wchars[4..wchars.len() - 1]);
-            o.into_string()
-                .map(|s| s.replace('\\', "/"))
-                .map_err(|_| io::Error::other("Error converting string"))
-        })
-        .unwrap_or_else(|_| path.replace('\\', "/"))
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| normalize_windows_final_path(resolved.to_str()?))
+        .unwrap_or_else(|| path.replace('\\', "/"))
 }
 
 #[cfg(not(windows))]
@@ -1024,19 +1020,18 @@ pub fn preprocess_cmd<T>(
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-    may_dist: bool,
-    rewrite_includes_only: bool,
+    mode: PreprocessMode,
     is_clang: bool,
 ) where
     T: RunCommand,
 {
-    // When performing distributed compilation, line number info is important for error
+    // When preserving executable preprocessor output, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
     // With -fprofile-generate line number information is important, so use -E.
     // Otherwise, use -EP to maximize cache hits (because no absolute file paths are
     // emitted) and improve performance.
-    if may_dist || parsed_args.profile_generate {
+    if mode.preserves_locations(parsed_args.profile_generate) {
         cmd.arg("-E");
     } else {
         cmd.arg("-EP");
@@ -1066,10 +1061,6 @@ pub fn preprocess_cmd<T>(
         cmd.arg("/WX-");
     }
 
-    if rewrite_includes_only && is_clang {
-        cmd.arg("-clang:-frewrite-includes");
-    }
-
     if parsed_args.double_dash_input {
         cmd.arg("--");
     }
@@ -1078,7 +1069,6 @@ pub fn preprocess_cmd<T>(
 
 pub struct MsvcPreprocessConfig<'a> {
     pub includes_prefix: &'a str,
-    pub rewrite_includes_only: bool,
     pub is_clang: bool,
 }
 
@@ -1088,7 +1078,7 @@ pub async fn preprocess<T>(
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-    may_dist: bool,
+    mode: PreprocessMode,
     config: MsvcPreprocessConfig<'_>,
 ) -> Result<process::Output>
 where
@@ -1096,19 +1086,10 @@ where
 {
     let MsvcPreprocessConfig {
         includes_prefix,
-        rewrite_includes_only,
         is_clang,
     } = config;
     let mut cmd = creator.clone().new_command_sync(executable);
-    preprocess_cmd(
-        &mut cmd,
-        parsed_args,
-        cwd,
-        env_vars,
-        may_dist,
-        rewrite_includes_only,
-        is_clang,
-    );
+    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, mode, is_clang);
 
     if log_enabled!(Debug) {
         debug!("preprocess: {cmd:?}");
@@ -1194,9 +1175,7 @@ where
     }
 }
 
-fn generate_compile_commands(
-    context: CCompileContext<'_>,
-) -> CCompileCommands<SingleCompileCommand> {
+fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compiler::NativeCommand> {
     let parsed_args = context.parsed_args;
     let cwd = context.cwd;
     trace!("compile");
@@ -1205,45 +1184,20 @@ fn generate_compile_commands(
         None => bail!("Missing object file output"),
     };
 
-    // See if this compilation will produce a PDB.
-    let cacheable = parsed_args
-        .outputs
-        .get("pdb")
-        .map_or(Cacheable::Yes, |pdb| {
-            // If the PDB exists, we don't know if it's shared with another
-            // compilation. If it is, we can't cache.
-            if Path::new(&cwd).join(pdb.path.clone()).exists() {
-                Cacheable::No
-            } else {
-                Cacheable::Yes
-            }
-        });
-
-    let mut fo = OsString::from("-Fo");
-    fo.push(out_file);
-
-    let mut arguments: Vec<OsString> = vec![parsed_args.compilation_flag.clone(), fo];
-    arguments.extend_from_slice(&parsed_args.preprocessor_args);
-    arguments.extend_from_slice(&parsed_args.dependency_args);
-    arguments.extend_from_slice(&parsed_args.unhashed_args);
-    arguments.extend_from_slice(&parsed_args.common_args);
-    if parsed_args.double_dash_input {
-        arguments.push("--".into());
-    }
-    arguments.push(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
-    let command = context.local_command(arguments);
-    #[cfg(feature = "dist-client")]
+    anyhow::ensure!(
+        !parsed_args
+            .outputs
+            .get("pdb")
+            .is_some_and(|pdb| cwd.join(&pdb.path).exists()),
+        "existing PDB may be shared with another compilation"
+    );
     let CCompileContext {
         path_transformer,
         executable,
         env_vars,
         ..
     } = context;
-
-    #[cfg(not(feature = "dist-client"))]
-    let dist_command = None;
-    #[cfg(feature = "dist-client")]
-    let dist_command = (|| {
+    let command = (|| {
         // http://releases.llvm.org/6.0.0/tools/clang/docs/UsersManual.html#clang-cl
         // TODO: Use /T... for language?
         let mut fo = String::from("-Fo");
@@ -1267,8 +1221,7 @@ fn generate_compile_commands(
                 .ok()?,
         );
 
-        Some(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(executable)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,
@@ -1276,7 +1229,8 @@ fn generate_compile_commands(
         })
     })();
 
-    Ok((command, dist_command, cacheable))
+    command
+        .context("compiler arguments cannot be represented in native worker paths or environment")
 }
 
 /// Iterator that expands @response files in-place.
@@ -1547,6 +1501,55 @@ mod test {
 
     fn parse_arguments_clang(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
         super::parse_arguments(arguments, &std::env::current_dir().unwrap(), true)
+    }
+
+    #[test]
+    fn windows_final_path_normalizes_only_valid_disk_and_unc_roots() {
+        for (path, expected) in [
+            (r"\\?\C:\dir\café.h", "C:/dir/café.h"),
+            (r"C:\dir\café.h", "C:/dir/café.h"),
+            (
+                r"\\?\UNC\server\share\include\file.h",
+                "//server/share/include/file.h",
+            ),
+            (r"\\server\share\file.h", "//server/share/file.h"),
+        ] {
+            assert_eq!(
+                normalize_windows_final_path(path).as_deref(),
+                Some(expected),
+                "{path}"
+            );
+        }
+        for invalid in [
+            "",
+            "C:",
+            "C:relative",
+            r"\\?\",
+            r"\\?\C:",
+            r"\\?\UNC\server",
+            r"\\.\COM1",
+            r"\\?\Volume{guid}\file.h",
+            "C:\\bad\0path",
+        ] {
+            assert!(
+                normalize_windows_final_path(invalid).is_none(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_path_resolves_real_unicode_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("café.h");
+        File::create(&path)?;
+        let input = path.to_str().context("test path not UTF-8")?;
+        let normalized = normpath(input);
+        assert!(normalized.ends_with("/café.h"));
+        assert!(!normalized.starts_with("//?/"));
+        assert!(Path::new(&normalized).is_file());
+        Ok(())
     }
 
     #[test]
@@ -2774,6 +2777,26 @@ mod test {
         assert_eq!(Path::new("pdb\\foo.pdb"), a.outputs["pdb"].path);
     }
 
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, false, "-EP"; "key only")]
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, true, "-E"; "profile overrides normalization")]
+    #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, "-E"; "native plan")]
+    fn preprocessing_location_policy(mode: PreprocessMode, profile: bool, expected: &str) {
+        let mut parsed = match parse_arguments(&["-c", "foo.c", "-Fofoo.obj"].map(OsString::from)) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        parsed.profile_generate = profile;
+        let mut cmd = MockCommand {
+            child: None,
+            args: vec![],
+        };
+        preprocess_cmd(&mut cmd, &parsed, Path::new(""), &[], mode, false);
+        assert_eq!(
+            cmd.args.first().map(OsString::as_os_str),
+            Some(OsStr::new(expected))
+        );
+    }
+
     #[test]
     fn test_preprocess_double_dash_input() {
         let args = ovec!["-c", "-Fofoo.o.bj", "--", "foo.c"];
@@ -2785,8 +2808,15 @@ mod test {
             child: None,
             args: vec![],
         };
-        preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], true, true, true);
-        let expected_args = ovec!["-E", "-nologo", "-clang:-frewrite-includes", "--", "foo.c"];
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            Path::new(""),
+            &[],
+            PreprocessMode::PreserveSourceLocations,
+            true,
+        );
+        let expected_args = ovec!["-E", "-nologo", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
     }
 
@@ -2807,30 +2837,20 @@ mod test {
         }
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, cacheable) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
-        })
-        .unwrap();
-        #[cfg(feature = "dist-client")]
-        assert!(dist_command.is_some());
-        #[cfg(not(feature = "dist-client"))]
-        assert!(dist_command.is_none());
-        assert_compile_command_declared(&command)?;
-        assert_eq!(
-            if existing_pdb {
-                Cacheable::No
-            } else {
-                Cacheable::Yes
-            },
-            cacheable
-        );
+        });
+        if existing_pdb {
+            assert!(command.unwrap_err().to_string().contains("PDB"));
+        } else {
+            assert_compile_command_declared(&command?)?;
+        }
         Ok(())
     }
 
@@ -2844,18 +2864,17 @@ mod test {
         let f = TestFixture::new();
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, _) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         })
         .unwrap();
-        let expected_args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
+        let expected_args = ["-c", "-Fofoo.obj", "--", "foo.c"];
         assert_eq!(command.arguments, expected_args);
     }
 
@@ -2879,8 +2898,7 @@ mod test {
                 &parsed_args,
                 Path::new(""),
                 &[],
-                false,
-                false,
+                PreprocessMode::NormalizeForKey,
                 false,
             );
             let expected_args = ovec!["-EP", "-nologo", "/WX-", expected_input];
@@ -2898,26 +2916,18 @@ mod test {
         let f = TestFixture::new();
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, _) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         })
         .unwrap();
-        let expected_args = ovec!["-c", "-Fofoo.obj", "-Tpfoo.cc"];
+        let expected_args = ["-c", "-Fofoo.obj", "-Tpfoo.cc"];
         assert_eq!(command.arguments, expected_args);
-        #[cfg(feature = "dist-client")]
-        assert_eq!(
-            dist_command.expect("dist command").arguments,
-            stringvec!["-c", "-Fofoo.obj", "-Tpfoo.cc"]
-        );
-        #[cfg(not(feature = "dist-client"))]
-        assert!(dist_command.is_none());
     }
 
     #[test]
@@ -3004,4 +3014,10 @@ mod test {
             assert_eq!(wide_char_to_multi_byte(&INPUT_WORDS).unwrap(), INPUT_BYTES);
         }
     }
+}
+
+#[test]
+fn argument_table_matches_grammar() {
+    super::args::tests::assert_table_grammar(ARGS);
+    super::args::tests::assert_table_grammar(SLASH_ARGS);
 }

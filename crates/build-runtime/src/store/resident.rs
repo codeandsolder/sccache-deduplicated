@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
     NativeStore, UploadReservation,
-    space::Root,
+    space::UsageRoot,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
 use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
@@ -188,7 +188,7 @@ impl ResidentRuntime {
             .map_err(|_| anyhow!("resident tree lock poisoned"))?;
         if let Some(lease) = memo.upgrade() {
             drop(memo);
-            store.inner.lock_pins()?.touch(Root::Tree(id));
+            store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
             return Ok(Some(lease));
         }
         let lease = store.lookup_tree(id)?.map(Arc::new);
@@ -226,10 +226,12 @@ impl ResidentRuntime {
         store: &NativeStore,
         root: &ExecutionRoot,
         inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<Arc<TreeLease>> {
         // Even a memo hit must be backed by this action's authorized
         // constituent leases, and the declared composed digest must match.
         for layer in &root.recipe.layers {
+            check()?;
             let lease = inputs
                 .get(&layer.tree)
                 .context("resident recipe input missing")?;
@@ -239,15 +241,14 @@ impl ResidentRuntime {
             );
         }
         let slot = self.recipes.slot(root.recipe.fingerprint()?)?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident recipe lock poisoned"))?;
+        let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(lease) = memo.upgrade() {
             drop(memo);
             root.verify(lease.id())?;
             return Ok(lease);
         }
         let lease = Arc::new(store.compose_leased_recipe(&root.recipe, inputs)?);
+        check()?;
         root.verify(lease.id())?;
         *memo = Arc::downgrade(&lease);
         drop(memo);
@@ -271,12 +272,11 @@ impl ResidentRuntime {
         persistent: &Path,
         scratch: &Path,
         protected: &[PathBuf],
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<MountedTree> {
         let key = lease.id();
         let slot = self.views.slot(key)?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident view lock poisoned"))?;
+        let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(view) = memo.upgrade() {
             drop(memo);
             self.retain(key, Arc::clone(&view))?;
@@ -295,6 +295,7 @@ impl ResidentRuntime {
             .collect::<Vec<_>>();
         let mut best: Option<(TreeId, Arc<ReadOnlyView>, super::trees::OverlayPlan)> = None;
         for (id, candidate) in candidates {
+            check()?;
             let Some(view) = candidate.upgrade() else {
                 continue;
             };
@@ -325,7 +326,7 @@ impl ResidentRuntime {
                 .map_err(|_| anyhow!("resident view cache lock poisoned"))?
                 .touch(base_id);
             let mut mounted = MountedTree::from_view(view, scratch);
-            let overlay = lease.materialize_overlays(&plan, scratch)?;
+            let overlay = lease.materialize_overlays(&plan, scratch, check)?;
             let stats = overlay.stats;
             mounted.attach_overlays(overlay);
             log::debug!(
@@ -338,7 +339,8 @@ impl ResidentRuntime {
             return Ok(mounted);
         }
 
-        let view = Arc::new(ReadOnlyView::mount_fuse(lease, persistent)?);
+        let view = Arc::new(ReadOnlyView::mount_fuse(lease, persistent, check)?);
+        check()?;
         *memo = Arc::downgrade(&view);
         drop(memo);
         self.retain(key, Arc::clone(&view))?;
@@ -366,7 +368,7 @@ mod tests {
     fn unrelated_identities_do_not_share_a_preparation_lock() -> Result<()> {
         let memo = WeakMemo::<u64, u64>::default();
         let first = memo.slot(1)?;
-        let _held = first.lock().expect("lock first identity");
+        let held = first.lock().expect("lock first identity");
         std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::channel();
             let memo = &memo;
@@ -375,10 +377,10 @@ mod tests {
                 let _guard = second.lock().expect("lock second identity");
                 send.send(()).expect("receiver");
             });
-            receive
-                .recv_timeout(Duration::from_secs(5))
-                .expect("independent preparation");
-        });
+            let result = receive.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result
+        })?;
         Ok(())
     }
 
@@ -391,16 +393,18 @@ mod tests {
         for id in 2..MEMO_SWEEP_THRESHOLD * 4 {
             drop(memo.slot(id)?);
         }
-        assert!(Arc::ptr_eq(&held, &memo.slot(0)?));
-        assert!(Arc::ptr_eq(
-            &value,
-            &memo
+        let active = held.lock().expect("active flight");
+        assert!(memo.slot(0)?.try_lock().is_err(), "duplicate active flight");
+        drop(active);
+        assert_eq!(
+            *memo
                 .slot(1)?
                 .lock()
                 .expect("value slot")
                 .upgrade()
-                .context("live value")?
-        ));
+                .context("live value")?,
+            *value,
+        );
         assert!(memo.slots.lock().expect("memo index").slots.len() <= MEMO_SWEEP_THRESHOLD);
         Ok(())
     }
@@ -416,11 +420,13 @@ mod tests {
         let id = original.id();
         let first = store.remember_resident_tree(Arc::new(original))?;
         let second = store.lookup_resident_tree(id)?.context("resident tree")?;
-        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.manifest(), second.manifest());
         let other = NativeStore::open(&directory.path().join("other"))?;
         assert!(other.remember_resident_tree(Arc::clone(&first)).is_err());
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(first);
+        assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(second);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         assert!(store.lookup_resident_tree(id)?.is_none());
@@ -487,20 +493,34 @@ mod tests {
             recipe,
         };
         let inputs = BTreeMap::from([(id, input)]);
-        let first = store.resident_recipe(&root, &inputs)?;
-        let second = store.resident_recipe(&root, &inputs)?;
-        assert!(Arc::ptr_eq(&first, &second));
+        let first = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
+        let second = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
+        assert_eq!(first.id(), root.id);
+        assert_eq!(first.manifest(), second.manifest());
         let mut forged = root.clone();
         forged.id = TreeId([0; 32]);
-        assert!(store.resident_recipe(&forged, &inputs).is_err());
-        assert!(store.resident_recipe(&root, &BTreeMap::new()).is_err());
+        assert!(
+            store
+                .resident_recipe(&forged, &inputs, &mut || Ok(()))
+                .is_err()
+        );
+        assert!(
+            store
+                .resident_recipe(&root, &BTreeMap::new(), &mut || Ok(()))
+                .is_err()
+        );
         let barrier = Barrier::new(4);
         let views = std::thread::scope(|scope| {
             let handles = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        store.mount_tree_protected(Arc::clone(&first), directory.path(), &[])
+                        store.mount_tree_protected(
+                            Arc::clone(&first),
+                            directory.path(),
+                            &[],
+                            &mut || Ok(()),
+                        )
                     })
                 })
                 .collect::<Vec<_>>();

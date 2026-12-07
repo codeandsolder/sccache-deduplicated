@@ -78,6 +78,7 @@ pub struct BlobReader {
     encoded: bool,
     position: u64,
     current: Option<(usize, Vec<u8>)>,
+    deferred_error: Option<io::Error>,
 }
 
 fn transfer_at(
@@ -174,6 +175,7 @@ impl BlobReader {
                 encoded: false,
                 position: 0,
                 current: None,
+                deferred_error: None,
             });
         }
         ensure!(stored_len >= HEADER, "truncated encoded CAS header");
@@ -214,11 +216,7 @@ impl BlobReader {
                 "noncanonical CAS chunk position"
             );
             ensure!(
-                stored > 0
-                    && stored <= zstd::zstd_safe::compress_bound(CHUNK)
-                    && plain > 0
-                    && plain <= CHUNK
-                    && (compressed || stored == plain),
+                valid_widths(stored, plain, !compressed),
                 "invalid CAS chunk lengths"
             );
             offset = offset.checked_add(8).context("CAS chunk offset overflow")?;
@@ -246,6 +244,7 @@ impl BlobReader {
             encoded: true,
             position: 0,
             current: None,
+            deferred_error: None,
         })
     }
 
@@ -297,32 +296,57 @@ impl BlobReader {
             .ok_or_else(|| io::Error::other("missing decoded chunk"))?
             .1)
     }
+
+    // Do not advance the logical cursor until this part was successfully
+    // decoded and copied. Every failed part leaves its offset retryable.
+    fn read_decoded_part(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let idx = usize::try_from(self.position / CHUNK as u64).map_err(io::Error::other)?;
+        let offset = usize::try_from(self.position % CHUNK as u64).map_err(io::Error::other)?;
+        let chunk = self.chunk(idx)?;
+        let count = buf.len().min(chunk.len().saturating_sub(offset));
+        if count == 0 {
+            return Err(io::Error::other("invalid CAS chunk seek"));
+        }
+        buf[..count].copy_from_slice(&chunk[offset..offset + count]);
+        self.position += count as u64;
+        Ok(count)
+    }
 }
 
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.position >= self.plain_len {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(error) = self.deferred_error.take() {
+            return Err(error);
+        }
+        if self.position >= self.plain_len {
             return Ok(0);
         }
         let n = usize::try_from((self.plain_len - self.position).min(buf.len() as u64))
             .map_err(io::Error::other)?;
-        if self.parts.is_empty() {
+        if !self.encoded {
+            // A raw file shortened after open is an I/O failure, not EOF
+            // at its advertised logical length. An exact positional read
+            // never advances this cursor on failure.
             read_at(&self.file, &mut buf[..n], self.position)?;
             self.position += n as u64;
             return Ok(n);
         }
         let mut written = 0;
         while written < n {
-            let idx = usize::try_from(self.position / CHUNK as u64).map_err(io::Error::other)?;
-            let offset = usize::try_from(self.position % CHUNK as u64).map_err(io::Error::other)?;
-            let chunk = self.chunk(idx)?;
-            let count = (n - written).min(chunk.len().saturating_sub(offset));
-            if count == 0 {
-                return Err(io::Error::other("invalid CAS chunk seek"));
+            match self.read_decoded_part(&mut buf[written..n]) {
+                Ok(count) => written += count,
+                Err(error) if written == 0 => return Err(error),
+                Err(error) => {
+                    // Read cannot return Err after consuming bytes. Return
+                    // the completed prefix and report the original error
+                    // on the next nonempty read at this position.
+                    self.deferred_error = Some(error);
+                    break;
+                }
             }
-            buf[written..written + count].copy_from_slice(&chunk[offset..offset + count]);
-            self.position += count as u64;
-            written += count;
         }
         Ok(written)
     }
@@ -335,8 +359,12 @@ impl Seek for BlobReader {
             SeekFrom::End(n) => i128::from(self.plain_len) + i128::from(n),
             SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
         };
-        self.position = u64::try_from(target)
+        let target = u64::try_from(target)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid CAS offset"))?;
+        if target != self.position {
+            self.deferred_error = None;
+            self.position = target;
+        }
         Ok(self.position)
     }
 }
@@ -381,14 +409,7 @@ fn write_physical_frame(
     raw: bool,
 ) -> Result<()> {
     ensure!(
-        plain > 0
-            && plain <= CHUNK
-            && !physical.is_empty()
-            && (if raw {
-                physical.len() == plain
-            } else {
-                physical.len() < plain
-            }),
+        valid_widths(physical.len(), plain, raw),
         "invalid encoded CAS frame"
     );
     let stored = u32::try_from(physical.len())?;
@@ -495,6 +516,24 @@ struct ChunkWidths {
     raw: bool,
 }
 
+/// Maximum canonical container length, before filesystem allocation rounding.
+pub fn physical_bound(size: u64, encoding: BlobEncoding) -> Result<u64> {
+    match encoding {
+        BlobEncoding::Raw => Ok(size),
+        BlobEncoding::ZstdChunks => {
+            let frames = size.div_ceil(CHUNK as u64);
+            u32::try_from(frames).context("too many CAS chunks")?;
+            size.checked_add(HEADER)
+                .and_then(|bytes| bytes.checked_add(frames * 8))
+                .context("CAS physical size overflow")
+        }
+    }
+}
+
+const fn valid_widths(stored: usize, plain: usize, raw: bool) -> bool {
+    plain > 0 && plain <= CHUNK && stored > 0 && if raw { stored == plain } else { stored < plain }
+}
+
 fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWidths> {
     let word = u32::from_le_bytes(widths[..4].try_into()?);
     let stored = usize::try_from(word & !RAW_CHUNK)?;
@@ -505,11 +544,7 @@ fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWid
         "noncanonical transported CAS chunk position"
     );
     ensure!(
-        stored > 0
-            && stored <= zstd::zstd_safe::compress_bound(CHUNK)
-            && plain > 0
-            && plain <= CHUNK
-            && (!raw || stored == plain),
+        valid_widths(stored, plain, raw),
         "native CAS chunk exceeds bounds"
     );
     Ok(ChunkWidths { stored, plain, raw })
@@ -736,8 +771,144 @@ fn transfer_zstd_chunks(
 }
 
 #[cfg(test)]
+pub fn corrupt_second_frame_fixture() -> Result<(BlobReader, Vec<u8>)> {
+    let mut file = tempfile::tempfile()?;
+    let mut input = vec![0x42; CHUNK];
+    input.extend_from_slice(&[0x76; 4096]);
+    encode(input.as_slice(), &mut file, None)?;
+    let reader = BlobReader::open(file.try_clone()?, BlobEncoding::ZstdChunks)?;
+    let second = reader
+        .parts
+        .get(1)
+        .context("missing second fixture frame")?;
+    ensure!(second.compressed, "fixture second frame is not compressed");
+    write_at(&file, &vec![0; second.stored], second.offset)?;
+    Ok((reader, input))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_container_bound_covers_all_frame_boundaries() -> Result<()> {
+        for size in [
+            0,
+            1,
+            31,
+            32,
+            4095,
+            4096,
+            CHUNK - 1,
+            CHUNK,
+            CHUNK + 1,
+            3 * CHUNK + 1,
+        ] {
+            for random in [false, true] {
+                let mut input = vec![0; size];
+                if random {
+                    blake3::Hasher::new().finalize_xof().fill(&mut input);
+                }
+                let mut file = tempfile::tempfile()?;
+                let expected = encode(input.as_slice(), &mut file, Some(size as u64))?;
+                let bound = physical_bound(expected.size, BlobEncoding::ZstdChunks)?;
+                assert!(file.metadata()?.len() <= bound);
+                assert_eq!(
+                    bound,
+                    32 + expected.size + 8 * expected.size.div_ceil(CHUNK as u64)
+                );
+                assert_eq!(
+                    physical_bound(expected.size, BlobEncoding::Raw)?,
+                    expected.size
+                );
+            }
+        }
+        let max = u64::from(u32::MAX) * CHUNK as u64;
+        assert!(physical_bound(max, BlobEncoding::ZstdChunks).is_ok());
+        assert!(physical_bound(max + 1, BlobEncoding::ZstdChunks).is_err());
+        assert!(physical_bound(u64::MAX, BlobEncoding::ZstdChunks).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn expanding_compressed_final_frame_rejected_by_all_readers() -> Result<()> {
+        let input = b"x";
+        let expected = BlobRef {
+            id: ContentId::of(input),
+            size: 1,
+        };
+        let expanded = zstd::bulk::compress(input, 1)?;
+        assert!(expanded.len() > input.len());
+        let mut wire = transport_header(expected.size)?.to_vec();
+        wire.extend_from_slice(&u32::try_from(expanded.len())?.to_le_bytes());
+        wire.extend_from_slice(&1_u32.to_le_bytes());
+        wire.extend_from_slice(&expanded);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&wire)?;
+        assert!(BlobReader::open(file, BlobEncoding::ZstdChunks).is_err());
+        assert!(
+            transfer(
+                wire.as_slice(),
+                Vec::new(),
+                Vec::new(),
+                expected,
+                BlobEncoding::ZstdChunks
+            )
+            .is_err()
+        );
+        for target in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+            let mut out = Vec::new();
+            let mut ingest = BlobIngest::new(&mut out, expected, BlobEncoding::ZstdChunks, target)?;
+            assert!(ingest.feed(&mut out, &wire).is_err());
+            assert!(out.len() as u64 <= HEADER);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_reports_successful_prefix_then_original_chunk_error() -> Result<()> {
+        let (mut reader, input) = corrupt_second_frame_fixture()?;
+        let mut bytes = vec![0; input.len()];
+        assert_eq!(reader.read(&mut bytes)?, CHUNK);
+        assert_eq!(&bytes[..CHUNK], &input[..CHUNK]);
+        assert_eq!(reader.stream_position()?, CHUNK as u64);
+        assert_eq!(reader.read(&mut [])?, 0);
+        let error = reader.read(&mut bytes).expect_err("corrupt frame");
+        assert_eq!(reader.stream_position()?, CHUNK as u64);
+        let retry = reader.read(&mut bytes).expect_err("retry corrupt frame");
+        assert_eq!(error.to_string(), retry.to_string());
+        assert_eq!(reader.stream_position()?, CHUNK as u64);
+        // Seek away clears deferred failure and returns the valid prefix.
+        reader.seek(SeekFrom::Start(0))?;
+        reader.read_exact(&mut bytes[..CHUNK])?;
+        assert_eq!(&bytes[..CHUNK], &input[..CHUNK]);
+        reader.seek(SeekFrom::Start(0))?;
+        assert!(reader.read_exact(&mut bytes).is_err());
+        assert_eq!(reader.stream_position()?, CHUNK as u64);
+        reader.seek(SeekFrom::Start((CHUNK - 10) as u64))?;
+        assert_eq!(reader.read(&mut bytes[..20])?, 10);
+        assert_eq!(&bytes[..10], &input[CHUNK - 10..CHUNK]);
+        reader.seek(SeekFrom::Start(0))?;
+        assert_eq!(reader.read(&mut bytes[..10])?, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_raw_file_fails_without_advancing_logical_cursor() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abcdefgh")?;
+        let mut reader = BlobReader::open(file.try_clone()?, BlobEncoding::Raw)?;
+        file.set_len(4)?;
+        let mut bytes = [0; 8];
+        let error = reader.read(&mut bytes).expect_err("physical truncation");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.stream_position()?, 0);
+        write_at(&file, b"efgh", 4)?;
+        reader.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"abcdefgh");
+        assert_eq!(reader.read(&mut bytes)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn positional_io_retries_interruptions_and_rejects_short_transfers() -> Result<()> {

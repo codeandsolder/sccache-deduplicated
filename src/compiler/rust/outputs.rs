@@ -107,7 +107,7 @@ impl Probe {
         // A trailing option separator must not turn discovery flags into inputs.
         let position = args
             .iter()
-            .position(|arg| arg.to_os_string() == "--")
+            .position(|arg| arg.flag_or_raw() == "--")
             .unwrap_or(args.len());
         args.splice(position..position, extra);
         Ok(Self {

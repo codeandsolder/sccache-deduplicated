@@ -1,13 +1,25 @@
 //! Bounded cache-distribution summaries shared by producers and the dashboard.
 use serde::{Deserialize, Serialize};
 
-/// Durable count of successful new-key publications whose artifacts were
-/// already known under a different action. Complete results include diagnostics.
+/// Counts successful new-key publications and cross-key matches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DuplicateMisses {
+pub struct DuplicateTally {
     pub new_keys: u64,
     pub identical_outputs: u64,
     pub identical_results: u64,
+}
+
+/// Durable publication counts.
+///
+/// The total includes earlier observations;
+/// the three disjoint classes count publications since classification began.
+/// An exact result includes stdout and stderr, independently of output size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateMisses {
+    pub total: DuplicateTally,
+    pub payload: DuplicateTally,
+    pub zero_byte: DuplicateTally,
+    pub no_artifacts: DuplicateTally,
 }
 
 /// All byte counts refer to distinct content, not references to it.
@@ -221,18 +233,6 @@ impl CacheAnalyticsSample {
         }
         summary
     }
-}
-
-/// Serialized object-byte accounting for object-store and legacy disk tiers.
-///
-/// Heat is a decaying milli-hit score, never a count of requests. Only the
-/// managed tier supplies policy age.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierCacheReport {
-    pub sampled_at: u64,
-    pub managed_heat: bool,
-    pub distribution: CacheDistribution,
-    pub policy_age: Vec<CacheBucket>,
 }
 
 pub const AGE_UPPER_BOUNDS: [u64; 7] = [

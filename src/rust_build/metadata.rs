@@ -2,8 +2,8 @@
 use super::RustBuildArgs;
 use anyhow::{Result, ensure};
 use sccache_rust_build::Workspace;
+use sccache_rust_build::WorkspaceMetadata;
 use sccache_rust_build::settings;
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     io,
@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-pub(super) fn write(value: &Value) -> Result<i32> {
+pub(super) fn write(value: &WorkspaceMetadata) -> Result<i32> {
     serde_json::to_writer(io::stdout().lock(), value)?;
     println!();
     Ok(0)

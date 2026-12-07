@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::compiler;
 #[cfg(feature = "dist-server")]
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -37,29 +36,37 @@ pub mod http;
 pub mod native;
 #[cfg(feature = "dist-server")]
 mod placement_inputs;
-#[cfg(test)]
-mod test;
 #[cfg(feature = "dist-server")]
 pub use placement_inputs::NativeInputClosure;
 
 // TODO: paths (particularly outputs, which are accessed by an unsandboxed program)
 // should be some pre-sanitised AbsPath type
 
+#[cfg(feature = "dist-client")]
+pub(crate) use self::path_transform::PathLayout;
 pub use self::path_transform::PathTransformer;
 
 #[cfg(feature = "dist-client")]
 pub mod pkg;
-#[cfg(not(feature = "dist-client"))]
-mod pkg {
-    pub trait ToolchainPackager {}
-    pub trait InputsPackager {}
+
+/// A literal placement shadows a relocated ancestor, including an equal
+/// prefix. More-specific independent mappings retain their own coordinates.
+pub(crate) fn literal_placement_wins<'a>(
+    path: &std::path::Path,
+    mapped_depth: Option<usize>,
+    literal_roots: impl IntoIterator<Item = &'a std::path::Path>,
+) -> bool {
+    literal_roots.into_iter().any(|root| {
+        path.starts_with(root)
+            && mapped_depth.is_none_or(|depth| root.components().count() >= depth)
+    })
 }
 
 mod path_transform {
-    use std::collections::HashMap;
     #[cfg(windows)]
     use std::path::{Component, Components, Prefix, PrefixComponent};
     use std::path::{Path, PathBuf};
+    use std::{collections::HashMap, sync::Arc};
 
     #[cfg(windows)]
     fn take_prefix<'a>(components: &'a mut Components<'_>) -> Option<PrefixComponent<'a>> {
@@ -93,10 +100,18 @@ mod path_transform {
         }
     }
 
+    /// Root coordinates shared by command, input and output planning.
+    /// Exact invocation observations are intentionally not part of this layout.
+    #[derive(Clone, Debug, Default)]
+    pub struct PathLayout {
+        roots: Arc<Vec<(PathBuf, String)>>,
+        literal_roots: Arc<Vec<PathBuf>>,
+    }
+
     #[derive(Debug)]
     pub struct PathTransformer {
         dist_to_local_path: HashMap<String, PathBuf>,
-        root_mappings: Vec<(PathBuf, String)>,
+        layout: PathLayout,
     }
 
     impl Default for PathTransformer {
@@ -110,25 +125,38 @@ mod path_transform {
         pub fn new() -> Self {
             Self {
                 dist_to_local_path: HashMap::new(),
-                root_mappings: Vec::new(),
+                layout: PathLayout::default(),
             }
         }
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, dist_root: &str) {
-            debug_assert!(local_root.is_absolute());
-            debug_assert!(dist_root.starts_with('/'));
-            let root = dist_root.trim_end_matches('/');
-            let root = if root.is_empty() { "/" } else { root };
-            self.root_mappings.push((local_root, root.to_owned()));
-            self.root_mappings
-                .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+            self.layout.add(local_root, dist_root);
         }
 
-        #[cfg(unix)]
-        pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
-            self.root_mappings
-                .iter()
-                .any(|(root, _)| path.starts_with(root))
+        /// Preserve a subtree's physical spelling and topology, even
+        /// when an ancestor has a relocation mapping.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn preserve_literal_root(&mut self, local: PathBuf) {
+            let roots = Arc::make_mut(&mut self.layout.literal_roots);
+            if !roots.contains(&local) {
+                roots.push(local);
+            }
+        }
+
+        /// Share declared coordinates without copying invocation-specific
+        /// reverse observations. Subsequent root edits are copy-on-write.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn fork_layout(&self) -> Self {
+            Self {
+                dist_to_local_path: HashMap::new(),
+                layout: self.layout.clone(),
+            }
+        }
+
+        /// Input inventories only need forward placement.
+        #[cfg(feature = "dist-client")]
+        pub(crate) fn into_layout(self) -> PathLayout {
+            self.layout
         }
 
         pub fn as_dist_abs(&mut self, p: &Path) -> Option<String> {
@@ -139,25 +167,155 @@ mod path_transform {
         }
 
         pub fn as_dist(&mut self, p: &Path) -> Option<String> {
-            let mapping = self
-                .root_mappings
+            let dist_path = self.layout.logical_path(p)?;
+            self.dist_to_local_path
+                .insert(dist_path.clone(), p.to_owned());
+            Some(dist_path)
+        }
+
+        /// Forward-only lookup for planning without reverse observation.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn logical_absolute_path(&self, p: &Path) -> Option<String> {
+            self.layout.logical_absolute_path(p)
+        }
+
+        #[cfg(windows)]
+        pub fn disk_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> {
+            let mut normal_mappings = HashMap::new();
+            let mut verbatim_mappings = HashMap::new();
+            for local_path in self.dist_to_local_path.values() {
+                if !local_path.is_absolute() {
+                    continue;
+                }
+                let mut components = local_path.components();
+                let Some(local_prefix) = take_prefix(&mut components) else {
+                    continue;
+                };
+                let local_prefix_component = Component::Prefix(local_prefix);
+                let local_prefix_path: &Path = local_prefix_component.as_ref();
+                let mappings = if let Prefix::VerbatimDisk(_) = local_prefix.kind() {
+                    &mut verbatim_mappings
+                } else {
+                    &mut normal_mappings
+                };
+                if mappings.contains_key(local_prefix_path) {
+                    continue;
+                }
+                let Some(dist_prefix) = transform_prefix_component(local_prefix) else {
+                    continue;
+                };
+                mappings.insert(local_prefix_path.to_owned(), dist_prefix);
+            }
+            // Prioritise normal mappings for the same disk, as verbatim mappings can
+            // look odd to users
+            normal_mappings.into_iter().chain(verbatim_mappings)
+        }
+
+        pub fn path_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> + '_ {
+            let mappings = self.layout.roots.iter().cloned();
+            #[cfg(windows)]
+            let mappings = mappings.chain(self.disk_mappings());
+            mappings
+        }
+
+        /// Transform a distributed path back to its local path.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error for an embedded NUL, or on Windows when no local mapping exists.
+        pub fn to_local(&self, p: &str) -> crate::errors::Result<PathBuf> {
+            if p.as_bytes().contains(&0) {
+                return Err(crate::errors::anyhow!(
+                    "distributed path contains an embedded NUL"
+                ));
+            }
+            if let Some(local) = self.dist_to_local_path.get(p) {
+                return Ok(local.clone());
+            }
+            #[cfg(windows)]
+            return Err(crate::errors::anyhow!("unknown distributed path: {p}"));
+            #[cfg(unix)]
+            Ok(self.decode_unmapped(p))
+        }
+
+        #[cfg(unix)]
+        fn decode_unmapped(&self, p: &str) -> PathBuf {
+            let path = Path::new(p);
+            if let Some((local, suffix, _)) = self
+                .layout
+                .roots
                 .iter()
-                .find_map(|(local, dist)| p.strip_prefix(local).ok().map(|suffix| (dist, suffix)));
-            let dist_path = if let Some((root, suffix)) = mapping {
+                .filter_map(|(local, dist)| {
+                    let root = Path::new(dist);
+                    let suffix = path.strip_prefix(root).ok()?;
+                    let physical = local.join(suffix);
+                    (self.layout.logical_path(&physical).as_deref() == Some(p)).then_some((
+                        local,
+                        suffix,
+                        root.components().count(),
+                    ))
+                })
+                .min_by_key(|(_, _, depth)| std::cmp::Reverse(*depth))
+            {
+                return local.join(suffix);
+            }
+            path.to_owned()
+        }
+    }
+
+    impl PathLayout {
+        fn add(&mut self, local: PathBuf, logical: &str) {
+            debug_assert!(local.is_absolute());
+            debug_assert!(logical.starts_with('/'));
+            let root = logical.trim_end_matches('/');
+            let root = if root.is_empty() { "/" } else { root };
+            let depth = local.components().count();
+            let roots = Arc::make_mut(&mut self.roots);
+            // Longest prefix wins. Preserve declaration order for equal depth.
+            let position = roots.partition_point(|(path, _)| path.components().count() >= depth);
+            roots.insert(position, (local, root.to_owned()));
+        }
+
+        #[cfg(all(feature = "dist-client", unix))]
+        pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
+            self.relocated_prefix(path).is_some()
+        }
+
+        #[cfg(feature = "dist-client")]
+        pub(crate) fn logical_absolute_path(&self, p: &Path) -> Option<String> {
+            if p.is_absolute() {
+                self.logical_path(p)
+            } else {
+                None
+            }
+        }
+
+        fn relocated_prefix<'a>(&'a self, path: &'a Path) -> Option<(&'a String, &'a Path)> {
+            let (local, logical) = self.roots.iter().find(|(root, _)| path.starts_with(root))?;
+            if super::literal_placement_wins(
+                path,
+                Some(local.components().count()),
+                self.literal_roots.iter().map(PathBuf::as_path),
+            ) {
+                return None;
+            }
+            Some((logical, path.strip_prefix(local).ok()?))
+        }
+
+        fn logical_path(&self, p: &Path) -> Option<String> {
+            let mapping = self.relocated_prefix(p);
+            if let Some((root, suffix)) = mapping {
                 let suffix = suffix.to_str()?;
                 #[cfg(windows)]
                 let suffix = suffix.replace('\\', "/");
                 if suffix.is_empty() {
-                    root.clone()
+                    Some(root.clone())
                 } else {
-                    format!("{}/{suffix}", root.trim_end_matches('/'))
+                    Some(format!("{}/{suffix}", root.trim_end_matches('/')))
                 }
             } else {
-                Self::encode_unmapped(p)?
-            };
-            self.dist_to_local_path
-                .insert(dist_path.clone(), p.to_owned());
-            Some(dist_path)
+                Self::encode_unmapped(p)
+            }
         }
 
         #[cfg(unix)]
@@ -207,83 +365,6 @@ mod path_transform {
                 dist_suffix
             };
             Some(dist_path)
-        }
-        #[cfg(windows)]
-        pub fn disk_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> {
-            let mut normal_mappings = HashMap::new();
-            let mut verbatim_mappings = HashMap::new();
-            for local_path in self.dist_to_local_path.values() {
-                if !local_path.is_absolute() {
-                    continue;
-                }
-                let mut components = local_path.components();
-                let Some(local_prefix) = take_prefix(&mut components) else {
-                    continue;
-                };
-                let local_prefix_component = Component::Prefix(local_prefix);
-                let local_prefix_path: &Path = local_prefix_component.as_ref();
-                let mappings = if let Prefix::VerbatimDisk(_) = local_prefix.kind() {
-                    &mut verbatim_mappings
-                } else {
-                    &mut normal_mappings
-                };
-                if mappings.contains_key(local_prefix_path) {
-                    continue;
-                }
-                let Some(dist_prefix) = transform_prefix_component(local_prefix) else {
-                    continue;
-                };
-                mappings.insert(local_prefix_path.to_owned(), dist_prefix);
-            }
-            // Prioritise normal mappings for the same disk, as verbatim mappings can
-            // look odd to users
-            normal_mappings.into_iter().chain(verbatim_mappings)
-        }
-
-        pub fn path_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> + '_ {
-            let mappings = self.root_mappings.iter().cloned();
-            #[cfg(windows)]
-            let mappings = mappings.chain(self.disk_mappings());
-            mappings
-        }
-
-        /// Transform a distributed path back to its local path.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error for an embedded NUL, or on Windows when no local mapping exists.
-        pub fn to_local(&self, p: &str) -> crate::errors::Result<PathBuf> {
-            if p.as_bytes().contains(&0) {
-                return Err(crate::errors::anyhow!(
-                    "distributed path contains an embedded NUL"
-                ));
-            }
-            if let Some(local) = self.dist_to_local_path.get(p) {
-                return Ok(local.clone());
-            }
-            #[cfg(windows)]
-            return Err(crate::errors::anyhow!("unknown distributed path: {p}"));
-            #[cfg(unix)]
-            Ok(self.decode_unmapped(p))
-        }
-
-        #[cfg(unix)]
-        fn decode_unmapped(&self, p: &str) -> PathBuf {
-            let path = Path::new(p);
-            if let Some((local, suffix, _)) = self
-                .root_mappings
-                .iter()
-                .filter_map(|(local, dist)| {
-                    let root = Path::new(dist);
-                    path.strip_prefix(root)
-                        .ok()
-                        .map(|suffix| (local, suffix, root.components().count()))
-                })
-                .min_by_key(|(_, _, depth)| std::cmp::Reverse(*depth))
-            {
-                return local.join(suffix);
-            }
-            path.to_owned()
         }
     }
 
@@ -441,6 +522,68 @@ mod path_transform {
         Ok(())
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn inventory_forward_lookup_does_not_record_reverse_paths() -> crate::errors::Result<()> {
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(PathBuf::from("/first"), "/build");
+        transformer.add_root_mapping(PathBuf::from("/second"), "/build");
+        let input = Path::new("/second/input.rs");
+        assert_eq!(
+            transformer.logical_absolute_path(input).as_deref(),
+            Some("/build/input.rs")
+        );
+        assert_eq!(
+            transformer.to_local("/build/input.rs")?,
+            Path::new("/first/input.rs")
+        );
+        assert_eq!(
+            transformer.as_dist_abs(input).as_deref(),
+            Some("/build/input.rs")
+        );
+        assert_eq!(transformer.to_local("/build/input.rs")?, input);
+        assert_eq!(
+            transformer.logical_absolute_path(Path::new("relative")),
+            None
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn layout_forks_share_coordinates_but_not_reverse_observations() -> crate::errors::Result<()> {
+        let mut original = PathTransformer::new();
+        original.add_root_mapping("/first".into(), "/build");
+        original.add_root_mapping("/second".into(), "/build");
+        assert_eq!(
+            original.as_dist_abs(Path::new("/second/file")).as_deref(),
+            Some("/build/file")
+        );
+        assert_eq!(original.to_local("/build/file")?, Path::new("/second/file"));
+        let mut fork = original.fork_layout();
+        assert_eq!(fork.to_local("/build/file")?, Path::new("/first/file"));
+        fork.add_root_mapping("/first/nested".into(), "/other");
+        assert_eq!(
+            fork.logical_absolute_path(Path::new("/first/nested/file"))
+                .as_deref(),
+            Some("/other/file")
+        );
+        assert_eq!(
+            original
+                .logical_absolute_path(Path::new("/first/nested/file"))
+                .as_deref(),
+            Some("/build/nested/file")
+        );
+        let layout = original.into_layout();
+        assert_eq!(
+            layout
+                .logical_absolute_path(Path::new("/second/file"))
+                .as_deref(),
+            Some("/build/file")
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn reverse_mapping_uses_distributed_precedence() -> crate::errors::Result<()> {
@@ -479,32 +622,6 @@ pub fn strings_to_osstrings(strings: &[String]) -> Vec<OsString> {
         .iter()
         .map(|arg| std::ffi::OsStr::new(arg).to_os_string())
         .collect::<Vec<_>>()
-}
-
-// TODO: TryFrom
-#[must_use = "the result determines whether the compile command is representable on a worker"]
-pub fn try_compile_command_to_dist(
-    command: compiler::SingleCompileCommand,
-) -> Option<CompileCommand> {
-    let compiler::SingleCompileCommand {
-        executable,
-        arguments,
-        env_vars,
-        cwd,
-    } = command;
-    Some(CompileCommand {
-        umask: crate::util::current_umask(),
-        executable: executable.into_os_string().into_string().ok()?,
-        arguments: arguments
-            .into_iter()
-            .map(|arg| arg.into_string().ok())
-            .collect::<Option<_>>()?,
-        env_vars: env_vars
-            .into_iter()
-            .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect::<Option<_>>()?,
-        cwd: cwd.into_os_string().into_string().ok()?,
-    })
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy, Debug, Ord, PartialOrd, Serialize, Deserialize)]
@@ -555,28 +672,6 @@ impl fmt::Display for JobState {
             Self::Complete => "complete",
         }
         .fmt(f)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompileCommand {
-    pub umask: Option<u32>,
-    pub executable: String,
-    pub arguments: Vec<String>,
-    pub env_vars: Vec<(String, String)>,
-    pub cwd: String,
-}
-impl fmt::Debug for CompileCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let env_var_names: Vec<_> = self.env_vars.iter().map(|(name, _)| name).collect();
-        f.debug_struct("CompileCommand")
-            .field("executable", &self.executable)
-            .field("umask", &self.umask)
-            .field("argument_count", &self.arguments.len())
-            .field("env_var_names", &env_var_names)
-            .field("cwd", &self.cwd)
-            .finish()
     }
 }
 
@@ -803,9 +898,8 @@ impl NativeQueueSnapshot {
             .values()
             .filter(|job| job.phase.needs_compiler())
             .count();
-        // Unknown scheduler reservations include legacy jobs and native
-        // assignments made since the snapshot. Orphaned local reservations
-        // still compete until their cancellation has drained.
+        // Scheduler reservations made since the snapshot still compete.
+        // Orphaned local reservations count until cancellation has drained.
         local.saturating_add(assigned.filter(|id| !self.jobs.contains_key(id)).count())
     }
 }
@@ -813,14 +907,7 @@ impl NativeQueueSnapshot {
 #[cfg(feature = "dist-server")]
 impl Default for NativeQueueSnapshot {
     fn default() -> Self {
-        Self {
-            capacity: Self::MAX_CAPACITY,
-            compiler_slots: Self::MAX_CAPACITY,
-            compiler_active: 0,
-            staging_slots: Self::MAX_CAPACITY,
-            publication_slots: Self::MAX_CAPACITY,
-            jobs: std::collections::BTreeMap::new(),
-        }
+        Self::storage_only()
     }
 }
 
@@ -860,7 +947,8 @@ pub enum NativeLifecycleEvent<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     pub native_platform: Option<crate::build_runtime::ContentId>,
-    pub native_placement: Option<NativePlacement>,
+    /// A native store is required for every admitted worker, including storage-only peers.
+    pub native_placement: NativePlacement,
 }
 
 #[cfg(feature = "dist-server")]
@@ -976,19 +1064,28 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     }
 }
 
+/// An exact worker blob, either resident physical CAS encoding or an
+/// owner-authorized logical view reconstructed on demand.
+#[cfg(feature = "dist-server")]
+pub enum WorkerBlobSource {
+    Physical(std::fs::File, crate::build_runtime::BlobEncoding),
+    Logical(Box<dyn std::io::Read + Send>),
+}
+
 #[cfg(feature = "dist-server")]
 pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
-    fn native_metadata_limit(&self) -> Option<usize>;
+    /// Maximum native metadata request size, for both compute and storage peers.
+    fn native_metadata_limit(&self) -> usize;
     /// Open an exact local CAS blob for an authenticated scheduler request.
     /// # Errors
     /// The local content store could not read the exact blob.
     fn handle_native_blob(
         &self,
         blob: crate::build_runtime::BlobRef,
-    ) -> ExtResult<Option<(std::fs::File, crate::build_runtime::BlobEncoding)>, Error>;
+    ) -> ExtResult<Option<WorkerBlobSource>, Error>;
     /// Handle an authenticated scheduler request for worker-owned result pins.
     /// # Errors
     /// The request is invalid or worker storage is unavailable.
@@ -1000,9 +1097,7 @@ pub trait ServerIncoming: Send + Sync {
     #[cfg(target_os = "linux")]
     fn replica_receiver(&self) -> Option<std::sync::Arc<native::ReplicaReceiver>>;
     /// Access the worker-owned input ingestion service.
-    /// # Errors
-    /// Native worker is unavailable.
-    fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
+    fn tree_ingress(&self) -> std::sync::Arc<crate::build_runtime::TreeIngress>;
     /// Discover retained archives independently of package-import capability.
     /// # Errors
     /// The worker's local package index could not be read.
