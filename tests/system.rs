@@ -2474,12 +2474,7 @@ fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow
 
 /// Exercise the delivered IR through a real linker. This is a compiler
 /// oracle, independent of the separately qualified managed link planner.
-fn link_ir_oracle(
-    compiler: &Path,
-    cwd: &Path,
-    expected: i32,
-    argument: Option<&Path>,
-) -> anyhow::Result<()> {
+fn link_ir_oracle(compiler: &Path, cwd: &Path, expected: i32, argument: Option<&Path>) {
     let mut link = Command::new(compiler);
     link.current_dir(cwd)
         .args(["-flto", "unit.o", "-o", "unit"]);
@@ -2495,7 +2490,6 @@ fn link_ir_oracle(
         program.arg(argument);
     }
     program.assert().code(expected);
-    Ok(())
 }
 
 fn verify_native_ir_link_contracts(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
@@ -2555,7 +2549,7 @@ int main(void) {
                     assert_eq!(1, info.stats.cache_hits.all());
                 });
             }
-            link_ir_oracle(&compiler, &cwd, value, None)?;
+            link_ir_oracle(&compiler, &cwd, value, None);
         }
         assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
@@ -2573,10 +2567,10 @@ fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()
         let input = cwd.join("unit.c");
         fs::write(
             &input,
-            r#"int main(int argc, char **argv) {
+            r"int main(int argc, char **argv) {
     return argc != 2 || __builtin_strcmp(__builtin_FILE(), argv[1]);
 }
-"#,
+",
         )?;
         sccache_command()
             .arg(compiler)
@@ -2586,7 +2580,7 @@ fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()
             .args(["-o", "unit.o"])
             .assert()
             .success();
-        link_ir_oracle(compiler, &cwd, 0, Some(&input))?;
+        link_ir_oracle(compiler, &cwd, 0, Some(&input));
     }
     get_stats(|info| {
         assert_eq!(2, info.stats.cache_misses.all());
@@ -2635,7 +2629,7 @@ fn verify_native_ir_explicit_maps(fixture: &mut WarmDistFixture) -> anyhow::Resu
                     assert_eq!(1, info.stats.cache_hits.all());
                 });
             }
-            link_ir_oracle(&compiler, &cwd, 0, None)?;
+            link_ir_oracle(&compiler, &cwd, 0, None);
         }
         assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
