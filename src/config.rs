@@ -1162,10 +1162,10 @@ pub mod scheduler {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
 
-        const BASE: &str = r#"
+        pub(crate) const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
 [client_auth]

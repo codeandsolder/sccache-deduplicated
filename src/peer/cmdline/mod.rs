@@ -135,6 +135,11 @@ pub enum NodeCommand {
         trace_source: Option<config::node::TraceSource>,
         delegate_compiler_cgroup: bool,
     },
+    StoragePlan {
+        submission: std::path::PathBuf,
+        worker: std::path::PathBuf,
+        scheduler: Option<std::path::PathBuf>,
+    },
     Validate {
         submission: bool,
         worker: bool,

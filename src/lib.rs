@@ -77,6 +77,8 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     "node-compiler-cgroup-v1",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-ready-notify-v1",
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    "node-storage-plan-v1",
     #[cfg(feature = "dist-server")]
     "peer-log-filter-v1",
     #[cfg(feature = "direct-metrics")]

@@ -4,6 +4,9 @@ use crate::errors::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod ownership;
+pub use ownership::WorkerStoragePlan;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
@@ -158,7 +161,7 @@ mod tests {
     use super::*;
     use crate::latency_trace::TraceConfig;
 
-    fn roles() -> Result<(Submission, server::Config)> {
+    pub(super) fn roles() -> Result<(Submission, server::Config)> {
         let worker: server::Config = toml::from_str(super::super::WORKER_CONFIG_FIXTURE)?;
         let mut config: FileConfig = toml::from_str(
             r#"

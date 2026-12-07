@@ -10,7 +10,7 @@ mkdir -p "$tmp"/{etc/sccache,etc/sccache-dist,etc/systemd/system,usr-local/libex
 # never needs to traverse the host checkout's potentially private ancestors.
 fixture="$tmp/var-lib/fixture/contrib/codeandsolder"
 mkdir -p "$fixture/fleet"
-cp "$repo/contrib/codeandsolder/fleet/activate-node" "$fixture/fleet/"
+cp "$repo/contrib/codeandsolder/fleet/"{activate-node,node-storage-ownership} "$fixture/fleet/"
 cp "$repo/contrib/codeandsolder/"{sccache-release-update,native-action-report.awk} "$fixture/"
 cp /etc/{passwd,group,nsswitch.conf} "$tmp/etc/"
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$tmp/etc/"; fi
@@ -20,10 +20,12 @@ cat > "$tmp/usr-local/libexec/sccache-bin/sccache" <<'MOCK'
 set -eu
 state=/var/lib/mock-systemd
 case "$*" in
-    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 ;;
+    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 ;;
     '--peer compose-node-config '*)
         [[ "$*" == *' --delegate-compiler-cgroup'* ]]
         printf 'fixture node config\n' ;;
+    '--peer node-storage-plan '*)
+        printf '{"worker_roots":["/var/lib/mock-worker/store","/var/lib/mock-worker/index"]}\n' ;;
     '--peer validate-node-config '*) printf 'submission=true worker=true\n' ;;
     '--peer node-status '*)
         [[ -f "$state/active-sccache-local.service" && ! -f "$state/active-sccache-dist-worker.service" ]] ;;
@@ -60,7 +62,7 @@ case "$1" in
         case "$3" in
             MainPID) if [[ -f "$state/active-$unit" ]]; then echo 123; else echo 0; fi ;;
             ActiveState) if [[ -f "$state/active-$unit" ]]; then echo active; else echo inactive; fi ;;
-            User) if [[ "$unit" == "$worker" && -f "$state/nonroot" ]]; then echo scheduler; else echo root; fi ;;
+            User|Group) if [[ "$unit" == "$worker" && -f "$state/nonroot" ]]; then echo 65534; else echo root; fi ;;
             ExecStart)
                 if [[ "$unit" == "$worker" ]]; then
                     echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf ; }'
@@ -118,7 +120,7 @@ MOCK
 cat > "$tmp/bin/chown" <<'MOCK'
 #!/bin/bash
 set -eu
-[[ "$*" == '1000:1000 smoke.c' ]]
+if [[ "$*" != '1000:1000 smoke.c' ]]; then exec /usr/bin/chown "$@"; fi
 MOCK
 cat > "$tmp/bin/stat" <<'MOCK'
 #!/bin/bash
@@ -134,16 +136,26 @@ exec "$@"
 MOCK
 chmod 755 "$tmp/bin/"*
 mkdir -p "$tmp/var-lib/mock-systemd"
-bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent \
+# With real root, retain the UID map to exercise ownership migration and
+# rollback on actual inodes. Non-root developers can still run the split-root
+# transaction fixture in a single-ID user namespace.
+namespace=()
+real_root=0
+if (( EUID == 0 )); then
+    real_root=1
+else
+    namespace+=(--unshare-user --uid 0 --gid 0)
+fi
+bwrap "${namespace[@]}" --unshare-pid --unshare-net --die-with-parent \
     --ro-bind / / --proc /proc --dev /dev \
     --bind "$tmp/run" /run --bind "$tmp/shm" /dev/shm \
     --bind "$tmp/usr-local" /usr/local --bind "$tmp/etc" /etc \
     --bind "$tmp/var-lib" /var/lib --bind "$tmp/var-tmp" /var/tmp \
     --ro-bind "$tmp/bin" /run/test-bin --setenv PATH /run/test-bin:/usr/bin:/bin \
-    /bin/bash -s -- /var/lib/fixture "$sha" <<'INNER'
+    /bin/bash -s -- /var/lib/fixture "$sha" "$real_root" <<'INNER'
 set -euo pipefail
 trap 'echo "node activation assertion failed at line $LINENO: $BASH_COMMAND" >&2' ERR
-repo=$1 sha=$2
+repo=$1 sha=$2 real_root=$3
 state=/var/lib/mock-systemd
 script=$repo/contrib/codeandsolder/fleet/activate-node
 client=sccache-local.service
@@ -158,6 +170,10 @@ reset_fixture() {
     rm -f "$state/"* "$node" "$local_override" "$worker_override" "$guard"
     printf 'old updater\n' > "$updater"
     chmod 0700 "$updater"
+    rm -rf /var/lib/mock-worker
+    mkdir -p /var/lib/mock-worker/{store,index}
+    printf 'existing cache bytes\n' > /var/lib/mock-worker/store/blob
+    printf 'existing index bytes\n' > /var/lib/mock-worker/index/index.redb
     for unit in "$client" "$worker" "$watchdog"; do
         touch "$state/active-$unit" "$state/enabled-$unit"
     done
@@ -177,6 +193,18 @@ touch "$state/nonroot"
 if "$script" apply "$sha" fixture-user; then exit 1; fi
 [[ ! -e "$state/changes" ]]
 assert_split
+if (( real_root )); then
+    reset_fixture
+    touch "$state/nonroot" "$state/fail-node-start"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+    "$script" plan "$sha" fixture-user
+    [[ ! -e "$state/changes" ]]
+    if "$script" apply "$sha" fixture-user; then exit 1; fi
+    assert_split
+    [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
+    [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 65534:65534 ]]
+    [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
+fi
 reset_fixture
 touch "$state/fail-worker-stop"
 if "$script" apply "$sha" fixture-user; then exit 1; fi
@@ -199,7 +227,14 @@ if "$script" apply "$sha" fixture-user; then exit 1; fi
 [[ ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
 if rg -Fxq "start $worker" "$state/changes"; then exit 1; fi
 reset_fixture
+if (( real_root )); then
+    touch "$state/nonroot"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+fi
 "$script" apply "$sha" fixture-user
+[[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 0:0 ]]
+[[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 0:0 ]]
+[[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
 [[ -f "$node" && -f "$local_override" && -f "$worker_override" && ! -e "$guard" ]]
 [[ $(stat -c %a "$node") == 600 && $(stat -c %a /etc/sccache) == 750 ]]
 [[ -f "$state/active-$client" && ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]

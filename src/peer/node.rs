@@ -35,12 +35,38 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             trace_source,
             delegate_compiler_cgroup,
         ),
+        NodeCommand::StoragePlan {
+            submission,
+            worker,
+            scheduler,
+        } => storage_plan(&submission, &worker, scheduler.as_deref()),
         NodeCommand::Validate { submission, worker } => {
             println!("submission={submission} worker={worker}");
             Ok(0)
         }
         NodeCommand::Status(config) => super::cluster_status_with_config(*config),
     }
+}
+
+fn storage_plan(submission: &Path, worker: &Path, scheduler: Option<&Path>) -> Result<i32> {
+    use sccache::config::{FileConfig, node::WorkerStoragePlan, server, try_read_config_file};
+    let client: FileConfig =
+        try_read_config_file(submission)?.context("missing submission config")?;
+    let worker_config = server::from_path(worker)?.context("missing worker config")?;
+    let scheduler_config = scheduler
+        .map(|path| {
+            sccache::config::scheduler::from_path(path)?.context("missing scheduler config")
+        })
+        .transpose()?;
+    let paths = [Some(submission), Some(worker), scheduler]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    let plan =
+        WorkerStoragePlan::from_roles(&client, &worker_config, scheduler_config.as_ref(), &paths)?;
+    println!("{}", serde_json::to_string(&plan)?);
+    Ok(0)
 }
 
 fn compose_config(
