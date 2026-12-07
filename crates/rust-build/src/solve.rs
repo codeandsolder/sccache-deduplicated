@@ -930,7 +930,8 @@ mod tests {
     }
 
     #[test]
-    fn interned_solver_keys_preserve_source_version_and_link_conflicts() -> Result<()> {
+    fn solver_rejects_version_and_native_link_conflicts_and_releases_them_on_rollback() -> Result<()>
+    {
         let mut identities = Identities::default();
         let candidate = |identities: &mut Identities,
                          version: &str,
@@ -947,39 +948,62 @@ mod tests {
         let compatible = candidate(&mut identities, "1.1.0", "registry+one", None)?;
         let incompatible = candidate(&mut identities, "2.0.0", "registry+one", None)?;
         let other_registry = candidate(&mut identities, "1.0.0", "registry+two", Some("native"))?;
-        assert_eq!(a.id, equal.id);
-        assert_eq!(a.class, compatible.class);
-        assert_ne!(a.class, incompatible.class);
-        assert_ne!(a.id, other_registry.id);
-        assert_ne!(a.class, other_registry.class);
-        assert_eq!(a.link, other_registry.link);
         let mut state = State::default();
         let checkpoint = state.checkpoint();
         state.activate(&a, BTreeSet::new(), true)?;
         state.activate(&equal, BTreeSet::new(), false)?;
-        assert_eq!(state.chosen.len(), 1);
-        assert!(state.activate(&compatible, BTreeSet::new(), false).is_err());
-        assert!(
-            state
-                .activate(&other_registry, BTreeSet::new(), false)
-                .is_err()
-        );
+        let conflict = state
+            .activate(&compatible, BTreeSet::new(), false)
+            .err()
+            .context("compatible versions were accepted together")?;
+        assert!(conflict.to_string().contains("semver-compatible versions"));
+        let conflict = state
+            .activate(&other_registry, BTreeSet::new(), false)
+            .err()
+            .context("duplicate native link was accepted")?;
+        assert!(conflict.to_string().contains("native links conflict"));
         state.activate(&incompatible, BTreeSet::new(), false)?;
         state.rollback(checkpoint)?;
-        assert!(state.chosen.is_empty());
-        assert!(state.classes.is_empty());
-        assert!(state.links.is_empty());
+        // Both formerly conflicting choices must become legal again. The
+        // same version from a different registry has a distinct identity.
         state.activate(&other_registry, BTreeSet::new(), false)?;
+        state.activate(&compatible, BTreeSet::new(), false)?;
         state.activate(&compatible, BTreeSet::new(), false)?;
         let lock = state.lock();
         assert_eq!(lock.packages.len(), 2);
-        assert_eq!(lock.packages[0].version, Version::new(1, 0, 0));
-        assert_eq!(lock.packages[1].version, Version::new(1, 1, 0));
+        assert!(lock.packages.contains(&other_registry.lock));
+        assert!(lock.packages.contains(&compatible.lock));
         Ok(())
     }
 
+    // Observe the actual dependency requests, not journal positions or
+    // queue ordering. Selecting a requested dependency may reveal more work.
+    fn satisfy_requests(
+        state: &mut State,
+        candidates: &[Arc<Candidate>],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut observed = BTreeMap::new();
+        while let Some(need) = state.pop_need() {
+            let name = state.chosen[&need.parent].candidate.manifest.dependencies[need.index]
+                .name
+                .clone();
+            assert!(
+                observed
+                    .insert(name.clone(), need.features.clone())
+                    .is_none(),
+                "duplicate request for {name}"
+            );
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.lock.name == name)
+                .context("unexpected dependency")?;
+            state.choose(&need, candidate)?;
+        }
+        Ok(observed)
+    }
+
     #[test]
-    fn activation_journal_records_only_changed_features_and_edges() -> Result<()> {
+    fn feature_activation_and_root_promotion_can_be_rolled_back_and_retried() -> Result<()> {
         let mut identities = Identities::default();
         let parent = fixture_candidate(
             &mut identities,
@@ -992,68 +1016,76 @@ mod tests {
             ]),
             json!({"forward":["base/late"], "enable":["dep:extra"], "unrelated":[]}),
         )?;
-        let base = fixture_candidate(&mut identities, "base", json!([]), json!({"late":[]}))?;
+        let base = fixture_candidate(
+            &mut identities,
+            "base",
+            json!([{"name":"late-leaf", "req":"1", "optional":true}]),
+            json!({"late":["dep:late-leaf"]}),
+        )?;
+        let mut candidates = vec![base];
+        for name in ["extra", "dev", "unchanged", "late-leaf"] {
+            candidates.push(fixture_candidate(
+                &mut identities,
+                name,
+                json!([]),
+                json!({}),
+            )?);
+        }
         let mut state = State::default();
-        let id = state.activate(&parent, BTreeSet::new(), false)?;
-        let need = state.pop_need().context("missing base need")?;
-        assert_eq!(need.index, 0);
-        state.choose(&need, &base)?;
-        assert_eq!(state.needs.len(), 1);
-        let before = state.checkpoint();
         state.activate(&parent, BTreeSet::new(), false)?;
-        assert_eq!(state.checkpoint(), before);
-        assert!(
-            state
-                .activate(&parent, BTreeSet::from(["invalid".into()]), false)
-                .is_err()
-        );
-        assert_eq!(state.checkpoint(), before);
-        // Forward a new feature, enable an optional edge and promote to a
-        // root. The unrelated existing dependency is not queued again.
+        let baseline = BTreeMap::from([
+            (String::from("base"), BTreeSet::new()),
+            (String::from("unchanged"), BTreeSet::new()),
+        ]);
+        assert_eq!(satisfy_requests(&mut state, &candidates)?, baseline);
+        let before = state.checkpoint();
         let added = BTreeSet::from(["forward".into(), "enable".into(), "unrelated".into()]);
-        state.activate(&parent, added.clone(), true)?;
-        assert_eq!(state.chosen[&id].requested, added);
-        assert!(state.chosen[&id].root);
+        let expanded = BTreeMap::from([
+            (String::from("base"), BTreeSet::from([String::from("late")])),
+            (String::from("extra"), BTreeSet::new()),
+            (String::from("dev"), BTreeSet::new()),
+            (String::from("late-leaf"), BTreeSet::new()),
+        ]);
+        for retry in [false, true] {
+            state.activate(&parent, BTreeSet::new(), false)?;
+            assert!(
+                state
+                    .activate(&parent, BTreeSet::from(["invalid".into()]), false)
+                    .is_err()
+            );
+            assert!(satisfy_requests(&mut state, &candidates)?.is_empty());
+            state.activate(&parent, added.clone(), true)?;
+            assert_eq!(satisfy_requests(&mut state, &candidates)?, expanded);
+            state.activate(&parent, added.clone(), true)?;
+            assert!(satisfy_requests(&mut state, &candidates)?.is_empty());
+            if !retry {
+                state.rollback(before)?;
+            }
+        }
+        let lock = state.lock();
+        assert_eq!(lock.packages.len(), 6);
+        let root = lock
+            .packages
+            .iter()
+            .find(|p| p.name == "parent")
+            .context("missing root")?;
+        let base = lock
+            .packages
+            .iter()
+            .find(|p| p.name == "base")
+            .context("missing base")?;
         assert_eq!(
-            state
-                .needs
-                .iter()
-                .map(|need| need.index)
-                .collect::<Vec<_>>(),
-            [3, 0, 1, 2]
+            root.dependencies,
+            [
+                "base 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                "dev 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                "extra 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                "unchanged 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)"
+            ]
         );
-        assert_eq!(state.needs[1].features, BTreeSet::from(["late".into()]));
-        let base_id = base.id;
-        assert_eq!(state.chosen[&id].edges.get(&0), Some(&base_id));
-        let _ = state.pop_need().context("missing unchanged need")?;
-        let forward = state.pop_need().context("missing forwarding need")?;
-        state.choose(&forward, &base)?;
         assert_eq!(
-            state.chosen[&base_id].requested,
-            BTreeSet::from(["late".into()])
-        );
-        state.rollback(before)?;
-        assert!(state.chosen[&id].requested.is_empty());
-        assert!(!state.chosen[&id].root);
-        assert!(state.chosen[&base_id].requested.is_empty());
-        assert_eq!(state.chosen[&id].edges.get(&0), Some(&base_id));
-        assert_eq!(
-            state
-                .needs
-                .iter()
-                .map(|need| need.index)
-                .collect::<Vec<_>>(),
-            [3]
-        );
-        // Retrying the same branch after rollback reconstructs the exact delta.
-        state.activate(&parent, added, true)?;
-        assert_eq!(
-            state
-                .needs
-                .iter()
-                .map(|need| need.index)
-                .collect::<Vec<_>>(),
-            [3, 0, 1, 2]
+            base.dependencies,
+            ["late-leaf 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)"]
         );
         Ok(())
     }
