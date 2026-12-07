@@ -3,10 +3,41 @@
 # must contain every managed build origin and exactly one scheduler.
 set -Eeuo pipefail
 umask 077
-[[ $# == 1 && -r $1 ]] || { echo "usage: $0 INVENTORY" >&2; exit 64; }
-inventory=$1
+usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY]" >&2; exit 64; }
+(( $# >= 1 )) || usage
+inventory=$1; shift
+state_dir=/var/lib/sccache-autoupdate/fleet
+tag=
+while (( $# )); do
+    (( $# >= 2 )) || usage
+    case "$1" in
+        --tag) tag=$2 ;;
+        --state-dir) state_dir=$2 ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+[[ "$state_dir" == /* && ( -z "$tag" || "$tag" =~ ^[a-zA-Z0-9._-]+$ ) ]] || usage
 updater=/usr/local/libexec/sccache-release-update
-declare -a hosts=() roles=() inputs=() outputs=() children=() locked=() rollback_already=()
+install -d -m 0700 "$state_dir"
+exec 8>"$state_dir/lock"
+flock -n 8 || { echo 'fleet-update: another coordinator owns this transaction' >&2; exit 75; }
+journal="$state_dir/active.json"
+recovering=0
+if [[ -f "$journal" ]]; then
+    recovering=1
+    transaction=$(jq -er .transaction "$journal")
+    [[ "$transaction" =~ ^[0-9a-f-]{36}$ ]] || exit 78
+    inventory_text=$(jq -er '.inventory[] | [.role,.host] | join(" ")' "$journal")
+    decision=$(jq -er .decision "$journal")
+    [[ "$decision" =~ ^(pending|commit|abort)$ ]] || exit 78
+else
+    [[ -r "$inventory" ]] || usage
+    inventory_text=$(cat "$inventory")
+    transaction=$(cat /proc/sys/kernel/random/uuid)
+    decision=pending
+fi
+declare -a hosts=() roles=() inputs=() outputs=() children=() locked=()
 scheduler=-1
 while read -r role host extra || [[ -n ${role:-} ]]; do
     [[ -z "$role" || "$role" == \#* ]] && continue
@@ -19,25 +50,56 @@ while read -r role host extra || [[ -n ${role:-} ]]; do
     fi
     hosts+=("$host")
     roles+=("$role")
-done <"$inventory"
+done <<< "$inventory_text"
 (( scheduler >= 0 )) || { echo 'fleet-update: exactly one scheduler is required' >&2; exit 64; }
 
 scratch=$(mktemp -d)
-# Closing the protocol input is an abort before the commit decision. A
-# participant with uncertain rollback deliberately retains its durable guard.
+# The journal is durable before any participant may close admission. A new
+# coordinator resolves it against the original inventory, not today's input.
+persist() (
+    local temporary
+    temporary=$(mktemp "$state_dir/.journal.XXXXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    cat > "$temporary"
+    sync "$temporary"
+    mv -Tf -- "$temporary" "$journal"
+    sync "$state_dir"
+)
+decide() {
+    local chosen=$1
+    [[ "$decision" == pending || "$decision" == "$chosen" ]] || return 1
+    jq --arg decision "$chosen" '.decision=$decision' "$journal" | persist
+    decision=$chosen
+}
+record_ack() {
+    local index=$1 field=$2
+    jq --argjson index "$index" --arg field "$field" '.inventory[$index][$field]=true' "$journal" | persist
+}
+complete() {
+    rm -f -- "$journal"
+    sync "$state_dir"
+}
+
 # shellcheck disable=SC2329 # Invoked by EXIT trap.
-cleanup() {
-    local rc=$? fd child
-    trap - EXIT
+stop_transport() {
+    local fd child
     for fd in "${inputs[@]}"; do exec {fd}>&-; done
     for fd in "${outputs[@]}"; do exec {fd}>&-; done
     for child in "${children[@]}"; do wait "$child" 2>/dev/null || true; done
+    inputs=() outputs=() children=()
+}
+# shellcheck disable=SC2329 # Invoked by EXIT trap.
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    stop_transport
     if (( rc != 0 )); then
         for log in "$scratch"/*.log; do
             [[ -f "$log" ]] || continue
             printf '\n--- %s ---\n' "${log##*/}" >&2
             cat "$log" >&2
         done
+        [[ ! -e "$journal" ]] || echo "fleet-update: durable transaction $transaction retained for recovery" >&2
     fi
     rm -rf -- "$scratch"
     exit "$rc"
@@ -45,17 +107,52 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+invoke() {
+    local i=$1; shift
+    if [[ "${hosts[i]}" == local ]]; then
+        "$updater" "$@"
+    else
+        # The command and its arguments are restricted literal tokens.
+        ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- "${hosts[i]}" "$updater $*"
+    fi
+}
+recover_all() {
+    local action i child failed=0
+    local -a recovery_children=()
+    if [[ "$decision" == pending ]]; then decide abort; fi
+    # Recovery and gate reopening are separate rounds: no origin may accept
+    # work until every peer has certified the same decision and readiness.
+    for action in --fleet-recover --fleet-open; do
+        recovery_children=()
+        for i in "${!hosts[@]}"; do
+            (exec 8>&-; invoke "$i" "$action" "$transaction" "$decision") >"$scratch/recover-$i.log" 2>&1 &
+            recovery_children+=("$!")
+        done
+        for child in "${recovery_children[@]}"; do wait "$child" || failed=1; done
+        (( failed == 0 )) || return 1
+    done
+    complete
+}
+if (( recovering )); then
+    recover_all
+    echo "fleet-update: recovered transaction $transaction ($decision)"
+    exit 0
+fi
+# Persist the ordered participant set and requested release before launching
+# SSH. The resolved immutable source SHA is recorded before CLOSE.
+for i in "${!hosts[@]}"; do printf '%s\t%s\n' "${roles[i]}" "${hosts[i]}"; done |
+    jq -Rn --arg transaction "$transaction" --arg tag "$tag" \
+    '{transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
 for i in "${!hosts[@]}"; do
     mkfifo "$scratch/$i.in" "$scratch/$i.out"
     # Start readers/writers concurrently. Do not retain earlier participants'
     # pipe descriptors in later ssh children.
     (
         for fd in "${inputs[@]}" "${outputs[@]}"; do exec {fd}>&-; done
-        if [[ "${hosts[i]}" == local ]]; then
-            exec "$updater" --fleet-participant "${roles[i]}"
-        else
-            exec ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- "${hosts[i]}" "$updater --fleet-participant ${roles[i]}"
-        fi
+        exec 8>&-
+        args=(--fleet-participant "${roles[i]}" "$transaction")
+        [[ -z "$tag" ]] || args+=("$tag")
+        invoke "$i" "${args[@]}"
     ) <"$scratch/$i.in" >"$scratch/$i.out" 2>"$scratch/$i.log" &
     children+=("$!")
     exec {fd}>"$scratch/$i.in"
@@ -86,9 +183,14 @@ for i in "${!hosts[@]}"; do
     [[ -z "$sha" || "$sha" == "${BASH_REMATCH[1]}" ]] || { echo 'fleet-update: candidate generations differ; deferring' >&2; exit 75; }
     sha=${BASH_REMATCH[1]}
     changed=$((changed + BASH_REMATCH[2]))
+    record_ack "$i" prepared
 done
+jq --arg sha "$sha" '.source_sha=$sha' "$journal" | persist
 if (( changed == 0 )); then
+    decide abort
     for i in "${!hosts[@]}"; do send "$i" ABORT; done
+    stop_transport
+    recover_all
     echo "fleet-update: $sha already installed everywhere"
     exit 0
 fi
@@ -104,16 +206,6 @@ for i in "${!hosts[@]}"; do
         refused=1
     fi
 done
-abort_locked() {
-    local i failed=0
-    for i in "${locked[@]}"; do send "$i" ABORT || true; done
-    for i in "${locked[@]}"; do receive "$i" ROLLED_BACK 300 || failed=1; done
-    if (( failed )); then
-        echo 'fleet-update: rollback not certified; persistent guards retained for recovery' >&2
-        return 1
-    fi
-    open_locked
-}
 open_locked() {
     local i
     # Every service has passed readiness and committed. Local generation
@@ -122,7 +214,9 @@ open_locked() {
     for i in "${locked[@]}"; do receive "$i" OPENED 5; done
 }
 if (( refused )); then
-    abort_locked
+    decide abort
+    stop_transport
+    recover_all
     echo 'fleet-update: unresolved generation state; no services replaced'
     exit 75
 fi
@@ -130,32 +224,26 @@ fi
 for i in "${locked[@]}"; do send "$i" ACTIVATE; done
 failed=0
 for i in "${locked[@]}"; do
-    if ! receive "$i" ACTIVATED 300; then
+    if receive "$i" ACTIVATED 300; then
+        record_ack "$i" activated
+    else
         failed=1
-        # A participant can finish its rollback before other hosts finish
-        # activation. Remember that acknowledgement instead of consuming it.
-        [[ "$reply" != ROLLED_BACK ]] || rollback_already[i]=1
     fi
 done
 if (( failed )); then
-    for i in "${locked[@]}"; do send "$i" ABORT || true; done
-    rollback_failed=0
-    for i in "${locked[@]}"; do
-        [[ "${rollback_already[$i]:-0}" == 1 ]] || receive "$i" ROLLED_BACK 300 || rollback_failed=1
-    done
-    if (( rollback_failed )); then
-        echo 'fleet-update: rollback not certified; persistent guards retained for recovery' >&2
-        exit 1
-    fi
-    open_locked
+    decide abort
+    stop_transport
+    recover_all
     exit 1
 fi
 
 # This decision is irreversible. Do not request rollback from any host
-# after sending COMMIT. A disconnected host retains its guard instead.
+# after sending COMMIT. Persist it before sending the first COMMIT.
+decide commit
 for i in "${locked[@]}"; do send "$i" COMMIT; done
 for i in "${locked[@]}"; do receive "$i" COMMITTED 5; done
 open_locked
+complete
 echo "fleet-update: $sha activated; admission reopened"
 # Smoke checks execute after OPEN and cannot trigger rollback.
 for child in "${children[@]}"; do wait "$child" || failed=1; done

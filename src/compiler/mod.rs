@@ -16,6 +16,7 @@
 mod args;
 mod c;
 mod c_driver_environment;
+mod c_reproducibility;
 mod c_tokens;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod c_toolchain;

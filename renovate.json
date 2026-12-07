@@ -17,16 +17,6 @@
   },
   "packageRules": [
     {
-      "description": "bincode 2+ requires an explicit wire-format/protocol migration; bincode 3.0.0 is a compile-error placeholder",
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchDepNames": [
-        "bincode"
-      ],
-      "allowedVersions": "<2.0.0"
-    },
-    {
       "description": "The Ubuntu 24.04 publication runner is the intentional GLIBC 2.39 ABI floor",
       "matchManagers": [
         "github-actions"
@@ -53,23 +43,28 @@
       ],
       "groupName": "native transport stack",
       "groupSlug": "native-transport-stack",
-      "automerge": false
+      "automerge": true
     },
     {
-      "description": "Wreq and BTLS git identities are selected by the pinned Lurkmoar and Wreq manifests. Advance the complete family together; do not propose independent digest updates to these direct pins.",
+      "description": "Native Clippy compiler ABI must be independently qualified against the exact upstream patch and standalone lock",
       "matchManagers": [
-        "cargo"
+        "rust-toolchain"
       ],
-      "matchDepNames": [
-        "wreq",
-        "btls",
-        "tokio-btls",
-        "jsonwebtoken-btls"
+      "matchFileNames": [
+        "contrib/codeandsolder/native-clippy/rust-toolchain.toml"
       ],
-      "matchUpdateTypes": [
-        "digest"
+      "matchDatasources": [
+        "rust-version"
       ],
-      "enabled": false
+      "matchCurrentValue": "/^nightly-\\d{4}-\\d{2}-\\d{2}$/",
+      "allowedVersions": "/^nightly-\\d{4}-\\d{2}-\\d{2}$/",
+      "groupName": "Native Clippy compiler",
+      "minimumReleaseAge": "4 days",
+      "minimumReleaseAgeBehaviour": "timestamp-required",
+      "schedule": [
+        "* * * * 1"
+      ],
+      "automerge": false
     }
   ]
 }

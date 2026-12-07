@@ -38,7 +38,7 @@ rustix = { version = "1", features = ["fs", "time", "process", "event"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", optional = true, features = ["process", "signal", "ptrace", "uio"] }
 fuser = { version = "0.19", default-features = false, optional = true }
-serde_json = ">=1.0, <1.0.155"
+serde_json = "1.0.157"
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]

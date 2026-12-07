@@ -6,16 +6,17 @@ The driver receives `--sccache-clippy-metadata PATH`. Its input is included in c
 
 ## Building the pinned driver
 
-`build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY` creates a standalone driver bundle through the managed Cargo launcher. It verifies the pinned Rust revision and toolchain commit, extracts the upstream Clippy sources into a temporary directory, applies `driver.patch`, copies the shared schema, and uses the checked-in standalone `Cargo.lock` (all external package identities and checksums come from the pinned upstream Rust lockfile). It builds with the installation-relative ELF runpath and emits a checksummed driver, ELF metadata and build receipt. Temporary sources and target directories are removed. The selected Linux Rustup installation must contain the matching `rustc-dev` component and Cargo; it is not modified by the script.
+`build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY` creates a standalone driver bundle through the managed Cargo launcher. It verifies the pinned Rust revision and toolchain commit, extracts the upstream Clippy sources into a temporary directory, applies `driver.patch`, copies the shared schema, and uses the checked-in standalone `Cargo.lock` (seeded from the pinned upstream Rust lockfile; independent security updates are resolved with Cargo against the extracted Clippy manifests). It builds with the installation-relative ELF runpath and emits a checksummed driver, ELF metadata and build receipt. Temporary sources and target directories are removed. The selected Linux Rustup installation must contain the matching `rustc-dev` component and Cargo; it is not modified by the script.
 
-`apply` is also available for developing against a checkout at the pinned revision in `upstream-revision` (nightly 2026-11-26). It applies the patch and copies the shared input schema.
+`apply` is also available for developing against a checkout at the source commit derived from the native dated pin in `rust-toolchain.toml`. It applies the patch and copies the shared input schema.
 
 ## Installing and selecting the companion
 
 `install BUNDLE_DIRECTORY RUST_SYSROOT` validates the bundle's exact hashes, source receipt, pinned compiler version and host, native metadata ABI, and reported sysroot before atomically installing `bin/sccache-clippy-driver` beside `bin/rustc`. It does not replace `bin/clippy-driver`, alter Rustup's selection, or duplicate the installed target libraries. Use the actual compiler installation, e.g.:
 
 ```sh
-rustc_path=$(rustup which --toolchain nightly-2026-11-26 rustc)
+toolchain=$(scripts/repository-rust-toolchain contrib/codeandsolder/native-clippy)
+rustc_path=$(rustup which --toolchain "$toolchain" rustc)
 contrib/codeandsolder/native-clippy/install /path/to/qualified/bundle "$(dirname "$(dirname "$rustc_path")")"
 ```
 

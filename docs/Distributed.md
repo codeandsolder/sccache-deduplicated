@@ -598,48 +598,38 @@ is used. The dashboard remains scheduler-local and read-only.
 The optional `scheduler-dashboard` feature adds a read-only Axum listener
 inside the scheduler process. The UI follows rust-web-fullstack: Leptos 0.8
 SSR/WASM hydration, typed Rust server functions, scoped Stylance styles and
-Server-Sent Events. Model-only workspace builds and ordinary worker builds
-do not require the UI dependencies. The distributed wire protocol is unchanged.
+Server-Sent Events. Model-only workspace builds do not require UI dependencies. All release roles
+use the same dashboard-capable executable. The distributed wire protocol is unchanged.
 
-Build the native scheduler and matching browser assets from the same revision:
+Build the native executable and browser assets independently from the same
+revision and join them after both builds complete:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-# Linux x86-64: exact lockfile tool versions with upstream checksums.
 scripts/install-scheduler-dashboard-tools.sh target/dashboard-tools
 scripts/build-scheduler-dashboard.sh release target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
-cargo build --locked --release --no-default-features --features scheduler-dashboard --bin sccache
+cargo build --locked --release --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard --bin sccache
+scripts/package-scheduler-dashboard.sh target/release/sccache target/scheduler-dashboard/pkg target/sccache
 ```
 
-On other platforms install the versions of wasm-bindgen-cli and stylance-cli
-specified by Cargo.lock and call the build script with their executable paths
-(or put the matching tools on PATH). The generated package is under the Cargo
-target directory at `scheduler-dashboard/pkg`; install the complete directory
-alongside the corresponding scheduler release. The asset manifest and
-content-derived generation identity are mandatory. The build requires
-ripgrep, and replacing an existing generated directory requires GNU
-coreutils with atomic `mv --exchange --no-copy` support. Initial publication
-uses a same-directory atomic rename. The old directory is retained until
-the complete new generation is ready.
-
-The native executable and optimized WASM embed the same source identity
-independently; generated JS and CSS carry that identity as well. The
-packager verifies the actual staged binary and full asset set against the
-source checkout. Validate an installed pair before activation:
+The native binary and WASM independently contain the same source identity;
+JS and CSS are stamped with it. Packaging validates the entire asset manifest
+and attaches the files as a non-loadable ELF section, without another native
+link. The installed executable needs no external asset directory. Validate it:
 
 ```sh
-sccache --peer verify-dashboard --assets /opt/sccache/dashboard/pkg
+sccache --peer verify-dashboard
+sccache --peer verify-dashboard --manifest
 ```
 
 Add `--source /path/to/checkout` to validate the source inputs as well.
-At startup the scheduler verifies and loads all assets into an immutable
-in-memory generation, served under generation-scoped URLs. A filesystem
-replacement cannot mix assets in a running scheduler. Configure its absolute path:
+At startup the scheduler opens its own executing ELF, verifies every embedded
+asset and serves an immutable generation under generation-specific URLs.
+The worker and client do not load these resources. Configure the listener:
 
 ```toml
 [dashboard]
 bind_address = "127.0.0.1:10604"
-assets = "/opt/sccache/dashboard/pkg"
 # Optional Prometheus-compatible data source, e.g. Liberta:
 # metrics_url = "http://127.0.0.1:8428"
 # Exact Certifex virtual host for the ingress panels:
@@ -809,12 +799,11 @@ across clients. Managed-heat percentiles are heat proxies, not observed hits.
 
 ### Portable release package
 
-The CI release workflow additionally publishes
-`sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz` and its SHA-256 file.
-The archive contains the dashboard-enabled scheduler executable, matching
-`pkg/` assets, build revision/protocol metadata and internal SHA-256 checksums.
-It is built from the same revision as the ordinary fleet binaries and subject
-to the same native ABI checks. Worker/client bundles and the existing automatic
-fleet updater continue to use the ordinary binaries; installing the separate
-scheduler package and switching the scheduler service are explicit deployment
-operations, not an automatic protocol rollout.
+The release publishes a single `sccache-linux-x86_64-v2` ELF together with
+`build.txt` and `SHA256SUMS`. It supports client, worker, scheduler and native
+administration roles, including the verified embedded dashboard generation.
+A host-native build tunes that same feature set to the local CPU. The updater
+checks the embedded generation before activation; no dashboard sidecar or
+asset-selection symlink is required. Rollout epoch 20 removes the old
+`dashboard.assets` setting through an explicit configuration migration;
+wire protocol and persistent CAS epoch are unchanged by this packaging change.
