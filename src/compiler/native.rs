@@ -946,6 +946,7 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
+                        policy.relocate_split_dwarf = plan.relocate_split_dwarf;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -977,6 +978,7 @@ impl NativeCompilerClient {
                         destinations: plan.destinations,
                         retained,
                         native_descriptors: self.native_descriptors.clone(),
+                        relocate_split_dwarf: plan.relocate_split_dwarf,
                     },
                 )
                 .await
@@ -1303,6 +1305,7 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
+    relocate_split_dwarf: bool,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1865,6 +1868,7 @@ impl CompilerPlan {
             coordinates,
             rust_argument_offset,
             codegen_provenance: false,
+            relocate_split_dwarf: false,
         })
     }
 }
@@ -2120,14 +2124,20 @@ fn prepare_dispatch(
         let outputs = link.outputs();
         *split = Some(link);
         outputs
-    } else if compilation.native_relocatable_output() {
-        let [output] = <[_; 1]>::try_from(expected)
-            .map_err(|_| anyhow::anyhow!("relocatable object requires exactly one output"))?;
+    } else if compilation.native_relocatable_output()
+        || compilation.native_relocatable_split_dwarf()
+    {
+        let split_dwarf = compilation.native_relocatable_split_dwarf();
         ensure!(
-            output.key == "obj" && !output.optional,
+            expected.len() == if split_dwarf { 2 } else { 1 },
+            "invalid relocatable output count"
+        );
+        ensure!(
+            expected
+                .iter()
+                .any(|output| output.key == "obj" && !output.optional),
             "invalid relocatable object"
         );
-        let mut output = NativeOutput::file(cwd, output);
         let mut positions = remote
             .arguments
             .iter()
@@ -2147,8 +2157,19 @@ fn prepare_dispatch(
         // The toolchain already declares /out. The actual command and
         // output contract share this path, independent of delivery.
         *destination = "/out/object.o".into();
-        output.remote = Some(BuildPath::new(b"/out/object.o".to_vec())?);
-        vec![output]
+        expected
+            .into_iter()
+            .map(|output| {
+                let path = match output.key.as_str() {
+                    "obj" => b"/out/object.o".as_slice(),
+                    "dwo" if split_dwarf => b"/out/object.dwo".as_slice(),
+                    _ => anyhow::bail!("unexpected relocatable output"),
+                };
+                let mut output = NativeOutput::file(cwd, output);
+                output.remote = Some(BuildPath::new(path.to_vec())?);
+                Ok(output)
+            })
+            .collect::<Result<Vec<_>>>()?
     } else {
         let mut files = Vec::new();
         for output in expected {
@@ -2389,6 +2410,7 @@ pub(super) async fn compile(
     let client = &invocation.client;
     let start = Instant::now();
     let physical_replay = compilation.native_physical_replay();
+    let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2426,6 +2448,7 @@ pub(super) async fn compile(
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
+            plan.relocate_split_dwarf = relocate_split_dwarf;
             if let Some(stdin) = stdin {
                 plan.attach_stdin(&stdin)?;
             }
@@ -2439,12 +2462,38 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, executed_key) = Arc::clone(client)
+        let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
-            .await?;
+            .await;
         if let Some(replay) = physical_replay
-            && !result.output.status.success()
+            && match &result {
+                Ok((result, _)) => !result.output.status.success(),
+                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+            }
         {
+            if relocate_split_dwarf {
+                let mut digest = crate::util::CompilerKeyHasher::new();
+                digest.delimiter(b"split-dwarf-exact-replay-v1");
+                digest.delimiter(key.as_bytes());
+                digest.delimiter(cwd.as_os_str().as_encoded_bytes());
+                let mut outputs = replay.outputs().collect::<Vec<_>>();
+                outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+                for output in outputs {
+                    digest.delimiter(output.key.as_bytes());
+                    digest.delimiter(output.path.as_os_str().as_encoded_bytes());
+                }
+                let key = digest.finish();
+                let admission = client.acquire_preparation().await?;
+                return Box::pin(compile(
+                    invocation,
+                    admission,
+                    cwd,
+                    replay,
+                    (mode, &key),
+                    pool,
+                ))
+                .await;
+            }
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,
@@ -2456,6 +2505,7 @@ pub(super) async fn compile(
             ))
             .await;
         }
+        let (result, executed_key) = result?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key: executed_key,
             mode,

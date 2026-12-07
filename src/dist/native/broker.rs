@@ -116,6 +116,7 @@ impl NativeNamespacePolicy {
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
+            relocate_split_dwarf: false,
         }
     }
 
@@ -367,6 +368,7 @@ pub struct ActionSubmission {
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
     pub native_descriptors: Option<Arc<NativeDescriptors>>,
+    pub relocate_split_dwarf: bool,
 }
 
 pub async fn run_action(
@@ -382,8 +384,10 @@ pub async fn run_action(
         destinations,
         retained,
         native_descriptors,
+        relocate_split_dwarf,
     } = submission;
-    let build_policy = policy.build_policy(mode);
+    let mut build_policy = policy.build_policy(mode);
+    build_policy.relocate_split_dwarf = relocate_split_dwarf;
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -444,7 +448,11 @@ fn run_inner(
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
-    let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
+    let destinations = super::intermediate::Destinations::new(
+        spec,
+        destinations.clone(),
+        build_policy.relocate_split_dwarf,
+    )?;
     let delivery_umask = crate::util::current_umask();
     let selected = destinations.eager.keys().cloned().collect::<BTreeSet<_>>();
     retained.extend(destinations.sessions());
@@ -486,6 +494,7 @@ fn run_inner(
                     inputs,
                     policy.max_result_bytes,
                     delivery_umask,
+                    build_policy.relocate_split_dwarf,
                 )?;
                 if source == NativeBuildSource::Hit {
                     let _interval = TraceInterval::new(IntervalKind::ResultComparison);

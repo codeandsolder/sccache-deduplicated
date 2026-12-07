@@ -49,6 +49,8 @@ directories = "6.0"
 encoding_rs = "0.8"
 env_logger = "0.11"
 fs-err = "3"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+gimli = { version = "0.34", default-features = false, features = ["read", "std"], optional = true }
 futures = "0.3"
 hostname = { version = "0.4", optional = true }
 http = "1.0"
@@ -171,6 +173,8 @@ gpu-cas = ["native-store", "sccache-build/gpu-cas"]
 http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
 # Enables distributed support in the sccache client
 dist-client = [
+  "dep:flate2",
+  "dep:gimli",
   "dep:sccache-rust-build",
   "dep:nix",
   "dep:sccache-cluster-identity",

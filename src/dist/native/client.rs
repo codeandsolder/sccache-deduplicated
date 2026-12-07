@@ -38,6 +38,8 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
+    /// Relocate verified split DWARF companion names before publication.
+    pub relocate_split_dwarf: bool,
 }
 
 // Exact test reuse is deliberately separate from ordinary compiler cache
@@ -724,7 +726,11 @@ impl NativeCacheClient {
         let started = Instant::now();
         let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
-        let destinations = super::intermediate::Destinations::new(spec, destinations)?;
+        let destinations = super::intermediate::Destinations::new(
+            spec,
+            destinations,
+            policy.relocate_split_dwarf,
+        )?;
         retained.extend(destinations.sessions());
         let groups = retained
             .into_iter()
@@ -752,6 +758,7 @@ impl NativeCacheClient {
                         &inputs,
                         policy.max_result_bytes,
                         policy.delivery_umask,
+                        policy.relocate_split_dwarf,
                     )?;
                     if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
@@ -2182,6 +2189,7 @@ mod result_tests {
                 &inputs,
                 4096,
                 None,
+                false,
             )?;
             let expected = payloads
                 .iter()
