@@ -236,6 +236,7 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
+/// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #         platform: ContentId::of(b"example-linux-runtime-v1"),
@@ -269,6 +270,8 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    /// Required immutable file outputs eligible for verified early delivery.
+    pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
     /// Root-relative destinations of recipe layers whose files belong to this
     /// action's generated output tree. Other input files remain immutable.
@@ -289,6 +292,13 @@ impl ExecutionSpec {
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
+        ensure!(
+            self.early_outputs.iter().all(|name| self
+                .outputs
+                .get(name)
+                .is_some_and(|output| output.required && output.kind == OutputKind::File)),
+            "early delivery requires a declared required file output"
+        );
         self.root.recipe.validate()?;
         for target in self.mounts.keys() {
             target.validate()?;
@@ -578,6 +588,7 @@ impl ExecutionSpec {
         });
         Ok(ActionRequest {
             incremental: self.rust_incremental_identity()?,
+            early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
                 schema: "native-linux-bwrap-v4".into(),
@@ -599,6 +610,7 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
             scratch: std::collections::BTreeSet::new(),

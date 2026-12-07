@@ -14,7 +14,18 @@ fn execute_test(
     progress: impl FnMut() -> Result<()>,
 ) -> Result<CapturedExecution> {
     let inputs = acquire_execution_inputs(spec, store)?;
-    execute(spec, store, policy, &inputs, budget, progress, |_| {})
+    execute(
+        spec,
+        store,
+        policy,
+        &inputs,
+        budget,
+        progress,
+        ExecutionObserver {
+            phase: |_| {},
+            early: None,
+        },
+    )
 }
 
 fn metadata(mode: u32) -> TreeMetadata {
@@ -188,6 +199,7 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -425,6 +437,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -652,6 +665,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -686,7 +700,11 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
             baseline: None,
         },
     )]);
-    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
+    assert!(
+        capture
+            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .is_err()
+    );
     fs::remove_file(&output)?;
     rustix::fs::mknodat(
         rustix::fs::CWD,
@@ -695,13 +713,18 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         Mode::RUSR | Mode::WUSR,
         0,
     )?;
-    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
+    assert!(
+        capture
+            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .is_err()
+    );
     Ok(())
 }
 
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
         }),
@@ -771,7 +794,12 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             },
         )]);
         Ok(ResultManifest {
-            outputs: capture.outputs(&locations, spec, &mut || Ok(()))?,
+            outputs: capture.remaining_outputs(
+                &locations,
+                spec,
+                BTreeMap::new(),
+                &mut || Ok(()),
+            )?,
             stdout: None,
             stderr: None,
         })
@@ -870,6 +898,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
         incremental: None,
+        _early_leases: Vec::new(),
     };
     drop(capture.budget);
     assert_eq!(
@@ -932,7 +961,7 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
                     spec.command.arguments[1] = script.into_bytes();
                     barrier.wait();
                     let mut phases = Vec::new();
-                    let captured = execute(&spec, store, policy, inputs, None, || Ok(()), |phase| phases.push(phase))?;
+                    let captured = execute(&spec, store, policy, inputs, None, || Ok(()), ExecutionObserver { phase: |phase| phases.push(phase), early: None })?;
                     assert_eq!(phases, [ExecutionPhase::Preparation, ExecutionPhase::Process, ExecutionPhase::Capture]);
                     let result = captured.successful_result().context("isolated job failed")?;
                     let mut output = Vec::new();
@@ -952,10 +981,16 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
 
 #[test]
 fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
+    let stderr = tempfile::tempfile()?;
     let mut child = RunningChild(Command::new("/bin/sh").args(["-c", "exit 17"]).spawn()?);
     assert_eq!(
         child
-            .wait(Instant::now() + Duration::from_secs(5), || Ok(()))?
+            .wait(
+                Instant::now() + Duration::from_secs(5),
+                &stderr,
+                None,
+                &mut || Ok(())
+            )?
             .code(),
         Some(17)
     );
@@ -963,11 +998,19 @@ fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
         let mut child = RunningChild(Command::new("/bin/sleep").arg("30").spawn()?);
         let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
         let result = if timeout {
-            child.wait(Instant::now() + Duration::from_millis(10), || Ok(()))
+            child.wait(
+                Instant::now() + Duration::from_millis(10),
+                &stderr,
+                None,
+                &mut || Ok(()),
+            )
         } else {
-            child.wait(Instant::now() + Duration::from_secs(5), || {
-                anyhow::bail!("cancelled")
-            })
+            child.wait(
+                Instant::now() + Duration::from_secs(5),
+                &stderr,
+                None,
+                &mut || anyhow::bail!("cancelled"),
+            )
         };
         assert!(result.is_err());
         drop(child);
@@ -1120,6 +1163,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
         incremental: None,
+        _early_leases: Vec::new(),
     };
     drop(capture.budget);
     let mut staged = result.seal_staged(existing.missing()).await?;

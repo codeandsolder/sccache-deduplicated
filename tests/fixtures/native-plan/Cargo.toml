@@ -1,5 +1,5 @@
 [workspace]
-members = ["native-lib", "derive"]
+members = ["native-lib", "derive", "leaf"]
 resolver = "3"
 
 [package]

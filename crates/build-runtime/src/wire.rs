@@ -222,6 +222,7 @@ pub enum Publisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub incremental: Option<crate::IncrementalIdentity>,
+    pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
     pub(crate) root: ExecutionRoot,
@@ -236,6 +237,12 @@ impl ActionRequest {
     /// # Errors
     /// Returns an error for invalid names or an ambiguous output declaration.
     pub fn action_fingerprint(&self) -> Result<ActionFingerprint> {
+        ensure!(
+            self.early_outputs
+                .iter()
+                .all(|name| self.required_outputs.get(name) == Some(&OutputKind::File)),
+            "invalid early output declaration"
+        );
         ensure!(!self.fingerprint.schema.is_empty(), "empty action schema");
         ensure!(
             self.required_outputs
@@ -306,6 +313,26 @@ impl ActionRequest {
                 .or_else(|| self.optional_outputs.get(name))
                 .copied()
         })
+    }
+}
+
+/// The exact bytes of an early required file output, independently pinned
+/// in the producing worker's CAS. This is not a successful result receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyArtifactReceipt {
+    pub name: String,
+    pub blob: BlobRef,
+    pub mode: u32,
+}
+
+impl EarlyArtifactReceipt {
+    /// The exact final artifact contract.
+    #[must_use = "compare the early output to the terminal result"]
+    pub const fn artifact(&self) -> crate::Artifact {
+        crate::Artifact::File {
+            blob: self.blob,
+            mode: Some(self.mode),
+        }
     }
 }
 
