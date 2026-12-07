@@ -84,6 +84,7 @@ pub struct NativeCompilerClient {
 pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
+    live_link: bool,
 }
 
 impl NativePreparation {
@@ -91,6 +92,7 @@ impl NativePreparation {
         Self {
             client,
             observed: Arc::default(),
+            live_link: false,
         }
     }
 
@@ -105,7 +107,8 @@ impl NativePreparation {
     }
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
-        self.client.prepare_mapping(mapping, &self.observed)
+        self.client
+            .prepare_mapping(mapping, &self.observed, self.live_link)
     }
 }
 
@@ -468,6 +471,14 @@ impl NativeCompilerClient {
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
     ) -> Result<()> {
+        self.authorize_references_with_connection(references, false)
+    }
+
+    fn authorize_references_with_connection(
+        &self,
+        references: impl IntoIterator<Item = IntermediateReference>,
+        live_link: bool,
+    ) -> Result<()> {
         use crate::protocol::{
             MAX_INTERMEDIATE_AUTHORIZATION_BLOBS, TransferReply, TransferRequest,
         };
@@ -490,6 +501,12 @@ impl NativeCompilerClient {
                     for batch in blobs.chunks(MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
                         group.authorize(batch)?;
                     }
+                }
+                Endpoint::Namespace { .. } if live_link => {
+                    // The active action exchange owns the shared connection.
+                    // Authenticate retained inputs on an independent connection,
+                    // just as retained-content fetching already does.
+                    crate::dist::native::intermediate::authorize_blobs(session, &blobs)?;
                 }
                 Endpoint::Namespace { connection, .. } => {
                     let mut connection = connection.blocking_lock();
@@ -564,6 +581,7 @@ impl NativeCompilerClient {
         &self,
         mapping: MappedTree,
         observed: &InvocationDigests,
+        live_link: bool,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
@@ -579,7 +597,7 @@ impl NativeCompilerClient {
             Some(observed),
         )?;
         drop(capture);
-        self.authorize_references(references.into_inner())?;
+        self.authorize_references_with_connection(references.into_inner(), live_link)?;
         Ok(tree)
     }
 }
@@ -906,10 +924,16 @@ impl NativeCompilerClient {
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let link_resolver = plan.live_link_inputs.as_ref().map(|inputs| {
             let inputs = Arc::clone(inputs);
-            let mut current = plan.clone();
-            let native = NativePreparation::new(Arc::clone(&self));
+            let initial = plan.clone();
+            let mut current = initial.clone();
+            let mut native = NativePreparation::new(Arc::clone(&self));
+            native.live_link = true;
             let resolved = Arc::clone(&resolved);
             Box::new(move |demand: &crate::build_runtime::wire::LinkDemand| {
+                if demand.sequence == 0 {
+                    current = initial.clone();
+                    native.observed = Arc::default();
+                }
                 let capture = link_capture::CapturedInvocation::from_live(&demand.request);
                 let generated = current.generated_paths(&capture)?;
                 let prepared = inputs.prepare_captured(

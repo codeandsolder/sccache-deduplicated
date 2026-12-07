@@ -889,7 +889,8 @@ impl NativeCacheClient {
         validate_policy(policy)?;
         let mut mode = policy.mode;
         spec.validate()?;
-        let mut spec = spec.clone();
+        let initial = spec;
+        let mut spec = initial.clone();
         let mut input_trees = spec.input_trees();
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
@@ -1024,6 +1025,19 @@ impl NativeCacheClient {
                         resumed,
                         inputs,
                     )?;
+                    if initial.late_link.is_some() && spec.late_link.is_none() {
+                        // Discovery only predicts the closure. A miss can
+                        // change the linker's behavior (including retries).
+                        // Re-enter the actual continuation, not a direct
+                        // compiler invocation with yesterday's input set.
+                        drop(pin);
+                        spec = initial.clone();
+                        input_trees = spec.input_trees();
+                        declared.clear();
+                        mode = ActionMode::Refresh;
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
+                        continue;
+                    }
                     if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
