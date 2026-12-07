@@ -1,0 +1,74 @@
+# shellcheck shell=bash
+# Sourced by activate-node. The native role parser has already selected
+# dedicated nonoverlapping roots. Only stopped, drained workers may mutate
+# those roots. Never follow symlinks or change an inode linked outside them.
+
+storage_error() { printf 'node storage: %s\n' "$*" >&2; return 1; }
+
+storage_verify_roots() {
+    local previous=$1 target=$2 root ancestor owner mode
+    shift 2
+    (( $# > 0 )) || { storage_error 'empty storage inventory'; return 1; }
+    for root in "$@"; do
+        [[ "$root" == /* && "$root" != / && -d "$root" && ! -L "$root" && $(realpath -e -- "$root") == "$root" ]] ||
+            { storage_error "not a canonical dedicated directory: $root"; return 1; }
+        owner=$(stat -c '%u:%g' -- "$root") || return
+        [[ "$owner" == "$previous" || "$owner" == "$target" ]] ||
+            { storage_error "unexpected root owner $owner: $root"; return 1; }
+        mode=$(stat -c '%a' -- "$root") || return
+        (( (8#$mode & 022) == 0 )) || { storage_error "writable by another account: $root"; return 1; }
+        ancestor=$(dirname -- "$root")
+        while :; do
+            read -r owner mode < <(stat -c '%u %a' -- "$ancestor") || return
+            if [[ "$owner" != 0 || -L "$ancestor" ]] || (( (8#$mode & 022) != 0 )); then
+                storage_error "untrusted ancestor: $ancestor"; return 1
+            fi
+            [[ "$ancestor" != / ]] || break
+            ancestor=$(dirname -- "$ancestor")
+        done
+    done
+}
+
+storage_verify_tree() (
+    set -o pipefail
+    local previous=$1 target=$2 root mounts
+    shift 2
+    storage_verify_roots "$previous" "$target" "$@" || exit
+    mounts=$(findmnt --json --list --output TARGET) || exit
+    for root in "$@"; do
+        jq -e --arg root "$root" 'all(.filesystems[]; (.target | startswith($root + "/") | not))' <<< "$mounts" >/dev/null ||
+            { storage_error "nested mount still present under $root"; exit 1; }
+    done
+    # Compare inode link counts across *all* selected roots. Internal hard
+    # links are valid; external aliases would also change another store.
+    find -P "$@" -xdev -printf '%D %i %n %U:%G %y %m\n' |
+        awk -v previous="$previous" -v target="$target" '
+            function fail(reason) { print "node storage: " reason " (device " $1 ", inode " $2 ")" > "/dev/stderr"; invalid=1; exit 1 }
+            $4 != previous && $4 != target { fail("unexpected inode owner " $4) }
+            $5 != "d" && $5 != "f" && $5 != "l" { fail("unexpected special inode") }
+            # chown may clear set-id bits. They should never be present on a
+            # physical immutable CAS blob or a persistent metadata file.
+            $5 == "f" && length($6) > 3 && int(substr($6, 1, 1) / 2) != 0 { fail("set-id file") }
+            $5 != "d" && $3 > 1 {
+                key=$1 ":" $2
+                if (key in links && links[key] != $3) fail("link count changed during inventory")
+                links[key]=$3; observed[key]++
+            }
+            END {
+                if (invalid) exit 1
+                for (key in links) if (links[key] != observed[key]) {
+                    print "node storage: external hard link at " key > "/dev/stderr"; exit 1
+                }
+            }'
+)
+
+storage_transfer() {
+    local previous=$1 target=$2
+    shift 2
+    # On a retry or rollback, some inodes may already have the target owner.
+    # Prove the whole namespace is exclusively in the expected two states
+    # before making a change, then verify every inode in the destination.
+    storage_verify_tree "$previous" "$target" "$@" || return
+    find -P "$@" -xdev -exec chown -h --from="$previous" "$target" -- {} + || return
+    storage_verify_tree "$target" "$target" "$@"
+}

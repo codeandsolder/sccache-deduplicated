@@ -4,6 +4,9 @@ use crate::errors::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod ownership;
+pub use ownership::WorkerStoragePlan;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
@@ -83,6 +86,11 @@ impl NodeConfig {
                 client_traces.or(worker_traces)
             }
         };
+        if let Some(execution) = &mut worker.native_worker.execution {
+            execution
+                .priority
+                .get_or_insert(server::ExecutionPriority::BACKGROUND);
+        }
         let node = Self {
             submission: Some(submission),
             worker: Some(worker),
@@ -153,7 +161,7 @@ mod tests {
     use super::*;
     use crate::latency_trace::TraceConfig;
 
-    fn roles() -> Result<(Submission, server::Config)> {
+    pub(super) fn roles() -> Result<(Submission, server::Config)> {
         let worker: server::Config = toml::from_str(super::super::WORKER_CONFIG_FIXTURE)?;
         let mut config: FileConfig = toml::from_str(
             r#"
@@ -194,7 +202,13 @@ max_result_bytes = 1073741824
     fn composition_retains_role_configuration_and_round_trips() -> Result<()> {
         let (mut client, mut worker) = roles()?;
         let expected_client = client.config.clone();
-        let expected_worker = toml::to_string(&worker)?;
+        let mut expected_worker: server::Config = toml::from_str(&toml::to_string(&worker)?)?;
+        expected_worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("missing execution")?
+            .priority = Some(server::ExecutionPriority::BACKGROUND);
         let codec = PathBuf::from("/etc/sccache/codec.toml");
         client.config.dist.cas_codec = Some(codec.clone());
         worker.cas_codec = Some(codec.clone());
@@ -209,10 +223,53 @@ max_result_bytes = 1073741824
         let submission = loaded.submission.context("missing submission")?;
         assert_eq!(submission.socket, PathBuf::from("/run/sccache/client.sock"));
         assert_eq!(submission.config, expected_client);
+        assert_eq!(loaded.worker.context("missing worker")?, expected_worker);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_worker_priority_is_preserved_and_invalid_nice_is_rejected() -> Result<()> {
+        let (client, mut worker) = roles()?;
+        let priority = server::ExecutionPriority {
+            nice: 14,
+            batch: false,
+            idle_io: true,
+        };
+        worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("missing execution")?
+            .priority = Some(priority);
+        let node = NodeConfig::compose(client, worker, None)?;
         assert_eq!(
-            loaded.worker.context("missing worker")?,
-            toml::from_str::<server::Config>(&expected_worker)?
+            node.worker
+                .context("missing worker")?
+                .native_worker
+                .execution
+                .context("missing execution")?
+                .priority,
+            Some(priority)
         );
+        let (client, mut worker) = roles()?;
+        worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("missing execution")?
+            .priority = Some(server::ExecutionPriority {
+            nice: 20,
+            ..priority
+        });
+        assert!(NodeConfig::compose(client, worker, None).is_err());
+        let (client, mut worker) = roles()?;
+        worker
+            .native_worker
+            .execution
+            .as_mut()
+            .context("missing execution")?
+            .compiler_cgroup = Some(server::CompilerCgroupWeights { cpu: 100, io: 0 });
+        assert!(NodeConfig::compose(client, worker, None).is_err());
         Ok(())
     }
 

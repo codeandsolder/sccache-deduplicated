@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Real Linux inode ownership and link semantics, entirely in a private fixture.
+set -euo pipefail
+[[ $EUID == 0 ]] || { echo 'test-node-storage-ownership requires root' >&2; exit 1; }
+# shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
+source contrib/codeandsolder/fleet/node-storage-ownership
+tmp=$(mktemp -d /run/sccache-owner-test.XXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+old=65534:65534
+new=0:0
+mkdir "$tmp/store" "$tmp/index" "$tmp/protected"
+printf 'immutable bytes\n' > "$tmp/store/blob"
+chmod 0444 "$tmp/store/blob"
+ln "$tmp/store/blob" "$tmp/index/internal-alias"
+printf 'scheduler metadata\n' > "$tmp/protected/catalog"
+chmod 0600 "$tmp/protected/catalog"
+ln -s "$tmp/protected/catalog" "$tmp/store/symlink"
+find -P "$tmp/store" "$tmp/index" -exec chown -h "$old" -- {} +
+roots=("$tmp/store" "$tmp/index")
+owner() { stat -c '%u:%g' -- "$1"; }
+digest=$(sha256sum "$tmp/store/blob")
+inode=$(stat -c '%d:%i' "$tmp/store/blob")
+
+# External hardlinks must be rejected before *any* owner changes.
+ln "$tmp/store/blob" "$tmp/protected/external-alias"
+if storage_transfer "$old" "$new" "${roots[@]}"; then exit 1; fi
+[[ $(owner "$tmp/store") == "$old" && $(owner "$tmp/protected/external-alias") == "$old" ]]
+rm "$tmp/protected/external-alias"
+
+# Unexpected owners and unsafe set-id regular files are rejected.
+touch "$tmp/store/unexpected"
+chown 65533:65533 "$tmp/store/unexpected"
+if storage_transfer "$old" "$new" "${roots[@]}"; then exit 1; fi
+[[ $(owner "$tmp/store") == "$old" ]]
+rm "$tmp/store/unexpected"
+touch "$tmp/store/set-id"
+chown "$old" "$tmp/store/set-id"
+chmod 4755 "$tmp/store/set-id"
+if storage_transfer "$old" "$new" "${roots[@]}"; then exit 1; fi
+[[ $(stat -c %a "$tmp/store/set-id") == 4755 ]]
+rm "$tmp/store/set-id"
+
+# A same-device bind mount is still a separate namespace boundary; -xdev
+# alone cannot prevent changing an unrelated target through it.
+mkdir -p "$tmp/contrib/codeandsolder/fleet"
+cp contrib/codeandsolder/fleet/node-storage-ownership "$tmp/contrib/codeandsolder/fleet/"
+mkdir "$tmp/store/mount"
+chown "$old" "$tmp/store/mount"
+unshare --user --map-root-user --mount --propagation private bash -se -- "$tmp" "$old" "$new" <<'MOUNT'
+set -eu
+tmp=$1 old=$2 new=$3
+cd "$tmp"
+# shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
+source contrib/codeandsolder/fleet/node-storage-ownership
+mount --bind "$tmp/protected" "$tmp/store/mount"
+trap 'umount "$tmp/store/mount"' EXIT
+if error=$(storage_transfer "$old" "$new" "$tmp/store" "$tmp/index" 2>&1); then exit 1; fi
+[[ "$error" == *"nested mount still present"* ]]
+[[ $(stat -c '%u:%g' "$tmp/protected/catalog") == 0:0 ]]
+MOUNT
+rmdir "$tmp/store/mount"
+
+# Migrate and reverse an interrupted transition, preserving physical content,
+# inode identity, internal aliases and the protected symlink target.
+chown -h "$new" "$tmp/index"
+storage_transfer "$old" "$new" "${roots[@]}"
+[[ $(owner "$tmp/store") == "$new" && $(owner "$tmp/index/internal-alias") == "$new" ]]
+[[ $(owner "$tmp/store/symlink") == "$new" && $(owner "$tmp/protected/catalog") == "$new" ]]
+[[ $(stat -c '%d:%i' "$tmp/index/internal-alias") == "$inode" ]]
+[[ $(sha256sum "$tmp/store/blob") == "$digest" && $(stat -c %a "$tmp/store/blob") == 444 ]]
+storage_transfer "$new" "$old" "${roots[@]}"
+[[ $(owner "$tmp/store") == "$old" && $(owner "$tmp/index/internal-alias") == "$old" ]]
+[[ $(owner "$tmp/store/symlink") == "$old" && $(owner "$tmp/protected/catalog") == "$new" ]]
+[[ $(cat "$tmp/protected/catalog") == 'scheduler metadata' && $(stat -c %a "$tmp/protected/catalog") == 600 ]]
+[[ $(sha256sum "$tmp/store/blob") == "$digest" ]]
+echo 'Worker ownership transfer and reversal verified'

@@ -1400,6 +1400,7 @@ fn verify_local_projected_input(
         scratch: scratch.path().to_owned(),
         timeout: Duration::from_secs(10),
         max_result_bytes: 1024,
+        compiler_cgroup: None,
     };
     let transport =
         PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
@@ -2884,6 +2885,7 @@ fn execute_shell_fixture(
         scratch: directory.into(),
         timeout: Duration::from_secs(10),
         max_result_bytes: 1024,
+        compiler_cgroup: None,
     };
     let transport = crate::dist::native::PackageTransportTracker::new(
         crate::build_runtime::wire::WorkerTiming::default(),

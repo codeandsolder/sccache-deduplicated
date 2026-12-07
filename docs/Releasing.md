@@ -54,6 +54,52 @@ Use the [fleet release promotion and host-native deployment instructions](../con
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.
 
+
+## Combined node activation
+
+First publish and install a release containing `node-config-v1`,
+`node-compiler-cgroup-v1`, `node-ready-notify-v1`, and `node-storage-plan-v1` under the existing
+split units, following normal release qualification and rollout.
+The process-topology change itself is a same-release transaction: it does
+not change the wire protocol, scheduler service, cache epoch or stored
+content. Use the host tooling from the same reviewed release checkout.
+
+On a host with both roles, run as root after coordinating a fleet-wide
+build-lifetime drain (tracked in #1034; do not activate while incomplete):
+
+```sh
+contrib/codeandsolder/fleet/activate-node plan RELEASE_SHA jan
+contrib/codeandsolder/fleet/activate-node apply RELEASE_SHA jan
+```
+
+Replace `RELEASE_SHA` with the full installed, qualified source SHA and
+`jan` with an authorized non-root submission user. If the role trace
+configurations differ, supply a fourth argument (`submission` or `worker`)
+to choose the shared trace configuration. The plan checks the installed
+receipt, binary, running process hashes, and composition without altering
+services. The apply transaction holds the update lock and fleet admission
+guard, disables the separate worker and its watchdog, installs the
+composed configuration, node service override and node-aware updater,
+then starts the combined unit. A successful worker/miss and byte-identical
+cache/hit from the existing managed endpoint are required before admission
+reopens. The node uses a separate delegated compiler cgroup and explicit
+systemd readiness notification.
+
+The old role files remain untouched. If any step fails, the transaction
+restores the old updater and split services, including their enablement
+and watchdog state. Failed rollback leaves admission closed and prints
+the snapshot location. Successful transaction evidence is retained under
+`/var/lib/sccache-managed-rollout/node-daemon.*`.
+
+For a non-root worker, the native storage plan reads the actual role
+configurations and rejects overlaps with protected scheduler and submission
+paths, including bind mounts. After stopping the worker, activation repeats
+the plan, checks for nested mounts, unexpected inode owners, external hard
+links and set-ID files, and transfers only dedicated worker directories.
+Rollback reverses ownership before restoring the original worker. Review
+the printed plan; neither scheduler ownership nor stored bytes change.
+Submission-only hosts do not require this dual-role migration.
+
 ## Native performance contracts
 
 The [native performance workflow](../.github/workflows/benchmarks.yml) is

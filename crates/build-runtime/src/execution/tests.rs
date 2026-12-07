@@ -220,6 +220,7 @@ fn shell_output_fixture(
         scratch: parent.to_owned(),
         timeout: Duration::from_secs(20),
         max_result_bytes: 1024,
+        compiler_cgroup: None,
     };
     Ok((spec, policy))
 }
@@ -448,6 +449,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
         scratch: dir.path().into(),
         timeout: Duration::from_secs(10),
         max_result_bytes: 1024,
+        compiler_cgroup: None,
     };
     let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
     let manifest = result.successful_result().context("native shell failed")?;

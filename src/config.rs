@@ -1166,10 +1166,10 @@ pub mod scheduler {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
 
-        const BASE: &str = r#"
+        pub const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
 [client_auth]
@@ -1348,6 +1348,37 @@ pub mod server {
         pub timeout_secs: u64,
     }
 
+    /// Worker compiler threads and their subprocesses only. Shared node I/O,
+    /// submission and scheduler control threads retain the service priority.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ExecutionPriority {
+        pub nice: u8,
+        pub batch: bool,
+        pub idle_io: bool,
+    }
+
+    impl ExecutionPriority {
+        /// The managed fleet's background compiler priority.
+        pub const BACKGROUND: Self = Self {
+            nice: 10,
+            batch: true,
+            idle_io: true,
+        };
+    }
+
+    /// Relative CPU/I/O weights of compiler subprocesses in a delegated node unit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CompilerCgroupWeights {
+        pub cpu: u16,
+        pub io: u16,
+    }
+
+    impl CompilerCgroupWeights {
+        pub const BACKGROUND: Self = Self { cpu: 10, io: 10 };
+    }
+
     /// Compute capability of a native peer. A storage-only peer omits it.
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
@@ -1362,6 +1393,8 @@ pub mod server {
         pub artifact_grace_secs: u64,
         pub artifact_grace_bytes: Option<u64>,
         pub max_inflight_jobs: Option<std::num::NonZeroUsize>,
+        pub priority: Option<ExecutionPriority>,
+        pub compiler_cgroup: Option<CompilerCgroupWeights>,
     }
 
     /// Native peer store and optional compute capability.
@@ -1396,7 +1429,13 @@ pub mod server {
                     || execution.platform_contract.is_empty()
                     || execution.renewal_interval_secs == 0
                     || execution.execution_timeout_secs == 0
-                    || execution.max_result_bytes == 0)
+                    || execution.max_result_bytes == 0
+                    || execution
+                        .priority
+                        .is_some_and(|priority| priority.nice > 19)
+                    || execution.compiler_cgroup.is_some_and(|weights| {
+                        !(1..=10_000).contains(&weights.cpu) || !(1..=10_000).contains(&weights.io)
+                    }))
             {
                 bail!("invalid native peer execution configuration");
             }

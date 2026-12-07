@@ -32,6 +32,10 @@ use sccache::{
 };
 
 use super::NativeWorker;
+use tokio_util::sync::CancellationToken;
+
+mod priority;
+use sccache::config::server::ExecutionPriority;
 
 const RESULT_RETENTION: Duration = Duration::from_mins(5);
 
@@ -376,6 +380,7 @@ fn spawn_pool<T: Send + 'static>(
     name: &str,
     width: usize,
     receiver: Receiver<T>,
+    priority: Option<ExecutionPriority>,
     operation: impl Fn(T) + Send + Sync + 'static,
 ) -> Result<Vec<JoinHandle<()>>> {
     ensure!(width > 0, "native dispatcher pool must be nonempty");
@@ -385,10 +390,16 @@ fn spawn_pool<T: Send + 'static>(
     for index in 0..width {
         let receiver = Arc::clone(&receiver);
         let operation = Arc::clone(&operation);
+        let (ready, initialized) = mpsc::sync_channel(0);
         threads.push(
             thread::Builder::new()
                 .name(format!("{name}-{index}"))
                 .spawn(move || {
+                    let result = priority.map_or(Ok(()), priority::apply);
+                    let failed = result.is_err();
+                    if ready.send(result).is_err() || failed {
+                        return;
+                    }
                     loop {
                         let next = receiver
                             .lock()
@@ -401,6 +412,9 @@ fn spawn_pool<T: Send + 'static>(
                     }
                 })?,
         );
+        initialized
+            .recv()
+            .context("compiler thread exited during initialization")??;
     }
     Ok(threads)
 }
@@ -408,7 +422,7 @@ fn spawn_pool<T: Send + 'static>(
 // Own each admitted operation until it completes, including when its
 // scheduler/client stops polling. The queue capacity and width are independent.
 fn spawn_async_pool<T, F, Fut>(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     width: usize,
     mut receiver: tokio::sync::mpsc::Receiver<T>,
     operation: F,
@@ -445,12 +459,13 @@ where
 // A single producer refreshes advisory telemetry independently of the
 // worker heartbeat. Never queue another refresh while one waits on disk.
 fn spawn_placement_sampler(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     shared: &Arc<Shared>,
+    stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let shared = Arc::downgrade(shared);
     runtime.spawn(async move {
-        loop {
+        while !stop.is_cancelled() {
             let Some(worker) = shared.upgrade() else {
                 break;
             };
@@ -462,14 +477,18 @@ fn spawn_placement_sampler(
                 warn!("native worker placement sampler failed: {error:#}");
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
         }
     })
 }
 
 fn spawn_maintenance(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     shared: &Arc<Shared>,
+    stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let shared = Arc::downgrade(shared);
     runtime.spawn(async move {
@@ -478,7 +497,11 @@ fn spawn_maintenance(
             let Some(shared) = shared.upgrade() else {
                 break;
             };
-            shared.worker.wait_for_local_maintenance(previous).await;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                () = shared.worker.wait_for_local_maintenance(previous) => {}
+            }
             previous =
                 match tokio::task::spawn_blocking(move || shared.worker.maintain_local_store())
                     .await
@@ -507,7 +530,7 @@ struct ComputePipeline {
 
 impl ComputePipeline {
     fn new(
-        runtime: &tokio::runtime::Runtime,
+        runtime: &tokio::runtime::Handle,
         shared: &Arc<Shared>,
         capacity: NonZeroUsize,
     ) -> Result<Self> {
@@ -524,6 +547,7 @@ impl ComputePipeline {
                 "native-compile",
                 shared.queue.width().get(),
                 ready_rx,
+                shared.worker.execution_priority(),
                 move |task| {
                     shared.compile(task, &publishing);
                 },
@@ -575,6 +599,7 @@ impl ComputePipeline {
 pub struct NativeDispatcher {
     shared: Arc<Shared>,
     compute: Option<ComputePipeline>,
+    maintenance_stop: CancellationToken,
     maintenance_task: tokio::task::JoinHandle<()>,
     placement_task: tokio::task::JoinHandle<()>,
 }
@@ -682,11 +707,13 @@ impl NativeDispatcher {
             .map(|capacity| ComputePipeline::new(runtime, &shared, capacity))
             .transpose()?;
         // Never start persistent maintenance before fallible pool creation.
-        let maintenance_task = spawn_maintenance(runtime, &shared);
-        let placement_task = spawn_placement_sampler(runtime, &shared);
+        let maintenance_stop = CancellationToken::new();
+        let maintenance_task = spawn_maintenance(runtime, &shared, maintenance_stop.clone());
+        let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
         Ok(Self {
             shared,
             compute,
+            maintenance_stop,
             maintenance_task,
             placement_task,
         })
@@ -884,7 +911,7 @@ mod tests;
 
 impl Drop for NativeDispatcher {
     fn drop(&mut self) {
-        self.placement_task.abort();
+        self.maintenance_stop.cancel();
         {
             let reservations = self
                 .shared
@@ -898,11 +925,15 @@ impl Drop for NativeDispatcher {
         if let Some(compute) = self.compute.take() {
             compute.drain();
         }
-        self.maintenance_task.abort();
+        // An aborted async wrapper can leave its spawn_blocking operation
+        // detached. Join the stopped samplers so the store has no background
+        // owners when the dispatcher releases it.
+        join_async_stage(&mut self.placement_task);
+        join_async_stage(&mut self.maintenance_task);
     }
 }
 
-fn join_async_stage(task: tokio::task::JoinHandle<()>) {
+fn join_async_stage(task: impl Future<Output = std::result::Result<(), tokio::task::JoinError>>) {
     match sccache::http_client::io_runtime() {
         Ok(runtime) => {
             if let Err(error) = runtime.block_on(task) {

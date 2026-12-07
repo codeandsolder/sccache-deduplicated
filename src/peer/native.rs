@@ -29,6 +29,7 @@ struct ExecutionCapability {
     policy: ExecutionPolicy,
     renewal_interval: Duration,
     max_inflight_jobs: Option<usize>,
+    priority: Option<sccache::config::server::ExecutionPriority>,
     artifact_grace: sccache::dist::native::ArtifactGrace,
 }
 
@@ -60,9 +61,16 @@ fn execution_capability(
             scratch: execution.scratch,
             timeout: Duration::from_secs(execution.execution_timeout_secs),
             max_result_bytes: execution.max_result_bytes,
+            compiler_cgroup: execution
+                .compiler_cgroup
+                .map(|weights| {
+                    sccache::build_runtime::CompilerCgroup::prepare(weights.cpu, weights.io)
+                })
+                .transpose()?,
         },
         renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
         max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
+        priority: execution.priority,
     })
 }
 
@@ -248,6 +256,12 @@ impl NativeWorker {
         self.execution
             .as_ref()
             .and_then(|execution| execution.max_inflight_jobs)
+    }
+
+    pub(super) fn execution_priority(&self) -> Option<sccache::config::server::ExecutionPriority> {
+        self.execution
+            .as_ref()
+            .and_then(|execution| execution.priority)
     }
 
     fn execution(&self) -> Result<&ExecutionCapability> {

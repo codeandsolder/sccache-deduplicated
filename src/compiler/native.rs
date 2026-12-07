@@ -2580,6 +2580,7 @@ mod tests {
                 scratch: scratch.to_owned(),
                 timeout: Duration::from_secs(60),
                 max_result_bytes: 64 * 1024 * 1024,
+                compiler_cgroup: None,
             },
             &leases,
             None,
