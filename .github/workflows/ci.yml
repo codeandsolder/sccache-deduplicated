@@ -35,12 +35,14 @@ jobs:
           shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
           contrib/codeandsolder/test-release-native-abi
           sudo contrib/codeandsolder/test-release-update-transaction
-          shellcheck -x contrib/codeandsolder/sccache-client contrib/codeandsolder/sccache-cmake-launcher contrib/codeandsolder/test-sccache-router
+          shellcheck -x contrib/codeandsolder/sccache-client contrib/codeandsolder/sccache-cmake-launcher contrib/codeandsolder/test-sccache-router contrib/codeandsolder/sccache-resume contrib/codeandsolder/test-sccache-resume
           contrib/codeandsolder/test-wrappers
           contrib/codeandsolder/test-sccache-router
+          contrib/codeandsolder/test-sccache-resume
           sudo contrib/codeandsolder/test-host-native-metadata
           shellcheck -x contrib/codeandsolder/fleet/* contrib/codeandsolder/test-native-cache-reuse
           contrib/codeandsolder/fleet/test-native-only-config
+          contrib/codeandsolder/fleet/test-update
           contrib/codeandsolder/test-native-cache-reuse --self-test
           sudo contrib/codeandsolder/fleet/test-activate-host
           sudo contrib/codeandsolder/fleet/test-activate-node
@@ -81,11 +83,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main

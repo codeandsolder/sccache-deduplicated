@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Exercise the real fleet coordinator with three independently behaving peers.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+mkdir "$root/bin"
+export TEST_ROOT=$root
+export PATH="$root/bin:$PATH"
+printf 'scheduler scheduler-host\norigin origin-a\norigin origin-b\n' > "$root/inventory"
+cat > "$root/bin/ssh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ $1 != -- ]]; do shift; done
+shift
+host=$1
+state=$TEST_ROOT/state
+mode=$(<"$TEST_ROOT/mode")
+sha=1111111111111111111111111111111111111111
+if [[ $mode == mismatch && $host == origin-b ]]; then sha=2222222222222222222222222222222222222222; fi
+changed=1
+if [[ $mode == noop ]]; then changed=0; fi
+touch "$state/prepared-$host"
+printf 'READY %s %s\n' "$sha" "$changed"
+read -r command
+[[ $command != ABORT ]] || exit 0
+[[ $command == CLOSE ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$state/prepared-$h" ]]; done
+if [[ $mode == unresolved && $host == origin-b ]]; then
+    printf 'REFUSED\n'; exit 75
+fi
+touch "$state/locked-$host"
+printf 'CLOSED\n'
+rollback() {
+    rm -f "$state/activated-$host"
+    touch "$state/rolled-back-$host"
+    printf 'ROLLED_BACK\n'
+    while read -r command; do
+        [[ $command != ABORT ]] || continue
+        [[ $command == OPEN ]]
+            rm -f "$state/locked-$host"
+        printf 'OPENED\n'
+        exit 75
+    done
+    exit 1
+}
+read -r command
+[[ $command != ABORT ]] || rollback
+[[ $command == ACTIVATE ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$state/locked-$h" ]]; done
+touch "$state/activation-attempt-$host" "$state/activated-$host"
+if [[ $mode == failure && $host == origin-a ]]; then rollback; fi
+printf 'ACTIVATED\n'
+read -r command
+[[ $command != ABORT ]] || rollback
+[[ $command == COMMIT ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$state/activated-$h" ]]; done
+touch "$state/committed-$host"
+printf 'COMMITTED\n'
+read -r command
+[[ $command == OPEN ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$state/committed-$h" ]]; done
+rm -f "$state/locked-$host"
+touch "$state/opened-$host"
+printf 'OPENED\n'
+if [[ $mode == smoke-failure && $host == origin-a ]]; then exit 1; fi
+MOCK
+chmod +x "$root/bin/ssh"
+run() {
+    local mode=$1 expected=$2 rc=0
+    rm -rf "$root/state"; mkdir "$root/state"
+    printf '%s\n' "$mode" > "$root/mode"
+    timeout 15 "$here/update" "$root/inventory" > "$root/output" 2>&1 || rc=$?
+    if [[ $rc != "$expected" ]]; then cat "$root/output" >&2; echo "mode=$mode rc=$rc expected=$expected" >&2; exit 1; fi
+    [[ ! -e "$root/state/frozen" ]]
+    [[ -z $(find "$root/state" -name 'locked-*' -print -quit) ]]
+}
+for mode in noop mismatch unresolved; do
+    if [[ $mode == noop ]]; then run "$mode" 0; else run "$mode" 75; fi
+    [[ -z $(find "$root/state" -name 'activation-attempt-*' -print -quit) ]]
+done
+run failure 1
+[[ -z $(find "$root/state" \( -name 'committed-*' -o -name 'activated-*' \) -print -quit) ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/rolled-back-$h" ]]; done
+for mode in success busy smoke-failure; do
+    if [[ $mode != smoke-failure ]]; then run "$mode" 0; else run "$mode" 1; fi
+    for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/committed-$h" && -e "$root/state/opened-$h" ]]; done
+done
+echo 'Fleet update: all preparations precede interruption; busy hosts activate; unresolved or mismatched generations refuse; failed activation rolls back; post-commit smoke never rolls back'

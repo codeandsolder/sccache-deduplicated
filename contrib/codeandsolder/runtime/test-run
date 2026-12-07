@@ -6,6 +6,8 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 cd "$root"
 mkdir cargo-home
+mkdir "$root/update-state"
+printf 'ready fixture\n' >"$root/update-state/state"
 export CARGO_HOME="$root/cargo-home"
 digest="sha256:$(printf '%064d' 0)"
 reject() {
@@ -43,7 +45,7 @@ chmod +x "$root/bin/docker"
 reject_engine() {
     local expected=$1 status=0
     : > "$root/docker-calls"
-    "$here/run" --image "$digest" -- true > "$root/log" 2>&1 || status=$?
+    "$here/run" --image "$digest" --update-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/log" >&2; exit 1; }
     [[ $(<"$root/docker-calls") == info ]]
     [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
@@ -59,6 +61,7 @@ reject_engine 42
 # rather than relying on a delay or a particular scheduling order.
 mkdir "$root/runner"
 cp "$here/run" "$root/runner/run"
+cp "$here/../sccache-resume" "$root/sccache-resume"
 cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -72,7 +75,7 @@ MOCK
 chmod +x "$root/runner/sccache-runtime-profile"
 printf 'blocked\n' > "$root/engine-mode"
 status=0
-timeout 10 "$root/runner/run" --image "$digest" -- true > "$root/log" 2>&1 || status=$?
+timeout 10 "$root/runner/run" --image "$digest" --update-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
 [[ $status == 43 ]] || { cat "$root/log" >&2; exit 1; }
 if kill -0 "$(<"$root/probe-pid")" 2>/dev/null; then exit 1; fi
 [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]

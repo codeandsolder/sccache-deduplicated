@@ -1,5 +1,15 @@
 name: Linux test tier
 on:
+  workflow_dispatch:
+    inputs:
+      test_binary:
+        description: Integration test target (e.g. native_dist, system, dist)
+        required: true
+        type: string
+      test_filter:
+        description: Nextest filter expression (e.g. test(=native_action_result_contracts))
+        required: true
+        type: string
   workflow_call:
     inputs:
       tier:
@@ -18,7 +28,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || 90 }}
+    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || (inputs.tier == 'release' && 90 || 30) }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"
@@ -26,11 +36,11 @@ jobs:
       - name: Validate test tier
         shell: bash
         env:
-          TIER: ${{ inputs.tier }}
+          TIER: ${{ inputs.tier || 'focused' }}
           SOURCE_REF: ${{ inputs.ref }}
         run: |
           case "$TIER" in
-            routine) [[ -z "$SOURCE_REF" ]] ;;
+            routine|focused) [[ -z "$SOURCE_REF" ]] ;;
             release) [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] ;;
             *) exit 2 ;;
           esac
@@ -52,11 +62,11 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
-          transfer-cache: ${{ inputs.tier == 'routine' }}
+          transfer-cache: ${{ inputs.tier != 'release' }}
       - name: Install pinned Nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -64,7 +74,7 @@ jobs:
       - name: Prepare test prerequisites
         shell: bash
         env:
-          TEST_TIER: ${{ inputs.tier }}
+          TEST_TIER: ${{ inputs.tier || 'focused' }}
           RUST_TOOLCHAIN: ${{ steps.rust.outputs.name }}
         run: |
           set -euo pipefail
@@ -72,7 +82,7 @@ jobs:
             routine)
               bash scripts/ci-prepare-linux-tests.sh --routine
               ;;
-            release)
+            release|focused)
               rustup component add --toolchain "$RUST_TOOLCHAIN" llvm-tools-preview
               sysroot=$(rustc +"$RUST_TOOLCHAIN" --print sysroot)
               host=$(rustc +"$RUST_TOOLCHAIN" -vV | sed -n 's/^host: //p')
@@ -118,8 +128,10 @@ jobs:
       - name: Run selected test tier without coverage collection
         shell: bash
         env:
-          TEST_TIER: ${{ inputs.tier }}
+          TEST_TIER: ${{ inputs.tier || 'focused' }}
           SOURCE_REF: ${{ inputs.ref }}
+          TEST_BINARY: ${{ inputs.test_binary }}
+          TEST_FILTER: ${{ inputs.test_filter }}
         run: |
           set -euo pipefail
           if [[ "$TEST_TIER" == release ]]; then
@@ -127,11 +139,18 @@ jobs:
           fi
           # The invoking workflow owns the tier policy, even when releasing
           # an explicitly selected older main revision.
-          if [[ "$TEST_TIER" == release ]]; then
-            git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- release "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
-          else
-            git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
-          fi
+          case "$TEST_TIER" in
+            release)
+              git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- release "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
+              ;;
+            routine)
+              git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
+              ;;
+            focused)
+              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              bash scripts/ci-linux-test-suite.sh focused "$TEST_BINARY" "$TEST_FILTER"
+              ;;
+          esac
       - name: Smoke-test both final LTO executables using the same harness
         if: inputs.tier == 'release'
         shell: bash
@@ -141,4 +160,4 @@ jobs:
           bash scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
