@@ -835,9 +835,6 @@ where
     };
     if split_dwarf {
         let dwo = output.with_extension("dwo");
-        let mut split_dwarf_path = OsString::from("-D_gsplit_dwarf_path=");
-        split_dwarf_path.push(&dwo);
-        common_args.push(split_dwarf_path);
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
             "dwo",
@@ -1656,10 +1653,7 @@ mod test {
             )
         );
         assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert!(
-            common_args.contains(&"-gsplit-dwarf".into())
-                && common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
-        );
+        assert!(common_args.contains(&"-gsplit-dwarf".into()));
         assert!(!msvc_show_includes);
     }
 
