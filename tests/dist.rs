@@ -272,26 +272,13 @@ extern "C" void specific_target_cpp(int *dst, const int *a, const int *b) {
 /// initiating compiler's exact codegen even on a different worker CPU, and
 /// every repeat must hit cache.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-#[cfg_attr(
-    not(feature = "dist-tests"),
-    ignore = "requires isolated native distribution harness"
-)]
-fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
-    system.add_scheduler();
-    system.add_server(&[]);
-    let config = dist_test_sccache_client_cfg(&system);
-    let config_path = root.join("sccache-cfg.json");
-    write_json_cfg(root, "sccache-cfg.json", &config);
-    let cached_config = root.join("sccache-cached-cfg");
-    let _ = stop_local_daemon();
-    start_local_daemon(&config_path, &cached_config);
+fn dist_c_native_target_codegen_and_cache(fixture: &mut WarmDistFixture) -> Result<()> {
+    let case = fixture.case()?;
+    let root = case.root.path();
+    let config_path = &case.config;
+    let cached_config = &case.cached_config;
 
     write_cpu_target_sources(root);
-    let mut replay_pairs = Vec::new();
     for (index, compiler) in ["gcc", "clang", "g++", "clang++"].into_iter().enumerate() {
         let compiler_path = which::which(compiler)?;
         let is_cxx = compiler.ends_with("++");
@@ -327,8 +314,8 @@ fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
                     .arg(root.join(source))
                     .arg("-o")
                     .arg(&output)
-                    .env("SCCACHE_CONF", &config_path)
-                    .env("SCCACHE_CACHED_CONF", &cached_config)
+                    .env("SCCACHE_CONF", config_path)
+                    .env("SCCACHE_CACHED_CONF", cached_config)
                     .output()?;
                 ensure!(
                     result.status.success(),
@@ -370,11 +357,9 @@ fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
                 "{} {case} distributed codegen differs from requesting compiler",
                 compiler_path.display()
             );
-            replay_pairs.push((compile_object()?, first));
+            std::fs::remove_file(&output)?;
+            assert_eq!(compile_object()?, first);
         }
-    }
-    for (actual, expected) in replay_pairs {
-        assert_eq!(actual, expected);
     }
     get_stats(|info| {
         assert_eq!(8, info.stats.dist_compiles.values().sum::<usize>());
@@ -513,42 +498,37 @@ fn prepare_namespace_broker_sources(
 /// shares the real GCC cache identity and remote toolchain. An arbitrary
 /// script that changes flags must retain its exact remote compilation semantics.
 #[cfg(unix)]
-#[test]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_c_compiler_aliases() -> Result<()> {
+fn dist_c_compiler_aliases(fixture: &mut WarmDistFixture) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
     let gcc = which::which("gcc")?;
-    let transparent = root.join("cc");
-    let modifying = root.join("other-cc");
     let script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", gcc.display());
     let modified = format!(
         "#!/bin/sh\nexec '{}' -DWRAPPER_VALUE=42 \"$@\"\n",
         gcc.display()
     );
-    for (file, contents) in [(&transparent, &script), (&modifying, &modified)] {
-        std::fs::write(file, contents)?;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), &root);
-    system.add_scheduler();
-    let _worker = system.add_server(&[]);
-    let mut cfg = harness::sccache_client_cfg();
-    system.configure_client(&mut cfg);
-    cfg.compiler_aliases.0.insert(
-        transparent.clone(),
-        sccache::config::CompilerAlias {
-            compiler: gcc.clone(),
-            blake3: blake3::hash(script.as_bytes()).to_hex().to_string(),
-        },
-    );
-    let config = root.join("sccache-cfg.json");
-    write_json_cfg(&root, "sccache-cfg.json", &cfg);
-    let cached_config = root.join("sccache-cached-cfg");
-    let _ = stop_local_daemon();
-    start_local_daemon(&config, &cached_config);
+    let case = fixture.case_configured(|root, cfg| {
+        let root = root.canonicalize()?;
+        let transparent = root.join("cc");
+        let modifying = root.join("other-cc");
+        for (file, contents) in [(&transparent, &script), (&modifying, &modified)] {
+            std::fs::write(file, contents)?;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+        }
+        cfg.compiler_aliases.0.insert(
+            transparent,
+            sccache::config::CompilerAlias {
+                compiler: gcc.clone(),
+                blake3: blake3::hash(script.as_bytes()).to_hex().to_string(),
+            },
+        );
+        Ok(())
+    })?;
+    let root = case.root.path().canonicalize()?;
+    let transparent = root.join("cc");
+    let modifying = root.join("other-cc");
+    let config = &case.config;
+    let cached_config = &case.cached_config;
     let source = root.join("probe.c");
     let object = root.join("probe.o");
     std::fs::write(
@@ -562,8 +542,8 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
             .arg(&source)
             .arg("-o")
             .arg(&object)
-            .env("SCCACHE_CONF", &config)
-            .env("SCCACHE_CACHED_CONF", &cached_config)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_CACHED_CONF", cached_config)
             .current_dir(&root)
             .output()?)
     };
@@ -1653,6 +1633,19 @@ fn test_dist_rust_warm_artifacts() -> Result<()> {
         ("metadata outputs", rust_metadata_outputs),
         #[cfg(target_os = "linux")]
         ("Windows GNU dlltool", rust_windows_gnu_dlltool),
+    ])
+}
+
+#[test]
+#[cfg_attr(not(feature = "dist-tests"), ignore)]
+fn test_dist_c_driver_contracts() -> Result<()> {
+    run_warm_regressions(&[
+        #[cfg(target_arch = "x86_64")]
+        (
+            "native and explicit CPU codegen",
+            dist_c_native_target_codegen_and_cache,
+        ),
+        ("compiler aliases", dist_c_compiler_aliases),
     ])
 }
 

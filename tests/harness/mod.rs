@@ -845,10 +845,24 @@ impl WarmDistFixture {
     /// # Panics
     /// Panics if fixture configuration or daemon startup fails.
     pub fn case(&mut self) -> anyhow::Result<WarmDistCase<'_>> {
+        self.case_configured(|_, _| Ok(()))
+    }
+
+    /// Start a fresh client after preparing its private configuration.
+    ///
+    /// # Errors
+    /// Returns an error if creating or configuring the case fails.
+    /// # Panics
+    /// Panics if fixture configuration or daemon startup fails.
+    pub fn case_configured(
+        &mut self,
+        configure: impl FnOnce(&Path, &mut sccache::config::FileConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WarmDistCase<'_>> {
         let root = tempfile::tempdir()?;
         let path = root.path();
         let mut cfg = sccache_client_cfg();
         self.system.configure_client(&mut cfg);
+        configure(path, &mut cfg)?;
         let config = path.join("sccache-cfg.json");
         let cached_config = path.join("sccache-cached-cfg");
         write_json_cfg(path, "sccache-cfg.json", &cfg);
