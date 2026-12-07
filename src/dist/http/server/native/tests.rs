@@ -1199,6 +1199,45 @@ fn cancelled_action(
     })
 }
 
+// Measure the extra authenticated round trip separately from admission work.
+#[test]
+#[ignore = "manual timing on an isolated authenticated listener"]
+fn admission_reservation_rpc_latency() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let mut samples = Vec::new();
+        for index in 0..68 {
+            let start = std::time::Instant::now();
+            let reservation = Reservation::open(&client, Duration::from_secs(2))?;
+            let elapsed = start.elapsed();
+            let status = sessions.telemetry()?.tickets.context("ticket snapshot")?;
+            assert_eq!(status.admitting, 1);
+            drop(reservation);
+            assert_eq!(
+                sessions
+                    .telemetry()?
+                    .tickets
+                    .context("ticket snapshot")?
+                    .registered,
+                0
+            );
+            if index >= 4 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "authenticated admission-open: n={}, median={:?}, p95={:?}, min={:?}, max={:?}",
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[60],
+            samples[0],
+            samples[63],
+        );
+        Ok(())
+    })
+}
+
 #[cfg(feature = "dist-client")]
 #[test]
 fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()> {
