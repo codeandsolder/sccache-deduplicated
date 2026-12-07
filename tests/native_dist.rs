@@ -3440,7 +3440,7 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
         "local preflight failed: {}",
         String::from_utf8_lossy(&preflight.stderr)
     );
-    assert!(preflight.stdout.is_empty());
+    assert_eq!(preflight.stdout, [] as [u8; 0]);
     assert!(snapshot.join("resolution").is_file());
     assert!(workspace.join("Cargo.lock").is_file());
     assert!(!socket.exists());
