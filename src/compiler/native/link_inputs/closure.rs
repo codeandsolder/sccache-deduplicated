@@ -278,7 +278,8 @@ impl CommandInputs {
     fn link_paths(&self, cwd: &Path) -> LinkPaths {
         let mut paths = LinkPaths {
             opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
-            archive_projection: !self.information_exit && self.output != LinkOutput::Relocatable
+            archive_projection: !self.information_exit
+                && self.output != LinkOutput::Relocatable
                 && !self.explicit_input_format
                 && !self.observes_archive_layout
                 && self.side_outputs.is_empty(),

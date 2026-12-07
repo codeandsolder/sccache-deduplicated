@@ -1164,6 +1164,8 @@ struct CompilerPlan {
     codegen_only: BTreeSet<TreePath>,
     link_metadata: BTreeSet<TreePath>,
     link_archives: BTreeSet<TreePath>,
+    archive_projections:
+        BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_provenance: bool,
     codegen_provenance: bool,
@@ -1400,6 +1402,17 @@ impl CompilerPlan {
                     |reference| native.client.reference_provider(reference),
                 )?;
                 if !replacements.is_empty() {
+                    self.archive_projections.extend(replacements.iter().map(
+                        |(path, replacement)| {
+                            (
+                                path.clone(),
+                                crate::build_runtime::provenance::ArchiveInputProjection {
+                                    original: replacement.original,
+                                    projected: replacement.projected,
+                                },
+                            )
+                        },
+                    ));
                     let projected = self.inputs[1].replace_file_references(replacements)?;
                     self.replace_link_source(projected)?;
                 }
@@ -1604,6 +1617,7 @@ impl CompilerPlan {
             codegen_only,
             link_metadata,
             link_archives,
+            archive_projections: BTreeMap::new(),
             coordinates,
             rust_provenance,
             codegen_provenance: false,
