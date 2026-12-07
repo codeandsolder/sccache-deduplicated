@@ -269,61 +269,75 @@ mod tests {
         )?;
         let other = package("another", "1.0.0", None)?;
         let mut parent = package("root", "1.0.0", None)?;
+        let abbreviated_git = "same 1.0.0 (git+https://example.invalid/repo?branch=main)";
+        let pinned_git = "same 1.0.0 (git+https://example.invalid/repo?branch=main#0123456789012345678901234567890123456789)";
+        assert_eq!(dependency_reference(&git), abbreviated_git);
         parent.dependencies = vec![
-            dependency_reference(&git),
+            abbreviated_git.into(),
             "same 2.0.0".into(),
             "another".into(),
             "same 1.0.0".into(),
+            pinned_git.into(), // A second reference to the same pin is not a second dependency.
         ];
-        let lock = Lockfile {
+        let mut lock = Lockfile {
             version: Some(4),
-            packages: vec![parent, git, other, registry, local],
+            packages: vec![
+                parent.clone(),
+                git.clone(),
+                other.clone(),
+                registry.clone(),
+                local.clone(),
+            ],
         };
-        let index = LockIndex::new(&lock);
-        let children = index.children(&lock, &lock.packages[0])?;
-        assert_eq!(children.len(), 4);
-        assert_eq!(
-            children
-                .named("same")
-                .indexed()
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>(),
-            [1, 3, 4]
-        );
-        assert_eq!(children.named("another").len(), 1);
-        assert_eq!(children.named("missing").len(), 0);
-        assert_eq!(
-            index
-                .resolve_reference(&lock, "same")
-                .map_err(LockMismatch)?,
-            4
-        );
-        assert_eq!(
-            index
-                .resolve_reference(&lock, "same 1.0.0")
-                .map_err(LockMismatch)?,
-            4
-        );
-        assert_eq!(
-            index
-                .resolve_reference(
-                    &lock,
-                    "same 1.0.0 (git+https://example.invalid/repo?branch=main)"
-                )
-                .map_err(LockMismatch)?,
-            1
-        );
-        assert_eq!(index.resolve_reference(&lock, "same 1.0.0 (git+https://example.invalid/repo?branch=main#0123456789012345678901234567890123456789)").map_err(LockMismatch)?, 1);
-        for invalid in [
-            "same 1.0.0 (git+https://example.invalid/repo?branch=main#wrong)",
-            "same nonsense",
-            "same 1.0.0 ()",
-            "same 3.0.0",
-        ] {
-            assert!(
-                index.resolve_reference(&lock, invalid).is_err(),
-                "{invalid}"
+        // Package ordinals and dependency declaration ordering do not
+        // determine the source identities selected from a lockfile.
+        for _ in 0..lock.packages.len() {
+            let index = LockIndex::new(&lock);
+            let children = index.children(&lock, &parent)?;
+            assert_eq!(children.len(), 4);
+            let same = children.named("same").iter().collect::<Vec<_>>();
+            assert_eq!(same.len(), 3);
+            for expected in [&git, &registry, &local] {
+                assert!(
+                    same.contains(&expected),
+                    "missing exact locked package {expected:?}"
+                );
+            }
+            assert_eq!(
+                children.named("another").iter().collect::<Vec<_>>(),
+                [&other]
             );
+            assert_eq!(children.named("missing").len(), 0);
+            for (reference, expected) in [
+                ("same", &local),
+                ("same 1.0.0", &local),
+                ("same 2.0.0", &registry),
+                (abbreviated_git, &git),
+                (pinned_git, &git),
+            ] {
+                let selected = index
+                    .resolve_reference(&lock, reference)
+                    .map_err(LockMismatch)?;
+                assert_eq!(&lock.packages[selected], expected, "reference {reference}");
+            }
+            for invalid in [
+                "same 1.0.0 (git+https://example.invalid/repo?branch=main#wrong)",
+                "same nonsense",
+                "same 1.0.0 ()",
+                "same 3.0.0",
+            ] {
+                assert!(
+                    index.resolve_reference(&lock, invalid).is_err(),
+                    "{invalid}"
+                );
+            }
+            lock.packages.rotate_left(1);
+            lock.packages
+                .iter_mut()
+                .find(|package| package.name == "root")
+                .unwrap()
+                .dependencies
+                .rotate_left(1);
         }
         Ok(())
     }
@@ -353,7 +367,13 @@ mod tests {
         lock.packages[0].dependencies =
             vec!["same 1.0.0 (registry+https://example.invalid/one)".into()];
         let replacement = LockIndex::new(&lock);
-        assert_eq!(replacement.children(&lock, &lock.packages[0])?.len(), 1);
+        assert_eq!(
+            replacement
+                .children(&lock, &lock.packages[0])?
+                .iter()
+                .collect::<Vec<_>>(),
+            [&lock.packages[1]]
+        );
         Ok(())
     }
 }

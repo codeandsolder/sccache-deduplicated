@@ -9439,16 +9439,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             (OsString::from("-C"), Some(OsString::from("link-arg=a"))),
             (OsString::from("-C"), Some(OsString::from("link-arg=b"))),
         ];
-        let legacy_join = |args: &[(OsString, Option<OsString>)]| {
-            args.iter()
-                .flat_map(|(flag, value)| std::iter::once(flag).chain(value.as_ref()))
-                .fold(OsString::new(), |mut joined, part| {
-                    joined.push(part);
-                    joined
-                })
-        };
-        assert_eq!(legacy_join(&single), legacy_join(&split));
-
+        // The two argument sequences have identical concatenated text but
+        // pass different linker arguments.
         let framed_hash = |args: &[(OsString, Option<OsString>)]| {
             let mut digest = CompilerKeyHasher::new();
             hash_rust_argument_pairs(&mut digest, args.len(), args.iter());
@@ -9471,13 +9463,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let source = [identical];
         let external = [identical];
 
-        // Both old layouts produced the same flat stream of digest bytes.
-        let mut legacy_source = CompilerKeyHasher::new();
-        legacy_source.update(source[0].as_bytes());
-        let mut legacy_external = CompilerKeyHasher::new();
-        legacy_external.update(external[0].as_bytes());
-        assert_eq!(legacy_source.finish(), legacy_external.finish());
-
+        // Equal content does not make an input source an external crate.
         let mut by_source = CompilerKeyHasher::new();
         hash_rust_input_group(&mut by_source, b"rust-sources-v2", &source);
         hash_rust_extern_bindings(&mut by_source, &[]);
