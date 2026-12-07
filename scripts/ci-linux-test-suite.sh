@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The routine gate runs ordinary library/binary unit tests only.
+# The routine gate runs ordinary library/binary unit tests and executable API docs.
 # Release archives optimized tests on the production build runner and runs
 # that exact inventory on the namespace-capable execution runner.
 set -euo pipefail
@@ -9,7 +9,7 @@ set -euo pipefail
 args=(--locked --workspace --target x86_64-unknown-linux-gnu
       --no-default-features
       --features "sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr"
-      --lib --bins)
+      )
 tier="${1:?expected routine or release}"
 case "$tier" in
   routine)
@@ -21,7 +21,7 @@ case "$tier" in
   archive)
     : "${2:?absolute archive path required}"
     [[ "$2" == /* ]]
-    CARGO_BUILD_WARNINGS=deny cargo nextest archive "${args[@]}" --tests \
+    CARGO_BUILD_WARNINGS=deny cargo nextest archive "${args[@]}" --lib --bins --tests \
       --cargo-profile release-shared --profile ci-isolated --archive-file "$2"
     exit
     ;;
@@ -62,6 +62,9 @@ metadata=$(mktemp "$CARGO_TARGET_DIR/.nextest-binaries.XXXXXXXX")
 trap 'rm -f -- "$metadata"' EXIT
 # Deny warnings only when compiling our own test graph, never in the
 # independent Cargo fixtures that intentionally exercise warnings.
-CARGO_BUILD_WARNINGS=deny cargo nextest list "${args[@]}" --list-type binaries-only --message-format json > "$metadata"
+CARGO_BUILD_WARNINGS=deny cargo nextest list "${args[@]}" --lib --bins --list-type binaries-only --message-format json > "$metadata"
 env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
   --run-ignored "$ignored" --no-fail-fast --no-tests=fail -E "$filter"
+# Rustdoc does not participate in Nextest's inventory. Reuse the same target,
+# features and build profile in this job rather than compiling another lane.
+CARGO_BUILD_WARNINGS=deny cargo test "${args[@]}" --doc

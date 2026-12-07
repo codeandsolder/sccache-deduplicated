@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify one build, unchanged tier inventory, and warning policy isolation.
+# Verify a shared build graph, tier inventory, and warning policy isolation.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 scratch=$(mktemp -d)
@@ -8,6 +8,11 @@ mkdir "$scratch/bin" "$scratch/target"
 cat > "$scratch/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$1" == test ]]; then
+  [[ "${CARGO_BUILD_WARNINGS:-}" == deny ]]
+  printf '%s\n' "$@" > "$TEST_SCRATCH/doctests"
+  exit
+fi
 [[ "$1" == nextest ]]
 shift
 case "$1" in
@@ -48,13 +53,17 @@ rg -qx -- '--lib' "$scratch/compile"
 rg -qx -- '--bins' "$scratch/compile"
 if rg -qx -- '--tests' "$scratch/compile"; then exit 1; fi
 rg -qx -- 'default' "$scratch/run"
+rg -qx -- '--doc' "$scratch/doctests"
+# Rustdoc must use the exact same workspace, target, features and profile.
+diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
+rm "$scratch/doctests"
 [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
 bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
 rm "$scratch/compile"
 bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
-[[ ! -e "$scratch/compile" ]]
+[[ ! -e "$scratch/compile" && ! -e "$scratch/doctests" ]]
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
 mkdir -p "$scratch/target/nextest-release/target/nextest" \
@@ -68,5 +77,5 @@ bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
 printf 'peer\ndashboard\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
 [[ ! -e "$scratch/compile" ]]
-printf 'Routine and archived release tests isolate build warnings and reuse one test graph.\n'
+printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
 printf 'Both final executables receive the focused smoke, without rebuilding or rerunning the full contract.\n'
