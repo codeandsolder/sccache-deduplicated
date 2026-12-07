@@ -2467,7 +2467,7 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
                 cwd.join("unit.c"),
                 "#ifdef _gsplit_dwarf_path\n#error synthetic macro leaked\n#endif\nint f(int x) { return x * 7; }\n",
             )?;
-            let relative = PathBuf::from(directory).join("unit.o");
+            let relative = Path::new(directory).join("unit.o");
             let output = if absolute {
                 cwd.join(&relative)
             } else {
