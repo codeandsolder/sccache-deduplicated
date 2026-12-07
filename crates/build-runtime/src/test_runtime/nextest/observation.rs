@@ -19,7 +19,8 @@ use crate::{
 struct Event<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
-    event: &'a str,
+    #[serde(rename = "event")]
+    phase: &'a str,
     name: Option<String>,
     exec_time: Option<f64>,
     nextest: Option<Extra>,
@@ -167,7 +168,7 @@ impl<'a> NextestObserver<'a> {
         );
         match event.kind {
             "suite" => ensure!(
-                matches!(event.event, "started" | "ok" | "failed"),
+                matches!(event.phase, "started" | "ok" | "failed"),
                 "unknown Nextest suite event"
             ),
             "test" => self.test_event(&event)?,
@@ -178,14 +179,14 @@ impl<'a> NextestObserver<'a> {
 
     fn test_event(&mut self, event: &Event<'_>) -> Result<()> {
         let name = event.name.as_deref().context("missing Nextest test name")?;
-        let terminal = matches!(event.event, "ok" | "failed");
+        let terminal = matches!(event.phase, "ok" | "failed");
         let (id, attempts) = self.resolve(name, terminal)?;
         let case = self
             .listing
             .tests
             .get(id)
             .context("unknown observed test")?;
-        match event.event {
+        match event.phase {
             "started" => {
                 ensure!(
                     case.excluded_reason.is_none() || case.ignored,
@@ -210,7 +211,7 @@ impl<'a> NextestObserver<'a> {
                 );
                 self.outcomes.push(ObservedTest {
                     id: id.clone(),
-                    outcome: if event.event == "ok" {
+                    outcome: if event.phase == "ok" {
                         TestOutcome::Passed
                     } else {
                         TestOutcome::Failed
