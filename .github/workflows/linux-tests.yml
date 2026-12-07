@@ -21,9 +21,15 @@ on:
         required: false
         type: string
         default: ""
+      artifact_run:
+        description: Run containing the exact compiled test archive
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   rust:
@@ -48,6 +54,13 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || '1' }}
+          persist-credentials: false
+      - name: Checkout exact release qualification policy
+        if: startsWith(inputs.tier, 'release-')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .release-policy
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
         id: rust
@@ -98,6 +111,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-tests-${{ inputs.ref }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run || github.run_id }}
           path: ${{ runner.temp }}/release-test-inputs
 
       - name: Download production browser assets
@@ -141,7 +156,7 @@ jobs:
           # an explicitly selected older main revision.
           case "$TEST_TIER" in
             release-core|release-final)
-              git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- "$TEST_TIER" "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
+              bash .release-policy/scripts/ci-linux-test-suite.sh "$TEST_TIER" "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
               ;;
             routine)
               git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
