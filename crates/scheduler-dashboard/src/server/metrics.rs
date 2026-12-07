@@ -828,45 +828,90 @@ mod tests {
     }
 
     #[test]
-    fn manifest_is_complete_and_client_cannot_inject_promql() -> Result<()> {
+    fn each_metric_group_has_distinct_usable_panels_and_current_queries() -> Result<()> {
         let panels: Vec<PanelDefinition> = serde_json::from_str(include_str!("../panels.json"))?;
-        assert_eq!(panels.len(), 36);
-        for query in panels.iter().flat_map(|panel| &panel.queries) {
-            for obsolete in [
-                "sccache_cache_tier_",
-                "sccache_cache_level_",
-                "sccache_cache_levels",
-                "sccache_preprocessor_cache_mode",
-                "sccache_cache_size_bytes",
-            ] {
-                assert!(!query.expr.contains(obsolete), "{}", query.expr);
+        let mut titles = std::collections::BTreeSet::new();
+        for panel in &panels {
+            assert!(!panel.title.trim().is_empty());
+            assert!(
+                titles.insert((panel.group, panel.title.as_str())),
+                "duplicate panel {}",
+                panel.title
+            );
+            assert!(
+                !panel.queries.is_empty(),
+                "panel without queries: {}",
+                panel.title
+            );
+            for query in &panel.queries {
+                assert!(!query.expr.trim().is_empty());
+                for obsolete in [
+                    "sccache_cache_tier_",
+                    "sccache_cache_level_",
+                    "sccache_cache_levels",
+                    "sccache_preprocessor_cache_mode",
+                    "sccache_cache_size_bytes",
+                ] {
+                    assert!(!query.expr.contains(obsolete), "{}", query.expr);
+                }
+                for range in crate::TimeRange::ALL {
+                    let view = MetricsView {
+                        group: panel.group,
+                        range,
+                        client: "worker.example".into(),
+                    };
+                    let result = expression(query, &view, Some("scheduler.example.org"));
+                    for token in ["$__", "$client", "$ingress_host"] {
+                        assert!(
+                            !result.contains(token),
+                            "unexpanded {token} in {}",
+                            panel.title
+                        );
+                    }
+                }
             }
         }
-        assert!(
-            panels
-                .iter()
-                .any(|panel| panel.group == crate::MetricGroup::CacheHits)
-        );
-        assert!(
-            panels
-                .iter()
-                .any(|panel| panel.group == crate::MetricGroup::Fleet)
-        );
-        let view = MetricsView {
-            client: "host.*\"} or vector(1) #".into(),
+        for group in [crate::MetricGroup::CacheHits, crate::MetricGroup::Fleet] {
+            assert!(
+                panels
+                    .iter()
+                    .any(|panel| panel.group == group && panel.kind == PanelKind::Timeseries)
+            );
+            assert!(
+                panels
+                    .iter()
+                    .any(|panel| panel.group == group && panel.kind == PanelKind::Stat)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_and_ingress_labels_remain_literals_in_expanded_queries() {
+        let query = QueryDefinition {
+            expr: r#"rate(m{instance=~"$client",host="$ingress_host"}[$__rate_interval]) + increase(m{instance=~"$client"}[$__range])"#.into(),
+            legend: String::new(),
+        };
+        let mut view = MetricsView {
+            range: crate::TimeRange::OneHour,
             ..Default::default()
         };
-        let escaped = quote_client(&view.client);
-        assert!(escaped.contains("\\\\."));
-        let quoted = format!("\"{escaped}\"");
-        let decoded: String = serde_json::from_str(&quoted)?;
-        assert!(decoded.contains("\\.\\*"));
-        assert!(panels.iter().flat_map(|panel| &panel.queries).all(|query| {
-            let result = expression(query, &view, Some("scheduler.example.org"));
-            !result.contains("$__")
-                && !result.contains("$client")
-                && !result.contains("$ingress_host")
-        }));
-        Ok(())
+        assert_eq!(
+            expression(&query, &view, Some("scheduler.example.org")),
+            r#"rate(m{instance=~".*",host="scheduler.example.org"}[300s]) + increase(m{instance=~".*"}[3600s])"#
+        );
+        view.client = r#"node.*"} or vector(1) #$client"#.into();
+        // Both the regex metacharacters and the enclosing query string need
+        // escaping. Substituted text must never undergo another expansion.
+        assert_eq!(
+            expression(&query, &view, Some(r#"ingress"\$__range"#)),
+            r#"rate(m{instance=~"node\\.\\*\"\\} or vector\\(1\\) #\\$client",host="ingress\"\\$__range"}[300s]) + increase(m{instance=~"node\\.\\*\"\\} or vector\\(1\\) #\\$client"}[3600s])"#
+        );
+        view.client = "worker.example".into();
+        view.range = crate::TimeRange::OneDay;
+        assert_eq!(
+            expression(&query, &view, Some("scheduler.example.org")),
+            r#"rate(m{instance=~"worker\\.example",host="scheduler.example.org"}[1200s]) + increase(m{instance=~"worker\\.example"}[86400s])"#
+        );
     }
 }
