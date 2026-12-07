@@ -504,6 +504,10 @@ fn prepare_submission(
     install_panic_location_hook();
     let client = Client::new();
     let session = initialize_server_session(config, notify)?;
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(native) = native_client.native() {
+        native.prepare_recovery()?;
+    }
     match bind_server(
         addr,
         runtime,
@@ -733,6 +737,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             #[cfg(target_os = "linux")]
             shared,
         } = self;
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        let _recovery = service.native_client.native().map(|client| {
+            tokio_util::task::AbortOnDropHandle::new(
+                service.rt.spawn(Arc::clone(client).watch_scheduler()),
+            )
+        });
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         let _live_traces = crate::latency_trace::instance()
             .zip(service.native_client.native())
@@ -3273,6 +3283,7 @@ mod tests {
             request_timeout_secs: 1,
             build_timeout_secs: 60,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: None,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
         });

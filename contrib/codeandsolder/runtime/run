@@ -10,7 +10,7 @@ if [[ ${1:-} == --attempt ]]; then
 fi
 
 usage() {
-    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--update-state PATH] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] -- COMMAND [ARG...]' >&2
+    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--update-state PATH] [--scheduler-state PATH] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] -- COMMAND [ARG...]' >&2
     exit 64
 }
 
@@ -82,8 +82,13 @@ separator=false
 host_toolchain=false
 project_dir=$cwd
 update_state=/etc/sccache/update-state/state
+scheduler_state=/run/sccache-shared/scheduler-state
 while (($#)); do
     case "$1" in
+        --scheduler-state)
+            (($# >= 2)) || usage
+            scheduler_state=$2
+            shift 2 ;;
         --update-state)
             (($# >= 2)) || usage
             update_state=$2
@@ -125,7 +130,7 @@ if [[ $separator != true ]] || (($# == 0)); then usage; fi
 # host's configured scratch filesystem rather than forcing large builds into RAM.
 scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
 [[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
-[[ $update_state == /*/state && $update_state != *,* ]] || usage
+[[ $update_state == /*/state && $update_state != *,* && $scheduler_state == /* ]] || usage
 if [[ -z "$attempt_root" ]]; then
     helper=/usr/local/libexec/sccache-resume
     source_helper="$(dirname "$(dirname "$script")")/sccache-resume"
@@ -153,7 +158,7 @@ if [[ -z "$attempt_root" ]]; then
         exit "$rc"
     }
     trap supervisor_cleanup EXIT
-    resume_main interrupt "$update_state" -- "$script" --attempt "$attempt_root" "${original_args[@]}"
+    resume_main interrupt "$update_state" --scheduler-state "$scheduler_state" -- "$script" --attempt "$attempt_root" "${original_args[@]}"
     exit $?
 fi
 [[ -d "$attempt_root" && -O "$attempt_root" ]] || exit 78

@@ -1695,6 +1695,7 @@ impl Scheduler {
         network: &NetworkSnapshot,
         packages: &Arc<sccache::build_runtime::PackageCatalog>,
     ) -> Result<AllocJobResult> {
+        assignment.scheduler_incarnation = self.job_id_base;
         let (assignment, reservation, guard, assigned_at) = loop {
             // Register before observing capacity to avoid losing a heartbeat
             // or completion between the failed reservation and the wait.
@@ -2657,6 +2658,10 @@ impl SchedulerIncoming for Scheduler {
         dashboard::snapshot(self)
     }
 
+    fn incarnation(&self) -> u64 {
+        self.job_id_base
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Status reports whole CPU slots, rounded upward from validated capacity"
@@ -3267,6 +3272,7 @@ mod scheduler_tests {
             TreeTimestamp, wire::Ticket,
         };
         Ok(NativeAssignment {
+            scheduler_incarnation: 0,
             trace: None,
             ticket: Ticket([42; 32]),
             input_closure: input_blobs.clone().into(),

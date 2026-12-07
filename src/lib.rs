@@ -71,6 +71,10 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(feature = "dist-server")]
     "scheduler-config-v2",
     #[cfg(feature = "dist-server")]
+    "scheduler-incarnation-v1",
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    "scheduler-recovery-state-v1",
+    #[cfg(feature = "dist-server")]
     "worker-config-v2",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-config-v1",

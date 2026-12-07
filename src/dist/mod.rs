@@ -730,6 +730,14 @@ pub struct SchedulerStatusResult {
     pub available_jobs: usize,
 }
 
+/// Authenticated process identity and minimum compute registration state.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulerIncarnation {
+    pub epoch: u64,
+    pub compute_registered: bool,
+}
+
 /// Authoritative scheduler maintenance state. Only a frozen barrier with
 /// no outstanding capabilities allows a coordinated service replacement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -752,6 +760,7 @@ type ExtResult<T, E> = ::std::result::Result<T, E>;
 #[cfg(feature = "dist-server")]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NativeAssignment {
+    pub scheduler_incarnation: u64,
     pub trace: Option<crate::latency_trace::TraceContext>,
     pub ticket: crate::build_runtime::wire::Ticket,
     pub spec: crate::build_runtime::ExecutionSpec,
@@ -1061,6 +1070,9 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     /// # Errors
     /// Scheduler state could not be read.
     fn handle_status(&self) -> ExtResult<SchedulerStatusResult, Error>;
+    /// Opaque identifier of this scheduler process, not its persistent identity.
+    fn incarnation(&self) -> u64;
+
     #[cfg(feature = "scheduler-dashboard")]
     /// # Errors
     /// Scheduler status could not be collected.
@@ -1146,6 +1158,7 @@ pub trait ServerIncoming: Send + Sync {
     /// Worker reservations could not be reconciled.
     fn handle_reconcile_assignments(
         &self,
+        scheduler_incarnation: u64,
         assigned_job_ids: &[JobId],
         heartbeat_started_at: std::time::Instant,
     ) -> ExtResult<usize, Error>;

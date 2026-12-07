@@ -51,6 +51,8 @@ struct DirectEndpoint {
     client: std::sync::Mutex<Option<NativeCacheClient>>,
     auth: DistAuth,
     intermediates: crate::dist::native::result_session::Registry,
+    recovery: std::sync::OnceLock<Arc<crate::dist::native::recovery::Recovery>>,
+
     #[cfg(feature = "dist-server")]
     local_content: Option<crate::dist::native::LocalContent>,
 }
@@ -344,6 +346,8 @@ impl NativeCompilerClient {
                 client: std::sync::Mutex::new(None),
                 auth,
                 intermediates: crate::dist::native::result_session::Registry::default(),
+                recovery: std::sync::OnceLock::new(),
+
                 #[cfg(feature = "dist-server")]
                 local_content: None,
             })),
@@ -790,6 +794,41 @@ impl NativeCompilerClient {
         transport.report_live_traces(report).await
     }
 
+    pub(crate) fn prepare_recovery(&self) -> Result<()> {
+        let Endpoint::Direct(endpoint) = &self.endpoint else {
+            return Ok(());
+        };
+        if let Some(path) = &endpoint.config.scheduler_recovery_state {
+            let recovery = Arc::new(crate::dist::native::recovery::Recovery::new(path.clone())?);
+            anyhow::ensure!(
+                endpoint.recovery.set(recovery).is_ok(),
+                "scheduler recovery already initialized"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn watch_scheduler(self: Arc<Self>) {
+        let Endpoint::Direct(endpoint) = &self.endpoint else {
+            return;
+        };
+        let Some(recovery) = endpoint.recovery.get().cloned() else {
+            return;
+        };
+        loop {
+            let client = Arc::clone(&self);
+            match tokio::task::spawn_blocking(move || client.connect_http()).await {
+                Ok(Ok(client)) => {
+                    recovery.watch(&client).await;
+                    return;
+                }
+                Ok(Err(error)) => debug!("Initial scheduler recovery connection: {error:#}"),
+                Err(error) => warn!("Scheduler recovery connection task: {error:#}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     fn connect_http(&self) -> Result<NativeCacheClient> {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
@@ -824,7 +863,8 @@ impl NativeCompilerClient {
             peer,
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
-        )?;
+        )?
+        .with_recovery(endpoint.recovery.get().cloned());
         #[cfg(feature = "dist-server")]
         let client = client.with_local_content(endpoint.local_content.clone());
         *saved = Some(client.clone());
@@ -2471,6 +2511,7 @@ mod tests {
             request_timeout_secs: 1,
             build_timeout_secs: 60,
             renewal_interval_secs: 1,
+            scheduler_recovery_state: None,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
         });
