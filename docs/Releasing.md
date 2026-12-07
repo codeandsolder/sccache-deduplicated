@@ -50,6 +50,23 @@ build bundle as short-lived workflow artifacts, but skips release tag checks
 and the publication job. The Actions run records the actual qualified source
 and both build and integration execution times.
 
+For a targeted integration change, run only its test target and an explicit
+Nextest selection on a branch (including a PR branch), without the production
+build, archive or release gates:
+
+```sh
+gh workflow run linux-tests.yml \
+  --repo codeandsolder/sccache-deduplicated \
+  --ref <branch> -f test_binary=system \
+  -f 'test_filter=test(=test_sccache_command)'
+```
+
+This manual-only job checks the exact dispatched revision, compiles the chosen
+integration target once with mandatory sccache, and executes the filter in the
+isolated Linux namespace harness. It does not replace routine or complete
+release qualification. Dashboard browser tests still require the verified
+production assets and use the release workflow.
+
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.

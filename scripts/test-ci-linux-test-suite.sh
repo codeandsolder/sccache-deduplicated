@@ -85,6 +85,23 @@ for failed in unit smoke doc; do
 done
 rm "$scratch/doctests"
 [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+# A manual focus compiles only the requested target and runs its filter
+# against that inventory, with build-only warning policy removed.
+rm "$scratch/compile" "$scratch/run" "$scratch/pr-smoke"
+bash scripts/ci-linux-test-suite.sh focused system 'test(=test_sccache_command)'
+rg -qx -- '--test' "$scratch/compile"
+rg -qx -- 'system' "$scratch/compile"
+rg -qx -- 'ci' "$scratch/compile"
+if rg -qx -- '--workspace|--lib|--bins|--tests' "$scratch/compile"; then exit 1; fi
+rg -Fqx -- 'test(=test_sccache_command)' "$scratch/run"
+[[ ! -e "$scratch/pr-smoke" && ! -e "$scratch/doctests" ]]
+[[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
+[[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+rm "$scratch/compile" "$scratch/run"
+for invalid in '../system' dashboard_browser; do
+  if bash scripts/ci-linux-test-suite.sh focused "$invalid" 'all()'; then exit 1; fi
+  [[ ! -e "$scratch/compile" && ! -e "$scratch/run" ]]
+done
 bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
