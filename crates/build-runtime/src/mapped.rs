@@ -675,6 +675,20 @@ impl PreparedFile {
     }
 }
 
+fn open_prepared_file(primary: &PreparedFile, alternatives: &[PreparedFile]) -> Result<File> {
+    match primary.open() {
+        Ok(file) => Ok(file),
+        Err(primary_error) => {
+            for source in alternatives {
+                if let Ok(file) = source.open() {
+                    return Ok(file);
+                }
+            }
+            Err(primary_error.context("all prepared locators for this content are unavailable"))
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PreparedSource {
     File {
@@ -1027,18 +1041,7 @@ impl PreparedContent {
             PreparedSource::File {
                 primary,
                 alternatives,
-            } => match primary.open() {
-                Ok(file) => Ok(OpenedBlob::File(file)),
-                Err(primary_error) => {
-                    for source in alternatives {
-                        if let Ok(file) = source.open() {
-                            return Ok(OpenedBlob::File(file));
-                        }
-                    }
-                    Err(primary_error
-                        .context("all prepared locators for this content are unavailable"))
-                }
-            },
+            } => open_prepared_file(primary, alternatives).map(OpenedBlob::File),
             PreparedSource::Bytes(bytes) => {
                 Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
             }
