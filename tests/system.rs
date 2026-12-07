@@ -2272,7 +2272,7 @@ fn verify_clang_recorded_coordinates(fixture: &mut WarmDistFixture) -> anyhow::R
                 .arg(&compiler)
                 .current_dir(&cwd)
                 .args(["-g", "-gdwarf-5", "-c"]);
-            if index == 1 && name.ends_with(".c") {
+            if index == 1 && !flags.is_empty() {
                 command.args(["-frecord-command-line", "-grecord-command-line"]);
             } else {
                 command.args(flags);
@@ -2283,7 +2283,7 @@ fn verify_clang_recorded_coordinates(fixture: &mut WarmDistFixture) -> anyhow::R
             }
             command.assert().success();
             let bytes = fs::read(cwd.join("record.o"))?;
-            if name.ends_with(".c") {
+            if !flags.is_empty() {
                 let file = object::File::parse(bytes.as_slice())?;
                 let section = file
                     .section_by_name(".GCC.command.line")
