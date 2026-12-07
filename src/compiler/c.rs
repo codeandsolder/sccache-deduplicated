@@ -5428,7 +5428,7 @@ ASSEMBLE("nop");
                 assert_eq!(dependencies, [included.clone(), dependency.clone()]);
             } else {
                 assert!(!contains_inline_assembler_file_directive(&output.stdout));
-                assert!(dependencies.is_empty());
+                assert_eq!(dependencies, [] as [PathBuf; 0]);
             }
         }
         Ok(())
