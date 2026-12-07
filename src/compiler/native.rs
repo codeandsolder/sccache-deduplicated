@@ -2907,11 +2907,12 @@ mod tests {
         // Exercise the capture action without the external linker closure.
         // No host linker is available to this execution.
         if let Some((basename, expected)) = link.inputs.relay()? {
+            let scratch = tempfile::tempdir()?;
             let (capture, capture_plan) = link_capture::LinkCapture::configure(
                 link_plan.clone(),
                 &basename,
                 expected,
-                cwd,
+                scratch.path(),
                 &cache,
             )?;
             let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
@@ -3431,6 +3432,16 @@ mod tests {
     #[test]
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_rust_incremental_reuses_only_validated_work_products() -> Result<()> {
+        verify_native_incremental(false)
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_rust_incremental_split_link_preserves_generated_outputs() -> Result<()> {
+        verify_native_incremental(true)
+    }
+
+    fn verify_native_incremental(split_link: bool) -> Result<()> {
         let sysroot = process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()?;
@@ -3442,7 +3453,11 @@ mod tests {
         std::fs::create_dir(cwd.join("build"))?;
         let args = [
             "--crate-name=input",
-            "--crate-type=rlib",
+            if split_link {
+                "--crate-type=bin"
+            } else {
+                "--crate-type=rlib"
+            },
             "--edition=2024",
             "--emit=link,dep-info",
             "--out-dir=build",
@@ -3452,26 +3467,31 @@ mod tests {
         ]
         .map(OsString::from);
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let plan = |source: &str| -> Result<CompilerPlan> {
-            std::fs::write(cwd.join("input.rs"), source)?;
-            let hashed = hash_test_invocation(
-                &fixture.rt,
-                &fixture.creator,
-                &rustc,
+        let plan = |value: u32| {
+            let main = if split_link {
+                "fn main() { println!(\"{}\", value()); }"
+            } else {
+                ""
+            };
+            incremental_fixture_plan(
+                &fixture,
                 &cwd,
+                &rustc,
                 &args,
                 &environment,
-                &fixture.config,
-            )?;
-            Ok(plan_fixture_compilation(hashed, &cwd, &fixture.config, false, &fixture.digests)?.0)
+                &format!(
+                    "pub fn value() -> u32 {{ {value} }} pub fn other() -> u32 {{ 17 }} {main}"
+                ),
+                split_link,
+            )
         };
-        let first = plan("pub fn value() -> u32 { 42 } pub fn other() -> u32 { 17 }")?;
+        let (first, _) = plan(42)?;
         let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
         fixture
             .rt
             .block_on(baseline.retain_incremental(&fixture.store, Duration::from_secs(60)))?
             .context("missing retained incremental successor")?;
-        let second = plan("pub fn value() -> u32 { 43 } pub fn other() -> u32 { 17 }")?;
+        let (second, warm_link) = plan(43)?;
         assert_ne!(
             first.spec.action_request()?.action_fingerprint()?,
             second.spec.action_request()?.action_fingerprint()?
@@ -3489,11 +3509,26 @@ mod tests {
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
         let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
         assert!(!cold.incremental_seed_used());
-        assert_eq!(
-            warm.successful_result(),
-            cold.successful_result(),
-            "seeded rustc changed the result"
-        );
+        if split_link {
+            let (cold_plan, cold_link) = plan(43)?;
+            verify_incremental_link(
+                &fixture,
+                &cwd,
+                (&second, warm_link.context("missing warm link plan")?, &warm),
+                (
+                    &cold_plan,
+                    cold_link.context("missing cold link plan")?,
+                    &cold,
+                ),
+                &cold_store,
+            )?;
+        } else {
+            assert_eq!(
+                warm.successful_result(),
+                cold.successful_result(),
+                "seeded rustc changed the result"
+            );
+        }
         assert_ne!(
             warm.successful_result(),
             baseline.successful_result(),
@@ -3504,6 +3539,98 @@ mod tests {
             "caller session directory was written"
         );
         Ok(())
+    }
+
+    fn verify_incremental_link(
+        fixture: &CompilerPlanFixture,
+        cwd: &Path,
+        warm: (
+            &CompilerPlan,
+            NativeLink,
+            &crate::build_runtime::CapturedExecution,
+        ),
+        cold: (
+            &CompilerPlan,
+            NativeLink,
+            &crate::build_runtime::CapturedExecution,
+        ),
+        cold_store: &NativeStore,
+    ) -> Result<()> {
+        // The intermediate .rlink includes invocation-specific serialization
+        // and CGU filenames. Qualify the actual linked output and all CGU
+        // object bytes independently until the serialization is normalized.
+        let objects = |result: &crate::build_runtime::CapturedExecution| -> Result<_> {
+            let manifest = result
+                .successful_result()
+                .context("missing generated result")?;
+            let mut blobs = Vec::new();
+            for artifact in manifest.outputs.values() {
+                let Artifact::GeneratedTree(tree) = artifact else {
+                    anyhow::bail!("unexpected codegen result");
+                };
+                for (path, entry) in &tree.entries {
+                    if path.as_bytes().ends_with(b".rcgu.o") {
+                        let TreeEntry::File { blob, .. } = entry else {
+                            anyhow::bail!("expected codegen object file");
+                        };
+                        blobs.push((blob.id, blob.size));
+                    }
+                }
+            }
+            blobs.sort_unstable();
+            ensure!(!blobs.is_empty(), "missing CGU objects");
+            Ok(blobs)
+        };
+        assert_eq!(objects(warm.2)?, objects(cold.2)?);
+        assert_eq!(warm.2.diagnostics(), cold.2.diagnostics());
+        let warm_linked = verify_fixture_link(
+            &warm.1,
+            warm.0,
+            &fixture.store,
+            warm.2,
+            cwd,
+            "input.rs",
+            false,
+        )?;
+        let cold_linked =
+            verify_fixture_link(&cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
+        assert_eq!(
+            warm_linked
+                .iter()
+                .map(|(path, bytes)| (path, ContentId::of(bytes)))
+                .collect::<BTreeMap<_, _>>(),
+            cold_linked
+                .iter()
+                .map(|(path, bytes)| (path, ContentId::of(bytes)))
+                .collect::<BTreeMap<_, _>>(),
+            "seeded link changed final output"
+        );
+        let run = process::Command::new(cwd.join("build/input")).output()?;
+        assert!(run.status.success());
+        assert_eq!(run.stdout, b"43\n");
+        Ok(())
+    }
+
+    fn incremental_fixture_plan(
+        fixture: &CompilerPlanFixture,
+        cwd: &Path,
+        compiler: &Path,
+        args: &[OsString],
+        environment: &[(OsString, OsString)],
+        source: &str,
+        split_link: bool,
+    ) -> Result<(CompilerPlan, Option<NativeLink>)> {
+        std::fs::write(cwd.join("input.rs"), source)?;
+        let hashed = hash_test_invocation(
+            &fixture.rt,
+            &fixture.creator,
+            compiler,
+            cwd,
+            args,
+            environment,
+            &fixture.config,
+        )?;
+        plan_fixture_compilation(hashed, cwd, &fixture.config, split_link, &fixture.digests)
     }
 
     fn verify_rust_compiler_plan(

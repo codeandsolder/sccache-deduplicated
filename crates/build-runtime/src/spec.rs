@@ -672,6 +672,25 @@ mod tests {
     }
 
     #[test]
+    fn incremental_family_accepts_native_clippy_driver() -> Result<()> {
+        let mut action = spec()?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        action.command.executable = BuildPath::new(b"/rust/bin/clippy-driver".to_vec())?;
+        let stock = action
+            .rust_incremental_identity()?
+            .context("stock Clippy family")?;
+        action.command.executable = BuildPath::new(b"/rust/bin/sccache-clippy-driver".to_vec())?;
+        let native = action
+            .rust_incremental_identity()?
+            .context("native Clippy family")?;
+        assert_ne!(stock.family, native.family);
+        Ok(())
+    }
+
+    #[test]
     fn incremental_family_supersedes_versioned_crate_and_generated_artifacts() -> Result<()> {
         let version = |version: &str, dir: &str, metadata: &str| -> Result<ExecutionSpec> {
             let mut action = spec()?;

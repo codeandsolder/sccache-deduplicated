@@ -278,6 +278,12 @@ missing CAS blobs directly from the owner. Discovery and transfer have a
 separate advisory budget bounded by the estimated cold execution cost. A
 missing, incompatible or uneconomic seed does not prevent cold execution.
 Successful imports supersede the receiver’s older head using its local
-generation ordering. Cross-worker supersession notifications and scheduler
-affinity remain separate work; a compatible local head is preferred without
-probing other nodes.
+generation ordering. A compatible local head avoids remote payload discovery,
+but the worker observes remote predecessor stamps before compilation.
+After a newly compiled successor is committed, the scheduler verifies its
+current incarnation and forwards exact predecessor retirement notices.
+The pair (tree ID, node-local generation) makes delayed and replayed
+notifications harmless; a durable per-family watermark prevents an older
+in-flight execution from resurrecting an evicted head. Only observed peers
+are retired; disconnected peers and failed notifications require later
+reconciliation. Scheduler affinity remains separate work.

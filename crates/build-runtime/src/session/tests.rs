@@ -3251,8 +3251,8 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     let source = sender
         .open_available_blob(blob)?
         .context("leased seed missing")?;
-    let received = receiver.stage_expected(blob, source)?;
-    let imported = receiver.publish_tree_pinned(&read.manifest, vec![received])?;
+    let staged = receiver.stage_expected(blob, source)?;
+    let imported = receiver.publish_tree_pinned(&read.manifest, vec![staged])?;
     receiver.remember_incremental(identity, receiver.begin_incremental()?, imported)?;
     assert_eq!(
         receiver
@@ -3286,6 +3286,7 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     service.inputs_staged(ticket, worker)?;
     assert!(run(service.open_incremental(ticket, worker))?.is_none());
     service.fail(ticket, worker)?;
+    drop(service);
     Ok(())
 }
 
@@ -3388,5 +3389,6 @@ fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<
     assert_eq!(receiver.incremental_head(identity.family)?, Some(successor));
     assert_eq!(run(service.supersede_incremental(worker, notice))?, 0);
     service.fail(ticket, worker)?;
+    drop(service);
     Ok(())
 }

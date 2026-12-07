@@ -1448,7 +1448,7 @@ printf '%s\n' "$source" > "$state/previous"
 /// Supply the actual compiler, loader closure and standard-library inputs to
 /// the same native sandbox used for worker compilation. No Cargo compilation
 /// or compiler invocation outside that sandbox is needed for the test.
-fn incremental_rustc_root(store: &NativeStore) -> Result<TreeId> {
+fn incremental_rustc_root(store: &NativeStore, driver: &str) -> Result<TreeId> {
     let query = |arg: &str| -> Result<PathBuf> {
         let output = Command::new("rustc").args(["--print", arg]).output()?;
         ensure!(output.status.success(), "rustc query failed");
@@ -1456,14 +1456,14 @@ fn incremental_rustc_root(store: &NativeStore) -> Result<TreeId> {
     };
     let sysroot = query("sysroot")?;
     let libdir = query("target-libdir")?;
-    let rustc = sysroot.join("bin/rustc");
+    let rustc = sysroot.join("bin").join(driver);
     let shell = shell_root(store)?;
     let mut manifest = store
         .lookup_tree(shell)?
         .context("missing base")?
         .manifest()
         .clone();
-    let mut files = BTreeMap::from([(PathBuf::from("compiler/bin/rustc"), rustc.clone())]);
+    let mut files = BTreeMap::from([(PathBuf::from("compiler/bin").join(driver), rustc.clone())]);
     let dependencies = Command::new("ldd").arg(&rustc).output()?;
     ensure!(
         dependencies.status.success(),
@@ -1571,14 +1571,15 @@ fn inspect_incremental_archive(result: &CapturedExecution) -> Result<()> {
 fn incremental_rustc_fixture(
     temp: &Path,
     store: &NativeStore,
+    driver: &str,
     extra: &[&str],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
-    let base = incremental_rustc_root(store)?;
+    let base = incremental_rustc_root(store, driver)?;
     let (mut spec, mut policy) =
         shell_output_fixture(temp, base, ContentId::of(b"rustc incremental"), b"")?;
     policy.timeout = Duration::from_secs(120);
     policy.max_result_bytes = 16 * 1024 * 1024;
-    spec.command.executable = BuildPath::new(b"/compiler/bin/rustc".to_vec())?;
+    spec.command.executable = BuildPath::new(format!("/compiler/bin/{driver}").into_bytes())?;
     spec.command.cwd = BuildPath::new(b"/out/nested".to_vec())?;
     // The relocated fixture has no host loader cache.
     spec.command
@@ -1694,6 +1695,7 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     let (mut spec, mut policy) = incremental_rustc_fixture(
         temp.path(),
         &store,
+        "rustc",
         &[
             "--crate-name=incremental_probe",
             "-Ccodegen-units=16",
@@ -1748,6 +1750,7 @@ async fn incremental_rustc_loads_previous_version_across_source_trees() -> Resul
     let (mut spec, policy) = incremental_rustc_fixture(
         temp.path(),
         &store,
+        "rustc",
         &[
             "--crate-name=incremental_version",
             "-Cmetadata=stable_version_identity",
@@ -1786,5 +1789,62 @@ async fn incremental_rustc_loads_previous_version_across_source_trees() -> Resul
     assert!(warm.incremental_seed_used());
     assert_eq!(warm.successful_result(), cold.successful_result());
     assert_ne!(warm.successful_result(), first.successful_result());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires nightly Clippy, Linux Bubblewrap and ldd"]
+async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (mut spec, policy) = incremental_rustc_fixture(
+        temp.path(),
+        &store,
+        "clippy-driver",
+        &[
+            "--crate-name=lint_probe",
+            "-Wclippy::needless_return",
+            "--emit=metadata=/out/nested/object",
+        ],
+    )?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    let source_mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |body: &str, loaded: bool| -> Result<CapturedExecution> {
+        fs::write(
+            source.join("source.rs"),
+            format!(
+                "#![no_std]\npub fn value() -> u32 {{ {body} }}\npub fn unchanged() -> u32 {{ return 17; }}\n"
+            ),
+        )?;
+        spec.mounts
+            .insert(source_mount.clone(), store.capture_tree(&source)?.id());
+        let mut invocation = spec.clone();
+        invocation.command.arguments.push(if loaded {
+            b"-Zassert-incr-state=loaded".to_vec()
+        } else {
+            b"-Zassert-incr-state=not-loaded".to_vec()
+        });
+        execute_rustc_test(&invocation, &store, &policy)
+    };
+    let cold = run("43", false)?;
+    let mut first = run("return 42;", false)?;
+    first
+        .retain_incremental(&store, Duration::from_secs(60))
+        .await?
+        .context("missing retained Clippy successor")?;
+    let warm = run("43", true)?;
+    assert!(warm.incremental_seed_used());
+    assert_eq!(warm.successful_result(), cold.successful_result());
+    let mut diagnostics = String::new();
+    warm.open_blob(warm.diagnostics().1.context("missing lint diagnostics")?.id)?
+        .read_to_string(&mut diagnostics)?;
+    assert!(
+        diagnostics.contains("clippy::needless-return"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains("return 17"));
+    assert!(!diagnostics.contains("return 42"));
+    assert_ne!(warm.diagnostics(), first.diagnostics());
     Ok(())
 }

@@ -314,7 +314,10 @@ impl ExecutionSpec {
             .next()
             .unwrap_or(executable);
         ensure!(
-            matches!(driver, b"rustc" | b"clippy-driver"),
+            matches!(
+                driver,
+                b"rustc" | b"clippy-driver" | b"sccache-clippy-driver"
+            ),
             "private incremental session requires a Rust compiler"
         );
         let directory = RUST_INCREMENTAL_DIRECTORY.as_bytes();

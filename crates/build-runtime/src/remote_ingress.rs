@@ -451,10 +451,10 @@ impl RemoteTreeOffers {
             match tokio::time::timeout_at(deadline, active.join_next()).await {
                 Ok(Some(Ok((worker, Ok(reply))))) => replies.push((worker, reply)),
                 Ok(Some(Ok((_, Err(error))))) => {
-                    log::debug!("incremental peer control unavailable: {error:#}")
+                    log::debug!("incremental peer control unavailable: {error:#}");
                 }
                 Ok(Some(Err(error))) => {
-                    log::debug!("incremental peer control task failed: {error:#}")
+                    log::debug!("incremental peer control task failed: {error:#}");
                 }
                 _ => break,
             }
