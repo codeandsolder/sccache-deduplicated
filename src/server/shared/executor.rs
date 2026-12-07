@@ -208,7 +208,7 @@ async fn compile(
         &[],
         None,
         aliases.clone(),
-        Some(memos.digest_provider()),
+        Some(memos),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
         Some(Arc::new(
             crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
@@ -229,14 +229,6 @@ async fn compile(
         aliases,
     );
 
-    #[cfg(all(
-        feature = "dist-client",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    let service = service.with_compiler_probes(Arc::new(
-        crate::compiler::probe_memo::ProbeMemo::shared(memos),
-    ));
     let (response, finished) = service.compile_direct(compile.clone()).await?;
     let result = match response {
         CompileResponse::CompileStarted => finished.context("accepted compile has no result"),

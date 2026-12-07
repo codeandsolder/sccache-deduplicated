@@ -11,6 +11,11 @@ pub(super) struct Admission {
     _permit: Option<Arc<RemotePermit>>,
     timeout: Duration,
     output_limit: u64,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    probes: Option<Arc<super::probe_memo::ProbeMemo>>,
 }
 
 impl Default for Admission {
@@ -19,6 +24,11 @@ impl Default for Admission {
             _permit: None,
             timeout: Duration::from_secs(7200),
             output_limit: 1 << 30,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            probes: None,
         }
     }
 }
@@ -32,7 +42,21 @@ impl Admission {
             _permit: permit.map(Arc::new),
             timeout: Duration::from_secs(policy.build_timeout_secs),
             output_limit: policy.max_result_bytes,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            probes: None,
         }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn with_probes(mut self, probes: Arc<super::probe_memo::ProbeMemo>) -> Self {
+        self.probes = Some(probes);
+        self
     }
 
     pub(super) async fn scope<F: Future>(&self, future: F) -> F::Output {
@@ -44,15 +68,32 @@ impl Admission {
 // still use the configured deadline and output budget. Do not retain a
 // preparation permit across a potentially reentrant compiler wrapper.
 pub async fn limit_detection<F: Future>(
-    policy: &crate::protocol::NativeNamespacePolicy,
+    client: &super::NativeCompilerClient,
     future: F,
 ) -> F::Output {
-    Admission::new(None, policy).scope(future).await
+    let admission = Admission::new(None, client.namespace_policy());
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let admission = admission.with_probes(client.compiler_probes());
+    admission.scope(future).await
 }
 
 tokio::task_local! {
     static ADMISSION: Admission;
     static CANCELLATION: CancellationToken;
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
+    ADMISSION
+        .try_with(|admission| admission.probes.clone())
+        .ok()
+        .flatten()
 }
 
 pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
