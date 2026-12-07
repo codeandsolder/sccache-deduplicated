@@ -5083,18 +5083,26 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 pub fn hash_arguments(m: &mut CompilerKeyHasher, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     m.delimiter(b"c-argv-v1");
     m.update(&(arguments.len() as u128).to_le_bytes());
-    let mut literal_operand = false;
-    for arg in arguments {
-        let bytes = arg.as_encoded_bytes();
-        if literal_operand {
-            hash_length_prefixed(m, bytes);
-            literal_operand = false;
-        } else {
-            let normalized = strip_basedirs_from_arg(bytes, basedirs);
-            hash_length_prefixed(m, &normalized);
-            literal_operand = matches!(bytes, b"-D" | b"/D" | b"-U" | b"/U");
-        }
+    for argument in canonical_argument_bytes(arguments, basedirs) {
+        hash_length_prefixed(m, &argument);
     }
+}
+
+fn canonical_argument_bytes<'a>(
+    arguments: &'a [OsString],
+    basedirs: &'a [Vec<u8>],
+) -> impl Iterator<Item = Cow<'a, [u8]>> {
+    let mut literal_operand = false;
+    arguments.iter().map(move |argument| {
+        let bytes = argument.as_encoded_bytes();
+        let literal = std::mem::take(&mut literal_operand);
+        if literal {
+            Cow::Borrowed(bytes)
+        } else {
+            literal_operand = matches!(bytes, b"-D" | b"/D" | b"-U" | b"/U");
+            strip_basedirs_from_arg(bytes, basedirs)
+        }
+    })
 }
 
 /// Distinguish length and payload even when arbitrary, non-UTF8 bytes occur.
@@ -5326,24 +5334,23 @@ impl<'a> HashKeyParams<'a> {
         let digest = m.finish();
         if crate::server::activity::trace_context().is_some() {
             let fields = self.input_evidence();
-            super::input_evidence::emit("c-input-details-v3", digest, fields);
+            super::input_evidence::emit("c-input-details-v4", digest, fields);
         }
         digest
     }
 
     fn input_evidence(&self) -> Vec<(String, ContentId)> {
         use super::input_evidence::indexed_fields;
-        let digest = ContentId::of;
-        let arguments = self.arguments.iter().map(|argument| {
-            digest(&strip_basedirs_from_arg(
-                argument.as_encoded_bytes(),
-                self.basedirs,
-            ))
-        });
+        let canonical = canonical_argument_bytes(self.arguments, self.basedirs).collect::<Vec<_>>();
+        let arguments = canonical.iter().map(|bytes| ContentId::of(bytes));
         let auxiliary = self.extra_hashes.iter().copied();
         indexed_fields("arguments", arguments)
             .into_iter()
             .chain(indexed_fields("auxiliary", auxiliary))
+            .chain(super::input_evidence::c_option_families(
+                self.arguments,
+                &canonical,
+            ))
             .collect()
     }
 }
@@ -5373,6 +5380,55 @@ mod test {
         assert_eq!(original[2], different_args[2]);
         assert_eq!(&original[..2], &different_aux[..2]);
         assert_ne!(original[2], different_aux[2]);
+    }
+
+    #[test]
+    fn c_evidence_identifies_option_changes_without_positional_noise() {
+        let fields = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, &args, b"source")
+                .input_evidence()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        let base = fields(&[
+            "-O2",
+            "-Wall",
+            "-D",
+            "VALUE=/private/path",
+            "-mavx",
+            "-mno-avx",
+        ]);
+        let inserted = fields(&[
+            "-O2",
+            "-Wextra",
+            "-Wall",
+            "-D",
+            "VALUE=/private/path",
+            "-mavx",
+            "-mno-avx",
+        ]);
+        assert_eq!(base["option/-O"], inserted["option/-O"]);
+        assert_eq!(base["option/-D"], inserted["option/-D"]);
+        assert_eq!(base["option/-Wall"], inserted["option/-Wall"]);
+        assert!(!base.contains_key("option/-Wextra"));
+        assert!(inserted.contains_key("option/-Wextra"));
+        let changed = fields(&[
+            "-O3",
+            "-Wall",
+            "-D",
+            "VALUE=/other/path",
+            "-mno-avx",
+            "-mavx",
+        ]);
+        for family in ["option/-O", "option/-D", "option/-mavx"] {
+            assert_ne!(base[family], changed[family]);
+        }
+        assert_eq!(base["option/-Wall"], changed["option/-Wall"]);
+        assert!(
+            base.keys()
+                .all(|label| !label.contains("VALUE") && !label.contains("private"))
+        );
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
