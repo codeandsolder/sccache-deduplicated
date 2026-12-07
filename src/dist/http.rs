@@ -1762,8 +1762,13 @@ mod server {
             path: &str,
             request: &T,
         ) -> Result<R> {
-            self.worker_control_until(worker, path, request, Instant::now() + ASSIGN_JOB_TIMEOUT)
-                .await
+            self.worker_control_until(
+                worker,
+                path,
+                request,
+                Instant::now() + sccache_timing::timeouts().cluster_assignment(),
+            )
+            .await
         }
 
         async fn worker_control_until<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
