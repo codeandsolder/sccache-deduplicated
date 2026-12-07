@@ -40,19 +40,17 @@ run_interruptible() {
     setsid --wait "$@" <&0 &
     pid=$!
     (
+        # A read/write pipe with no producer provides a builtin timed wait.
+        # Avoid spawning a shell and a sleep process on every observation.
+        exec {delay}<> <(:)
         while kill -0 "$pid" 2>/dev/null; do
-            if [[ $(read_generation "$state") != "$generation" ]]; then
-                kill -TERM -- "-$pid" 2>/dev/null || true
-                # A child which ignores TERM cannot retain the old attempt
-                # forever. Give the runtime its normal cleanup opportunity.
-                for _ in {1..20}; do
-                    kill -0 "$pid" 2>/dev/null || break
-                    sleep .05
-                done
-                kill -KILL -- "-$pid" 2>/dev/null || true
+            if ! IFS= read -r current < "$state" || [[ "$current" != "$generation" ]]; then
+                # Maintenance is deliberately disruptive. Runtime cleanup
+                # is owned by the surviving supervisor, not this attempt.
+                kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
                 break
             fi
-            sleep .05
+            IFS= read -r -t .05 -u "$delay" _ || true
         done
     ) &
     watcher=$!

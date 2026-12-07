@@ -15,10 +15,6 @@ DIST_SERVICE="${SCCACHE_AUTOUPDATE_DIST_SERVICE:-sccache-dist-worker.service}"
 SCHEDULER_SERVICE="${SCCACHE_AUTOUPDATE_SCHEDULER_SERVICE:-sccache-dist-scheduler.service}"
 SCHEDULER_PROXY_SOCKET="${SCCACHE_AUTOUPDATE_SCHEDULER_PROXY_SOCKET:-sccache-scheduler-loopback.socket}"
 SCHEDULER_PROXY_SERVICE="${SCCACHE_AUTOUPDATE_SCHEDULER_PROXY_SERVICE:-sccache-scheduler-loopback.service}"
-DIST_SERVICES=("$DIST_SERVICE")
-if [[ "$SCHEDULER_SERVICE" != "$DIST_SERVICE" ]]; then
-    DIST_SERVICES+=("$SCHEDULER_SERVICE")
-fi
 DRAIN="${SCCACHE_AUTOUPDATE_DRAIN:-/dev/shm/sccache-maintenance-drain}"
 CLIENT_UDS="${SCCACHE_AUTOUPDATE_CLIENT_UDS:-/run/sccache-jan/sccache.sock}"
 CLIENT_PORT="${SCCACHE_AUTOUPDATE_CLIENT_PORT:-}"
@@ -26,7 +22,6 @@ ROOT_CLIENT_PORT="${SCCACHE_AUTOUPDATE_ROOT_CLIENT_PORT:-4227}"
 NATIVE_ROOT_PORT="${SCCACHE_AUTOUPDATE_NATIVE_ROOT_PORT:-4237}"
 OPENWRT_ROOT_PORT="${SCCACHE_AUTOUPDATE_OPENWRT_ROOT_PORT:-4238}"
 STRICT_LOCAL_PORT="${SCCACHE_AUTOUPDATE_STRICT_LOCAL_PORT:-4228}"
-CLIENT_SERVICES=("$LOCAL_SERVICE" "$ROOT_LOCAL_SERVICE" "$NATIVE_ROOT_SERVICE" "$OPENWRT_ROOT_SERVICE" "$STRICT_LOCAL_SERVICE")
 SCHEDULER_CONFIG=/etc/sccache/client-shared.toml
 SCHEDULER_SERVICE_CONFIG=/etc/sccache-dist/scheduler.conf
 WORKER_SERVICE_CONFIG=/etc/sccache-dist/server.conf
@@ -34,10 +29,6 @@ NODE_SERVICE_CONFIG=/etc/sccache/node.toml
 node_mode=0
 node_has_worker=0
 DASHBOARD_LINK=/var/lib/sccache-dashboard/current
-dashboard_required=0
-if [[ -r "$SCHEDULER_SERVICE_CONFIG" ]] && rg -q '^\s*\[dashboard\]\s*(#.*)?$' "$SCHEDULER_SERVICE_CONFIG"; then
-    dashboard_required=1
-fi
 
 dashboard_matches() {
     (( dashboard_required == 0 )) && return 0
@@ -66,6 +57,39 @@ REQUIRED_CAPABILITIES="${SCCACHE_AUTOUPDATE_REQUIRED_CAPABILITIES:-peer,direct-m
 VERIFY_METRICS="${SCCACHE_AUTOUPDATE_VERIFY_METRICS:-1}"
 METRICS_QUERY_URL="${SCCACHE_AUTOUPDATE_METRICS_QUERY_URL:-}"
 METRICS_VERIFY_SECONDS="${SCCACHE_AUTOUPDATE_METRICS_VERIFY_SECONDS:-}"
+
+# A remote participant must use its own host configuration, not the
+# controller's systemd environment. Read assignments as data, never shell.
+host_settings=/etc/sccache/release-update.conf
+host_settings_loaded=0
+if [[ -e "$host_settings" ]]; then
+    [[ -f "$host_settings" && ! -L "$host_settings" &&
+       "$(stat -c '%u:%a' "$host_settings")" =~ ^0:(600|644)$ ]] || {
+        echo 'sccache-release-update: invalid host settings ownership or mode' >&2
+        exit 78
+    }
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        case "$key" in
+            ''|'#'*) continue ;;
+            REPO|TAG_PREFIX|STATE_DIR|CACHE_DIR|LIVE|LOCAL_SERVICE|ROOT_LOCAL_SERVICE|NATIVE_ROOT_SERVICE|OPENWRT_ROOT_SERVICE|STRICT_LOCAL_SERVICE|DIST_SERVICE|SCHEDULER_SERVICE|SCHEDULER_PROXY_SOCKET|SCHEDULER_PROXY_SERVICE|DRAIN|CLIENT_UDS|CLIENT_PORT|ROOT_CLIENT_PORT|NATIVE_ROOT_PORT|OPENWRT_ROOT_PORT|STRICT_LOCAL_PORT|LOCK|NATIVE_BUNDLE_ROOT|EXPECTED_RUST_TOOLCHAIN|EXPECTED_ROLLOUT_EPOCH|SMOKE_RUSTC|VERIFY_DIST_SMOKE|REQUIRED_CAPABILITIES|VERIFY_METRICS|METRICS_QUERY_URL|METRICS_VERIFY_SECONDS)
+                printf -v "$key" '%s' "$value"
+                ;;
+            *) printf 'sccache-release-update: unknown host setting %s\n' "$key" >&2; exit 78 ;;
+        esac
+    done < "$host_settings"
+    host_settings_loaded=1
+fi
+
+DIST_SERVICES=("$DIST_SERVICE")
+if [[ "$SCHEDULER_SERVICE" != "$DIST_SERVICE" ]]; then
+    DIST_SERVICES+=("$SCHEDULER_SERVICE")
+fi
+CLIENT_SERVICES=("$LOCAL_SERVICE" "$ROOT_LOCAL_SERVICE" "$NATIVE_ROOT_SERVICE" "$OPENWRT_ROOT_SERVICE" "$STRICT_LOCAL_SERVICE")
+dashboard_required=0
+if [[ -r "$SCHEDULER_SERVICE_CONFIG" ]] && rg -q '^\s*\[dashboard\]\s*(#.*)?$' "$SCHEDULER_SERVICE_CONFIG"; then
+    dashboard_required=1
+fi
+
 
 capabilities_satisfy_requirements() {
     local capabilities="$1"
@@ -175,6 +199,10 @@ case "${1:-}" in
     --plan-only) MODE=plan ;;
     --fleet-participant)
         [[ $# == 2 && ( "$2" == scheduler || "$2" == origin ) ]] || exit 2
+        (( host_settings_loaded )) || {
+            echo 'sccache-release-update: provision /etc/sccache/release-update.conf for fleet updates' >&2
+            exit 78
+        }
         fleet_role=$2
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
@@ -862,23 +890,29 @@ rollback() {
     fi
     echo "sccache-release-update: update failed (rc=$rc), rolling back" >&2
 
+    local stop_failed=0
     if (( client_services_touched )); then
         if (( root_local_was_active )); then
-            interrupt_service "$ROOT_LOCAL_SERVICE" >/dev/null 2>&1 || true
+            interrupt_service "$ROOT_LOCAL_SERVICE" >/dev/null 2>&1 || stop_failed=1
         fi
         if (( native_root_was_active )); then
-            interrupt_service "$NATIVE_ROOT_SERVICE" >/dev/null 2>&1 || true
+            interrupt_service "$NATIVE_ROOT_SERVICE" >/dev/null 2>&1 || stop_failed=1
         fi
         if (( openwrt_root_was_active )); then
-            interrupt_service "$OPENWRT_ROOT_SERVICE" >/dev/null 2>&1 || true
+            interrupt_service "$OPENWRT_ROOT_SERVICE" >/dev/null 2>&1 || stop_failed=1
         fi
         if (( strict_local_was_active )); then
-            interrupt_service "$STRICT_LOCAL_SERVICE" >/dev/null 2>&1 || true
+            interrupt_service "$STRICT_LOCAL_SERVICE" >/dev/null 2>&1 || stop_failed=1
         fi
-        interrupt_service "$LOCAL_SERVICE" >/dev/null 2>&1 || true
+        interrupt_service "$LOCAL_SERVICE" >/dev/null 2>&1 || stop_failed=1
     fi
     if (( dist_services_touched )); then
-        stop_dist_services >/dev/null 2>&1 || true
+        stop_dist_services >/dev/null 2>&1 || stop_failed=1
+    fi
+
+    if (( stop_failed )); then
+        echo "sccache-release-update: rollback could not stop all consumers; generation remains closed; snapshot: $backup_dir" >&2
+        exit "$rc"
     fi
 
     if (( binary_touched )); then

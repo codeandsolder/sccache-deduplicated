@@ -21,6 +21,9 @@ mkdir -p "$root"/{bin,state,etc/sccache-dist,etc/sccache,services,cache,run}
 mkdir "$root/etc/sccache/update-state"
 printf 'ready initial\n' > "$root/etc/sccache/update-state/state"
 chmod 0644 "$root/etc/sccache/update-state/state"
+# The participant reads the same local config when reached through SSH.
+printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > "$root/etc/sccache/release-update.conf"
+chmod 0600 "$root/etc/sccache/release-update.conf"
 printf "fixture node\n" > "$root/etc/sccache/node.toml"
 chmod 0600 "$root/etc/sccache/node.toml"
 cp /etc/{passwd,group,nsswitch.conf} "$root/etc/"
@@ -356,7 +359,30 @@ echo 'Failure after metadata rename rolls back the whole accepted generation'
 if "$updater" --verify-running-metrics 1 > "$root/metrics-unavailable.log" 2>&1; then exit 1; fi
 [[ -f "$root/metrics-checked" ]]
 rm "$root/metrics-checked"
+# Exercise interruption by the real updater, not by manually changing the
+# generation. The original process must resume without an idle queue.
+cat > "$root/build-attempt" <<'BUILD'
+#!/bin/bash
+set -euo pipefail
+root=$1
+printf 'attempt\n' >> "$root/build-attempts"
+if [[ ! -e "$root/build-completed" ]]; then
+    printf 'completed bytes\n' > "$root/build-completed"
+    touch "$root/build-running"
+    while :; do sleep 1; done
+fi
+[[ $(<"$root/build-completed") == 'completed bytes' ]]
+printf 'resumed bytes\n' > "$root/build-resumed"
+BUILD
+chmod +x "$root/build-attempt"
+"$root/sccache-resume" interrupt /etc/sccache/update-state/state -- "$root/build-attempt" "$root" > "$root/build-resume.log" 2>&1 &
+build_pid=$!
+for _ in {1..100}; do [[ -e "$root/build-running" ]] && break; sleep .02; done
+[[ -e "$root/build-running" ]]
 run_update > "$root/success.log" 2>&1
+wait "$build_pid"
+[[ $(wc -l < "$root/build-attempts") == 2 && $(<"$root/build-resumed") == 'resumed bytes' ]]
+echo 'Active build interrupted by actual updater and automatically resumed'
 [[ ! -e "$root/metrics-checked" && -f "$root/scheduler-start-verified" && -f "$root/worker-start-verified" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
     '.schema == 2 and .source_sha == $sha and .binary_sha256 == $client and (.dist_binary_sha256 == null) and .dist_protocol == "5" and (.checksums | length > 0)' \

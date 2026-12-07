@@ -125,7 +125,7 @@ if [[ $separator != true ]] || (($# == 0)); then usage; fi
 # host's configured scratch filesystem rather than forcing large builds into RAM.
 scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
 [[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
-[[ $update_state == /* && $update_state != *,* ]] || usage
+[[ $update_state == /*/state && $update_state != *,* ]] || usage
 if [[ -z "$attempt_root" ]]; then
     helper=/usr/local/libexec/sccache-resume
     source_helper="$(dirname "$(dirname "$script")")/sccache-resume"
