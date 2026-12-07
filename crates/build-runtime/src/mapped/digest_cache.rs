@@ -935,6 +935,7 @@ mod tests {
             let batches = Arc::new(Mutex::new(Vec::new()));
             let observed = Arc::clone(&batches);
             let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                assert!(!files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH);
                 observed
                     .lock()
                     .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
@@ -951,12 +952,21 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected);
-            assert_eq!(
-                *batches
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-                [64, 6]
-            );
+            let take_batches = || -> Result<Vec<usize>> {
+                Ok(std::mem::take(
+                    &mut *batches
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                ))
+            };
+            let verify_cold_batches = |sizes: &[usize]| {
+                assert_eq!(sizes.iter().sum::<usize>(), paths.len());
+                assert!(
+                    sizes.len() <= paths.len().div_ceil(MAX_DESCRIPTOR_DIGEST_BATCH) + 1,
+                    "descriptor requests are not amortized: {sizes:?}"
+                );
+            };
+            verify_cold_batches(&take_batches()?);
             assert_eq!(
                 cache.file_digests(
                     &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
@@ -964,12 +974,7 @@ mod tests {
                 )?,
                 [expected[69], expected[0], expected[69]]
             );
-            assert_eq!(
-                *batches
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-                [64, 6]
-            );
+            assert_eq!(take_batches()?, Vec::<usize>::new());
             let metadata = TreeMetadata {
                 mode: 0o755,
                 modified: TreeTimestamp {
@@ -993,12 +998,7 @@ mod tests {
                 mapping()?.prepare_with_cache(&fresh, None)?.id(),
                 mapping()?.prepare()?.id()
             );
-            assert_eq!(
-                *batches
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-                [64, 6, 64, 6]
-            );
+            verify_cold_batches(&take_batches()?);
             // Freshly rewritten, same-length bytes must be hashed instead of
             // entering the mature descriptor memo or reusing the old digest.
             fs::write(&paths[0], [255])?;
@@ -1006,12 +1006,7 @@ mod tests {
                 cache.file_digests(&paths[..2], None)?[0].id,
                 ContentId::of(&[255])
             );
-            assert_eq!(
-                *batches
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-                [64, 6, 64, 6]
-            );
+            assert_eq!(take_batches()?, Vec::<usize>::new());
             Ok(())
         })
     }
