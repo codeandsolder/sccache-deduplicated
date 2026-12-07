@@ -305,7 +305,7 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
 * `SCCACHE_NONCACHEABLE_LOG` explicitly opt in to a JSONL diagnostic file containing the raw arguments, working directory and rejection details for non-cacheable compiler invocations. Treat the file as sensitive; ordinary debug/trace logging does not dump these arguments or environment variables.
 
-When request trace export is configured, failed compile root spans include the reported exit code or signal and a bounded (4 KiB) excerpt of compiler stderr; abandoned requests include the bounded abort reason. These diagnostics may include source excerpts or paths. Trace storage should have the same access controls as compiler logs. Successful compiler output and compiler stdout are not exported. The dashboard exposes the diagnostic only in request detail.
+When request trace export is configured, failed compile and declared command root spans include the reported exit code or signal and a bounded (4 KiB) excerpt of stderr; abandoned requests include the bounded abort reason. Caller-owned requests transmit this evidence only on their final observation, not on phase heartbeats. These diagnostics may include source excerpts or paths. Trace storage should have the same access controls as compiler logs. Successful compiler output and compiler stdout are not exported. The dashboard exposes the diagnostic only in request detail.
 
 ### Transparent compiler launchers
 

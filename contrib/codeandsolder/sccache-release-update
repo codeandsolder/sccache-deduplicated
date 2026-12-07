@@ -44,6 +44,7 @@ MODE=apply
 fleet_role=
 transaction=
 fleet_decision=
+protocol_transition=
 participant_uncertain=0
 selected_tag=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
@@ -253,7 +254,7 @@ case "${1:-}" in
     --check-only) MODE=check ;;
     --plan-only) MODE=plan ;;
     --fleet-participant)
-        [[ ( $# == 3 || $# == 4 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
+        [[ ( $# == 3 || $# == 4 || $# == 5 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
         (( host_settings_loaded )) || {
             echo 'sccache-release-update: provision /etc/sccache/release-update.conf for fleet updates' >&2
             exit 78
@@ -262,14 +263,19 @@ case "${1:-}" in
         transaction=$3
         selected_tag=${4:-}
         [[ -z "$selected_tag" || "$selected_tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
+        protocol_transition=${5:-}
+        if [[ -n "$protocol_transition" ]]; then
+            [[ "$selected_tag" =~ ^sccache-ci-[a-f0-9]{40}$ && "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ && "${protocol_transition%:*}" != "${protocol_transition#*:}" ]] || exit 2
+        fi
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
         ;;
-    --fleet-recover|--fleet-open)
+    --fleet-recover|--fleet-open|--fleet-quiesce)
         [[ $# == 3 && "$2" =~ ^[0-9a-f-]{36}$ && ( "$3" == commit || "$3" == abort ) ]] || exit 2
         MODE=${1#--fleet-}
         transaction=$2
         fleet_decision=$3
+        [[ "$MODE" != quiesce || "$fleet_decision" == abort ]] || exit 2
         (( host_settings_loaded )) || exit 78
         ;;
     --verify-running-metrics)
@@ -277,7 +283,7 @@ case "${1:-}" in
         verify_metrics_heartbeat "$2"
         exit $?
         ;;
-    *) echo "usage: $0 [--timeouts FILE] [--check-only|--plan-only|--fleet-participant ROLE TRANSACTION [TAG]|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--timeouts FILE] [--check-only|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
 esac
 
 if [[ "$MODE" == check ]]; then
@@ -299,7 +305,7 @@ fi
 
 mkdir -p "$STATE_DIR" "$CACHE_DIR" "$(dirname "$LOCK")"
 exec 9>"$LOCK"
-if [[ "$MODE" == recover || "$MODE" == open ]]; then
+if [[ "$MODE" == recover || "$MODE" == open || "$MODE" == quiesce ]]; then
     flock -w 300 9 || exit 75
 else
     flock -n 9 || { [[ -z "$fleet_role" ]] && exit 0; exit 75; }
@@ -352,11 +358,13 @@ participant_prepare() {
             staged+="${staged_configs[$role]}"$'\n'
         done
     fi
-    jq -n --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
+    local watchdog_active=0
+    if systemctl is-active --quiet sccache-dist-worker-watchdog.timer; then watchdog_active=1; fi
+    jq -n --arg protocol_transition "$protocol_transition" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
         --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
         --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
-        --argjson dashboard "$dashboard_required" --argjson node "$node_mode" --argjson topology "$topology" \
-        '{snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,dashboard:$dashboard,node:$node,topology:$topology,
+        --argjson node "$node_mode" --argjson topology "$topology" \
+        '{protocol_transition:$protocol_transition,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
           active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
           staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
     participant_phase prepared
@@ -414,8 +422,22 @@ participant_join() {
     if ! acquire_client_drain; then phase_send REFUSED; return 75; fi
     participant_locked=1
     participant_phase closed
+    # Once the generation closes, only coordinator recovery may restart
+    # either wire generation. Set uncertainty before acknowledging CLOSED.
+    if [[ -n "$protocol_transition" ]]; then participant_uncertain=1; fi
     phase_send CLOSED
-    phase_expect ACTIVATE || return 75
+    if [[ -n "$protocol_transition" ]]; then
+        phase_expect STOP || return 75
+        participant_phase stopping
+        protocol_stop_generation
+        participant_phase stopped
+        phase_send STOPPED
+        # Other hosts may still be stopping; the scheduler also has to
+        # activate before non-scheduler origins receive ACTIVATE.
+        phase_expect ACTIVATE 900 || return 75
+    else
+        phase_expect ACTIVATE || return 75
+    fi
     participant_phase activating
 }
 
@@ -426,9 +448,9 @@ participant_finish() {
     # decision may choose rollback. EOF, timeout and signals are uncertainty.
     participant_uncertain=1
     phase_send ACTIVATED
-    IFS= read -r -t 300 command || return 75
+    IFS= read -r -t 900 command || return 75
     if [[ "$command" == ABORT ]]; then
-        participant_uncertain=0
+        [[ -n "$protocol_transition" ]] || participant_uncertain=0
         return 75
     fi
     [[ "$command" == COMMIT ]] || return 75
@@ -437,6 +459,7 @@ participant_finish() {
     participant_uncertain=0
     phase_send COMMITTED
     phase_expect OPEN || return 75
+    if [[ -n "$protocol_transition" ]]; then protocol_cleanup_fence; fi
     release_client_drain
     participant_phase opened-commit
     phase_send OPENED
@@ -520,6 +543,72 @@ interrupt_service() {
 }
 
 
+# A persistent fence blocks automatic service activation across reboot, even
+# when the old binary remains installed. It is local to this transaction;
+# only the coordinator's activation/recovery command removes the marker.
+protocol_fence=/etc/sccache/update-state/protocol-stopped
+protocol_units() {
+    printf '%s\n' "$SCHEDULER_PROXY_SOCKET" sccache-dist-worker-watchdog.timer \
+        "$SCHEDULER_PROXY_SERVICE" sccache-dist-worker-watchdog.service \
+        "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE" | awk '!seen[$0]++'
+}
+protocol_fence_content() {
+    printf '# sccache fleet protocol %s\n[Unit]\nConditionPathExists=!%s\n' "$transaction" "$protocol_fence"
+}
+protocol_stop_generation() {
+    local unit dropin load directory
+    while IFS= read -r unit; do
+        [[ "$unit" =~ ^[a-zA-Z0-9_.@-]+\.(service|socket|timer)$ ]] || return 1
+        load=$(systemctl show -p LoadState --value "$unit") || return 1
+        [[ "$load" != not-found ]] || continue
+        directory="/etc/systemd/system/$unit.d"
+        [[ ! -L "$directory" ]] || return 1
+        [[ -d "$directory" ]] || install -d -m 0755 "$directory" || return 1
+        dropin="$directory/zz-sccache-wire-fence.conf"
+        if [[ -e "$dropin" || -L "$dropin" ]]; then
+            [[ -f "$dropin" && ! -L "$dropin" ]] && cmp -s "$dropin" <(protocol_fence_content) || return 1
+        else
+            protocol_fence_content | durable_text "$dropin" || return 1
+        fi
+    done < <(protocol_units)
+    if [[ -e "$protocol_fence" || -L "$protocol_fence" ]]; then
+        [[ -f "$protocol_fence" && ! -L "$protocol_fence" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+    else
+        printf '%s\n' "$transaction" | durable_text "$protocol_fence" || return 1
+    fi
+    systemctl daemon-reload || return 1
+    while IFS= read -r unit; do
+        load=$(systemctl show -p LoadState --value "$unit") || return 1
+        [[ "$load" != not-found ]] || continue
+        case "$unit" in
+            *.socket|*.timer) systemctl stop "$unit" || return 1 ;;
+            *) interrupt_service "$unit" || return 1 ;;
+        esac
+        if systemctl is-active --quiet "$unit"; then return 1; fi
+    done < <(protocol_units)
+}
+protocol_allow_start() {
+    if [[ -e "$protocol_fence" || -L "$protocol_fence" ]]; then
+        [[ -f "$protocol_fence" && ! -L "$protocol_fence" && $(<"$protocol_fence") == "$transaction" ]] || return 1
+        rm -f -- "$protocol_fence" || return 1
+        sync "$(dirname "$protocol_fence")" || return 1
+    fi
+}
+protocol_cleanup_fence() {
+    local unit dropin
+    [[ ! -e "$protocol_fence" && ! -L "$protocol_fence" ]] || return 1
+    while IFS= read -r unit; do
+        dropin="/etc/systemd/system/$unit.d/zz-sccache-wire-fence.conf"
+        if [[ -e "$dropin" || -L "$dropin" ]]; then
+            [[ -f "$dropin" && ! -L "$dropin" ]] && cmp -s "$dropin" <(protocol_fence_content) || return 1
+            rm -f -- "$dropin" || return 1
+            sync "$(dirname "$dropin")" || return 1
+            rmdir "$(dirname "$dropin")" 2>/dev/null || true
+        fi
+    done < <(protocol_units)
+    systemctl daemon-reload
+}
+
 replace_peer_config() (
     local source="$1" destination="$2" directory temporary
     directory="$(dirname -- "$destination")"
@@ -588,6 +677,21 @@ recover_participant() {
     phase=$(<"$participant_dir/phase")
     plan="$participant_dir/plan.json"
     [[ -f "$plan" ]] || return 1
+    protocol_transition=$(jq -er '.protocol_transition // ""' "$plan") || return 1
+    if [[ "$MODE" == quiesce ]]; then
+        [[ -n "$protocol_transition" ]] || return 1
+        case "$phase" in
+            prepared|closing) [[ "$marker" != "updating $transaction" ]] && return 0 ;;
+            rolled_back|opened-abort) return 0 ;;
+            committed|opened-commit) return 1 ;;
+        esac
+        [[ "$marker" == "updating $transaction" ]] || return 1
+        # The controller collects this acknowledgement from every host before
+        # starting any rollback generation (including the scheduler).
+        protocol_stop_generation || return 1
+        participant_phase rollback-stopped
+        return
+    fi
     case "$phase:$fleet_decision" in
         opened-commit:commit|opened-abort:abort) return 0 ;;
         opened-*:*|committed:abort|rolled_back:commit) return 1 ;;
@@ -597,6 +701,7 @@ recover_participant() {
             committed:commit|rolled_back:abort) ;;
             *) return 1 ;;
         esac
+        if [[ -n "$protocol_transition" ]]; then protocol_cleanup_fence || return 1; fi
         if [[ "$marker" == "updating $transaction" ]]; then
             update_generation=$transaction
             publish_generation ready
@@ -641,18 +746,23 @@ recover_participant() {
         [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" ]] || return 1
     else
         expected=$(jq -er .original "$plan")
-        if [[ "$phase" == activating || "$phase" == activated ]] && [[ $(jq -er .changed "$plan") == 1 ]]; then
+        if [[ -n "$protocol_transition" && "$phase" != rollback-stopped && "$phase" != rolled_back ]]; then
+            return 1
+        fi
+        if [[ "$phase" == activating || "$phase" == activated || "$phase" == rollback-stopped ]] && [[ $(jq -er .changed "$plan") == 1 ]]; then
             [[ "$snapshot" == "$STATE_DIR/backups/"* && -d "$snapshot" ]] || return 1
             # Disable activation sockets first. Repeating this recovery after
             # a crash is safe even if some units or files already rolled back.
-            for unit in "$SCHEDULER_PROXY_SOCKET" "$SCHEDULER_PROXY_SERVICE" "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE"; do
-                [[ " ${active[*]} " == *" $unit "* ]] || continue
-                if [[ "$unit" == *.socket ]]; then
-                    systemctl stop "$unit" || return 1
-                else
-                    interrupt_service "$unit" || return 1
-                fi
-            done
+            if [[ -z "$protocol_transition" ]]; then
+                for unit in "$SCHEDULER_PROXY_SOCKET" "$SCHEDULER_PROXY_SERVICE" "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE"; do
+                    [[ " ${active[*]} " == *" $unit "* ]] || continue
+                    if [[ "$unit" == *.socket ]]; then
+                        systemctl stop "$unit" || return 1
+                    else
+                        interrupt_service "$unit" || return 1
+                    fi
+                done
+            fi
             if [[ -f "$snapshot/sccache" ]]; then
                 if ! cmp -s "$snapshot/sccache" "$LIVE"; then
                     replace_peer_config "$snapshot/sccache" "$LIVE" || return 1
@@ -664,14 +774,9 @@ recover_participant() {
                 destination=${config_paths[$role]}
                 replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
             done < <(jq -r '.configs[]' "$plan")
-            if [[ $(jq -er .dashboard "$plan") == 1 ]]; then
-                if [[ -L "$snapshot/dashboard-current" ]]; then
-                    cp -aT --remove-destination "$snapshot/dashboard-current" "$DASHBOARD_LINK" || return 1
-                else
-                    rm -f -- "$DASHBOARD_LINK" || return 1
-                fi
-                sync "$(dirname "$DASHBOARD_LINK")" || return 1
-            fi
+            # Embedded dashboard updates never modify the retired external
+            # asset tree or symlink. Restoring the original scheduler config
+            # and binary restores the original dashboard as well.
             if [[ -f "$snapshot/release.json" ]]; then
                 replace_peer_config "$snapshot/release.json" "$state_file" || return 1
             else
@@ -686,6 +791,7 @@ recover_participant() {
     if [[ -n "$expected" ]]; then
         [[ $(sha256sum "$LIVE" | cut -d' ' -f1) == "$expected" ]] || return 1
     fi
+    if [[ -n "$protocol_transition" ]]; then protocol_allow_start || return 1; fi
     for unit in "${active[@]}"; do
         systemctl start "$unit" || return 1
         systemctl is-active --quiet "$unit" || return 1
@@ -710,6 +816,9 @@ recover_participant() {
         for _ in $(seq 1 100); do scheduler_reachable && break; sleep .05; done
         scheduler_reachable || return 1
     fi
+    if [[ -n "$protocol_transition" && $(jq -er .watchdog_active "$plan") == 1 ]]; then
+        systemctl start sccache-dist-worker-watchdog.timer || return 1
+    fi
     if [[ "$fleet_decision" == commit ]]; then
         participant_phase committed
     else
@@ -717,7 +826,7 @@ recover_participant() {
     fi
 }
 
-if [[ "$MODE" == recover || "$MODE" == open ]]; then
+if [[ "$MODE" == recover || "$MODE" == open || "$MODE" == quiesce ]]; then
     recover_participant
     exit $?
 fi
@@ -1091,6 +1200,7 @@ activate_node_topology() {
 
 if [[ "$candidate_sha" == "$live_sha" ]] &&
    "$LIVE" --peer verify-dashboard >/dev/null && managed_processes_match "$candidate_sha"; then
+    [[ -z "$protocol_transition" ]] || exit 75
     [[ "$MODE" != apply ]] || record_full_state
     if [[ -n "$NODE_TRACE_SOURCE" ]] && (( ! node_mode )); then
         if [[ "$MODE" == plan ]]; then
@@ -1148,7 +1258,17 @@ if (( ${#ACTIVE_DIST_SERVICES[@]} > 0 || node_has_worker )); then
 fi
 # An empty queue does not make an incompatible wire version safe. Refuse an
 # uncoordinated transition even if the local worker has already been stopped.
-if [[ -x "$LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
+if [[ -n "$protocol_transition" ]]; then
+    old_epoch=$(jq -er .build "$state_file" | sed -n 's/^rollout_epoch=//p')
+    old_cache=$(jq -er .build "$state_file" | sed -n 's/^cache_epoch=//p')
+    new_cache=$(sed -n 's/^cache_epoch=//p' "$release_dir/build.txt")
+    [[ "$current_dist_protocol:$dist_protocol" == "$protocol_transition" &&
+       "$old_epoch" =~ ^[1-9][0-9]*$ && "$old_epoch" -lt "$rollout_epoch" &&
+       "$old_cache" =~ ^[1-9][0-9]*$ && "$old_cache" == "$new_cache" ]] || {
+        echo 'sccache-release-update: protocol transition requires exact old/new wire versions, newer rollout epoch and unchanged cache epoch' >&2
+        exit 1
+    }
+elif [[ -x "$LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
     echo "sccache-release-update: installed protocol ${current_dist_protocol:-unknown} != candidate $dist_protocol; coordinated migration required" >&2
     exit 1
 fi
@@ -1422,25 +1542,27 @@ fi
 
 # Stop all affected consumers before publishing the single executable.
 # A failed worker stop must leave the client and installed inode untouched.
-if (( dist_was_active )); then
+if [[ -z "$protocol_transition" ]] && (( dist_was_active )); then
     dist_services_touched=1
     stop_dist_services
 fi
 
-client_services_touched=1
-if (( root_local_was_active )); then
-    interrupt_service "$ROOT_LOCAL_SERVICE"
+if [[ -z "$protocol_transition" ]]; then
+    client_services_touched=1
+    if (( root_local_was_active )); then
+        interrupt_service "$ROOT_LOCAL_SERVICE"
+    fi
+    if (( native_root_was_active )); then
+        interrupt_service "$NATIVE_ROOT_SERVICE"
+    fi
+    if (( openwrt_root_was_active )); then
+        interrupt_service "$OPENWRT_ROOT_SERVICE"
+    fi
+    if (( strict_local_was_active )); then
+        interrupt_service "$STRICT_LOCAL_SERVICE"
+    fi
+    interrupt_service "$LOCAL_SERVICE"
 fi
-if (( native_root_was_active )); then
-    interrupt_service "$NATIVE_ROOT_SERVICE"
-fi
-if (( openwrt_root_was_active )); then
-    interrupt_service "$OPENWRT_ROOT_SERVICE"
-fi
-if (( strict_local_was_active )); then
-    interrupt_service "$STRICT_LOCAL_SERVICE"
-fi
-interrupt_service "$LOCAL_SERVICE"
 for role in "${prepared_configs[@]}"; do
     # Refuse to overwrite any concurrent operator edit.
     config_path="${peer_config_paths[$role]}"
@@ -1455,6 +1577,10 @@ binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
 sync "$(dirname "$LIVE")"
 
+if [[ -n "$protocol_transition" ]]; then
+    [[ $(<"$protocol_fence") == "$transaction" ]]
+    protocol_allow_start
+fi
 if (( dist_was_active )); then
     start_dist_services
     wait_ready "${update_timeouts[readiness_seconds]}" scheduler_reachable
@@ -1484,6 +1610,10 @@ if (( strict_local_was_active )); then
     systemctl start "$STRICT_LOCAL_SERVICE"
     wait_ready "${update_timeouts[readiness_seconds]}" tcp_ready 127.0.0.1 "$STRICT_LOCAL_PORT"
     systemctl is-active --quiet "$STRICT_LOCAL_SERVICE"
+fi
+
+if [[ -n "$protocol_transition" && $(jq -er .watchdog_active "$participant_dir/plan.json") == 1 ]]; then
+    systemctl start sccache-dist-worker-watchdog.timer
 fi
 
 # Readiness and durable receipt are the last reversible operations. The

@@ -19,7 +19,7 @@ use crate::{
     },
     client::{CompileObserver, connect_to_server},
     dist::native::{NativeBuildSource, broker::ActionSubmission},
-    protocol::{CompileFinished, CompileIdentity, NativeCompileReport, NativeStage},
+    protocol::{CompileIdentity, NativeCompileReport, NativeStage},
     session::IpcSession,
 };
 
@@ -295,12 +295,12 @@ fn run(path: &Path) -> Result<i32> {
             successful: result.output.status.success(),
             duration: started.elapsed(),
         });
-        crate::server::activity::finished(&CompileFinished {
-            native: vec![report],
-            retcode: result.output.status.code(),
-            signal: result.output.status.signal(),
-            ..CompileFinished::default()
-        });
+        crate::server::activity::finished_status(
+            &[report],
+            result.output.status.code(),
+            result.output.status.signal(),
+            &result.output.stderr,
+        );
         Ok(result)
     }))?;
     std::io::stdout().lock().write_all(&result.output.stdout)?;
