@@ -168,3 +168,34 @@ fn shadow_comparison_requires_preexecution_attempt_binding() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn managed_cargo_leases_preserve_nextest_admission_and_reported_outcomes() -> Result<()> {
+    let mut input = listing();
+    let suite = &mut input["rust-suites"]["package::integration"];
+    suite["binary-path"] = json!("/leases/intermediates/debug/build/package/out/integration");
+    suite["testcases"]["excluded"]["ignored"] = json!(true);
+    let listing = NextestInventory::parse(&serde_json::to_vec(&input)?)?;
+    assert_eq!(
+        listing.binaries["package::integration"].executable,
+        std::path::Path::new("/leases/intermediates/debug/build/package/out/integration")
+    );
+    let mut observer = NextestObserver::new(&listing)?;
+    observer.ingest(br#"{"type":"suite","event":"started","test_count":3}"#)?;
+    // Nextest 0.9.152 can report a start for an ignored case without a
+    // separate terminal test event, accounting for it in the suite summary.
+    ingest(&mut observer, "started", "excluded")?;
+    ingest(&mut observer, "started", "run")?;
+    ingest(&mut observer, "started", "ignored_but_requested")?;
+    ingest(&mut observer, "ok", "run")?;
+    ingest(&mut observer, "failed", "ignored_but_requested#2")?;
+    observer.ingest(br#"{"type":"suite","event":"failed","passed":1,"failed":1,"ignored":1}"#)?;
+    let report = observer.finish(false)?;
+    assert!(report.missing.is_empty());
+    assert_eq!(report.tests.len(), 2);
+    assert_eq!(report.tests[0].id.name, "ignored_but_requested");
+    assert_eq!(report.tests[0].outcome, TestOutcome::Failed);
+    assert_eq!(report.tests[0].attempts, 2);
+    assert_eq!(report.tests[1].outcome, TestOutcome::Passed);
+    Ok(())
+}

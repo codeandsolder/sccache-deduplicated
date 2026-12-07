@@ -183,7 +183,9 @@ sccache --native-nextest-observe listing.json report.json 67108864 -- [same buil
 ```
 
 Use a fresh report path. Supply the actual profile, features, target and
-filter arguments to both commands. The second command invokes Nextest once
+filter arguments to both commands. Managed Cargo may place test binaries in
+leases outside its nominal target directory; their reported absolute paths
+are delivery coordinates, not native execution authority. The second command invokes Nextest once
 with its structured reporter, forwarding stdout/stderr and returning its
 actual exit code. The optional JSON observation retains exact admitted
 test IDs, terminal status, retry count, final-attempt duration and missing

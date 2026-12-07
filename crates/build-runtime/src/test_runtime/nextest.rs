@@ -97,7 +97,9 @@ impl NextestInventory {
     ///
     /// # Errors
     /// Invalid/missing fields, unknown listing states, inconsistent test counts
-    /// or paths outside the target directory are rejected.
+    /// or invalid absolute paths are rejected. Managed Cargo may lease
+    /// executables outside its nominal target directory; listing paths
+    /// are delivery coordinates, not authority to execute an action.
     pub fn parse(json: &[u8]) -> Result<Self> {
         let listing: Listing = serde_json::from_slice(json).context("decode Nextest inventory")?;
         let target = listing
@@ -118,11 +120,8 @@ impl NextestInventory {
             validate_absolute(&suite.binary_path)?;
             validate_absolute(&suite.cwd)?;
             ensure!(
-                suite
-                    .binary_path
-                    .strip_prefix(target)
-                    .is_ok_and(|path| !path.as_os_str().is_empty()),
-                "Nextest executable outside target directory"
+                suite.binary_path.file_name().is_some() && suite.binary_path != target,
+                "invalid Nextest executable path"
             );
             ensure!(
                 [
@@ -318,7 +317,9 @@ mod tests {
             ("status", json!("future-state")),
             ("binary-id", json!("wrong")),
             ("binary-path", json!("/workspace/target/../outside")),
-            ("binary-path", json!("/outside")),
+            ("binary-path", json!("relative/executable")),
+            ("binary-path", json!("/")),
+            ("binary-path", json!("/workspace/target")),
             ("testcases", json!(null)),
         ] {
             let mut input = listing();
