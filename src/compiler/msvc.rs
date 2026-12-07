@@ -62,9 +62,12 @@ impl CCompilerImpl for Msvc {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, self.is_clang)
+        match effective_arguments(arguments, env_vars) {
+            Ok(arguments) => parse_arguments(&arguments, cwd, self.is_clang),
+            Err(reason) => CompilerArguments::CannotCache(reason, None),
+        }
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -526,6 +529,55 @@ fn dash_clang_append(arg: OsString, args: &mut Vec<OsString>) {
     let mut a = OsString::from("-clang:");
     a.push(arg);
     args.push(a);
+}
+
+fn cl_environment_matches(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
+pub(super) fn cl_environment_name(key: &OsStr) -> bool {
+    cl_environment_matches(key, "CL") || cl_environment_matches(key, "_CL_")
+}
+
+fn cl_environment_arguments(
+    environment: &[(OsString, OsString)],
+    name: &str,
+) -> std::result::Result<Vec<OsString>, &'static str> {
+    let Some((_, value)) = environment
+        .iter()
+        .rev()
+        .find(|(key, _)| cl_environment_matches(key, name))
+    else {
+        return Ok(Vec::new());
+    };
+    let value = value
+        .to_str()
+        .ok_or("invalid CL or _CL_ environment encoding")?;
+    // The driver accepts the first '#' in each environment token as '='.
+    // The same substitution must not be applied to explicit argv or @files.
+    Ok(SplitMsvcResponseFileArgs {
+        file_content: value,
+    }
+    .map(|token| OsString::from(token.replacen('#', "=", 1)))
+    .collect())
+}
+
+fn effective_arguments<'a>(
+    arguments: &'a [OsString],
+    environment: &[(OsString, OsString)],
+) -> std::result::Result<std::borrow::Cow<'a, [OsString]>, &'static str> {
+    let mut prefix = cl_environment_arguments(environment, "CL")?;
+    let suffix = cl_environment_arguments(environment, "_CL_")?;
+    if prefix.is_empty() && suffix.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(arguments));
+    }
+    prefix.extend_from_slice(arguments);
+    prefix.extend(suffix);
+    Ok(std::borrow::Cow::Owned(prefix))
 }
 
 #[expect(
@@ -1042,7 +1094,12 @@ pub fn preprocess_cmd<T>(
         .args(&parsed_args.dependency_args)
         .args(&parsed_args.common_args)
         .env_clear()
-        .envs(env_vars.to_vec())
+        .envs(
+            env_vars
+                .iter()
+                .filter(|(name, _)| !cl_environment_name(name))
+                .map(|(name, value)| (name, value)),
+        )
         .current_dir(cwd);
 
     if is_clang {
@@ -1224,7 +1281,13 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compil
         Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(executable)?,
             arguments,
-            env_vars: dist::osstring_tuples_to_strings(env_vars)?,
+            env_vars: dist::osstring_tuples_to_strings(
+                &env_vars
+                    .iter()
+                    .filter(|(name, _)| !cl_environment_name(name))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?,
             cwd: path_transformer.as_dist(cwd)?,
         })
     })();
@@ -2851,6 +2914,68 @@ mod test {
         } else {
             assert_compile_command_declared(&command?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cl_environment_is_folded_once_with_driver_precedence() -> Result<()> {
+        let f = TestFixture::new();
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: true,
+            version: None,
+        };
+        let env = vec![
+            (
+                "CL".into(),
+                r#"/DVALUE#1 /DOTHER#2#3 /I"some path" /O1"#.into(),
+            ),
+            ("_CL_".into(), "/DVALUE#5 /Foother.obj /O2".into()),
+            ("INCLUDE".into(), "sdk".into()),
+        ];
+        let args = ovec!["/c", "/DVALUE=9", "/Fofoo.obj", "foo.c"];
+        let expected = ovec![
+            "/DVALUE=1",
+            "/DOTHER=2#3",
+            "/Isome path",
+            "/O1",
+            "/c",
+            "/DVALUE=9",
+            "/Fofoo.obj",
+            "foo.c",
+            "/DVALUE=5",
+            "/Foother.obj",
+            "/O2"
+        ];
+        let CompilerArguments::Ok(parsed) = msvc.parse_arguments(&args, f.tempdir.path(), &env)
+        else {
+            bail!("CL environment was not parsed");
+        };
+        assert_eq!(
+            CompilerArguments::Ok(parsed.clone()),
+            super::parse_arguments(&expected, f.tempdir.path(), true)
+        );
+        assert_eq!(parsed.outputs["obj"].path, Path::new("other.obj"));
+        let mut transformer = dist::PathTransformer::new();
+        let native = generate_native_command(CCompileContext {
+            path_transformer: &mut transformer,
+            executable: &f.bins[0],
+            parsed_args: &parsed,
+            cwd: f.tempdir.path(),
+            env_vars: &env,
+            native_resolution: None,
+            native_source: false,
+        })?;
+        assert_eq!(
+            native.env_vars,
+            vec![("INCLUDE".to_owned(), "sdk".to_owned())]
+        );
+        assert!(
+            native
+                .arguments
+                .windows(2)
+                .any(|args| args == ["/O1", "/O2"])
+        );
         Ok(())
     }
 

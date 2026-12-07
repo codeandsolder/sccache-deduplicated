@@ -1801,11 +1801,16 @@ where
             intent,
             creator,
             cwd,
-            env_vars,
+            mut env_vars,
             pool,
             session,
             ..
         } = context;
+        // CL options are already present in the parsed action. They must not
+        // change toolchain probes or be reapplied by the worker.
+        if self.compiler.kind() == CCompilerKind::Msvc {
+            env_vars.retain(|(name, _)| !super::msvc::cl_environment_name(name));
+        }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let original_environment = native_identity.then(|| env_vars.clone());
         let env_vars = if native_identity {
@@ -4634,9 +4639,17 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 pub fn hash_arguments(m: &mut CompilerKeyHasher, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     m.delimiter(b"c-argv-v1");
     m.update(&(arguments.len() as u128).to_le_bytes());
+    let mut literal_operand = false;
     for arg in arguments {
-        let normalized = strip_basedirs_from_arg(arg.as_encoded_bytes(), basedirs);
-        hash_length_prefixed(m, &normalized);
+        let bytes = arg.as_encoded_bytes();
+        if literal_operand {
+            hash_length_prefixed(m, bytes);
+            literal_operand = false;
+        } else {
+            let normalized = strip_basedirs_from_arg(bytes, basedirs);
+            hash_length_prefixed(m, &normalized);
+            literal_operand = matches!(bytes, b"-D" | b"/D" | b"-U" | b"/U");
+        }
     }
 }
 
