@@ -160,7 +160,7 @@ fn input_hash_ranges_bound_only_installed_toolchain_batches() {
     // Avoid degenerating to one IPC batch per installed file, without
     // freezing the precise boundaries of the bounded requests.
     assert!(installed_batches <= 70_usize.div_ceil(MAX_DESCRIPTOR_DIGEST_BATCH) + 2);
-    assert_eq!(input_hash_ranges(&[], Some(root)), []);
+    assert!(input_hash_ranges(&[], Some(root)).is_empty());
 }
 
 type ReferenceGroups = BTreeMap<Ticket, BTreeMap<ContentId, u64>>;
