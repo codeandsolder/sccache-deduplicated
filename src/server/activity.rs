@@ -24,9 +24,6 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-pub const IPC_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
-
 /// Separate budgets for preparation/publication and potentially long execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -38,8 +35,8 @@ pub struct CompileLimits {
 impl Default for CompileLimits {
     fn default() -> Self {
         Self {
-            phase_timeout_secs: 1800,
-            execution_timeout_secs: 7200,
+            phase_timeout_secs: 900,
+            execution_timeout_secs: 3600,
         }
     }
 }

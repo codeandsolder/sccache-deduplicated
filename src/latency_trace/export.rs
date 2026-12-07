@@ -177,7 +177,7 @@ pub(super) fn submit(spans: Vec<LatencySpan>) {
 pub(super) fn flush() {
     if let Some(export) = EXPORT.get() {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + sccache_timing::timeouts().trace_flush();
         let enqueued = enqueue_barrier(export, &sender, deadline);
         drop(sender);
         if !enqueued {
@@ -295,7 +295,7 @@ async fn send(client: &wreq::Client, endpoint: &url::Url, body: Vec<u8>) -> Send
     let response = match client
         .post(endpoint.as_str())
         .header("Content-Type", "application/x-protobuf")
-        .timeout(Duration::from_secs(5))
+        .timeout(sccache_timing::timeouts().trace_export_request())
         .body(body)
         .send()
         .await

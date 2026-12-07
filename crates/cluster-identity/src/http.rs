@@ -5,7 +5,7 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -48,7 +48,7 @@ pub const PATH_HEADER: &str = "x-sccache-network-path";
 
 const CONTROL_LIMIT: usize = 64 * 1024;
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
 const ENROLL_WORKER: &str = "/api/v1/cluster/enroll/worker";
 const ENROLL_CLIENT: &str = "/api/v1/cluster/enroll/client";
 const RENEW: &str = "/api/v1/cluster/renew";
@@ -363,7 +363,7 @@ impl ClusterListener {
         // The listener already bounds accepted sockets. Queue handshake
         // admission instead of resetting valid connections during a burst.
         // Admission and TLS negotiation share one deadline.
-        let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + sccache_timing::timeouts().cluster_handshake();
         let handshake = tokio::time::timeout_at(deadline, self.handshakes.acquire()).await??;
         let address = match socket.peer_addr()? {
             SocketAddr::V6(address) if address.ip().to_ipv4_mapped().is_some() => SocketAddr::new(
@@ -410,10 +410,13 @@ impl ClusterListener {
         });
         http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(CONTROL_TIMEOUT)
+            .header_read_timeout(sccache_timing::timeouts().cluster_header())
             .max_buf_size(HTTP_HEADER_LIMIT)
             .serve_connection(
-                TokioIo::new(idle_write::IdleWrite::new(stream, Duration::from_secs(90))),
+                TokioIo::new(idle_write::IdleWrite::new(
+                    stream,
+                    sccache_timing::timeouts().cluster_body_idle(),
+                )),
                 service,
             )
             .await?;
@@ -532,7 +535,7 @@ async fn decode(
         return Err((StatusCode::BAD_REQUEST, "invalid enrollment request"));
     }
     let bytes = timeout(
-        CONTROL_TIMEOUT,
+        sccache_timing::timeouts().cluster_control(),
         Limited::new(request.into_body(), CONTROL_LIMIT).collect(),
     )
     .await

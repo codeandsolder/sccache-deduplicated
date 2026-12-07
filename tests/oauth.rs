@@ -152,6 +152,7 @@ async fn exchange(
 
 fn config_with_dist_auth(auth: DistAuth) -> FileConfig {
     FileConfig {
+        timeouts: None,
         dist: DistConfig {
             auth,
             cluster: None,

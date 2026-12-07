@@ -47,7 +47,11 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
         NodeCommand::Status {
             config,
             maintenance,
-        } => super::cluster_status_with_config(*config, maintenance),
+            timeouts,
+        } => {
+            sccache::config::configure_timeouts(timeouts.as_deref())?;
+            super::cluster_status_with_config(*config, maintenance)
+        }
     }
 }
 
@@ -118,6 +122,7 @@ fn compose_config(
 
 fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
+        timeouts,
         submission,
         worker,
         cas_codec,
@@ -128,6 +133,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         .as_ref()
         .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
     activation.finish()?;
+    sccache::config::configure_timeouts(timeouts.as_ref())?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     // The existing network runtime also drives the node listeners, worker
