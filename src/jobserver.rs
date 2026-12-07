@@ -46,7 +46,6 @@ enum ClientState {
 #[derive(Clone)]
 pub struct Client {
     state: ClientState,
-    #[cfg(target_os = "linux")]
     capacity: usize,
     #[cfg(target_os = "linux")]
     remote: Option<remote::RemoteClient>,
@@ -80,7 +79,6 @@ impl Client {
             Ok(jobs) => Self::new_num(jobs),
             Err(error) => Self {
                 state: ClientState::Failed(Arc::from(format!("{error:#}"))),
-                #[cfg(target_os = "linux")]
                 capacity: 1,
                 #[cfg(target_os = "linux")]
                 remote: None,
@@ -96,7 +94,6 @@ impl Client {
                     state: ClientState::Failed(Arc::from(format!(
                         "failed to create jobserver: {error}"
                     ))),
-                    #[cfg(target_os = "linux")]
                     capacity: num,
                     #[cfg(target_os = "linux")]
                     remote: None,
@@ -126,14 +123,12 @@ impl Client {
 
         Self {
             state,
-            #[cfg(target_os = "linux")]
             capacity: num,
             #[cfg(target_os = "linux")]
             remote: None,
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) const fn capacity(&self) -> usize {
         self.capacity
     }

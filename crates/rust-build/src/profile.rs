@@ -513,26 +513,9 @@ opt-level = 2
         home: &std::path::Path,
         env: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     ) -> Result<serde_json::Value> {
-        use std::{path::PathBuf, process::Command};
         // Cargo is an independent differential oracle only. No compiler
         // actions are executed by --unit-graph.
-        let sysroot = Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()?;
-        ensure!(sysroot.status.success(), "locate pinned Cargo oracle");
-        let bin = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin");
-        let cargo = bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-        let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
-        let cargo = if real.is_file() { real } else { cargo };
-        let output = Command::new(cargo)
-            .current_dir(app)
-            .env_clear()
-            .env("HOME", home)
-            .env("CARGO_HOME", home)
-            .env(
-                "RUSTC",
-                bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
-            )
+        let output = crate::test_support::cargo_oracle(app, home)?
             .envs(env)
             .args([
                 "build",

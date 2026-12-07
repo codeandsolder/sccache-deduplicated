@@ -7,7 +7,7 @@ mod planner;
 pub mod settings;
 pub use options::{BuildMode, PlanFlag, PlanOptions, TargetSelection};
 pub use planner::{Planner, SelectedPlan};
-pub use settings::{Settings, Toolchain};
+pub use settings::{CompilerIdentity, Settings, Toolchain};
 mod manifest;
 mod snapshot;
 mod workspace_io;
@@ -39,3 +39,6 @@ pub use metadata::{
 pub use platform::{Platform, TargetSelector};
 pub use resolve::{BuildDomain, Edge, Graph, ResolveOptions, Unit};
 pub use source::{LockMismatch, LockedPackage, Lockfile, Sources};
+
+#[cfg(test)]
+mod test_support;

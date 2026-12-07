@@ -1,0 +1,341 @@
+//! A bounded filesystem witness for deterministic compiler probes.
+//!
+//! Record both followed and unfollowed identities, including absent paths.
+//! The existing installed-file race window also applies to lookup witnesses:
+//! a recently mutated inode cannot establish a reusable observation.
+use crate::file_version::{FileVersion, version_is_mature};
+use rustix::{
+    fs::{Access, AtFlags, CWD, Stat, accessat, lstat, stat},
+    io::Errno,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, ffi::OsString, os::unix::fs::MetadataExt, path::Path};
+
+const MAX_PATHS: usize = 2048;
+const MAX_PATH_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Stamp {
+    Present(FileVersion),
+    Absent(i32),
+}
+
+impl Stamp {
+    fn capture(result: rustix::io::Result<Stat>) -> Option<Self> {
+        match result {
+            Ok(stat)
+                if version_is_mature(&stat)
+                    && matches!(
+                        rustix::fs::FileType::from_raw_mode(stat.st_mode),
+                        rustix::fs::FileType::RegularFile
+                            | rustix::fs::FileType::Directory
+                            | rustix::fs::FileType::Symlink
+                    ) =>
+            {
+                Some(Self::Present(FileVersion::from(&stat)))
+            }
+            Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error.raw_os_error())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Lookup {
+    followed: Stamp,
+    lexical: Stamp,
+    accesses: BTreeMap<(u32, u32), i32>,
+}
+
+impl Lookup {
+    fn capture(path: &Path) -> Option<Self> {
+        Some(Self {
+            followed: Stamp::capture(stat(path))?,
+            lexical: Stamp::capture(lstat(path))?,
+            accesses: BTreeMap::new(),
+        })
+    }
+    fn same_identity(&self, other: &Self) -> bool {
+        self.followed == other.followed && self.lexical == other.lexical
+    }
+
+    fn is_current(&self, path: &Path) -> bool {
+        Self::capture(path).is_some_and(|current| self.same_identity(&current))
+            && self.accesses.len() <= 16
+            && self
+                .accesses
+                .iter()
+                .all(|(&(mode, flags), &result)| access_result(path, mode, flags) == Some(result))
+    }
+}
+
+fn access_result(path: &Path, mode: u32, flags: u32) -> Option<i32> {
+    let access = Access::from_bits_retain(mode);
+    let at = AtFlags::from_bits_retain(flags);
+    // Unknown access semantics are not reusable. The actual descriptor
+    // path is absolute, so an original AT_EMPTY_PATH needs no empty name.
+    if mode & !(Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK).bits() != 0
+        || flags & !(AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW | AtFlags::EMPTY_PATH).bits() != 0
+    {
+        return None;
+    }
+    Some(
+        accessat(CWD, path, access, at - AtFlags::EMPTY_PATH)
+            .err()
+            .map_or(0, |error| -error.raw_os_error()),
+    )
+}
+
+// A cwd lookup binds directory identity and canonical spelling, not
+// unrelated directory contents. If the compiler actually stats or reads the
+// directory, its stronger ordinary observations still apply.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkingDirectory {
+    requested: OsString,
+    canonical: OsString,
+    device: u64,
+    inode: u64,
+}
+
+impl WorkingDirectory {
+    fn capture(path: &Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        Some(Self {
+            requested: path.as_os_str().to_owned(),
+            canonical: canonical.into_os_string(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::capture(Path::new(&self.requested)).as_ref() == Some(self)
+    }
+
+    fn matches_descriptor(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode
+        }) && std::fs::read_link(path).is_ok_and(|actual| actual.as_os_str() == self.canonical)
+    }
+}
+
+/// Physical filesystem evidence of one compiler query.
+///
+/// A witness is reusable only if every observed path still denotes the same
+/// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ProbeWitness {
+    program: Option<OsString>,
+    cwd: Option<WorkingDirectory>,
+    paths: BTreeMap<OsString, Lookup>,
+    path_bytes: usize,
+    volatile: bool,
+}
+
+impl ProbeWitness {
+    pub(super) fn bind_launch(&mut self, program: &Path, cwd: &Path) {
+        if !program.is_absolute() {
+            self.invalidate();
+            return;
+        }
+        self.observe(program);
+        self.program = Some(program.as_os_str().to_owned());
+        self.cwd = WorkingDirectory::capture(cwd);
+        if self.cwd.is_none() {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn verify_launch(&mut self, program: &Path, cwd: &Path) {
+        if self.volatile {
+            return;
+        }
+        if !self
+            .cwd
+            .as_ref()
+            .is_some_and(|binding| binding.matches_descriptor(cwd))
+        {
+            self.invalidate();
+            return;
+        }
+        if let Some(requested) = self.program.clone() {
+            self.verify_open(Path::new(&requested), program);
+        } else {
+            self.invalidate();
+        }
+    }
+
+    pub(super) const fn viable(&self) -> bool {
+        !self.volatile
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.volatile = true;
+        self.paths.clear();
+    }
+
+    pub(super) fn observe(&mut self, path: &Path) {
+        if self.volatile {
+            return;
+        }
+        let Some(observation) = Lookup::capture(path) else {
+            self.invalidate();
+            return;
+        };
+        if let Some(previous) = self.paths.get(path.as_os_str()) {
+            if !previous.same_identity(&observation) {
+                self.invalidate();
+            }
+            return;
+        }
+        let bytes = self
+            .path_bytes
+            .saturating_add(path.as_os_str().as_encoded_bytes().len());
+        if self.paths.len() >= MAX_PATHS || bytes > MAX_PATH_BYTES {
+            self.invalidate();
+            return;
+        }
+        self.path_bytes = bytes;
+        self.paths.insert(path.as_os_str().to_owned(), observation);
+    }
+
+    pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
+        let version = stat(descriptor).ok().map(|stat| FileVersion::from(&stat));
+        self.verify_version(path, version);
+    }
+
+    pub(super) fn verify_version(&mut self, path: &Path, version: Option<FileVersion>) {
+        if self.volatile {
+            return;
+        }
+        let consistent = version.is_some_and(|version| {
+            self.paths.get(path.as_os_str()).is_some_and(|lookup| {
+                lookup.followed == Stamp::Present(version)
+                    || lookup.lexical == Stamp::Present(version)
+            })
+        });
+        if !consistent {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn verify_access(&mut self, path: &Path, mode: u64, flags: u64, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
+        let Some((mode, flags)) = key else {
+            self.invalidate();
+            return;
+        };
+        let Some(result) = i32::try_from(result)
+            .ok()
+            .filter(|result| access_result(path, mode, flags) == Some(*result))
+        else {
+            self.invalidate();
+            return;
+        };
+        let Some(lookup) = self.paths.get_mut(path.as_os_str()) else {
+            self.invalidate();
+            return;
+        };
+        let key = (mode, flags);
+        if lookup
+            .accesses
+            .get(&key)
+            .is_some_and(|previous| *previous != result)
+            || (lookup.accesses.len() >= 16 && !lookup.accesses.contains_key(&key))
+        {
+            self.invalidate();
+            return;
+        }
+        lookup.accesses.insert(key, result);
+    }
+
+    pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let consistent = self.paths.get(path.as_os_str()).is_some_and(|lookup| {
+            [&lookup.followed, &lookup.lexical]
+                .into_iter()
+                .any(|stamp| matches!(stamp, Stamp::Absent(error) if -i64::from(*error) == result))
+        });
+        if !consistent {
+            self.invalidate();
+        }
+    }
+
+    /// Check every recorded success and failure against the current namespace.
+    #[must_use = "reuse requires a current filesystem witness"]
+    pub fn is_current(&self) -> bool {
+        !self.volatile
+            && self.cwd.as_ref().is_none_or(WorkingDirectory::is_current)
+            && !self.paths.is_empty()
+            && self.paths.len() <= MAX_PATHS
+            && self.path_bytes <= MAX_PATH_BYTES
+            && self
+                .paths
+                .keys()
+                .map(|path| path.as_encoded_bytes().len())
+                .sum::<usize>()
+                == self.path_bytes
+            && self
+                .paths
+                .iter()
+                .all(|(path, original)| original.is_current(Path::new(path)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[test]
+    fn working_directory_binding_rejects_reselected_symlink_without_relative_lookups() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir(&a)?;
+        std::fs::create_dir(&b)?;
+        symlink(&a, &cwd)?;
+        let binding = WorkingDirectory::capture(&cwd)
+            .ok_or_else(|| anyhow::anyhow!("missing cwd binding"))?;
+        assert!(binding.is_current());
+        std::fs::write(a.join("unrelated"), b"unrelated edit")?;
+        assert!(binding.is_current());
+        std::fs::remove_file(&cwd)?;
+        symlink(&b, &cwd)?;
+        assert!(!binding.is_current());
+        Ok(())
+    }
+
+    #[test]
+    fn absence_is_revalidated_and_witness_budget_is_bounded() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("not-present");
+        let mut witness = ProbeWitness::default();
+        witness.observe(&path);
+        assert!(witness.is_current());
+        std::fs::write(&path, b"now present")?;
+        assert!(!witness.is_current());
+        let mut witness = ProbeWitness::default();
+        for index in 0..=MAX_PATHS {
+            witness.observe(&directory.path().join(index.to_string()));
+        }
+        assert!(!witness.is_current());
+        assert!(witness.paths.is_empty());
+        Ok(())
+    }
+}

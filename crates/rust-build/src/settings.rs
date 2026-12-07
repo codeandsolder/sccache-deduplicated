@@ -4,6 +4,7 @@ use crate::{
     workspace_io::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
+use semver::Version;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -20,6 +21,7 @@ pub struct Toolchain {
     pub host: Platform,
     pub target: Platform,
     pub version: String,
+    pub release: Version,
     pub explicit_target: Option<OsString>,
     host_flags: Vec<OsString>,
     target_flags: Vec<OsString>,
@@ -110,47 +112,77 @@ fn native_clippy(sysroot: &Path, cwd: &Path, version: &str) -> Result<PathBuf> {
     Ok(driver)
 }
 
-impl Toolchain {
-    /// Inspect the active compiler and its host and target configurations.
+/// Compiler identity is sufficient for dependency version resolution. Target
+/// normalization, cfg fixed points and companion tools belong to execution.
+pub struct CompilerIdentity {
+    rustc: PathBuf,
+    cwd: PathBuf,
+    sysroot: Option<PathBuf>,
+    version: String,
+    release: Version,
+}
+
+impl CompilerIdentity {
+    /// Select the compiler and read its version without target probes.
     ///
     /// # Errors
-    /// Missing tools, failed compiler probes or invalid target configuration.
-    pub fn discover(
-        cwd: &Path,
-        rustc: Option<&Path>,
-        toolchain: Option<&str>,
-        target: Option<&OsStr>,
-        settings: &Settings,
-    ) -> Result<Self> {
-        let rustc = tool("rustc", rustc, toolchain, cwd)?;
-        Self::from_compiler(cwd, rustc, target, None, settings)
+    /// Missing compiler or invalid version response.
+    pub fn discover(cwd: &Path, rustc: Option<&Path>, toolchain: Option<&str>) -> Result<Self> {
+        Self::inspect(cwd, tool("rustc", rustc, toolchain, cwd)?, None)
     }
 
-    /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
-    /// Never pick companion executables from an unrelated live rustup tree.
+    /// Select a compiler in an explicitly pinned installation.
     ///
     /// # Errors
-    /// Invalid installation, missing tools or failed compiler probes.
-    pub fn from_root(
-        cwd: &Path,
-        root: &Path,
-        target: Option<&OsStr>,
-        settings: &Settings,
-    ) -> Result<Self> {
+    /// Invalid installation, escaping executable or incompatible sysroot.
+    pub fn from_root(cwd: &Path, root: &Path) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
-        let compiler = root
-            .join("bin")
-            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        Self::from_compiler(cwd, compiler, target, Some(&root), settings)
+        let compiler = installation_tool(&root, "rustc")?;
+        let sysroot = compiler_sysroot(&compiler, cwd)?;
+        ensure!(
+            sysroot == root,
+            "rustc reported a different sysroot: {}",
+            sysroot.display()
+        );
+        Self::inspect(cwd, compiler, Some(sysroot))
     }
 
-    fn from_compiler(
-        cwd: &Path,
-        rustc: PathBuf,
-        target: Option<&OsStr>,
-        root: Option<&Path>,
-        settings: &Settings,
-    ) -> Result<Self> {
+    fn inspect(cwd: &Path, rustc: PathBuf, sysroot: Option<PathBuf>) -> Result<Self> {
+        let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
+        let release = Version::parse(
+            version
+                .lines()
+                .find_map(|line| line.strip_prefix("release: "))
+                .context("rustc release is missing")?,
+        )?;
+        Ok(Self {
+            rustc,
+            cwd: cwd.to_owned(),
+            sysroot,
+            version,
+            release,
+        })
+    }
+
+    /// The compiler release used for minimum Rust version constraints.
+    #[must_use = "use the selected compiler release for dependency resolution"]
+    pub const fn release(&self) -> &Version {
+        &self.release
+    }
+
+    /// Extend the selected compiler identity with the actual build platforms.
+    ///
+    /// # Errors
+    /// Invalid target, compiler sysroot, host or cfg response.
+    pub fn platforms(self, target: Option<&OsStr>, settings: &Settings) -> Result<Toolchain> {
+        let Self {
+            rustc,
+            cwd,
+            sysroot,
+            version,
+            release,
+        } = self;
+        let cwd = cwd.as_path();
         let target = target
             .map(|target| -> Result<OsString> {
                 let path = Path::new(target);
@@ -162,22 +194,7 @@ impl Toolchain {
             })
             .transpose()?;
         let target = target.as_deref();
-        let sysroot = PathBuf::from(output(
-            Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"),
-        )?)
-        .canonicalize()?;
-        if let Some(root) = root {
-            ensure!(
-                rustc.canonicalize()?.starts_with(root),
-                "rustc escapes the selected installation"
-            );
-            ensure!(
-                sysroot == root,
-                "rustc reported a different sysroot: {}",
-                sysroot.display()
-            );
-        }
-        let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
+        let sysroot = sysroot.map_or_else(|| compiler_sysroot(&rustc, cwd), Ok)?;
         let host = version
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
@@ -191,19 +208,29 @@ impl Toolchain {
         } else {
             (host.clone(), host_flags.clone())
         };
-        Ok(Self {
+        Ok(Toolchain {
             rustc,
             sysroot,
             probe_cwd: cwd.to_owned(),
             host,
             target: target_platform,
             version,
+            release,
             explicit_target: target.map(OsStr::to_owned),
             host_flags,
             target_flags,
         })
     }
+}
 
+fn compiler_sysroot(rustc: &Path, cwd: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(output(
+        Command::new(rustc).current_dir(cwd).arg("--print=sysroot"),
+    )?)
+    .canonicalize()?)
+}
+
+impl Toolchain {
     pub(crate) fn clippy(&self) -> Result<PathBuf> {
         native_clippy(&self.sysroot, &self.probe_cwd, &self.version)
     }

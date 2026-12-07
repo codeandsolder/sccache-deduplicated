@@ -358,7 +358,7 @@ impl RemoteTreeOffers {
         ensure!(!workers.is_empty(), NativeServiceBusy);
         // Prefer a complete verified owner, even if it has no local tree alias.
         // Otherwise distribute cold trees deterministically over live workers.
-        let warm = self.owners.discover(None, &verified).await?;
+        let warm = self.owners.discover(None, &verified).await?.into_lease();
         let preferred = warm.as_ref().map(crate::RemoteTree::worker);
         let mut candidates: Vec<_> = workers.into_iter().collect();
         candidates.sort_unstable_by_key(|(peer, _)| {

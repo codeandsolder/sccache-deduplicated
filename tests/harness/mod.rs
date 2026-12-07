@@ -229,6 +229,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
         shared_daemon: None,
         compiler_aliases: sccache::config::CompilerAliases::default(),
         compile_limits: sccache::server::activity::CompileLimits::default(),
+        connection_limits: sccache::server::ConnectionLimits::default(),
         traces: None,
     }
 }

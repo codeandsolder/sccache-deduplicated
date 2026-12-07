@@ -3,7 +3,7 @@
 //! are propagated to a fixed point. Immutable parents' feature requests are
 //! not available until their manifests are acquired, so their path patches
 //! are checked conservatively for declared rather than exact optional edges.
-use super::{LockMismatch, LockedPackage, Sources, identity};
+use super::{LockMismatch, LockedPackage, Sources};
 use crate::{
     Dependency, DependencyKind, Manifest,
     resolve::{all_features, default_feature, feature_request},
@@ -14,9 +14,8 @@ use std::{
     sync::Arc,
 };
 
-struct Node<'a> {
+struct Node {
     manifest: Arc<Manifest>,
-    locked: &'a LockedPackage,
     requested: BTreeSet<String>,
     member: bool,
     opaque: bool,
@@ -31,9 +30,9 @@ struct Activation {
 
 struct MutableGraph<'a, 'w> {
     sources: &'a Sources<'w>,
-    nodes: BTreeMap<String, Node<'a>>,
-    pending: BTreeSet<String>,
-    opaque_incoming: BTreeSet<String>,
+    nodes: BTreeMap<usize, Node>,
+    pending: BTreeSet<usize>,
+    opaque_incoming: BTreeSet<usize>,
 }
 
 impl MutableGraph<'_, '_> {
@@ -43,23 +42,21 @@ impl MutableGraph<'_, '_> {
             mut requested,
             opaque,
         } = activation;
-        let locked = self
+        let id = self
             .sources
-            .locked_parent(&manifest, None)?
+            .local_package_index(&manifest)?
             .ok_or_else(|| {
                 LockMismatch(format!("path package {} is absent", manifest.package.name))
             })?;
-        let id = identity(locked);
         let member = self.sources.workspace.members.contains(&manifest.root);
         if member {
             all_features(&manifest, &mut requested);
         }
         let opaque = !member && (opaque || self.opaque_incoming.contains(&id));
-        match self.nodes.entry(id.clone()) {
+        match self.nodes.entry(id) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(Node {
                     manifest,
-                    locked,
                     requested,
                     member,
                     opaque,
@@ -71,7 +68,8 @@ impl MutableGraph<'_, '_> {
                 let node = slot.get_mut();
                 if node.manifest.root != manifest.root {
                     return Err(LockMismatch(format!(
-                        "different paths share locked identity {id}"
+                        "different paths share locked identity {} {}",
+                        manifest.package.name, manifest.package.version
                     ))
                     .into());
                 }
@@ -103,8 +101,11 @@ impl MutableGraph<'_, '_> {
         Ok(None)
     }
 
-    fn edges(&self, node: &Node<'_>) -> Result<(Vec<Activation>, bool)> {
-        let children = self.sources.locked_children(node.locked)?;
+    fn edges(&self, id: usize, node: &Node) -> Result<(Vec<Activation>, bool)> {
+        let children = self
+            .sources
+            .lock_index
+            .children_at(&self.sources.lock, id)?;
         let features = feature_request(&node.manifest, &node.requested)?;
         let mut covered = BTreeSet::new();
         let mut activations = Vec::new();
@@ -117,8 +118,8 @@ impl MutableGraph<'_, '_> {
                 continue;
             }
             let mut found = false;
-            for (index, child) in children.iter().enumerate() {
-                if child.name != dep.name || !dep.requirement.matches(&child.version) {
+            for (index, child) in children.named(&dep.name).indexed() {
+                if !dep.requirement.matches(&child.version) {
                     continue;
                 }
                 if let Some(manifest) = self.path_child(dep, child)? {
@@ -181,18 +182,25 @@ impl MutableGraph<'_, '_> {
                 let Some(path) = &dep.path else {
                     continue;
                 };
-                if !self.sources.packages_named(&dep.name).any(|p| {
-                    p.source.is_none()
-                        && dep.requirement.matches(&p.version)
-                        && self.opaque_incoming.contains(&identity(p))
-                }) {
+                if !self
+                    .sources
+                    .lock_index
+                    .named(&dep.name)
+                    .iter()
+                    .any(|&index| {
+                        let package = &self.sources.lock.packages[index];
+                        package.source.is_none()
+                            && dep.requirement.matches(&package.version)
+                            && self.opaque_incoming.contains(&index)
+                    })
+                {
                     continue;
                 }
                 let manifest = self.sources.manifest(path)?;
-                let Some(package) = self.sources.locked_parent(&manifest, None)? else {
+                let Some(index) = self.sources.local_package_index(&manifest)? else {
                     continue;
                 };
-                if self.opaque_incoming.contains(&identity(package)) {
+                if self.opaque_incoming.contains(&index) {
                     self.activate(Activation {
                         manifest,
                         requested: BTreeSet::new(),
@@ -213,7 +221,7 @@ pub(super) fn validate(sources: &Sources<'_>) -> Result<()> {
     let mut pending = Vec::new();
     for root in &sources.workspace.members {
         let manifest = sources.manifest(root)?;
-        pending.push(sources.locked_parent(&manifest, None)?.ok_or_else(|| {
+        pending.push(sources.local_package_index(&manifest)?.ok_or_else(|| {
             LockMismatch(format!(
                 "workspace member {} is absent",
                 manifest.package.name
@@ -223,19 +231,19 @@ pub(super) fn validate(sources: &Sources<'_>) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut paths = BTreeSet::new();
     let mut opaque_incoming = BTreeSet::new();
-    while let Some(package) = pending.pop() {
-        let id = identity(package);
-        if !seen.insert(id.clone()) {
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
             continue;
         }
+        let package = &sources.lock.packages[id];
         if package.source.is_none() {
             paths.insert(id);
         }
-        for child in sources.locked_children(package)? {
+        for (child_index, child) in sources.lock_index.children_at(&sources.lock, id)?.indexed() {
             if package.source.is_some() && child.source.is_none() {
-                opaque_incoming.insert(identity(child));
+                opaque_incoming.insert(child_index);
             }
-            pending.push(child);
+            pending.push(child_index);
         }
     }
     if seen.len() != sources.lock.packages.len() {
@@ -256,7 +264,7 @@ pub(super) fn validate(sources: &Sources<'_>) -> Result<()> {
     }
     graph.seed_opaque_patches()?;
     while let Some(id) = graph.pending.pop_first() {
-        let (activations, complete) = graph.edges(&graph.nodes[&id])?;
+        let (activations, complete) = graph.edges(id, &graph.nodes[&id])?;
         graph
             .nodes
             .get_mut(&id)

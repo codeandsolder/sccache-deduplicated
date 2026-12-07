@@ -5,7 +5,7 @@ use crate::{
     Dependency, DependencyKind, IndexNotFound, LockedPackage, Lockfile, Manifest, Package,
     Registry, Sources,
     resolve::{all_features, default_feature, feature_request},
-    source::{identity, validate_dependency},
+    source::{dependency_reference, identity, validate_dependency},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration, Utc};
@@ -18,10 +18,79 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageId(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ClassId(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LinkId(usize);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageIdentity {
+    name: String,
+    version: Version,
+    source: Option<String>,
+}
+
+/// One invocation interns structural identities once. Search state, pending
+/// needs and rollback records carry only compact domain-specific handles.
+#[derive(Default)]
+struct Identities {
+    packages: BTreeMap<PackageIdentity, PackageId>,
+    classes: BTreeMap<CompatibilityClass, ClassId>,
+    links: BTreeMap<String, LinkId>,
+}
+
+impl Identities {
+    fn package(&mut self, package: &LockedPackage) -> PackageId {
+        let next = PackageId(self.packages.len());
+        *self
+            .packages
+            .entry(PackageIdentity {
+                name: package.name.clone(),
+                version: package.version.clone(),
+                source: package.source.clone(),
+            })
+            .or_insert(next)
+    }
+
+    fn class(&mut self, package: &LockedPackage) -> Option<ClassId> {
+        let class = compatibility_class(package)?;
+        let next = ClassId(self.classes.len());
+        Some(*self.classes.entry(class).or_insert(next))
+    }
+
+    fn link(&mut self, name: &str) -> LinkId {
+        let next = LinkId(self.links.len());
+        *self.links.entry(name.to_owned()).or_insert(next)
+    }
+}
+
+#[derive(Debug)]
 struct Candidate {
+    id: PackageId,
+    class: Option<ClassId>,
+    link: Option<LinkId>,
     manifest: Arc<Manifest>,
     lock: LockedPackage,
+}
+
+impl Candidate {
+    fn new(manifest: Arc<Manifest>, lock: LockedPackage, identities: &mut Identities) -> Self {
+        Self {
+            id: identities.package(&lock),
+            class: identities.class(&lock),
+            link: manifest
+                .package
+                .links
+                .as_deref()
+                .map(|name| identities.link(name)),
+            manifest,
+            lock,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -65,7 +134,7 @@ struct IndexRecord {
 }
 
 impl IndexRecord {
-    fn candidate(self, source: &str) -> Result<Candidate> {
+    fn candidate(self, source: &str, identities: &mut Identities) -> Result<Candidate> {
         let mut features = self.features;
         for (name, more) in self.features2 {
             features.entry(name).or_default().extend(more);
@@ -107,8 +176,8 @@ impl IndexRecord {
             checksum: Some(self.cksum),
             dependencies: Vec::new(),
         };
-        Ok(Candidate {
-            manifest: Arc::new(Manifest {
+        Ok(Candidate::new(
+            Arc::new(Manifest {
                 root: PathBuf::new(),
                 package: Package {
                     name: self.name,
@@ -126,7 +195,8 @@ impl IndexRecord {
                 metadata: None,
             }),
             lock,
-        })
+            identities,
+        ))
     }
 }
 
@@ -161,17 +231,17 @@ struct Chosen {
     candidate: Arc<Candidate>,
     requested: BTreeSet<String>,
     root: bool,
-    edges: BTreeMap<usize, String>,
+    edges: BTreeMap<usize, PackageId>,
 }
 
 #[derive(Clone)]
 struct Need {
-    parent: String,
+    parent: PackageId,
     index: usize,
     features: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CompatibilityClass {
     name: String,
     source: String,
@@ -180,11 +250,11 @@ struct CompatibilityClass {
     patch: u64,
 }
 
-fn compatibility_class(candidate: &Candidate) -> Option<CompatibilityClass> {
-    let source = candidate.lock.source.clone()?;
-    let v = &candidate.lock.version;
+fn compatibility_class(package: &LockedPackage) -> Option<CompatibilityClass> {
+    let source = package.source.clone()?;
+    let v = &package.version;
     Some(CompatibilityClass {
-        name: candidate.lock.name.clone(),
+        name: package.name.clone(),
         source,
         major: v.major,
         minor: if v.major == 0 { v.minor } else { 0 },
@@ -197,25 +267,25 @@ fn compatibility_class(candidate: &Candidate) -> Option<CompatibilityClass> {
 }
 
 enum Undo {
-    RemoveChoice(String),
+    RemoveChoice(PackageId),
     RestoreActivation {
-        id: String,
+        id: PackageId,
         added: BTreeSet<String>,
         was_root: bool,
     },
-    RemoveClass(CompatibilityClass),
-    RemoveLinks(String),
-    RemoveEdge(String, usize),
+    RemoveClass(ClassId),
+    RemoveLinks(LinkId),
+    RemoveEdge(PackageId, usize),
     RestoreNeed(Need),
     RemoveNeeds(usize),
 }
 
 #[derive(Default)]
 struct State {
-    chosen: BTreeMap<String, Chosen>,
+    chosen: BTreeMap<PackageId, Chosen>,
     needs: VecDeque<Need>,
-    classes: BTreeMap<CompatibilityClass, String>,
-    links: BTreeMap<String, String>,
+    classes: BTreeMap<ClassId, PackageId>,
+    links: BTreeMap<LinkId, PackageId>,
     undo: Vec<Undo>,
 }
 
@@ -283,29 +353,41 @@ impl State {
         candidate: &Arc<Candidate>,
         requested: BTreeSet<String>,
         root: bool,
-    ) -> Result<String> {
-        let id = identity(&candidate.lock);
+    ) -> Result<PackageId> {
+        let id = candidate.id;
         let previous = self.chosen.get(&id);
         if let Some(choice) = previous {
             ensure!(
                 choice.candidate.manifest.root == candidate.manifest.root
                     && choice.candidate.lock.checksum == candidate.lock.checksum,
-                "different source contents share lock identity {id}"
+                "different source contents share lock identity {}",
+                identity(&candidate.lock)
             );
         }
-        let class = compatibility_class(candidate);
+        let class = candidate.class;
         if let Some(class) = &class
             && let Some(previous) = self.classes.get(class)
         {
             ensure!(
                 previous == &id,
-                "semver-compatible versions {previous} and {id} conflict"
+                "semver-compatible versions {} and {} conflict",
+                identity(&self.chosen[previous].candidate.lock),
+                identity(&candidate.lock)
             );
         }
-        if let Some(links) = &candidate.manifest.package.links
-            && let Some(previous) = self.links.get(links)
+        if let Some(links) = candidate.link
+            && let Some(previous) = self.links.get(&links)
         {
-            ensure!(previous == &id, "native links conflict: {links}");
+            ensure!(
+                previous == &id,
+                "native links conflict: {}",
+                candidate
+                    .manifest
+                    .package
+                    .links
+                    .as_deref()
+                    .unwrap_or_default()
+            );
         }
         let mut added = requested;
         let was_root = previous.is_some_and(|choice| choice.root);
@@ -318,26 +400,26 @@ impl State {
         }
         // Prepare the semantic delta before mutating the chosen graph. Only
         // newly enabled edges or changed forwarded features need processing.
-        let needs = activation_needs(&id, candidate, previous, &added, root)?;
+        let needs = activation_needs(id, candidate, previous, &added, root)?;
         if let Some(choice) = self.chosen.get_mut(&id) {
             choice.requested.extend(added.iter().cloned());
             choice.root = root;
             self.undo.push(Undo::RestoreActivation {
-                id: id.clone(),
+                id,
                 added,
                 was_root,
             });
         } else {
             if let Some(class) = class {
-                self.classes.insert(class.clone(), id.clone());
+                self.classes.insert(class, id);
                 self.undo.push(Undo::RemoveClass(class));
             }
-            if let Some(links) = &candidate.manifest.package.links {
-                self.links.insert(links.clone(), id.clone());
-                self.undo.push(Undo::RemoveLinks(links.clone()));
+            if let Some(links) = candidate.link {
+                self.links.insert(links, id);
+                self.undo.push(Undo::RemoveLinks(links));
             }
             self.chosen.insert(
-                id.clone(),
+                id,
                 Chosen {
                     candidate: Arc::clone(candidate),
                     requested: added,
@@ -345,7 +427,7 @@ impl State {
                     edges: BTreeMap::new(),
                 },
             );
-            self.undo.push(Undo::RemoveChoice(id.clone()));
+            self.undo.push(Undo::RemoveChoice(id));
         }
         if !needs.is_empty() {
             self.undo.push(Undo::RemoveNeeds(needs.len()));
@@ -355,7 +437,7 @@ impl State {
     }
 
     fn choose(&mut self, need: &Need, candidate: &Arc<Candidate>) -> Result<()> {
-        let id = identity(&candidate.lock);
+        let id = candidate.id;
         let parent = &self.chosen[&need.parent];
         let dep = &parent.candidate.manifest.dependencies[need.index];
         if let Some(existing) = parent.edges.get(&need.index) {
@@ -371,14 +453,13 @@ impl State {
             .edges;
         if let std::collections::btree_map::Entry::Vacant(slot) = edges.entry(need.index) {
             slot.insert(id);
-            self.undo
-                .push(Undo::RemoveEdge(need.parent.clone(), need.index));
+            self.undo.push(Undo::RemoveEdge(need.parent, need.index));
         }
         Ok(())
     }
 
     fn lock(self) -> Lockfile {
-        let packages = self
+        let mut packages = self
             .chosen
             .values()
             .map(|chosen| {
@@ -386,20 +467,16 @@ impl State {
                 lock.dependencies = chosen
                     .edges
                     .values()
-                    .cloned()
+                    .map(|id| dependency_reference(&self.chosen[id].candidate.lock))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .map(|id| {
-                        let child = &self.chosen[&id].candidate.lock;
-                        child.source.as_ref().map_or_else(
-                            || format!("{} {}", child.name, child.version),
-                            |source| format!("{} {} ({source})", child.name, child.version),
-                        )
-                    })
                     .collect();
                 lock
             })
-            .collect();
+            .collect::<Vec<_>>();
+        packages.sort_by(|a, b| {
+            (&a.name, &a.version, &a.source).cmp(&(&b.name, &b.version, &b.source))
+        });
         Lockfile {
             version: Some(4),
             packages,
@@ -410,7 +487,7 @@ impl State {
 /// Return only dependency activations whose semantic requests have changed.
 /// The previous state has already queued (or processed) every old request.
 fn activation_needs(
-    id: &str,
+    id: PackageId,
     candidate: &Candidate,
     previous: Option<&Chosen>,
     added: &BTreeSet<String>,
@@ -444,7 +521,7 @@ fn activation_needs(
             requested.extend(forwards.iter().cloned());
         }
         needs.push(Need {
-            parent: id.to_owned(),
+            parent: id,
             index,
             features: requested,
         });
@@ -458,6 +535,7 @@ struct Search<'a, 'b> {
     sources: &'a mut Sources<'b>,
     cutoff: DateTime<Utc>,
     rustc: Version,
+    identities: Identities,
     registry: BTreeMap<(String, String), Vec<Arc<Candidate>>>,
     paths: BTreeMap<(PathBuf, Option<String>), Arc<Candidate>>,
     git: BTreeMap<GitCandidateKey, Vec<Arc<Candidate>>>,
@@ -486,7 +564,7 @@ impl Search<'_, '_> {
             checksum: None,
             dependencies: Vec::new(),
         };
-        let candidate = Arc::new(Candidate { manifest, lock });
+        let candidate = Arc::new(Candidate::new(manifest, lock, &mut self.identities));
         self.paths.insert(key, Arc::clone(&candidate));
         Ok(candidate)
     }
@@ -566,14 +644,11 @@ impl Search<'_, '_> {
                 if !record.name.eq_ignore_ascii_case(name) || record.v > 2 {
                     continue;
                 }
-                let pinned = self.sources.lock().packages.iter().find(|p| {
-                    (p.name.as_str(), &p.version, p.source.as_deref())
-                        == (
-                            record.name.as_str(),
-                            &record.vers,
-                            Some(registry.source.as_str()),
-                        )
-                });
+                let pinned = self.sources.locked_identity(
+                    &record.name,
+                    &record.vers,
+                    Some(registry.source.as_str()),
+                )?;
                 if let Some(pinned) = pinned {
                     ensure!(
                         pinned.checksum.as_deref() == Some(record.cksum.as_str()),
@@ -598,7 +673,9 @@ impl Search<'_, '_> {
                 {
                     continue;
                 }
-                result.push(Arc::new(record.candidate(&registry.source)?));
+                result.push(Arc::new(
+                    record.candidate(&registry.source, &mut self.identities)?,
+                ));
             }
         }
         result.sort_by(|a, b| b.lock.version.cmp(&a.lock.version));
@@ -621,16 +698,14 @@ impl Search<'_, '_> {
         let candidates = manifests
             .into_iter()
             .map(|manifest| {
-                Arc::new(Candidate {
-                    lock: LockedPackage {
-                        name: manifest.package.name.clone(),
-                        version: manifest.package.version.clone(),
-                        source: Some(source.clone()),
-                        checksum: None,
-                        dependencies: Vec::new(),
-                    },
-                    manifest,
-                })
+                let lock = LockedPackage {
+                    name: manifest.package.name.clone(),
+                    version: manifest.package.version.clone(),
+                    source: Some(source.clone()),
+                    checksum: None,
+                    dependencies: Vec::new(),
+                };
+                Arc::new(Candidate::new(manifest, lock, &mut self.identities))
             })
             .collect::<Vec<_>>();
         let matching = candidates
@@ -697,7 +772,7 @@ impl Search<'_, '_> {
         // Prefer reusing an existing choice, then locked versions from the
         // previous lockfile, then the newest eligible version.
         candidates.sort_by_cached_key(|c| {
-            let reused = state.chosen.contains_key(&identity(&c.lock));
+            let reused = state.chosen.contains_key(&c.id);
             let locked = self.sources.contains_locked_identity(&c.lock);
             (
                 std::cmp::Reverse(reused),
@@ -752,7 +827,10 @@ impl Search<'_, '_> {
                 let dep = &state.chosen[&need.parent].candidate.manifest.dependencies[need.index];
                 let requirement = format!(
                     "{} requires {} {} with features {:?}",
-                    need.parent, dep.name, dep.requirement, need.features
+                    identity(&state.chosen[&need.parent].candidate.lock),
+                    dep.name,
+                    dep.requirement,
+                    need.features
                 );
                 let Some((checkpoint, previous, remaining)) = alternatives.pop() else {
                     bail!("no version solution: {requirement}; {failure}");
@@ -770,12 +848,8 @@ impl Sources<'_> {
     ///
     /// # Errors
     /// Unresolvable constraints, missing sources or invalid compiler version.
-    pub fn resolve_lock(&mut self, rustc: &str) -> Result<Lockfile> {
-        let version = rustc
-            .lines()
-            .find_map(|line| line.strip_prefix("release: "))
-            .context("rustc release is missing")?;
-        let mut version = Version::parse(version)?;
+    pub fn resolve_lock(&mut self, rustc: &Version) -> Result<Lockfile> {
+        let mut version = rustc.clone();
         // Nightly is allowed to build packages requiring the corresponding
         // stable language version.
         version.pre = semver::Prerelease::EMPTY;
@@ -783,6 +857,7 @@ impl Sources<'_> {
             sources: self,
             cutoff: Utc::now() - Duration::hours(72),
             rustc: version,
+            identities: Identities::default(),
             registry: BTreeMap::new(),
             paths: BTreeMap::new(),
             git: BTreeMap::new(),
@@ -842,18 +917,72 @@ mod tests {
     }
 
     fn fixture_candidate(
+        identities: &mut Identities,
         name: &str,
         dependencies: serde_json::Value,
         features: serde_json::Value,
     ) -> Result<Arc<Candidate>> {
         let record: IndexRecord =
             serde_json::from_value(release(name, "1.0.0", dependencies, features))?;
-        Ok(Arc::new(record.candidate(crate::registry::CRATES_IO)?))
+        Ok(Arc::new(
+            record.candidate(crate::registry::CRATES_IO, identities)?,
+        ))
+    }
+
+    #[test]
+    fn interned_solver_keys_preserve_source_version_and_link_conflicts() -> Result<()> {
+        let mut identities = Identities::default();
+        let candidate = |identities: &mut Identities,
+                         version: &str,
+                         source: &str,
+                         links: Option<&str>|
+         -> Result<Arc<Candidate>> {
+            let mut record = release("package", version, json!([]), json!({}));
+            record["links"] = json!(links);
+            let record: IndexRecord = serde_json::from_value(record)?;
+            Ok(Arc::new(record.candidate(source, identities)?))
+        };
+        let a = candidate(&mut identities, "1.0.0", "registry+one", Some("native"))?;
+        let equal = candidate(&mut identities, "1.0.0", "registry+one", Some("native"))?;
+        let compatible = candidate(&mut identities, "1.1.0", "registry+one", None)?;
+        let incompatible = candidate(&mut identities, "2.0.0", "registry+one", None)?;
+        let other_registry = candidate(&mut identities, "1.0.0", "registry+two", Some("native"))?;
+        assert_eq!(a.id, equal.id);
+        assert_eq!(a.class, compatible.class);
+        assert_ne!(a.class, incompatible.class);
+        assert_ne!(a.id, other_registry.id);
+        assert_ne!(a.class, other_registry.class);
+        assert_eq!(a.link, other_registry.link);
+        let mut state = State::default();
+        let checkpoint = state.checkpoint();
+        state.activate(&a, BTreeSet::new(), true)?;
+        state.activate(&equal, BTreeSet::new(), false)?;
+        assert_eq!(state.chosen.len(), 1);
+        assert!(state.activate(&compatible, BTreeSet::new(), false).is_err());
+        assert!(
+            state
+                .activate(&other_registry, BTreeSet::new(), false)
+                .is_err()
+        );
+        state.activate(&incompatible, BTreeSet::new(), false)?;
+        state.rollback(checkpoint)?;
+        assert!(state.chosen.is_empty());
+        assert!(state.classes.is_empty());
+        assert!(state.links.is_empty());
+        state.activate(&other_registry, BTreeSet::new(), false)?;
+        state.activate(&compatible, BTreeSet::new(), false)?;
+        let lock = state.lock();
+        assert_eq!(lock.packages.len(), 2);
+        assert_eq!(lock.packages[0].version, Version::new(1, 0, 0));
+        assert_eq!(lock.packages[1].version, Version::new(1, 1, 0));
+        Ok(())
     }
 
     #[test]
     fn activation_journal_records_only_changed_features_and_edges() -> Result<()> {
+        let mut identities = Identities::default();
         let parent = fixture_candidate(
+            &mut identities,
             "parent",
             json!([
                 {"name":"base", "req":"1"},
@@ -863,7 +992,7 @@ mod tests {
             ]),
             json!({"forward":["base/late"], "enable":["dep:extra"], "unrelated":[]}),
         )?;
-        let base = fixture_candidate("base", json!([]), json!({"late":[]}))?;
+        let base = fixture_candidate(&mut identities, "base", json!([]), json!({"late":[]}))?;
         let mut state = State::default();
         let id = state.activate(&parent, BTreeSet::new(), false)?;
         let need = state.pop_need().context("missing base need")?;
@@ -894,7 +1023,7 @@ mod tests {
             [3, 0, 1, 2]
         );
         assert_eq!(state.needs[1].features, BTreeSet::from(["late".into()]));
-        let base_id = identity(&base.lock);
+        let base_id = base.id;
         assert_eq!(state.chosen[&id].edges.get(&0), Some(&base_id));
         let _ = state.pop_need().context("missing unchanged need")?;
         let forward = state.pop_need().context("missing forwarding need")?;
@@ -957,7 +1086,7 @@ mod tests {
         let scratch = temp.path().join("scratch");
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         assert_eq!(lock.packages.len(), 3);
         assert!(
             lock.packages
@@ -1002,7 +1131,7 @@ mod tests {
         let scratch = temp.path().join("scratch");
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         assert_eq!(
             lock.packages
                 .iter()
@@ -1038,7 +1167,7 @@ mod tests {
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
         sources.registries = crate::Registries::from_settings(&settings)?;
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         let identities = lock
             .packages
             .iter()

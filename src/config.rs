@@ -494,6 +494,7 @@ pub struct FileConfig {
     pub shared_daemon: Option<SharedDaemonConfig>,
     pub compiler_aliases: CompilerAliases,
     pub compile_limits: crate::server::activity::CompileLimits,
+    pub connection_limits: crate::server::ConnectionLimits,
     pub traces: Option<crate::latency_trace::TraceConfig>,
 }
 
@@ -673,6 +674,7 @@ pub struct Config {
     pub shared_daemon: Option<SharedDaemonConfig>,
     pub compiler_aliases: CompilerAliases,
     pub compile_limits: crate::server::activity::CompileLimits,
+    pub connection_limits: crate::server::ConnectionLimits,
     pub traces: Option<crate::latency_trace::TraceConfig>,
 }
 
@@ -714,6 +716,7 @@ impl Config {
             shared_daemon,
             compiler_aliases,
             compile_limits,
+            connection_limits,
             traces,
         } = file_conf;
         compile_limits.validate()?;
@@ -814,6 +817,7 @@ impl Config {
             shared_daemon,
             compiler_aliases,
             compile_limits,
+            connection_limits,
             traces,
         })
     }
@@ -1820,6 +1824,7 @@ token = "secrettoken"
             shared_daemon: None,
             compiler_aliases: crate::config::CompilerAliases::default(),
             compile_limits: crate::server::activity::CompileLimits::default(),
+            connection_limits: crate::server::ConnectionLimits::default(),
             traces: None,
         }
     );
@@ -1980,6 +1985,28 @@ fn worker_config_migration_preserves_values_and_rejects_other_builders() -> Resu
             assert!(server::migrate(&path).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn connection_limits_are_positive_and_explicit() -> Result<()> {
+    for name in ["max_connections", "idle_request_timeout_secs"] {
+        assert!(
+            toml::from_str::<FileConfig>(&format!("[connection_limits]\n{name} = 0\n")).is_err()
+        );
+    }
+    let file: FileConfig = toml::from_str(
+        "[connection_limits]\nmax_connections = 512\nidle_request_timeout_secs = 45\n",
+    )?;
+    let config = Config::from_env_and_file_configs(EnvConfig::default(), file)?;
+    assert_eq!(
+        config
+            .connection_limits
+            .max_connections
+            .map(std::num::NonZeroUsize::get),
+        Some(512)
+    );
+    assert_eq!(config.connection_limits.idle_request_timeout_secs.get(), 45);
     Ok(())
 }
 

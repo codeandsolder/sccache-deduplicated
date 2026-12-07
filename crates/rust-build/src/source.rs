@@ -16,6 +16,9 @@ use crate::{
 
 mod git;
 mod lock;
+mod lock_index;
+pub use lock_index::dependency_reference;
+use lock_index::{LockIndex, LockedChildren};
 
 /// The manifest graph no longer agrees with its lockfile. Distinguish this
 /// from source acquisition and compiler errors; only this error permits
@@ -198,7 +201,7 @@ type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
-    lock_index: BTreeMap<String, Vec<usize>>,
+    lock_index: LockIndex,
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
     /// Read mutable registry index records (not package payloads).
@@ -225,23 +228,6 @@ pub fn identity(package: &LockedPackage) -> String {
     )
 }
 
-pub fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
-    let mut fields = edge.splitn(3, ' ');
-    if fields.next() != Some(package.name.as_str()) {
-        return false;
-    }
-    if let Some(version) = fields.next()
-        && version != package.version.to_string()
-    {
-        return false;
-    }
-    if let Some(source) = fields.next() {
-        return source.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
-            == package.source.as_deref();
-    }
-    true
-}
-
 impl<'a> Sources<'a> {
     /// Create a resolution-scoped source inventory with independent acquisition slots.
     #[must_use = "use the resolution-scoped source inventory"]
@@ -253,7 +239,7 @@ impl<'a> Sources<'a> {
     ) -> Self {
         Self {
             workspace,
-            lock_index: Self::index(&lock),
+            lock_index: LockIndex::new(&lock),
             lock,
             import_root,
             scratch,
@@ -270,29 +256,20 @@ impl<'a> Sources<'a> {
         }
     }
 
-    fn index(lock: &Lockfile) -> BTreeMap<String, Vec<usize>> {
-        let mut index = BTreeMap::<String, Vec<usize>>::new();
-        for (i, package) in lock.packages.iter().enumerate() {
-            index.entry(package.name.clone()).or_default().push(i);
-        }
-        index
-    }
-
     /// Borrow the exact resolution snapshot.
     pub const fn lock(&self) -> &Lockfile {
         &self.lock
     }
 
     pub fn replace_lock(&mut self, lock: Lockfile) {
-        self.lock_index = Self::index(&lock);
+        self.lock_index = LockIndex::new(&lock);
         self.lock = lock;
     }
 
     fn packages_named(&self, name: &str) -> impl Iterator<Item = &LockedPackage> {
         self.lock_index
-            .get(name)
-            .into_iter()
-            .flatten()
+            .named(name)
+            .iter()
             .map(|&i| &self.lock.packages[i])
     }
 
@@ -318,15 +295,19 @@ impl<'a> Sources<'a> {
         version: &Version,
         source: Option<&str>,
     ) -> Result<Option<&LockedPackage>> {
-        let mut matches = self
-            .packages_named(name)
-            .filter(|p| &p.version == version && p.source.as_deref() == source);
-        let result = matches.next();
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous lock identity for {name}"
-        );
-        Ok(result)
+        Ok(self
+            .lock_index
+            .lookup(&self.lock, name, version, source)?
+            .map(|index| &self.lock.packages[index]))
+    }
+
+    fn local_package_index(&self, manifest: &Manifest) -> Result<Option<usize>> {
+        Ok(self.lock_index.lookup(
+            &self.lock,
+            &manifest.package.name,
+            &manifest.package.version,
+            None,
+        )?)
     }
 
     fn located_manifest(&self, root: &Path) -> Result<Arc<LocatedManifest>> {
@@ -449,28 +430,8 @@ impl<'a> Sources<'a> {
         lock::validate(self)
     }
 
-    fn locked_children(&self, parent: &LockedPackage) -> Result<Vec<&LockedPackage>> {
-        parent
-            .dependencies
-            .iter()
-            .map(|edge| {
-                let name = edge.split(' ').next().unwrap_or_default();
-                let mut candidates = self
-                    .packages_named(name)
-                    .filter(|child| locked_edge(edge, child));
-                let child = candidates.next().ok_or_else(|| {
-                    LockMismatch(format!("missing locked edge {} -> {edge}", parent.name))
-                })?;
-                if candidates.next().is_some() {
-                    return Err(LockMismatch(format!(
-                        "ambiguous locked edge {} -> {edge}",
-                        parent.name
-                    ))
-                    .into());
-                }
-                Ok(child)
-            })
-            .collect()
+    fn locked_children(&self, parent: &LockedPackage) -> Result<LockedChildren<'_>> {
+        Ok(self.lock_index.children(&self.lock, parent)?)
     }
 
     /// The lockfile provides the selected exact versions, including duplicate
@@ -502,10 +463,11 @@ impl<'a> Sources<'a> {
                     .ok_or_else(|| {
                         LockMismatch(format!("path dependency {} is absent", dep.alias))
                     })?;
-                if !locked
-                    .dependencies
+                if !self
+                    .locked_children(locked)?
+                    .named(&child.name)
                     .iter()
-                    .any(|edge| locked_edge(edge, child))
+                    .any(|package| std::ptr::eq(package, child))
                 {
                     return Err(LockMismatch(format!("path edge {} is absent", dep.alias)).into());
                 }
@@ -522,28 +484,22 @@ impl<'a> Sources<'a> {
                 parent.package.name, dep.alias
             ))
         })?;
-        let mut candidates = Vec::new();
-        for package in self.packages_named(&dep.name) {
-            if dep.requirement.matches(&package.version)
-                && parent_lock
-                    .dependencies
-                    .iter()
-                    .any(|edge| locked_edge(edge, package))
-                && self.matches_source(dep, package)?
-            {
-                candidates.push(package.clone());
+        let mut candidate = None;
+        let mut count = 0;
+        for package in self.locked_children(parent_lock)?.named(&dep.name).iter() {
+            if dep.requirement.matches(&package.version) && self.matches_source(dep, package)? {
+                candidate = Some(package);
+                count += 1;
             }
         }
-        if candidates.len() != 1 {
+        if count != 1 {
             return Err(LockMismatch(format!(
-                "edge {} -> {} has {} candidates",
-                parent.package.name,
-                dep.alias,
-                candidates.len()
+                "edge {} -> {} has {count} candidates",
+                parent.package.name, dep.alias
             ))
             .into());
         }
-        let locked = &candidates[0];
+        let locked = candidate.context("missing unique dependency candidate")?;
         let root = match locked.source.as_deref() {
             Some(source) if source.starts_with("registry+") || source.starts_with("sparse+") => {
                 self.registry(locked)?

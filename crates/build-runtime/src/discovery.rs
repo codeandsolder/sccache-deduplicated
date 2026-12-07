@@ -44,6 +44,8 @@ use std::{
 };
 
 mod executable;
+mod witness;
+pub use witness::ProbeWitness;
 
 /// Successful observations of immutable filesystem objects during a query.
 #[derive(Default, Debug)]
@@ -60,6 +62,8 @@ pub struct DiscoveryPaths {
     /// spelling retained, in `SelectExecutable` mode. Unlike the executable
     /// closure, this is ordered.
     pub first_followup_exec: Option<PathBuf>,
+    /// Optional physical lookup evidence, populated only in witness mode.
+    pub probe_witness: Option<ProbeWitness>,
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -100,7 +104,15 @@ enum Operation {
         path: PathArgument,
         how: usize,
     },
-    Observe(PathArgument),
+    Readlink {
+        path: PathArgument,
+        buffer: usize,
+    },
+    Access {
+        path: PathArgument,
+        mode: u64,
+        flags: u64,
+    },
     Execute(PathArgument),
     Metadata {
         path: PathArgument,
@@ -146,10 +158,23 @@ impl Operation {
                     result: Metadata::Stat(address(1)),
                 });
             }
-            libc::SYS_access | libc::SYS_readlink => return Some(Self::Observe(named(0))),
+            libc::SYS_access => {
+                return Some(Self::Access {
+                    path: named(0),
+                    mode: args[1],
+                    flags: 0,
+                });
+            }
+            libc::SYS_readlink => {
+                return Some(Self::Readlink {
+                    path: named(0),
+                    buffer: address(1),
+                });
+            }
             _ => {}
         }
         Some(match number {
+            libc::SYS_execve => Self::Execute(named(0)),
             libc::SYS_execveat => Self::Execute(at(0, 1)),
             libc::SYS_openat => Self::Open {
                 path: at(0, 1),
@@ -171,9 +196,20 @@ impl Operation {
                 path: at(0, 1),
                 result: Metadata::Statx(address(4)),
             },
-            libc::SYS_faccessat | libc::SYS_faccessat2 | libc::SYS_readlinkat => {
-                Self::Observe(at(0, 1))
-            }
+            libc::SYS_faccessat => Self::Access {
+                path: at(0, 1),
+                mode: args[2],
+                flags: 0,
+            },
+            libc::SYS_faccessat2 => Self::Access {
+                path: at(0, 1),
+                mode: args[2],
+                flags: args[3],
+            },
+            libc::SYS_readlinkat => Self::Readlink {
+                path: at(0, 1),
+                buffer: address(2),
+            },
             _ => return None,
         })
     }
@@ -183,7 +219,8 @@ impl Operation {
             Self::Open { path, .. }
             | Self::OpenAt2 { path, .. }
             | Self::Metadata { path, .. }
-            | Self::Observe(path)
+            | Self::Readlink { path, .. }
+            | Self::Access { path, .. }
             | Self::Execute(path) => path,
         }
     }
@@ -472,6 +509,24 @@ impl StatBuffer {
         ObservedKind::from_mode(mode)
     }
 
+    fn version(&self) -> Option<crate::file_version::FileVersion> {
+        use crate::file_version::FileVersion;
+        match self {
+            Self::Stat(_, bytes) => {
+                // SAFETY: the kernel filled an exact native stat buffer;
+                // all fields are integers or padding, and alignment is not required.
+                let stat = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::stat>()) };
+                Some(FileVersion::from_native(&stat))
+            }
+            Self::Statx(_, bytes) => {
+                // SAFETY: same native ABI and integer-only buffer contract.
+                let stat =
+                    unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::statx>()) };
+                FileVersion::from_statx(&stat)
+            }
+        }
+    }
+
     fn normalize(self, pid: Pid) -> Result<()> {
         match self {
             Self::Stat(base, original) => {
@@ -495,7 +550,10 @@ impl StatBuffer {
 
 impl DiscoveryMode {
     const fn observes(self) -> bool {
-        matches!(self, Self::Observe | Self::NormalizeAndObserve)
+        matches!(
+            self,
+            Self::Observe | Self::NormalizeAndObserve | Self::Witness
+        )
     }
 
     const fn normalizes(self) -> bool {
@@ -548,7 +606,7 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     // execveat operand before its descriptor disappears).
     if matches!(
         mode,
-        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly
+        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly | DiscoveryMode::Witness
     ) {
         if mode == DiscoveryMode::SelectExecutable {
             rules.push(equal(u32::try_from(libc::SYS_execveat)?));
@@ -817,6 +875,64 @@ impl<'a> Tracees<'a> {
         Ok(())
     }
 
+    // Witness queries need failed execve lookups as well as successful
+    // exec events. Seccomp cannot intercept the initial exec before
+    // Command::spawn returns and PTRACE_O_TRACESECCOMP is installed.
+    // Instead start syscall tracing at the initial successful exec stop.
+    fn witness_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+        if observations.resume_mode() != DiscoveryMode::Witness {
+            self.pending.clear();
+            ptrace::cont(pid, None)?;
+            return Ok(());
+        }
+        let info = ptrace::syscall_info(pid)?;
+        ensure!(info.arch == AUDIT_ARCH, "unexpected witness syscall ABI");
+        match info.op {
+            libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                // SAFETY: kernel discriminant identifies the entry member.
+                let event = unsafe { info.u.entry };
+                if let Some(operation) = Operation::decode(event.nr, event.args) {
+                    let path = operation.path().resolve(pid);
+                    let flags = operation.open_flags(pid);
+                    observations.witness_pending(pid, &path, &flags);
+                    self.pending.insert(
+                        pid,
+                        Pending {
+                            operation,
+                            path,
+                            flags,
+                        },
+                    );
+                } else if matches!(
+                    libc::c_long::try_from(event.nr).ok(),
+                    Some(
+                        libc::SYS_connect
+                            | libc::SYS_recvfrom
+                            | libc::SYS_recvmsg
+                            | libc::SYS_io_uring_enter
+                    )
+                ) {
+                    // External communication is not a filesystem witness.
+                    observations.invalidate_witness();
+                }
+            }
+            libc::PTRACE_SYSCALL_INFO_EXIT => {
+                if let Some(pending) = self.pending.remove(&pid) {
+                    // SAFETY: kernel discriminant identifies the exit member.
+                    let exit = unsafe { info.u.exit };
+                    observations.witness_pending(pid, &pending.path, &pending.flags);
+                    observations.verify_witness_exit(pid, pending, exit.sval, exit.is_error != 0);
+                }
+            }
+            _ => anyhow::bail!("unexpected witness syscall stop"),
+        }
+        if observations.resume_mode() != DiscoveryMode::Witness {
+            self.pending.clear();
+        }
+        resume_tracee(pid, None, observations.resume_mode())?;
+        Ok(())
+    }
+
     fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
         let operand = match self.pending.remove(&old) {
@@ -833,10 +949,12 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
-        if observations.mode.observes() || observations.mode == DiscoveryMode::SelectExecutable {
+        if observations.resume_mode().observes()
+            || observations.mode == DiscoveryMode::SelectExecutable
+        {
             observations.executed(pid, operand)?;
         }
-        ptrace::cont(pid, None)?;
+        resume_tracee(pid, None, observations.resume_mode())?;
         Ok(())
     }
 
@@ -955,6 +1073,45 @@ impl ResolvedPath {
     }
 }
 
+// Compare the actual kernel readlink output, including truncation. A
+// renamed/replaced link must not establish a witness for an old result.
+fn readlink_result_matches(
+    pid: Pid,
+    path: &Path,
+    address: usize,
+    result: i64,
+    failed: bool,
+) -> bool {
+    match fs::read_link(path) {
+        Err(error) => {
+            failed
+                && error
+                    .raw_os_error()
+                    .is_some_and(|errno| -i64::from(errno) == result)
+        }
+        Ok(target) if !failed => {
+            let Ok(length) = usize::try_from(result) else {
+                return false;
+            };
+            let bytes = target.as_os_str().as_bytes();
+            if length > bytes.len() || length > libc::PATH_MAX as usize {
+                return false;
+            }
+            let mut observed = vec![0; length];
+            process_vm_readv(
+                pid,
+                &mut [IoSliceMut::new(&mut observed)],
+                &[RemoteIoVec {
+                    base: address,
+                    len: length,
+                }],
+            )
+            .is_ok_and(|count| count == length && observed == bytes[..length])
+        }
+        Ok(_) => false,
+    }
+}
+
 struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
@@ -991,8 +1148,102 @@ impl Observations<'_> {
 
     fn excludes_path(&self, path: &Path) -> bool {
         path.starts_with(self.private)
-            || virtual_path(path)
+            || (self.mode != DiscoveryMode::Witness && virtual_path(path))
             || self.excluded.iter().any(|root| path.starts_with(root))
+    }
+
+    fn resume_mode(&self) -> DiscoveryMode {
+        if self.mode == DiscoveryMode::Witness
+            && self
+                .paths
+                .probe_witness
+                .as_ref()
+                .is_some_and(|witness| !witness.viable())
+        {
+            DiscoveryMode::CaptureOnly
+        } else {
+            self.mode
+        }
+    }
+
+    fn invalidate_witness(&mut self) {
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.invalidate();
+        }
+    }
+
+    fn witness_pending(
+        &mut self,
+        pid: Pid,
+        path: &Result<Option<PathBuf>>,
+        flags: &Result<Option<u64>>,
+    ) {
+        match (path, flags) {
+            (Ok(path), Ok(flags)) => self.witness_lookup(pid, path.as_deref(), *flags),
+            _ => self.invalidate_witness(),
+        }
+    }
+
+    fn verify_witness_exit(&mut self, pid: Pid, pending: Pending, result: i64, failed: bool) {
+        let Ok(Some(path)) = pending.path else {
+            return;
+        };
+        if self.excludes_path(&path)
+            || (virtual_path(&path) && path != Path::new("/etc/ld.so.cache"))
+        {
+            return;
+        }
+        let Some(witness) = &mut self.paths.probe_witness else {
+            return;
+        };
+        match pending.operation {
+            Operation::Access { mode, flags, .. } => {
+                witness.verify_access(&path, mode, flags, result);
+            }
+            Operation::Readlink { buffer, .. } => {
+                if !readlink_result_matches(pid, &path, buffer, result, failed) {
+                    witness.invalidate();
+                }
+            }
+            _ if failed => witness.verify_failure(&path, result),
+            Operation::Metadata { result, .. } => {
+                witness.verify_version(
+                    &path,
+                    result.read(pid).ok().and_then(|buffer| buffer.version()),
+                );
+            }
+            Operation::Open { .. } | Operation::OpenAt2 { .. } => {
+                witness.verify_open(&path, &PathBuf::from(format!("/proc/{pid}/fd/{result}")));
+            }
+            Operation::Execute(_) => {}
+        }
+    }
+
+    fn witness_lookup(&mut self, pid: Pid, path: Option<&Path>, flags: Option<u64>) {
+        let Some(path) = path else { return };
+        if self.excludes_path(path) {
+            return;
+        }
+        let Some(witness) = &mut self.paths.probe_witness else {
+            return;
+        };
+        if flags.is_some_and(writable_open) {
+            witness.invalidate();
+            return;
+        }
+        // The exec stop separately records the actual process image and
+        // interpreter. These links only expose that already captured image.
+        if path == Path::new("/proc/self/exe")
+            || path == Path::new("/proc/thread-self/exe")
+            || path == Path::new(&format!("/proc/{pid}/exe"))
+        {
+            return;
+        }
+        if virtual_path(path) && path != Path::new("/etc/ld.so.cache") {
+            witness.invalidate();
+            return;
+        }
+        witness.observe(path);
     }
 
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
@@ -1018,11 +1269,17 @@ impl Observations<'_> {
             return Ok(());
         }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
-        chain.insert(image);
+        chain.insert(image.clone());
         for path in chain {
             if !virtual_path(&path) && !path.starts_with(self.private) {
+                if let Some(witness) = &mut self.paths.probe_witness {
+                    witness.observe(&path);
+                }
                 self.paths.executed_files.insert(path);
             }
+        }
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.verify_open(&image, &PathBuf::from(format!("/proc/{pid}/exe")));
         }
         if let Some(loader) = executable::elf_interpreter(pid)? {
             let path = cwd.join(loader);
@@ -1032,6 +1289,9 @@ impl Observations<'_> {
                     "executed ELF interpreter is unavailable: {}",
                     path.display()
                 );
+                if let Some(witness) = &mut self.paths.probe_witness {
+                    witness.observe(&path);
+                }
                 self.paths.interpreter_files.insert(path);
             }
         }
@@ -1113,6 +1373,15 @@ impl Observations<'_> {
     }
 }
 
+fn resume_tracee(pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
+    if mode == DiscoveryMode::Witness {
+        ptrace::syscall(pid, signal)?;
+    } else {
+        ptrace::cont(pid, signal)?;
+    }
+    Ok(())
+}
+
 fn trace(
     root: Pid,
     observations: &mut Observations<'_>,
@@ -1136,10 +1405,16 @@ fn trace(
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC,
     )?;
-    if observations.mode.observes() {
+    if let Some(witness) = &mut observations.paths.probe_witness {
+        witness.verify_launch(
+            &PathBuf::from(format!("/proc/{root}/exe")),
+            &PathBuf::from(format!("/proc/{root}/cwd")),
+        );
+    }
+    if observations.resume_mode().observes() {
         observations.executed(root, None)?;
     }
-    ptrace::cont(root, None)?;
+    resume_tracee(root, None, observations.resume_mode())?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
         tracees.monitor.check()?;
@@ -1167,7 +1442,7 @@ fn trace(
                 if tracees.insert(child)? {
                     tracees.newborn.insert(child);
                 }
-                ptrace::cont(pid, None)?;
+                resume_tracee(pid, None, observations.resume_mode())?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 tracees.executed(pid, observations)?;
@@ -1176,7 +1451,11 @@ fn trace(
                 tracees.enter_syscall(pid, observations)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
-                tracees.leave_syscall(pid, observations)?;
+                if observations.mode == DiscoveryMode::Witness {
+                    tracees.witness_syscall(pid, observations)?;
+                } else {
+                    tracees.leave_syscall(pid, observations)?;
+                }
             }
             WaitStatus::Stopped(pid, signal) => {
                 let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
@@ -1188,7 +1467,7 @@ fn trace(
                 if tracees.pending.contains_key(&pid) {
                     ptrace::syscall(pid, deliver)?;
                 } else {
-                    ptrace::cont(pid, deliver)?;
+                    resume_tracee(pid, deliver, observations.resume_mode())?;
                 }
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
@@ -1338,6 +1617,15 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
+    let probe_witness = (mode == DiscoveryMode::Witness).then(|| {
+        let mut witness = ProbeWitness::default();
+        if let Some(cwd) = command.get_current_dir() {
+            witness.bind_launch(Path::new(command.get_program()), cwd);
+        } else {
+            witness.invalidate();
+        }
+        witness
+    });
     let rules = filter(mode)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
@@ -1377,7 +1665,10 @@ fn query_on_tracer(
         excluded,
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
-        paths: DiscoveryPaths::default(),
+        paths: DiscoveryPaths {
+            probe_witness,
+            ..DiscoveryPaths::default()
+        },
         mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
