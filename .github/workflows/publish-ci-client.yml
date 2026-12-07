@@ -11,11 +11,7 @@ on:
 
 permissions:
   actions: read
-  contents: write
-
-concurrency:
-  group: publish-ci-sccache
-  cancel-in-progress: false
+  contents: read
 
 jobs:
   required-gates:
@@ -49,9 +45,9 @@ jobs:
       tier: release
       ref: ${{ needs.required-gates.outputs.sha }}
 
-  build-publish:
-    needs: [required-gates, release-tests]
-    if: needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success'
+  build:
+    needs: required-gates
+    if: needs.required-gates.outputs.ready == 'true'
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -61,6 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.required-gates.outputs.sha }}
+          persist-credentials: false
 
       - name: Resolve source revision
         id: rev
@@ -68,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
+          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "source SHA: $sha"
 
@@ -168,32 +166,11 @@ jobs:
           bash contrib/codeandsolder/verify-release-native-abi.sh
           dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
 
-      - name: Finalize mandatory sccache before publishing binaries
+      - name: Finalize mandatory sccache before transferring binaries
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
 
-      # Publication policy comes from the workflow revision, not the
-      # historical source revision. Keep the verified, untracked dist bundle.
-      - name: Restore publication policy revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          clean: false
-          persist-credentials: false
-
-      - name: Publish immutable release
-        id: publish
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: sccache-ci-${{ needs.required-gates.outputs.sha }}
-        run: |
-          contrib/codeandsolder/release-promotion publish "${{ steps.rev.outputs.sha }}" dist
-
-      # Keep the exact verified bundle if publication fails after compilation.
-      # A later operator can recover it without rebuilding or weakening gates.
-      - name: Preserve verified bundle after publication failure
-        if: failure() && steps.publish.outcome == 'failure'
+      - name: Preserve verified build bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-sccache-${{ needs.required-gates.outputs.sha }}
@@ -204,4 +181,47 @@ jobs:
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256
           if-no-files-found: error
+          overwrite: true
+          compression-level: 0
           retention-days: 2
+
+  publish:
+    needs: [required-gates, release-tests, build]
+    if: needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.build.result == 'success'
+    # Share the previous workflow-wide lock during migration. Only publication
+    # is serialized; completed candidates retain their place in the queue.
+    concurrency:
+      group: publish-ci-sccache
+      queue: max
+    permissions:
+      contents: write
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout publication policy revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download verified build bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-sccache-${{ needs.required-gates.outputs.sha }}
+          path: dist
+
+      - name: Verify transferred release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c dist/SHA256SUMS
+          (cd dist && sha256sum --strict -c sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256)
+          command -v rg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; }
+
+      - name: Publish immutable release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: sccache-ci-${{ needs.required-gates.outputs.sha }}
+        run: |
+          contrib/codeandsolder/release-promotion publish "${{ needs.required-gates.outputs.sha }}" dist
