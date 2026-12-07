@@ -14,8 +14,35 @@ set -euo pipefail
 while [[ $1 != -- ]]; do shift; done
 shift
 host=$1
+read -ra args <<< "$2"
 state=$TEST_ROOT/state
 mode=$(<"$TEST_ROOT/mode")
+case "${args[1]}" in
+    --fleet-recover)
+        if [[ "$mode" == recovery-failure && "$host" == origin-b ]]; then exit 1; fi
+        if [[ "${args[3]}" == commit ]]; then
+            [[ -f "$state/activated-$host" ]]
+            touch "$state/committed-$host"
+        else
+            [[ ! -e "$state/committed-$host" ]]
+            rm -f "$state/activated-$host"
+            if [[ -e "$state/locked-$host" ]]; then touch "$state/rolled-back-$host"; fi
+        fi
+        exit 0 ;;
+    --fleet-open)
+        if [[ "${args[3]}" == commit ]]; then
+            for h in scheduler-host origin-a origin-b; do [[ -e "$state/committed-$h" ]]; done
+        else
+            [[ -z $(find "$state" -name 'activated-*' -print -quit) ]]
+        fi
+        rm -f "$state/locked-$host"
+        touch "$state/opened-$host"
+        exit 0 ;;
+    --fleet-participant)
+        [[ "${args[3]}" =~ ^[0-9a-f-]{36}$ ]]
+        [[ ${args[4]:-} == sccache-ci-1111111111111111111111111111111111111111 ]] ;;
+    *) exit 64 ;;
+esac
 sha=1111111111111111111111111111111111111111
 if [[ $mode == mismatch && $host == origin-b ]]; then sha=2222222222222222222222222222222222222222; fi
 changed=1
@@ -68,9 +95,9 @@ MOCK
 chmod +x "$root/bin/ssh"
 run() {
     local mode=$1 expected=$2 rc=0
-    rm -rf "$root/state"; mkdir "$root/state"
+    rm -rf "$root/state" "$root/journal"; mkdir "$root/state"
     printf '%s\n' "$mode" > "$root/mode"
-    timeout 15 "$here/update" "$root/inventory" > "$root/output" 2>&1 || rc=$?
+    timeout 25 "$here/update" "$root/inventory" --state-dir "$root/journal" --tag sccache-ci-1111111111111111111111111111111111111111 > "$root/output" 2>&1 || rc=$?
     if [[ $rc != "$expected" ]]; then cat "$root/output" >&2; echo "mode=$mode rc=$rc expected=$expected" >&2; exit 1; fi
     [[ ! -e "$root/state/frozen" ]]
     [[ -z $(find "$root/state" -name 'locked-*' -print -quit) ]]
@@ -85,5 +112,30 @@ for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/rolled-back-$h"
 for mode in success busy smoke-failure; do
     if [[ $mode != smoke-failure ]]; then run "$mode" 0; else run "$mode" 1; fi
     for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/committed-$h" && -e "$root/state/opened-$h" ]]; done
+done
+# Simulate coordinator death with real persistent journal snapshots. The
+# participants may have observed only a strict prefix of COMMIT or OPEN.
+for decision in pending commit; do
+    rm -rf "$root/state" "$root/journal"
+    mkdir "$root/state" "$root/journal"
+    printf 'success\n' > "$root/mode"
+    transaction=01234567-89ab-cdef-0123-456789abcdef
+    jq -Rn --arg transaction "$transaction" --arg decision "$decision" \
+        '{transaction:$transaction,tag:"sccache-ci-1111111111111111111111111111111111111111",source_sha:"1111111111111111111111111111111111111111",decision:$decision,
+          inventory:[inputs|split(" ")|{role:.[0],host:.[1]}]}' < "$root/inventory" > "$root/journal/active.json"
+    for h in scheduler-host origin-a origin-b; do touch "$root/state/locked-$h" "$root/state/activated-$h"; done
+    if [[ "$decision" == commit ]]; then touch "$root/state/committed-scheduler-host"; fi
+    # Failed recovery must not reopen any origin or forget the journal.
+    printf 'recovery-failure\n' > "$root/mode"
+    if "$here/update" "$root/inventory" --state-dir "$root/journal" > "$root/output" 2>&1; then exit 1; fi
+    [[ -f "$root/journal/active.json" && -z $(find "$root/state" -name 'opened-*' -print -quit) ]]
+    printf 'success\n' > "$root/mode"
+    "$here/update" "$root/inventory" --state-dir "$root/journal" > "$root/output" 2>&1 || { cat "$root/output"; exit 1; }
+    [[ ! -e "$root/journal/active.json" && -z $(find "$root/state" -name 'locked-*' -print -quit) ]]
+    if [[ "$decision" == commit ]]; then
+        for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/committed-$h" ]]; done
+    else
+        [[ -z $(find "$root/state" \( -name 'activated-*' -o -name 'committed-*' \) -print -quit) ]]
+    fi
 done
 echo 'Fleet update: all preparations precede interruption; busy hosts activate; unresolved or mismatched generations refuse; failed activation rolls back; post-commit smoke never rolls back'
