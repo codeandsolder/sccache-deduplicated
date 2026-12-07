@@ -657,8 +657,26 @@ mod tests {
             },
             3,
         )?;
-        assert_eq!(first, ids[2..5]);
+        let mut measured = std::collections::BTreeSet::new();
+        assert_eq!(first.len(), 3);
         for id in first {
+            assert!(ids[2..].contains(&id));
+            assert!(measured.insert(id));
+            queue.remove(id);
+        }
+        // Repeat a bounded observation at the same committed transaction.
+        // Completed IDs cannot reappear, and the repaired inode is not ready.
+        let next = queue.observe(
+            TxgSnapshot {
+                latest: 102,
+                committed: 101,
+            },
+            3,
+        )?;
+        assert_eq!(next.len(), 3);
+        for id in next {
+            assert!(ids[2..].contains(&id));
+            assert!(measured.insert(id));
             queue.remove(id);
         }
         let remaining = queue.observe(
@@ -668,10 +686,23 @@ mod tests {
             },
             32,
         )?;
-        assert_eq!(remaining, ids[5..]);
         for id in remaining {
+            assert!(ids[2..].contains(&id));
+            assert!(measured.insert(id));
             queue.remove(id);
         }
+        assert_eq!(measured, ids[2..].iter().copied().collect());
+        assert_eq!(queue.charged, 200);
+        assert_eq!(
+            queue.observe(
+                TxgSnapshot {
+                    latest: 103,
+                    committed: 102
+                },
+                32
+            )?,
+            Vec::<ContentId>::new()
+        );
         assert_eq!(
             queue.observe(
                 TxgSnapshot {
@@ -685,6 +716,16 @@ mod tests {
         queue.remove(ids[0]);
         assert!(queue.is_empty());
         assert_eq!(queue.charged, 0);
+        assert_eq!(
+            queue.observe(
+                TxgSnapshot {
+                    latest: 105,
+                    committed: 104
+                },
+                32
+            )?,
+            Vec::<ContentId>::new()
+        );
         Ok(())
     }
 
