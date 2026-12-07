@@ -31,6 +31,7 @@ fn due(shared: &Shared, slots: usize) -> (Vec<Request>, Option<Instant>) {
             }
         }
     }
+    drop(state);
     (ready, next)
 }
 
@@ -46,19 +47,19 @@ fn acknowledge(shared: &Shared, (id, generation, result): Report) {
     else {
         return;
     };
+    if matches!(result, Ok(UpdateJobStateResult::Success)) {
+        receipt.reporter = None;
+    } else {
+        receipt.next_report = Some(Instant::now() + receipt.retry_delay);
+        receipt.retry_delay = (receipt.retry_delay * 2).min(Duration::from_secs(2));
+    }
+    drop(state);
     match result {
-        Ok(UpdateJobStateResult::Success) => receipt.reporter = None,
-        result => {
-            match result {
-                Ok(UpdateJobStateResult::Fail { msg }) => {
-                    debug!("Native job {id} completion not acknowledged: {msg}")
-                }
-                Err(error) => debug!("Native job {id} completion not acknowledged: {error:#}"),
-                Ok(UpdateJobStateResult::Success) => unreachable!(),
-            }
-            receipt.next_report = Some(Instant::now() + receipt.retry_delay);
-            receipt.retry_delay = (receipt.retry_delay * 2).min(Duration::from_secs(2));
+        Ok(UpdateJobStateResult::Success) => {}
+        Ok(UpdateJobStateResult::Fail { msg }) => {
+            debug!("Native job {id} completion not acknowledged: {msg}");
         }
+        Err(error) => debug!("Native job {id} completion not acknowledged: {error:#}"),
     }
 }
 
