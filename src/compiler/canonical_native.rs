@@ -163,9 +163,12 @@ impl NativeSourcePaths {
             paths.add(root, &format!("/__sccache/native/source/{index}"));
         }
         let input = cwd.join(&args.input);
-        // Prefer a workspace coordinate to a per-file directory: same
-        // basenames in distinct project subdirectories remain distinct.
-        if !paths.covers(&input)
+        // Relative operands already describe their source geometry in the
+        // caller's cwd. An enclosing Git repository (which might merely
+        // contain build leases) is not part of that identity. Absolute
+        // sources still benefit from a workspace-wide coordinate.
+        if args.input.is_absolute()
+            && !paths.covers(&input)
             && let Some(root) = input.parent().and_then(workspace_root)
         {
             paths.add(root, "/__sccache/native/workspace");

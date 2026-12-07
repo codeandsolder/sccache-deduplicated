@@ -300,10 +300,10 @@ fn path_value(
     let next = pending.next;
     let result = value(arg, long, short, pending)?;
     if let Some(path) = &result {
-        let (index, prefix) = if pending.next != next {
-            (next, 0)
-        } else {
+        let (index, prefix) = if pending.next == next {
             (next - 1, arg.len() - path.as_bytes().len())
+        } else {
+            (next, 0)
         };
         pending.rewrite_path(index, prefix, path, list);
     }

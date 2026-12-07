@@ -149,7 +149,7 @@ impl LinkCompilation {
             0,
         );
         let capture = CapturedInvocation {
-            arguments: arguments.clone(),
+            arguments,
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
             responses: BTreeMap::new(),

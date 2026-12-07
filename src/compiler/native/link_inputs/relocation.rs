@@ -56,10 +56,10 @@ pub(super) fn relative_driver_arguments(
         match arg {
             Argument::Raw(path) => *path = relative_operand(cwd, path),
             Argument::WithValue(_, ArgData::Output(path), _) => {
-                *path = relative_operand(cwd, path.as_os_str()).into()
+                *path = relative_operand(cwd, path.as_os_str()).into();
             }
             Argument::WithValue("-L" | "-T", ArgData::PassThrough(path), _) => {
-                *path = relative_operand(cwd, path)
+                *path = relative_operand(cwd, path);
             }
             Argument::WithValue(flag @ ("-Wl" | "-Xlinker"), ArgData::PassThrough(value), _) => {
                 let begin = forwarded.len();

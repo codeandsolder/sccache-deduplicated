@@ -6509,6 +6509,9 @@ fn native_clang_source_provenance_contract(fixture: &DirectCompilerFixture<'_>) 
 /// across independent checkouts, even when their absolute depths differ.
 fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cc = Path::new("/usr/bin/gcc");
+    // The parent repository is unrelated to these independent compilation
+    // roots. Reproduce this even when the test executable runs outside Git.
+    fs::create_dir(fixture.cwd.join(".git"))?;
     let roots = [fixture.cwd.join("first"), fixture.cwd.join("second/deep")];
     for root in &roots {
         for directory in ["pkg/build", "pkg/src", "include"] {
@@ -6522,6 +6525,7 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     }
     let args = [
         "-O2",
+        "-g",
         "-MMD",
         "-MF",
         "probe.d",
