@@ -662,11 +662,9 @@ impl BuildRequest<'_> {
             !self.args.locked || lock.version.is_some(),
             "--locked requires an existing lockfile"
         );
-        let result = crate::cargo_launcher::with_build_intermediates(
+        let result = crate::cargo_launcher::with_build_namespace(
             crate::cargo_launcher::ScratchLayout::Unique,
-            |lease, intermediate, content| {
-                self.leased_build(lease, intermediate, content, lock, &target_root)
-            },
+            |namespace| self.leased_build(namespace, lock, &target_root),
         );
         drop(output);
         result
@@ -687,9 +685,7 @@ impl BuildRequest<'_> {
 
     fn leased_build(
         self,
-        lease: &crate::cargo_launcher::ScratchLease,
-        intermediate: &Path,
-        content: &crate::dist::native::intermediate::Content,
+        namespace: &crate::cargo_launcher::BuildNamespace,
         lock: Lockfile,
         target_root: &Path,
     ) -> Result<i32> {
@@ -708,10 +704,13 @@ impl BuildRequest<'_> {
             ..
         } = self;
         let lock_path = workspace.root.join("Cargo.lock");
+        let intermediate = namespace.intermediate();
+        let lease = namespace.lease();
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
         let package_tree = |request: &sccache_rust_build::RegistryRequest| {
-            project_package(content, intermediate, args.offline, request)
+            let content = namespace.content()?;
+            project_package(&content, intermediate, args.offline, request)
         };
         let mut handoff = ResolutionHandoff::prepare(purpose, handoff)?;
         let mut sources = Sources::new(workspace, lock, import, sources_root);
@@ -754,6 +753,9 @@ impl BuildRequest<'_> {
             handoff.publish(&graph, &sources, &options, &toolchain.version, inputs)?;
             return Ok(0);
         }
+        // Lowering writes compiler inputs and outputs into the retained
+        // namespace. A planning-only request has already returned above.
+        namespace.content()?;
         let (planner, readiness) = selected_plan.lower()?;
         execute_plan(&planner, readiness, &graph, args, lease)
     }
