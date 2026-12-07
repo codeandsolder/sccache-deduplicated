@@ -678,10 +678,8 @@ fn gnu64_symbol_names_reuse_original_range_after_index_narrowing() -> Result<()>
     let extra_padding = 2;
     let delta = u64::try_from(4 * words + extra_padding)?;
     let mut index = u64::try_from(count)?.to_be_bytes().to_vec();
-    for offset in old[4..words * 4].chunks_exact(4) {
-        index.extend_from_slice(
-            &(u64::from(u32::from_be_bytes(offset.try_into()?)) + delta).to_be_bytes(),
-        );
+    for offset in old[4..words * 4].as_chunks::<4>().0 {
+        index.extend_from_slice(&(u64::from(u32::from_be_bytes(*offset)) + delta).to_be_bytes());
     }
     index.extend_from_slice(&old[words * 4..]);
     index.extend_from_slice(&[0; 2]);
