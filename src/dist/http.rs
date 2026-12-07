@@ -108,6 +108,7 @@ mod common {
     #[cfg(feature = "dist-server")]
     #[derive(Serialize, Deserialize)]
     pub struct HeartbeatReply {
+        pub scheduler_incarnation: u64,
         pub result: dist::HeartbeatServerResult,
         pub revoked: Vec<sccache_peer_identity::PeerId>,
     }
@@ -1030,7 +1031,7 @@ mod server {
                         warn!("Could not register display name for {server_id:?}: {error:#}");
                     }
                     let revoked = try_or_500_log!(req_id, registry.authority().registry().revoked());
-                    prepare_response(request, &HeartbeatReply { result: res, revoked })
+                    prepare_response(request, &HeartbeatReply { scheduler_incarnation: handler.incarnation(), result: res, revoked })
                 })
             }))
             .route("/api/v1/scheduler/job_state/{job_id}", path_route(MethodFilter::POST, |_| AdmissionClass::Control, |_, _| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request, job_id: JobId| {
@@ -2410,6 +2411,7 @@ mod server {
                     .await;
                     match heartbeat_result {
                         Ok(HeartbeatReply {
+                            scheduler_incarnation,
                             result:
                                 HeartbeatServerResult {
                                     is_new,
@@ -2428,6 +2430,7 @@ mod server {
                             });
                             trace!(target: "sccache_heartbeat", "Heartbeat success is_new={is_new}");
                             match heartbeat_handler.handle_reconcile_assignments(
+                                scheduler_incarnation,
                                 &assigned_job_ids,
                                 heartbeat_started_at,
                             ) {
@@ -2439,7 +2442,6 @@ mod server {
                                 }
                                 _ => {}
                             }
-                            // TODO: if is_new, terminate all running jobs
                             if is_new {
                                 info!("Server connected to scheduler");
                             }

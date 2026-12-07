@@ -1514,6 +1514,7 @@ async fn quote_response(
             let mut snapshot = network.snapshot();
             snapshot.interfaces = crate::dist::cluster::interface_report();
             let assignment = crate::dist::NativeAssignment {
+                scheduler_incarnation: 0,
                 trace: None,
                 ticket,
                 spec,
@@ -1657,6 +1658,7 @@ fn prepare_schedule(
     Ok(Ok((
         reservation,
         crate::dist::NativeAssignment {
+            scheduler_incarnation: 0,
             trace,
             ticket,
             spec,
