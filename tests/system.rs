@@ -1635,6 +1635,126 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
     ])
 }
 
+#[test]
+#[serial]
+fn test_system_native_lto_link_projection() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        ("GCC LTO link projection", |fixture| {
+            verify_lto_link_projection(fixture, "gcc", "gcc-ar", &["-flto=1"])
+        }),
+        ("LLVM LTO link projection", |fixture| {
+            verify_lto_link_projection(fixture, "clang", "llvm-ar", &["-flto", "-fuse-ld=lld"])
+        }),
+    ])
+}
+
+fn verify_lto_link_projection(
+    fixture: &mut WarmDistFixture,
+    compiler: &str,
+    archiver: &str,
+    flags: &[&str],
+) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which(compiler)?;
+    let archiver = which(archiver)?;
+    let first = case.root.path().join("first");
+    let second = case.root.path().join("second");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    fs::write(
+        first.join("main.c"),
+        "extern int value(void); int main(void) { return value(); }\n",
+    )?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(&first)
+        .args(["-g", "-O2", "-flto", "-c", "main.c", "-o", "main.o"])
+        .assert()
+        .success();
+    compile_lto_archive(&compiler, &archiver, &first, 42)?;
+    fs::copy(first.join("main.o"), second.join("main.o"))?;
+    fs::copy(first.join("libvalue.a"), second.join("libvalue.a"))?;
+
+    let link = |cwd: &Path, absolute: bool, refresh: bool| -> anyhow::Result<Vec<u8>> {
+        let path = |name| {
+            if absolute {
+                cwd.join(name)
+            } else {
+                std::path::PathBuf::from(name)
+            }
+        };
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args(["-g", "-O2"])
+            .args(flags)
+            .arg(path("main.o"))
+            .arg("-L")
+            .arg(path("."))
+            .arg("-lvalue")
+            .arg("-o")
+            .arg(path("program"));
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok(fs::read(cwd.join("program"))?)
+    };
+    zero_stats();
+    let baseline = link(&first, false, false)?;
+    assert_eq!(baseline, link(&second, true, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert_eq!(baseline, link(&second, false, true)?);
+    for cwd in [&first, &second] {
+        Command::new(cwd.join("program"))
+            .current_dir(cwd)
+            .assert()
+            .code(42);
+    }
+
+    compile_lto_archive(&compiler, &archiver, &second, 43)?;
+    zero_stats();
+    assert_ne!(baseline, link(&second, true, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Command::new(second.join("program"))
+        .current_dir(&second)
+        .assert()
+        .code(43);
+    Ok(())
+}
+
+fn compile_lto_archive(
+    compiler: &Path,
+    archiver: &Path,
+    cwd: &Path,
+    value: i32,
+) -> anyhow::Result<()> {
+    fs::write(
+        cwd.join("value.c"),
+        format!("int value(void) {{ return {value}; }}\n"),
+    )?;
+    sccache_command()
+        .arg(compiler)
+        .current_dir(cwd)
+        .args(["-g", "-O2", "-flto", "-c", "value.c", "-o", "value.o"])
+        .assert()
+        .success();
+    Command::new(archiver)
+        .current_dir(cwd)
+        .args(["rcs", "libvalue.a", "value.o"])
+        .assert()
+        .success();
+    Ok(())
+}
+
 /// The assembler is what turns the compiler's output into the object file, so a
 /// different assembler reporting the same version still has to be a cache miss.
 /// Preprocessor cache mode is the interesting half of this: a hit there hands

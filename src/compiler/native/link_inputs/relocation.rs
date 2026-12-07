@@ -1,7 +1,9 @@
 //! Relocate a pure ELF link's relative namespace, not just its hash fields.
 //! Typed absolute operands are lowered to equivalent relative coordinates.
-//! Literal absolute path observations retain their original namespace. Compiler/LTO stages and opaque scripts
-//! retain the exact physical execution layout. Search variables are considered
+//! Literal absolute path observations retain their original namespace. Built-in
+//! LTO backends can execute in the same relative geometry as native links;
+//! source compilation, opaque extensions and auxiliary paths retain their
+//! physical execution layout. Search variables are considered
 //! only after the actual loader and linker selections have been verified.
 use object::{FileKind, Object, ObjectKind, ObjectSection, ReadRef, read::ReadCache};
 use std::{
@@ -160,61 +162,143 @@ fn anchor(cwd: &Path, relatives: impl IntoIterator<Item = PathBuf>) -> Option<Pa
     (root.is_absolute() && root != Path::new("/")).then_some(root)
 }
 
-fn ordinary_elf<'a, R: ReadRef<'a>>(data: R) -> bool {
-    if !matches!(FileKind::parse(data), Ok(FileKind::Elf32 | FileKind::Elf64)) {
-        return false;
-    }
+/// The backend whose serialized inputs the actual linker can interpret.
+/// Never infer the backend solely from a filename or requested -flto flag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkCodegen {
+    Native,
+    Gcc,
+    Llvm,
+}
+
+/// These options can cause deferred compilation to load data or emit files
+/// relative to the link-time cwd. The ordinary source/debug coordinate
+/// normalization does not describe those contracts.
+fn codegen_observes_execution_path(argument: &OsStr) -> bool {
+    let bytes = argument.as_encoded_bytes();
+    let flags = [
+        b"-fprofile-use".as_slice(),
+        b"-fprofile-generate",
+        b"-fprofile-arcs",
+        b"-fprofile-dir",
+        b"-fprofile-note",
+        b"-fprofile-instr-use",
+        b"-fprofile-instr-generate",
+        b"-fprofile-sample-use",
+        b"-fcs-profile-generate",
+        b"-fmemory-profile",
+        b"-fauto-profile",
+        b"-fbranch-probabilities",
+        b"-ftest-coverage",
+        b"--coverage",
+        b"-fcoverage-mapping",
+        b"-fstack-usage",
+        b"-fcallgraph-info",
+        b"-fsave-optimization-record",
+        b"-foptimization-record-file",
+        b"-foffload-options",
+        b"-save-temps",
+    ];
+    flags.iter().any(|flag| {
+        bytes == *flag
+            || bytes
+                .strip_prefix(*flag)
+                .is_some_and(|tail| tail.starts_with(b"="))
+    }) || bytes.starts_with(b"-fdump-")
+        || (bytes.starts_with(b"-fopt-info") && bytes.contains(&b'='))
+}
+
+fn gcc_lto_options_match(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .all(|record| {
+            super::super::super::response_files::gnu_response_words(record).is_ok_and(|args| {
+                !super::super::super::c_driver_environment::opaque_driver_extension(&args)
+                    && !args.iter().any(|arg| codegen_observes_execution_path(arg))
+            })
+        })
+}
+
+fn relocatable_elf<'a, R: ReadRef<'a>>(data: R, backend: LinkCodegen) -> bool {
     let Ok(file) = object::File::parse(data) else {
         return false;
     };
-    match file.kind() {
-        ObjectKind::Dynamic => true,
-        ObjectKind::Relocatable => file.sections().all(|section| {
-            section.name_bytes().is_ok_and(|name| {
-                ![
-                    b".gnu.lto_".as_slice(),
-                    b".gnu.offload_lto_",
-                    b".llvmbc",
-                    b".llvm.lto",
-                    b".llvm_bc",
-                ]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            })
-        }),
-        _ => false,
+    if file.kind() == ObjectKind::Dynamic {
+        return true;
     }
+    if file.kind() != ObjectKind::Relocatable {
+        return false;
+    }
+    let mut gcc_ir = false;
+    let mut gcc_options = false;
+    for section in file.sections() {
+        let Ok(name) = section.name_bytes() else {
+            return false;
+        };
+        if name.starts_with(b".gnu.offload_lto_") {
+            return false;
+        }
+        if name.starts_with(b".gnu.lto_") {
+            if backend != LinkCodegen::Gcc {
+                return false;
+            }
+            gcc_ir = true;
+            if name == b".gnu.lto_.opts" || name.starts_with(b".gnu.lto_.opts.") {
+                if !section.data().is_ok_and(gcc_lto_options_match) {
+                    return false;
+                }
+                gcc_options = true;
+            }
+        }
+        if [b".llvmbc".as_slice(), b".llvm.lto", b".llvm_bc"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            && backend != LinkCodegen::Llvm
+        {
+            return false;
+        }
+    }
+    !gcc_ir || gcc_options
 }
 
-/// Read section headers, rather than entire archive member contents, to
-/// detect objects that can invoke another compiler during linking.
-pub(super) fn ordinary_input(path: &Path) -> bool {
+fn relocatable_member<'a, R: ReadRef<'a>>(data: R, backend: LinkCodegen) -> bool {
+    if backend == LinkCodegen::Llvm
+        && data
+            .read_bytes_at(0, 4)
+            .is_ok_and(|magic| matches!(magic, b"BC\xc0\xde" | b"\xde\xc0\x17\x0b"))
+    {
+        return true;
+    }
+    matches!(FileKind::parse(data), Ok(FileKind::Elf32 | FileKind::Elf64))
+        && relocatable_elf(data, backend)
+}
+
+/// Read section headers and the GCC LTO option record, not full archives.
+/// Thin archive members have independent closure entries.
+pub(super) fn relocatable_input(path: &Path, backend: LinkCodegen) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
     let cache = ReadCache::new(file);
-    match FileKind::parse(&cache) {
-        Ok(FileKind::Archive) => {
-            let Ok(archive) = object::read::archive::ArchiveFile::parse(&cache) else {
-                return false;
-            };
-            // Thin members were independently resolved and captured by
-            // LinkClosure. Their path literals are also in that closure.
-            archive.members().all(|member| {
-                member.is_ok_and(|member| {
-                    let (offset, size) = member.file_range();
-                    member.is_thin() || ordinary_elf(cache.range(offset, size))
-                })
+    if matches!(FileKind::parse(&cache), Ok(FileKind::Archive)) {
+        let Ok(archive) = object::read::archive::ArchiveFile::parse(&cache) else {
+            return false;
+        };
+        archive.members().all(|member| {
+            member.is_ok_and(|member| {
+                let (offset, size) = member.file_range();
+                member.is_thin() || relocatable_member(cache.range(offset, size), backend)
             })
-        }
-        Ok(FileKind::Elf32 | FileKind::Elf64) => ordinary_elf(&cache),
-        _ => false,
+        })
+    } else {
+        relocatable_member(&cache, backend)
     }
 }
 
 // Diagnostic traces, maps and statistics may show logical worker paths.
-// Outputs intended for downstream consumption and LTO still retain their
-// actual path relationships until their delivery is independently projected.
+// Explicit auxiliary outputs retain their actual path relationships until
+// their delivery is independently projected.
 fn observes_execution_path(argument: &OsStr) -> bool {
     let bytes = argument.as_encoded_bytes();
     [
@@ -230,7 +314,7 @@ fn observes_execution_path(argument: &OsStr) -> bool {
             || bytes
                 .strip_prefix(*option)
                 .is_some_and(|tail| tail.starts_with(b"="))
-    }) || bytes.starts_with(b"-flto")
+    }) || codegen_observes_execution_path(argument)
 }
 
 fn safe_output_parent(path: &Path) -> bool {
@@ -303,9 +387,10 @@ pub(super) fn discover(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
-    ordinary_inputs: &dyn Fn() -> bool,
+    relocatable_inputs: &dyn Fn() -> bool,
 ) -> Option<PathBuf> {
     if !driver.native_elf_linker
+        || driver.opaque_driver
         || !driver.compilation.tools.is_empty()
         || !driver.compilation.generated.is_empty()
         || !driver.compilation.inputs.is_empty()
@@ -378,10 +463,9 @@ pub(super) fn discover(
     {
         return None;
     }
-    // Built-in GCC collect2 plugins are not invoked for code generation
-    // when all selected objects and archive members are native ELF. User
-    // extensions were rejected before this planner is called.
-    if !ordinary_inputs()
+    // The selected backend and its complete input closure must support
+    // relocation; unknown serialized formats or extension contracts do not.
+    if !relocatable_inputs()
         || closure.files.iter().any(|path| {
             !closure.paths.scripts.contains(path)
                 && !closure.opaque_files.contains(path)
@@ -413,11 +497,13 @@ mod tests {
 
     #[test]
     fn link_delivery_relationships_are_not_relocated() {
-        for arg in ["--dependency-file=deps", "-flto=auto", "-save-temps=obj"] {
+        for arg in ["--dependency-file=deps", "-fprofile-use", "-save-temps=obj"] {
             assert!(observes_execution_path(OsStr::new(arg)));
         }
         for arg in [
             "-Lrelative",
+            "-flto=auto",
+            "-flto=4",
             "-lfoo",
             "-o",
             "main.o",

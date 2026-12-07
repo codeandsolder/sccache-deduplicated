@@ -831,7 +831,21 @@ impl LinkInputs {
         {
             return None;
         }
-        relocation::discover(driver, closure, capture, environment, ordinary_inputs)
+        let backend = match driver.plugin_loader {
+            driver::PluginLoader::Bfd | driver::PluginLoader::Gold
+                if driver.gcc_lto.is_some() && !closure.plugins.is_empty() =>
+            {
+                relocation::LinkCodegen::Gcc
+            }
+            driver::PluginLoader::Ignored => relocation::LinkCodegen::Llvm,
+            _ => relocation::LinkCodegen::Native,
+        };
+        let relocatable = || {
+            ordinary_inputs()
+                || (backend != relocation::LinkCodegen::Native
+                    && self.link_inputs_match(closure, backend))
+        };
+        relocation::discover(driver, closure, capture, environment, &relocatable)
     }
 
     fn prepare_link_toolchain(
@@ -922,12 +936,20 @@ impl LinkInputs {
     }
 
     fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
+        self.link_inputs_match(closure, relocation::LinkCodegen::Native)
+    }
+
+    fn link_inputs_match(
+        &self,
+        closure: &closure::LinkClosure,
+        backend: relocation::LinkCodegen,
+    ) -> bool {
         closure.files.iter().all(|path| {
             closure.paths.scripts.contains(path)
                 || closure.opaque_files.contains(path)
                 || self
                     .physical(path)
-                    .is_ok_and(|path| relocation::ordinary_input(&path))
+                    .is_ok_and(|path| relocation::relocatable_input(&path, backend))
         })
     }
 
