@@ -58,7 +58,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    runtime::Runtime,
+    runtime::{Handle, Runtime},
     time,
 };
 use tokio_serde::Framed;
@@ -69,8 +69,9 @@ use crate::errors::{Error, HttpClientError, ProcessError, Result, anyhow, bail};
 mod stats_ingest;
 use stats_ingest::{StatsAccumulator, StatsDelta};
 
-type ServerRunner<F> = Box<dyn FnOnce(F) -> io::Result<()>>;
-type StartupRunner = ServerRunner<future::Pending<()>>;
+type StartupRunner = Box<
+    dyn FnOnce(tokio_util::sync::CancellationToken) -> future::LocalBoxFuture<'static, io::Result<()>>,
+>;
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
 type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
 type RequestStream<I> = futures::stream::ErrInto<ResponseSink<I>, Error>;
@@ -315,13 +316,12 @@ fn initialize_server_session(
 
 fn bind_server(
     addr: &crate::net::SocketAddr,
-    runtime: Runtime,
+    runtime: &Runtime,
     client: &Client,
     native_client: NativeClient,
     session: Arc<CompilationSession>,
     config: &Config,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
-    crate::latency_trace::configure(config.traces.as_ref()).map_err(io::Error::other)?;
     let compiler_aliases = config.compiler_aliases.clone();
     let compile_limits = config.compile_limits;
     #[cfg(target_os = "linux")]
@@ -333,7 +333,7 @@ fn bind_server(
             let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
@@ -347,7 +347,7 @@ fn bind_server(
                     "TCP listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
         }
         #[cfg(unix)]
         crate::net::SocketAddr::Unix(path) => {
@@ -366,7 +366,7 @@ fn bind_server(
             };
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
@@ -391,7 +391,7 @@ fn bind_server(
                     "Unix listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         crate::net::SocketAddr::UnixAbstract(path) => {
@@ -405,7 +405,7 @@ fn bind_server(
             };
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
@@ -416,7 +416,7 @@ fn bind_server(
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
         }
     }
 }
@@ -460,6 +460,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     info!("start_server: {addr}");
     install_panic_location_hook();
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
+    crate::latency_trace::configure(config.traces.as_ref())?;
 
     let client = Client::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -470,7 +471,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
     let session = initialize_server_session(config, notify.as_ref())?;
 
-    match bind_server(addr, runtime, &client, native_client, session, config) {
+    match bind_server(addr, &runtime, &client, native_client, session, config) {
         Ok((bound_addr, run)) => {
             info!("server started, listening on {bound_addr}");
             notify_server_startup(
@@ -479,7 +480,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
                     addr: bound_addr.to_string(),
                 },
             )?;
-            let result = run(future::pending());
+            let result = runtime.block_on(run(tokio_util::sync::CancellationToken::new()));
             crate::latency_trace::flush();
             result?;
             Ok(())
@@ -493,7 +494,6 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
 }
 
 pub struct SccacheServer<A: crate::net::Acceptor, C: CommandCreatorSync = ProcessCommandCreator> {
-    runtime: Runtime,
     listener: A,
     rx: mpsc::Receiver<ServerMessage>,
     timeout: Duration,
@@ -513,7 +513,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
     /// or the TCP listener cannot be bound.
     pub fn new(
         port: u16,
-        runtime: Runtime,
+        runtime: &Runtime,
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
@@ -528,7 +528,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
 
         Ok(Self::with_listener(
             listener,
-            runtime,
+            runtime.handle().clone(),
             client,
             native_client,
             session,
@@ -541,7 +541,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
 impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     pub fn with_listener(
         listener: A,
-        runtime: Runtime,
+        pool: Handle,
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
@@ -552,7 +552,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // connections.
         let (tx, rx) = mpsc::channel(1);
         let (wait, info) = WaitUntilZero::new();
-        let pool = runtime.handle().clone();
         let mut service = SccacheService::new(
             native_client,
             session,
@@ -565,7 +564,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         service.compile_limits = compile_limits;
         Self {
-            runtime,
             listener,
             rx,
             service,
@@ -622,14 +620,13 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     /// # Errors
     ///
     /// Returns an I/O error if the server listener or runtime loop fails.
-    pub fn run<F>(self, shutdown: F) -> io::Result<()>
+    pub async fn run<F>(self, shutdown: F) -> io::Result<()>
     where
         F: Future,
         C: Send,
         A::Socket: 'static,
     {
         let Self {
-            runtime,
             listener,
             rx,
             service,
@@ -643,12 +640,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         let _live_traces = crate::latency_trace::instance()
             .zip(service.native_client.native())
             .map(|(instance, client)| {
-                tokio_util::task::AbortOnDropHandle::new(runtime.spawn(
+                tokio_util::task::AbortOnDropHandle::new(service.rt.spawn(
                     Arc::clone(&service.activities).report_live(Arc::clone(client), instance),
                 ))
             });
         #[cfg(feature = "direct-metrics")]
-        let telemetry_task = crate::telemetry::spawn(runtime.handle(), service.clone());
+        let telemetry_task = crate::telemetry::spawn(&service.rt, service.clone());
 
         let mut connections = connection::Connections::new(connection_capacity);
         let connection_shutdown = service.connection_shutdown.clone();
@@ -698,19 +695,17 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             info!("shutting down due to being idle or request");
         };
 
-        let listener_result = runtime.block_on(async {
-            futures::select! {
-                server = server.fuse() => server,
-                _res = shutdown.fuse() => Ok(()),
-                _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
-            }
-        });
+        let listener_result = futures::select! {
+            server = server.fuse() => server,
+            _res = shutdown.fuse() => Ok(()),
+            _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
+        };
         connection_shutdown.cancel();
 
         #[cfg(feature = "direct-metrics")]
         if let Some(task) = telemetry_task {
             task.abort();
-            let _ = runtime.block_on(task);
+            let _ = task.await;
         }
 
         info!(
@@ -726,15 +721,13 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         //
         // Note that we cap the amount of time this can take, however, as we
         // don't want to wait *too* long.
-        let drained = runtime.block_on(async {
-            time::timeout(SHUTDOWN_TIMEOUT, async {
-                connections.drain().await;
-                wait.await;
-            })
-            .await
-        });
+        let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
+            connections.drain().await;
+            wait.await;
+        })
+        .await;
         if drained.is_err() {
-            runtime.block_on(connections.abort());
+            connections.abort().await;
         }
         listener_result?;
         drained?;

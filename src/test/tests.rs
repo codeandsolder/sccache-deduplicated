@@ -66,7 +66,7 @@ where
         let client = Client::new();
         let srv = SccacheServer::new(
             0,
-            runtime,
+            &runtime,
             &client,
             native_client,
             session,
@@ -84,7 +84,7 @@ where
         }
         let creator = srv.command_creator().clone();
         tx.send((addr, creator)).unwrap();
-        srv.run(shutdown_rx).unwrap();
+        runtime.block_on(srv.run(shutdown_rx)).unwrap();
     });
     let (addr, creator) = rx.recv().unwrap();
     (addr, shutdown_tx, creator, handle)
@@ -100,6 +100,73 @@ fn test_server_shutdown() {
     request_shutdown(conn).unwrap();
     // Ensure that it shuts down.
     child.join().unwrap();
+}
+
+// A submission listener must coexist with other services on a single runtime.
+// Closing one listener must not shut down the runtime or its other services.
+#[test]
+fn submission_services_share_runtime_and_shutdown_independently() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = Client::new();
+    let make_server = || {
+        let mut server = SccacheServer::<_, Arc<Mutex<MockCommandCreator>>>::new(
+            0,
+            &runtime,
+            &client,
+            NativeClient::default(),
+            CompilationSession::for_test(),
+            crate::config::CompilerAliases::default(),
+            crate::server::activity::CompileLimits::default(),
+        )
+        .unwrap();
+        server.set_idle_timeout(Duration::ZERO);
+        server
+    };
+    let first = make_server();
+    let second = make_server();
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let (first_done, first_finished) = oneshot::channel();
+    let (stop_second, second_stop) = oneshot::channel();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let first_service = async {
+                first.run(std::future::pending::<()>()).await.unwrap();
+                first_done.send(()).unwrap();
+            };
+            let second_service = second.run(second_stop);
+            let requests = async {
+                tokio::task::spawn_blocking(move || {
+                    let info = request_stats(connect_to_server(&first_addr).unwrap()).unwrap();
+                    assert_eq!(0, info.stats.compile_requests);
+                    let info = request_stats(connect_to_server(&second_addr).unwrap()).unwrap();
+                    assert_eq!(0, info.stats.compile_requests);
+                    request_shutdown(connect_to_server(&first_addr).unwrap()).unwrap();
+                    second_addr
+                })
+                .await
+                .map(|addr| async move {
+                    first_finished.await.unwrap();
+                    tokio::task::spawn_blocking(move || {
+                        let info = request_stats(connect_to_server(&addr).unwrap()).unwrap();
+                        assert_eq!(0, info.stats.compile_requests);
+                    })
+                    .await
+                    .unwrap();
+                    stop_second.send(()).unwrap();
+                })
+                .unwrap()
+                .await;
+            };
+            let ((), second_result, ()) = tokio::join!(first_service, second_service, requests);
+            second_result.unwrap();
+        })
+        .await
+        .expect("both submission services must finish");
+    });
 }
 
 /// The server will shutdown when requested when the idle timeout is disabled.
