@@ -894,8 +894,13 @@ impl<'a> Tracees<'a> {
     }
 
     fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
-        let info =
-            ptrace::syscall_info(pid).with_context(|| format!("read syscall stop for {pid}"))?;
+        let Some(info) =
+            self.stopped_operation(pid, ptrace::syscall_info(pid), "read seccomp entry")?
+        else {
+            // The syscall was still stopped before entry. The task cannot
+            // execute it after disappearing, so no return was observed.
+            return Ok(());
+        };
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
             "unexpected discovery syscall ABI"
@@ -1040,8 +1045,18 @@ impl<'a> Tracees<'a> {
     }
 
     fn leave_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
-        let info =
-            ptrace::syscall_info(pid).with_context(|| format!("read syscall stop for {pid}"))?;
+        let Some(info) =
+            self.stopped_operation(pid, ptrace::syscall_info(pid), "read seccomp exit")?
+        else {
+            // At an exit stop the syscall may already have taken effect.
+            // Preserve a possible input rather than pretending it failed.
+            let pending = self
+                .pending
+                .remove(&pid)
+                .context("missing interrupted discovery syscall")?;
+            observations.interrupted(pending);
+            return Ok(());
+        };
         if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
             let Pending {
                 operation,
@@ -1202,11 +1217,21 @@ struct Observations<'a> {
     // metadata-only aliases of files written by the query.
     physical_metadata: BTreeMap<PathBuf, PathBuf>,
     paths: DiscoveryPaths,
+    incomplete: Option<anyhow::Error>,
     mode: DiscoveryMode,
 }
 
 impl Observations<'_> {
-    fn finalize(&mut self, control: &QueryControl<'_>) -> Result<()> {
+    fn finalize(
+        mut self,
+        status: std::process::ExitStatus,
+        control: &QueryControl<'_>,
+    ) -> Result<DiscoveryPaths> {
+        if status.success()
+            && let Some(error) = self.incomplete.take()
+        {
+            return Err(error).context("incomplete filesystem observation after tracee exit");
+        }
         // Physical queries can create transient objects (for example Cargo's
         // scratch manifests). Only surviving input paths are reconstructible.
         if self.mode == DiscoveryMode::Observe {
@@ -1225,7 +1250,7 @@ impl Observations<'_> {
             self.paths.directories.retain(|path| path.is_dir());
             control.check()?;
         }
-        Ok(())
+        Ok(self.paths)
     }
 
     fn excludes_path(&self, path: &Path) -> bool {
@@ -1395,6 +1420,70 @@ impl Observations<'_> {
             }
             ObservedKind::Other => {}
         }
+    }
+
+    /// A vanished exit stop has no return value, but its entry operand is
+    /// already known. Include surviving possible inputs without declaring a
+    /// write successful. A dead task cannot consume its returned stat buffer.
+    fn interrupted(&mut self, pending: Pending) {
+        self.invalidate_witness();
+        if let Err(error) = self.retain_interrupted(pending) {
+            self.incomplete.get_or_insert(error);
+        }
+    }
+
+    fn retain_interrupted(&mut self, pending: Pending) -> Result<()> {
+        if !self.mode.observes() && !self.mode.normalizes() {
+            return Ok(());
+        }
+        let Some(path) = pending.path? else {
+            return Ok(());
+        };
+        let flags = pending.flags?;
+        if self.excludes_path(&path) {
+            return Ok(());
+        }
+        let resolved = ResolvedPath::new(&path);
+        if self.excludes_path(&resolved.path) {
+            return Ok(());
+        }
+        // If a write might have occurred, later metadata normalization can
+        // depend on its success. Never guess a writable exclusion.
+        ensure!(
+            !self.mode.normalizes()
+                || !flags.is_some_and(writable_open)
+                || self.writable.contains(&resolved.path),
+            "lost outcome of writable discovery open {}",
+            path.display()
+        );
+        if self.writable.contains(&resolved.path)
+            && (self.mode.normalizes() || flags.is_none() || flags.is_some_and(writable_open))
+        {
+            return Ok(());
+        }
+        if self.mode.observes() {
+            match resolved.metadata() {
+                Ok(metadata) => self.record(
+                    path,
+                    resolved.path,
+                    flags.is_some(),
+                    ObservedKind::from_metadata(&metadata),
+                ),
+                // The physical discovery contract only retains surviving
+                // filesystem inputs. Failed/vanished lookups are not files.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect interrupted discovery operand {}", path.display())
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn successful(
@@ -1770,6 +1859,7 @@ fn query_on_tracer(
             probe_witness,
             ..DiscoveryPaths::default()
         },
+        incomplete: None,
         mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
@@ -1801,8 +1891,8 @@ fn query_on_tracer(
             stderr,
         })
     })?;
-    observations.finalize(control)?;
-    Ok((output, observations.paths))
+    let paths = observations.finalize(output.status, control)?;
+    Ok((output, paths))
 }
 
 #[cfg(test)]
@@ -2673,6 +2763,125 @@ fn concurrent_child_exit_probe_stress() -> Result<()> {
             );
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let private = root.path().join("private");
+    fs::create_dir(&private)?;
+    let input = root.path().join("input");
+    fs::write(&input, b"input")?;
+    let pending = |flags| Pending {
+        operation: Operation::Open {
+            path: PathArgument::Descriptor(0),
+            flags,
+        },
+        path: Ok(Some(input.clone())),
+        flags: Ok(Some(flags)),
+    };
+    let mut observations = Observations {
+        private: &private,
+        excluded: BTreeSet::new(),
+        writable: BTreeSet::new(),
+        physical_metadata: BTreeMap::new(),
+        paths: DiscoveryPaths::default(),
+        incomplete: None,
+        mode: DiscoveryMode::Observe,
+    };
+    observations.interrupted(pending(libc::O_RDONLY as u64));
+    assert!(observations.paths.opened_files.contains(&input));
+    observations.interrupted(pending(libc::O_WRONLY as u64));
+    assert!(observations.paths.opened_files.contains(&input));
+    assert!(observations.writable.is_empty());
+    assert!(observations.incomplete.is_none());
+    observations.mode = DiscoveryMode::NormalizeAndObserve;
+    observations.interrupted(pending(libc::O_WRONLY as u64));
+    assert!(
+        observations.incomplete.is_some(),
+        "ambiguous write cannot establish normalized observations"
+    );
+    observations.incomplete = None;
+    observations.writable.insert(input.clone());
+    observations.interrupted(pending(libc::O_WRONLY as u64));
+    assert!(
+        observations.incomplete.is_none(),
+        "confirmed writable path has no new ambiguity"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn concurrent_thread_group_exit_preserves_discovery() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("race.c");
+    let executable = temp.path().join("race");
+    fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sched.h>
+static atomic_int ready;
+static void *worker(void *arg) {
+    (void)arg;
+    int fd = open("/etc/hostname", O_RDONLY);
+    if (fd < 0) _exit(22);
+    close(fd);
+    atomic_fetch_add(&ready, 1);
+    for (;;) {
+        int fd = open("/etc/hostname", O_RDONLY);
+        if (fd >= 0) close(fd);
+    }
+}
+int main(void) {
+    pthread_t threads[8];
+    for (int i=0; i<8; ++i) if(pthread_create(&threads[i], 0, worker, 0)) return 21;
+    while (atomic_load(&ready) != 8) sched_yield();
+    _exit(0);
+}
+"#,
+    )?;
+    let compiled = Command::new("/usr/bin/gcc")
+        .args(["-O2", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "fixture compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for mode in [
+        DiscoveryMode::Observe,
+        DiscoveryMode::NormalizeOnly,
+        DiscoveryMode::NormalizeAndObserve,
+        DiscoveryMode::Witness,
+        DiscoveryMode::CaptureOnly,
+    ] {
+        for iteration in 0..256 {
+            let mut command = Command::new(&executable);
+            command.current_dir(temp.path());
+            let (output, paths) = test_query(command, temp.path(), &BTreeSet::new(), None, mode)
+                .with_context(|| format!("group exit iteration {iteration}, mode {mode:?}"))?;
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "iteration {iteration} mode {mode:?}"
+            );
+            if matches!(
+                mode,
+                DiscoveryMode::Observe | DiscoveryMode::NormalizeAndObserve
+            ) {
+                assert!(paths.opened_files.contains(Path::new("/etc/hostname")));
+            }
+        }
     }
     Ok(())
 }
