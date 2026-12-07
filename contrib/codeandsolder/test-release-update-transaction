@@ -569,13 +569,24 @@ unchanged
 [[ ! -e "$root/service-log" && ! -e /etc/sccache/update-state/protocol-stopped ]]
 sed -i 's/^cache_epoch=18$/cache_epoch=17/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+# The deployed legacy scheduler uses a separate dashboard asset link.
+# Preserve it untouched across both decisions, even as the migrated
+# configuration no longer references it.
+cp -a "$root/old-scheduler" "$root/old-scheduler-no-dashboard"
+mkdir -p /var/lib/sccache-dashboard/legacy
+ln -s legacy /var/lib/sccache-dashboard/current
+printf 'legacy dashboard bytes\n' > /var/lib/sccache-dashboard/legacy/index.html
+printf '\n[dashboard]\nassets = "/var/lib/sccache-dashboard/current"\n' >> "$root/old-scheduler"
 for case in 'abort stopped' 'abort activated' 'commit activated'; do
     reset_generation
     touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
     read -r decision last_phase <<< "$case"
     wire_disconnect "$decision" "$last_phase" > "$root/wire-$decision-$last_phase.log" 2>&1 || { cat "$root/wire-$decision-$last_phase.log" >&2; exit 1; }
+    [[ $(readlink /var/lib/sccache-dashboard/current) == legacy ]]
+    [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]
     echo "Wire transition $decision after $last_phase verified"
 done
+mv "$root/old-scheduler-no-dashboard" "$root/old-scheduler"
 mv "$root/same-wire-build" "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > /etc/sccache/release-update.conf

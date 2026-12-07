@@ -314,8 +314,8 @@ participant_prepare() {
     jq -n --arg protocol_transition "$protocol_transition" --argjson watchdog_active "$watchdog_active" --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
         --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
         --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
-        --argjson dashboard "$dashboard_required" --argjson node "$node_mode" --argjson topology "$topology" \
-        '{protocol_transition:$protocol_transition,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,dashboard:$dashboard,node:$node,topology:$topology,
+        --argjson node "$node_mode" --argjson topology "$topology" \
+        '{protocol_transition:$protocol_transition,watchdog_active:$watchdog_active,snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,node:$node,topology:$topology,
           active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
           staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
     participant_phase prepared
@@ -722,14 +722,9 @@ recover_participant() {
                 destination=${config_paths[$role]}
                 replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
             done < <(jq -r '.configs[]' "$plan")
-            if [[ $(jq -er .dashboard "$plan") == 1 ]]; then
-                if [[ -L "$snapshot/dashboard-current" ]]; then
-                    cp -aT --remove-destination "$snapshot/dashboard-current" "$DASHBOARD_LINK" || return 1
-                else
-                    rm -f -- "$DASHBOARD_LINK" || return 1
-                fi
-                sync "$(dirname "$DASHBOARD_LINK")" || return 1
-            fi
+            # Embedded dashboard updates never modify the retired external
+            # asset tree or symlink. Restoring the original scheduler config
+            # and binary restores the original dashboard as well.
             if [[ -f "$snapshot/release.json" ]]; then
                 replace_peer_config "$snapshot/release.json" "$state_file" || return 1
             else
