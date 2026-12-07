@@ -2004,7 +2004,7 @@ fn namespace_compilers(
     private: &Path,
     visible: &Path,
     rustc: &Path,
-    refresh: bool,
+    catalog: bool,
 ) -> Result<std::process::Output> {
     let fixture = visible.parent().context("missing fixture root")?;
     let mut command = namespace::isolate(
@@ -2023,7 +2023,7 @@ fn namespace_compilers(
         .arg(executable::sccache())
         .arg("/usr/bin/gcc")
         .arg(rustc)
-        .arg(if refresh { "relocated" } else { "warm" })
+        .arg(if catalog { "catalog" } else { "relocated" })
         .output()?)
 }
 
@@ -2954,14 +2954,11 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         .current_dir(&direct)
         .env("SCCACHE_CONF", &direct_config)
         .output()?;
-    eprintln!(
-        "direct compiler elapsed {:?}:\n{}",
-        start.elapsed(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    eprintln!("direct compiler elapsed {:.2?}", start.elapsed());
     ensure!(
         output.status.success(),
-        "direct native compiler path failed"
+        "direct native compiler path failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let counters = service.stats()?;
     assert!(counters.dist_compiles.values().sum::<usize>() > 0);
@@ -2981,15 +2978,12 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     )?;
     write_compiler_sources(&private)?;
     let start = Instant::now();
-    let output = namespace_compilers(&service, &private, &visible, &rustc, true)?;
-    eprintln!(
-        "namespace compiler elapsed {:?}:\n{}",
-        start.elapsed(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
+    eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
     ensure!(
         output.status.success(),
-        "native namespace compiler path failed"
+        "native namespace compiler path failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let counters = service.stats()?;
     // A proc macro can observe its actual working directory rather than the
@@ -3005,10 +2999,21 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     assert!(!visible.join("build").exists());
     assert!(!root.join("unexpected-archive-cache").exists());
 
+    let start = Instant::now();
     verify_catalog_namespace(&service, &root, &rustc, &private, &visible)?;
+    eprintln!(
+        "catalog-backed namespace replay elapsed {:.2?}",
+        start.elapsed()
+    );
+    let start = Instant::now();
     run_environment_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("environment audit elapsed {:.2?}", start.elapsed());
+    let start = Instant::now();
     run_rust_argument_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("Rust argument audit elapsed {:.2?}", start.elapsed());
+    let start = Instant::now();
     run_rust_target_audit(&service, &direct, &rustc, &direct_config)?;
+    eprintln!("Rust target audit elapsed {:.2?}", start.elapsed());
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
@@ -7908,9 +7913,8 @@ fn verify_catalog_namespace(
             serde_json::to_string(&catalog)?
         ),
     )?;
-    let output = namespace_compilers(service, private, visible, rustc, false)?;
+    let output = namespace_compilers(service, private, visible, rustc, true)?;
     let log = String::from_utf8_lossy(&output.stderr);
-    eprintln!("catalog-backed namespace compiler:\n{log}");
     ensure!(
         output.status.success(),
         "catalog-backed namespace compilation failed: {log}"
