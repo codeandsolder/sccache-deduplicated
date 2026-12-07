@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Duration,
 };
 use tokio::{
@@ -270,9 +270,20 @@ impl Membership {
     pub(in crate::dist) fn client(
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
-    ) -> Result<Self> {
+    ) -> Result<Arc<Self>> {
+        type Memberships = Mutex<HashMap<(PeerId, PeerId), Weak<Membership>>>;
+        static MEMBERS: OnceLock<Memberships> = OnceLock::new();
+        let key = (peer.current()?.id()?, peer.scheduler_id());
         let runtime = crate::http_client::io_runtime()?;
-        Ok(Self {
+        let mut members = MEMBERS
+            .get_or_init(Memberships::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        members.retain(|_, member| member.strong_count() > 0);
+        if let Some(member) = members.get(&key).and_then(Weak::upgrade) {
+            return Ok(member);
+        }
+        let member = Arc::new(Self {
             _task: PathTask(runtime.spawn(async move {
                 let (send, receive) = watch::channel(Vec::new());
                 tokio::select! {
@@ -281,7 +292,10 @@ impl Membership {
                 }
                 .unwrap_or_else(|error| warn!("mesh membership stopped: {error:#}"));
             })),
-        })
+        });
+        members.insert(key, Arc::downgrade(&member));
+        drop(members);
+        Ok(member)
     }
 
     #[cfg(feature = "dist-server")]
@@ -289,13 +303,13 @@ impl Membership {
         routes: Arc<ClusterRoutes>,
         roster: watch::Receiver<Vec<Advertisement>>,
     ) -> Result<Self> {
-        Ok(Self(PathTask(crate::http_client::io_runtime()?.spawn(
-            async move {
+        Ok(Self {
+            _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 if let Err(error) = maintain(routes, roster).await {
                     warn!("scheduler mesh membership stopped: {error:#}");
                 }
-            },
-        ))))
+            })),
+        })
     }
 }
 

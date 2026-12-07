@@ -606,6 +606,10 @@ fn with_native_service(
     let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
+    let _watch_registrations = (
+        register_publication_watch(&tls, &sessions)?,
+        register_input_watch(&tls, &sessions)?,
+    );
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, replica_id);
     let network = Arc::new(NetworkMeter::default());

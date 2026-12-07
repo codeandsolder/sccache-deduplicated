@@ -245,12 +245,10 @@ impl NativeCacheClient {
             std::sync::Arc::clone(&peer),
         ));
         let membership = if peer.role() == sccache_cluster_identity::Role::Client {
-            Some(std::sync::Arc::new(
-                crate::dist::cluster::mesh::Membership::client(
-                    std::sync::Arc::clone(&routes),
-                    std::sync::Arc::clone(&peer),
-                )?,
-            ))
+            Some(crate::dist::cluster::mesh::Membership::client(
+                std::sync::Arc::clone(&routes),
+                std::sync::Arc::clone(&peer),
+            )?)
         } else {
             None
         };

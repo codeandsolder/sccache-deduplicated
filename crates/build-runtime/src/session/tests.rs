@@ -2365,8 +2365,17 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         )
         .is_err()
     );
-    service.input_unavailable(a, sender_a, input)?;
-    let InputPoll::Demand { input, offer } = run(service.poll_input(b, sender_b))? else {
+    let next = run(async {
+        let waiting = service.wait_input(b, sender_b);
+        tokio::pin!(waiting);
+        tokio::select! {
+            result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        service.input_unavailable(a, sender_a, input)?;
+        tokio::time::timeout(Duration::from_secs(2), waiting).await?
+    })?;
+    let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;

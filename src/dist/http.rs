@@ -203,11 +203,6 @@ pub mod paths {
     pub const WORKER_ARCHIVE_PROJECTION: &str = "/api/v1/distserver/archive_projection";
 
     #[must_use = "the path identifies the cluster RPC"]
-    pub fn scheduler_job_state(job_id: JobId) -> String {
-        format!("/api/v1/scheduler/job_state/{job_id}")
-    }
-
-    #[must_use = "the path identifies the cluster RPC"]
     pub fn worker_assignment(job_id: JobId) -> String {
         format!("/api/v5/distserver/assign_native_job/{job_id}")
     }
@@ -981,6 +976,31 @@ mod server {
             )
     }
 
+    const MESH_JOB_STATE: u16 = 6;
+
+    fn register_job_state<S: dist::SchedulerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        let handler = Arc::downgrade(handler);
+        mesh.register(MESH_JOB_STATE, move |peer, body| {
+            let handler = handler.clone();
+            async move {
+                anyhow::ensure!(
+                    peer.role == Role::Worker,
+                    "job transition requires worker identity"
+                );
+                let (job, state): (JobId, JobState) = bincode::deserialize(&body)?;
+                let handler = handler.upgrade().context("scheduler is shutting down")?;
+                let result = tokio::task::spawn_blocking(move || {
+                    handler.handle_update_job_state(job, peer.id, state)
+                })
+                .await??;
+                Ok(bincode::serialize(&result)?)
+            }
+        })
+    }
+
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
@@ -1028,20 +1048,6 @@ mod server {
                     }
                     let revoked = try_or_500_log!(req_id, registry.authority().registry().revoked());
                     prepare_response(request, &HeartbeatReply { result: res, revoked })
-                })
-            }))
-            .route("/api/v1/scheduler/job_state/{job_id}", path_route(MethodFilter::POST, |_| AdmissionClass::Control, |_, _| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request, job_id: JobId| {
-                let handler = &state.handler;
-                logged(&state.request_count, request, |req_id| {
-                    if let Some(response) = role_error(request, Role::Worker) { return response; }
-                    let server_id = request.id();
-                    let job_state = try_bincode_input!(req_id, request);
-                    trace!("Req {req_id}: job state: {job_state:?}");
-
-                    let res: UpdateJobStateResult = try_or_500_log!(req_id, handler.handle_update_job_state(
-                        job_id, server_id, job_state
-                    ));
-                    prepare_response(request, &res)
                 })
             }))
             .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
@@ -1743,6 +1749,7 @@ mod server {
                 ),
             );
             let _roster_registration = roster.register(tls.mesh())?;
+            let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
                 Arc::clone(&requester.routes),
                 roster.subscribe(),
@@ -2549,32 +2556,28 @@ mod server {
             job_id: JobId,
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
-            let publish = || async {
-                let client = self.endpoint()?;
-                send_control(
-                    client
-                        .request(http::Method::POST, &paths::scheduler_job_state(job_id))?
-                        // Never retain an execution slot forever on a stalled ACK.
-                        .timeout(HEARTBEAT_TIMEOUT)
-                        .bincode(&state)?,
-                )
-                .await
-            };
-            // A lost response may follow a successful scheduler transition.
-            // The scheduler accepts repeated state updates and terminal acks.
-            match publish().await {
-                Ok(result) => Ok(result),
-                Err(first_error) => {
-                    warn!(
-                        "Retrying job {job_id} state {state} after scheduler response failure: {first_error:#}"
-                    );
-                    publish().await.with_context(|| {
-                        format!(
-                            "POST to scheduler job_state failed; first attempt: {first_error:#}"
-                        )
-                    })
+            let deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+            let body = bincode::serialize(&(job_id, state))?;
+            let scheduler = self.peer.scheduler_id();
+            let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+            let mut last = None;
+            for _ in 0..2 {
+                let attempt = tokio::time::timeout_at(deadline, async {
+                    let link = self
+                        .routes
+                        .mesh_link(scheduler, Role::Scheduler, &routes)
+                        .await?;
+                    let reply = link.call(MESH_JOB_STATE, body.clone()).await?;
+                    Ok::<UpdateJobStateResult, anyhow::Error>(bincode::deserialize(&reply)?)
+                })
+                .await;
+                match attempt {
+                    Ok(Ok(reply)) => return Ok(reply),
+                    Ok(Err(error)) => last = Some(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
+            Err(last.context("mesh job state transition failed")?)
         }
     }
     #[cfg(test)]
