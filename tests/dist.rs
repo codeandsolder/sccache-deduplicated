@@ -54,50 +54,6 @@ fn basic_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path
         .unwrap()
 }
 
-fn rust_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path: &Path) -> Output {
-    let sccache_path = harness::sccache_path();
-    let envs: Vec<(_, &OsStr)> = vec![
-        ("RUSTC_WRAPPER", sccache_path.as_os_str()),
-        ("CARGO_TARGET_DIR", "target".as_ref()),
-        ("RUST_BACKTRACE", "1".as_ref()),
-        ("SCCACHE_LOG", "debug".as_ref()),
-        ("SCCACHE_CONF", sccache_cfg_path.as_ref()),
-        ("SCCACHE_CACHED_CONF", sccache_cached_cfg_path.as_ref()),
-    ];
-    let cargo_name = "sccache-dist-test";
-    let cargo_path = init_cargo(tmpdir, cargo_name);
-
-    let manifest_file = "Cargo.toml";
-    let source_file = "src/main.rs";
-
-    write_source(
-        &cargo_path,
-        manifest_file,
-        r#"[package]
-        name = "sccache-dist-test"
-        version = "0.1.0"
-        edition = "2021"
-        [dependencies]
-        # Pinned: the point of this test is that distributed compilation works,
-        # not that it keeps up with whatever libc published most recently.
-        libc = "=0.2.169""#,
-    );
-    write_source(
-        &cargo_path,
-        source_file,
-        r#"fn main() {
-        println!("Hello, world!");
-}"#,
-    );
-
-    cargo_command()
-        .current_dir(cargo_path)
-        .args(["build"])
-        .envs(envs)
-        .output()
-        .unwrap()
-}
-
 #[must_use = "the returned configuration is required by the test client"]
 pub fn dist_test_sccache_client_cfg(system: &harness::DistSystem) -> sccache::config::FileConfig {
     let mut sccache_cfg = harness::sccache_client_cfg();
@@ -911,33 +867,64 @@ fn test_dist_failingserver() {
     });
 }
 
-#[test]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_cargo_build() {
-    let tmpdir = tempfile::Builder::new()
-        .prefix("sccache_dist_test")
-        .tempdir()
-        .unwrap();
-    let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_path();
-
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
-    system.add_scheduler();
-    let _server_handle = system.add_server(&[]);
-
-    let sccache_cfg = dist_test_sccache_client_cfg(&system);
-    let sccache_cfg_path = tmpdir.join("sccache-cfg.json");
-    write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
-    let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
-
-    let _ = stop_local_daemon();
-    start_local_daemon(&sccache_cfg_path, &sccache_cached_cfg_path);
-    let output = rust_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path);
+fn dist_stock_cargo_build(fixture: &mut WarmDistFixture) -> Result<()> {
+    let case = fixture.case()?;
+    let project = init_cargo(case.root.path(), "sccache-dist-test");
+    let dependency = init_cargo(&project, "dependency");
+    // Real stock Cargo dependency and build-script edges, without downloading
+    // or compiling an unrelated registry package just to exercise them.
+    write_source(
+        &project,
+        "Cargo.toml",
+        r#"[package]
+name = "sccache-dist-test"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+fixture-dependency = { path = "dependency" }
+"#,
+    );
+    write_source(
+        &dependency,
+        "Cargo.toml",
+        r#"[package]
+name = "fixture-dependency"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_source(
+        &dependency,
+        "build.rs",
+        r#"fn main() { println!("cargo::rustc-env=FIXTURE_VALUE=42"); }"#,
+    );
+    write_source(
+        &dependency,
+        "src/lib.rs",
+        r#"pub fn value() -> &'static str { env!("FIXTURE_VALUE") }"#,
+    );
+    write_source(
+        &project,
+        "src/main.rs",
+        r#"fn main() { println!("{}", fixture_dependency::value()); }"#,
+    );
+    let output = cargo_command()
+        .current_dir(&project)
+        .args(["build", "--offline"])
+        .env("RUSTC_WRAPPER", harness::sccache_path())
+        .env("CARGO_TARGET_DIR", "target")
+        .env("SCCACHE_CONF", &case.config)
+        .env("SCCACHE_CACHED_CONF", &case.cached_config)
+        .output()?;
     assert!(
         !String::from_utf8_lossy(&output.stderr)
             .contains("warning: failed to connect to jobserver from environment variable")
     );
     output.assert().success();
+    std::process::Command::new(project.join("target/debug/sccache-dist-test"))
+        .assert()
+        .success()
+        .stdout("42\n");
     get_stats(|info| {
         assert!(info.stats.dist_compiles.values().sum::<usize>() >= 3);
         assert_eq!(0, info.stats.dist_errors);
@@ -946,6 +933,7 @@ fn test_dist_cargo_build() {
         assert_eq!(0, info.stats.cache_hits.all());
         assert!(info.stats.cache_misses.all() >= 3);
     });
+    Ok(())
 }
 
 // Explicitly observed environment values are caller-visible program data.
@@ -1617,6 +1605,7 @@ fn rust_cargo_split_root_proc_macro(fixture: &mut WarmDistFixture) -> Result<()>
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
 fn test_dist_rust_warm_frontends() -> Result<()> {
     run_warm_regressions(&[
+        ("stock Cargo dependency build", dist_stock_cargo_build),
         #[cfg(target_os = "linux")]
         (
             "cargo split-root proc macro",
