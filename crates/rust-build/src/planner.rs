@@ -2390,12 +2390,12 @@ default-run = "shared"
             return Ok(());
         };
         if planner.script_result(unit)?.is_some() {
-            assert!(
+            assert_eq!(
                 command
                     .environment
                     .get(b"TEST_VALUE".as_slice())
-                    .map(Vec::as_slice)
-                    == Some(b"123")
+                    .map(Vec::as_slice),
+                Some(b"123".as_slice())
             );
             assert_eq!(
                 command
