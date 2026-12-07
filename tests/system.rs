@@ -1959,7 +1959,7 @@ fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Re
             let header = source.join("value.h");
             fs::write(
                 &input,
-                "#include <value.h>\nconst char *name = __FILE__;\nint value(void) { return VALUE; }\n",
+                "#include <value.h>\nconst char *name = __FILE__;\nconst char *builtin_name = __builtin_FILE();\nint value(void) { return VALUE; }\n",
             )?;
             fs::write(
                 &header,
@@ -1990,6 +1990,11 @@ fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Re
                 !object
                     .windows(root.as_os_str().as_encoded_bytes().len())
                     .any(|bytes| bytes == root.as_os_str().as_encoded_bytes())
+            );
+            assert!(
+                object
+                    .windows(b"native.c\0".len())
+                    .any(|bytes| bytes == b"native.c\0")
             );
             objects.push(object);
             if index == 1 {
@@ -2027,7 +2032,7 @@ fn verify_native_probe_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Res
         let source = probe.join("src.c");
         fs::write(
             &source,
-            "const char *name = __FILE__;\nint probe(void) { return 7; }\n",
+            "const char *name = __FILE__;\nconst char *builtin_name = __builtin_FILE();\nint probe(void) { return 7; }\n",
         )?;
         let mut command = sccache_command();
         command

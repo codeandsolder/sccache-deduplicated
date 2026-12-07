@@ -331,6 +331,44 @@ impl NativeSourcePaths {
         })
     }
 
+    /// Ordinary native coordinates have two independent consumers: debug
+    /// information and file-name macros/front-end builtins. The latter must
+    /// be mapped by the compiler as well, not just inferred from the
+    /// preprocessor stream. GCC's combined -ffile-prefix-map can override
+    /// explicit -fmacro-prefix-map regardless of argument order.
+    ///
+    /// Defaults precede all caller macro maps. Do not introduce a more
+    /// specific default inside a caller's existing prefix (Clang chooses
+    /// the longest matching macro prefix).
+    pub(super) fn default_macro_options(&self, args: &ParsedArguments) -> Vec<OsString> {
+        if !self.debug_only {
+            return Vec::new();
+        }
+        let explicit = args
+            .preprocessor_args
+            .iter()
+            .chain(&args.common_args)
+            .chain(&args.arch_args)
+            .filter_map(|arg| {
+                arg.as_encoded_bytes()
+                    .strip_prefix(b"-fmacro-prefix-map=")
+                    .and_then(|mapping| {
+                        let separator = memchr::memchr(b'=', mapping)?;
+                        Some(&mapping[..separator])
+                    })
+            })
+            .collect::<Vec<_>>();
+        self.maps
+            .iter()
+            .filter(|map| {
+                !explicit
+                    .iter()
+                    .any(|from| map.physical.as_bytes().starts_with(from))
+            })
+            .map(|map| format!("-fmacro-prefix-map={}={}", map.physical, map.canonical).into())
+            .collect()
+    }
+
     /// Map any compiler-observed path, including its DWARF compilation dir,
     /// through the exact same prefix maps as its emitted code and line markers.
     pub(super) fn map_bytes<'a>(&self, path: &'a [u8]) -> Cow<'a, [u8]> {

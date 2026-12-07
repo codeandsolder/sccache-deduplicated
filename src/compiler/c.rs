@@ -1833,6 +1833,8 @@ where
             )
         };
         if let Some(paths) = &canonical_native {
+            let macro_defaults = paths.default_macro_options(&parsed_args);
+            parsed_args.preprocessor_args.splice(0..0, macro_defaults);
             parsed_args.common_args.extend(paths.compiler_options());
         }
 
