@@ -116,7 +116,7 @@ pub fn mountinfo_path(raw: &[u8]) -> Result<PathBuf> {
 /// mount namespace. chmod(2) on the FUSE root then returns EROFS (even after
 /// the daemon has exited), preventing store reopening and garbage recovery.
 /// Only the store's own build-fuse-*/root mountpoints are considered. The
-/// exclusive Redb lock is held by the caller before this function runs.
+/// exclusive store root lock is held by the caller before this function runs.
 #[cfg(target_os = "linux")]
 fn detach_orphan_fuse_mounts(directory: &Path) -> Result<()> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
@@ -127,11 +127,10 @@ fn detach_orphan_fuse_mounts(directory: &Path) -> Result<()> {
         let Some(split) = line.windows(3).position(|window| window == b" - ") else {
             continue;
         };
-        let kind = line[split + 3..]
-            .split(|&byte| byte == b' ')
-            .next()
-            .unwrap_or_default();
-        if kind != b"fuse" && !kind.starts_with(b"fuse.") {
+        let mut fields = line[split + 3..].split(|&byte| byte == b' ');
+        let kind = fields.next().unwrap_or_default();
+        let source = fields.next().unwrap_or_default();
+        if (kind != b"fuse" && !kind.starts_with(b"fuse.")) || source != b"sccache-native-cas" {
             continue;
         }
         let Some(point) = line[..split].split(|&byte| byte == b' ').nth(4) else {
@@ -1363,6 +1362,38 @@ impl NativeStore {
     /// when another live process owns this directory.
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_inner(root, root, None)
+    }
+
+    /// Detach abandoned native FUSE views during stopped-store ownership
+    /// migration. Unlike opening a store, this does not create, recover or
+    /// mutate the persistent index or content. The directory lock excludes
+    /// a live worker, including one running outside the service manager.
+    ///
+    /// # Errors
+    /// Returns an error if the directory is unsafe, a live store owns it,
+    /// or one of its abandoned native FUSE views cannot be detached.
+    #[cfg(target_os = "linux")]
+    pub fn detach_stopped_views(root: &Path) -> Result<()> {
+        ensure!(
+            root.is_absolute() && root.parent().is_some() && root.canonicalize()? == root,
+            "stopped native store requires a dedicated canonical directory"
+        );
+        let root_metadata = fs::symlink_metadata(root)?;
+        ensure!(
+            root_metadata.is_dir() && root_metadata.mode() & 0o022 == 0,
+            "native store root is not owner-controlled"
+        );
+        let _lock = RootLock::acquire(root)?;
+        let mounts = root.join("mounts");
+        let metadata = fs::symlink_metadata(&mounts)?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == root_metadata.uid()
+                && metadata.mode() & 0o022 == 0
+                && mounts.canonicalize()? == mounts,
+            "native mount directory is not owner-controlled"
+        );
+        detach_orphan_fuse_mounts(&mounts)
     }
 
     fn load_usage(db: &Database) -> Result<Pins> {

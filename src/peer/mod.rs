@@ -3939,7 +3939,9 @@ mod scheduler_tests {
                 release();
                 result
             })?;
-            assert!(result.is_err());
+            assert!(
+                matches!(result, Err(error) if error.is::<sccache_dashboard::server::SnapshotBusy>())
+            );
             Ok(())
         }
         let scheduler = Scheduler::new();
@@ -3947,6 +3949,8 @@ mod scheduler_tests {
         assert_busy(&scheduler, || drop(servers))?;
         let jobs = scheduler.jobs.lock().unwrap();
         assert_busy(&scheduler, || drop(jobs))?;
+        let clients = scheduler.dashboard_clients.lock().unwrap();
+        assert_busy(&scheduler, || drop(clients))?;
         assert!(scheduler.handle_dashboard_snapshot().is_ok());
         Ok(())
     }

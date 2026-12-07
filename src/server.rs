@@ -1964,8 +1964,7 @@ where
                                 res.stderr = errmsg.as_bytes().to_vec();
                             }
                             Err(err) => {
-                                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                                if me.native_compiler().is_some() {
+                                if err.is::<crate::errors::DistributedActionError>() {
                                     stats.dist_errors = stats.dist_errors.saturating_add(1);
                                 }
                                 stats.cache_errors.increment(&kind, lang);

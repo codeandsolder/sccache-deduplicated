@@ -25,6 +25,19 @@ use std::process;
 #[derive(Debug)]
 pub struct HttpClientError(pub String);
 
+/// The error originated at the native distributed action boundary, rather
+/// than in local compiler discovery or result postprocessing.
+#[derive(Debug)]
+pub(crate) struct DistributedActionError;
+
+impl std::fmt::Display for DistributedActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native distributed action failed")
+    }
+}
+
+impl std::error::Error for DistributedActionError {}
+
 #[derive(Debug)]
 pub struct ProcessError(pub process::Output);
 

@@ -210,21 +210,40 @@ fn reopening_store_detaches_owned_readonly_fuse_mounts() -> Result<()> {
 
     let tmp = tempfile::tempdir()?;
     let store = NativeStore::open(tmp.path())?;
-    drop(store);
+    assert!(NativeStore::detach_stopped_views(tmp.path()).is_err());
     let parent = tmp.path().join("mounts").join("build-fuse-abandoned-test");
     let mountpoint = parent.join("root");
     fs::create_dir_all(&mountpoint)?;
     let mut config = Config::default();
-    config.mount_options = vec![MountOption::RO, MountOption::DefaultPermissions];
+    config.mount_options = vec![
+        MountOption::RO,
+        MountOption::DefaultPermissions,
+        MountOption::FSName("sccache-native-cas".into()),
+    ];
     let session = Session::new(EmptyFilesystem, &mountpoint, &config)?;
     let service = thread::spawn(move || session.run());
-    // The FUSE mount is intentionally still live while reopening the store.
-    // It simulates the same persisted mountpoint as a killed worker; the Redb
-    // store lock is free, so the recovery path must reclaim the mount first.
+    // A live store must exclude offline reclamation even if an administrator
+    // attempts to detach a mounted tree. After its lock is released, offline
+    // detach leaves the backing directory and the index unchanged.
+    assert!(NativeStore::detach_stopped_views(tmp.path()).is_err());
+    drop(store);
+    let index = tmp.path().join("index.redb");
+    let before = fs::read(&index)?;
+    NativeStore::detach_stopped_views(tmp.path())?;
+    assert!(
+        parent.is_dir(),
+        "detach must not delete the backing directory"
+    );
+    assert_eq!(
+        fs::read(&index)?,
+        before,
+        "detach modified persistent index"
+    );
+    let _ = service.join();
+    // Normal open reclaims the now-unmounted directory.
     let reopened = NativeStore::open(tmp.path())?;
     assert!(!parent.exists(), "stale FUSE view was not removed");
     drop(reopened);
-    let _ = service.join();
     Ok(())
 }
 

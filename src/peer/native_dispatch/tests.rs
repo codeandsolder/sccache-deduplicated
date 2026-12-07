@@ -580,7 +580,9 @@ fn verify_cancelled_delegation(
     for id in [first, second] {
         let failure = terminal(dispatcher, id)?;
         assert!(
-            matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+            matches!(&failure, NativeRunResult::InfrastructureFailure { message }
+                if !message.is_empty()
+                    && message.contains("native worker assignment cancelled") == (id == second))
         );
         assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
     }
@@ -630,14 +632,14 @@ fn verify_stale_heartbeat_delegation(
     delegation_tx
         .remove(&third)
         .context("third authorization")?
-        .send(409)
+        .send(410)
         .map_err(|_| anyhow::anyhow!("third authorization lost"))?;
     assert_eq!(
         states.recv_timeout(Duration::from_secs(5))?,
         (third, JobState::Complete)
     );
     assert!(
-        matches!(terminal(dispatcher, third)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+        matches!(terminal(dispatcher, third)?, NativeRunResult::InfrastructureFailure { message } if message.contains("native worker action lease revoked by scheduler"))
     );
     assert!(states.try_recv().is_err());
     assert_eq!(queue.active(), 0);

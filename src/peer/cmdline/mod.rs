@@ -141,6 +141,7 @@ pub enum NodeCommand {
         delegate_compiler_cgroup: bool,
     },
     StoragePlan {
+        reclaim_stopped_views: bool,
         submission: std::path::PathBuf,
         worker: std::path::PathBuf,
         scheduler: Option<std::path::PathBuf>,

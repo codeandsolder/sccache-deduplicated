@@ -45,6 +45,7 @@ enum Terminal {
     Stored,
     Failed(Box<CapturedExecution>),
     InfrastructureFailure(String),
+    LeaseRevoked { message: String, cancelled: bool },
 }
 
 impl Terminal {
@@ -52,9 +53,13 @@ impl Terminal {
         match self {
             Self::Stored => Ok(NativeRunResult::Stored),
             Self::Failed(captured) => captured.failure_result(),
-            Self::InfrastructureFailure(message) => Ok(NativeRunResult::InfrastructureFailure {
-                message: message.clone(),
-            }),
+            Self::InfrastructureFailure(message) | Self::LeaseRevoked { message, .. } => {
+                // A still-observing client must receive a terminal failure;
+                // it may recover from an already committed scheduler receipt.
+                Ok(NativeRunResult::InfrastructureFailure {
+                    message: message.clone(),
+                })
+            }
         }
     }
 
@@ -69,21 +74,36 @@ impl Terminal {
                     .map(|blob| blob.size)
                     .fold(0, u64::saturating_add)
             }
-            Self::InfrastructureFailure(message) => {
+            Self::InfrastructureFailure(message) | Self::LeaseRevoked { message, .. } => {
                 u64::try_from(message.len()).unwrap_or(u64::MAX)
             }
         }
     }
 
-    fn from_result(job: JobId, result: Result<CapturedExecution>) -> Self {
+    fn from_result(job: JobId, result: Result<CapturedExecution>, cancelled: bool) -> Self {
         match result {
             Ok(captured) if captured.successful_result().is_some() => Self::Stored,
             Ok(captured) => Self::Failed(Box::new(captured)),
             Err(error) => {
-                warn!("Native worker action {job} failed: {error:#}");
-                let mut message = format!("{error:#}");
+                let revoked = cancelled || sccache::dist::native::lease_revoked(&error);
+                let mut message = if revoked {
+                    let reason = if cancelled {
+                        "native worker assignment cancelled"
+                    } else {
+                        "native worker action lease revoked by scheduler"
+                    };
+                    debug!("Native worker action {job} stopped: {reason}: {error:#}");
+                    format!("{reason}: {error:#}")
+                } else {
+                    warn!("Native worker action {job} failed: {error:#}");
+                    format!("{error:#}")
+                };
                 message.truncate(message.floor_char_boundary(16 * 1024));
-                Self::InfrastructureFailure(message)
+                if revoked {
+                    Self::LeaseRevoked { message, cancelled }
+                } else {
+                    Self::InfrastructureFailure(message)
+                }
             }
         }
     }
@@ -235,8 +255,18 @@ impl Shared {
     }
 
     fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
-        let result = Terminal::from_result(job.id, result);
-        let failed = !matches!(&result, Terminal::Stored);
+        let result = Terminal::from_result(job.id, result, job.cancelled.is_cancelled());
+        let (failed, outcome) = match &result {
+            Terminal::Stored => (false, "stored"),
+            Terminal::Failed(_) => (true, "compiler_failed"),
+            Terminal::InfrastructureFailure(_) => (true, "infrastructure_failed"),
+            Terminal::LeaseRevoked {
+                cancelled: true, ..
+            } => (false, "cancelled"),
+            Terminal::LeaseRevoked {
+                cancelled: false, ..
+            } => (false, "lease_revoked"),
+        };
         let completed = self
             .reservations
             .lock()
@@ -248,7 +278,7 @@ impl Shared {
             self.receipt_changes[receipt_watch::shard(job.id)].send_replace(());
             self.queue_changed.send_replace(());
             if let Some(trace) = entry.trace {
-                trace.finish(failed);
+                trace.finish(failed, outcome);
             }
         }
     }
