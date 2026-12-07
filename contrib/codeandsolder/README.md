@@ -36,9 +36,10 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow rechecks every required push gate on the exact selected commit
-in main's history, runs the full native integration test suite in parallel with
-building and verifying the matching Linux peer and dashboard bundle. After
-both pass, publication creates an immutable
+in main's history, builds the optimized test archive and final LTO peer and
+dashboard bundle from one shared compilation directory, then executes the
+archived tests with the production dashboard assets on the test runner.
+After both pass, publication creates an immutable
 `sccache-ci-<full source SHA>` GitHub Release. Explicitly selecting a previously
 verified main ancestor is supported; if main advances during packaging, the
 artifact is still published as an explicit-tag-only prerelease rather than

@@ -27,6 +27,12 @@ codegen-units = 1
 lto = true
 strip = true
 
+# Keep optimized objects and embedded bitcode reusable by ordinary test links
+# and final fat-LTO links. CI supplies embed-bitcode=yes on the common target.
+[profile.release-shared]
+inherits = "release"
+lto = "off"
+
 [dependencies]
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"

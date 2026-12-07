@@ -158,8 +158,7 @@ mod tests {
         );
         fs::write(&file, &text)?;
         let request = ProfileRequest::parse(text.lines())?;
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("contrib/codeandsolder/runtime/sccache-runtime-profile");
+        let script = Path::new(".").join("contrib/codeandsolder/runtime/sccache-runtime-profile");
         let run = |operation: &str| -> Result<String> {
             let output = std::process::Command::new(&script)
                 .arg(operation)

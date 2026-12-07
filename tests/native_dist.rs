@@ -3313,10 +3313,11 @@ fn native_fixture_command(
     let mut command = service.command("/usr/bin/timeout");
     configure_cargo_fixture_command(&mut command, root)?;
     command
-        .args(["240", env!("CARGO_BIN_EXE_sccache")])
+        .arg("240")
+        .arg(executable::sccache())
         .current_dir(workspace)
         .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("RUSTC_WRAPPER", executable::sccache())
         .env("TMPDIR", root);
     Ok(command)
 }
@@ -3348,7 +3349,7 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
     let socket = root.join("absent-daemon.sock");
     let rustc = compiler()?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = Command::new(executable::sccache());
         command
             .env_clear()
             .env("HOME", &root)
@@ -3544,8 +3545,7 @@ fn run_native_plan_fixture(
 fn verify_native_links_override(service: &LocalService, root: &Path) -> Result<()> {
     let workspace = root.join("links-override");
     fs::create_dir(&workspace)?;
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-links-override");
+    let fixture = Path::new(".").join("tests/fixtures/native-links-override");
     ensure!(
         Command::new("cp")
             .arg("-a")
@@ -3607,7 +3607,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet, None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
+    let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
     fs::create_dir(&workspace)?;
     let copied = Command::new("cp")
