@@ -5460,7 +5460,7 @@ fn native_rust_literal_generated_root_contract(fixture: &DirectCompilerFixture<'
         let manifest = workspace.join("Cargo.toml");
         fs::write(
             &manifest,
-            b"[package]\\nname='literal_input'\\nversion='0.1.0'\\n",
+            b"[package]\nname='literal_input'\nversion='0.1.0'\n",
         )?;
         let main = workspace.join("main.rs");
         fs::write(&main, source)?;
