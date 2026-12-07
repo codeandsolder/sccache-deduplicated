@@ -536,6 +536,23 @@ impl ScheduleReservation {
     }
 }
 
+/// Scheduler-owned capabilities that must not be revoked by maintenance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MaintenanceLeases {
+    pub actions_and_admissions: usize,
+    pub build_retention_groups: usize,
+    pub tree_offers: usize,
+}
+
+impl MaintenanceLeases {
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.actions_and_admissions == 0
+            && self.build_retention_groups == 0
+            && self.tree_offers == 0
+    }
+}
+
 /// Owns short-lived compile, upload and download capabilities.
 ///
 /// Filesystem and database operations happen outside the session map lock.
@@ -661,6 +678,23 @@ impl NativeSessions {
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
+        })
+    }
+
+    /// Count all registered capabilities, including idle build retention and
+    /// unpublished admission tickets. Expired entries remain counted until
+    /// the reaper releases them. The caller must fence concurrent admission
+    /// before interpreting zero as a maintenance barrier.
+    /// # Errors
+    /// An ownership registry is unavailable.
+    pub fn maintenance_leases(&self) -> Result<MaintenanceLeases> {
+        let actions_and_admissions = self.sessions()?.len();
+        let build_retention_groups = self.retained.count()?;
+        let tree_offers = self.tree_offers.count()?;
+        Ok(MaintenanceLeases {
+            actions_and_admissions,
+            build_retention_groups,
+            tree_offers,
         })
     }
 

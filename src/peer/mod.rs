@@ -384,7 +384,10 @@ unsafe fn run(command: Command) -> Result<i32> {
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
-        Command::ClusterStatus { client_config } => cluster_status(&client_config),
+        Command::ClusterStatus {
+            client_config,
+            maintenance,
+        } => cluster_status(&client_config, maintenance),
         Command::MigrateConfig { config, role } => migrate_config(&config, role),
         Command::Auth(auth) => run_auth(auth),
         // SAFETY: this is executable startup; activation owns the preserved
@@ -720,14 +723,17 @@ fn audit_index(
     Ok(0)
 }
 
-fn cluster_status(client_config: &Path) -> Result<i32> {
+fn cluster_status(client_config: &Path, maintenance: bool) -> Result<i32> {
     use sccache::config::{FileConfig, try_read_config_file};
     let config: FileConfig =
         try_read_config_file(client_config)?.context("client configuration unavailable")?;
-    cluster_status_with_config(config.dist)
+    cluster_status_with_config(config.dist, maintenance)
 }
 
-fn cluster_status_with_config(config: sccache::config::DistConfig) -> Result<i32> {
+fn cluster_status_with_config(
+    config: sccache::config::DistConfig,
+    maintenance: bool,
+) -> Result<i32> {
     use sccache::config::DistAuth;
     use sccache_cluster_identity::Role;
     let DistAuth::Token { token } = config.auth else {
@@ -748,23 +754,31 @@ fn cluster_status_with_config(config: sccache::config::DistConfig) -> Result<i32
         Role::Scheduler,
         sccache::dist::cluster::Route::unbound(peer.scheduler_address()),
     )?;
-    let status: dist::SchedulerStatusResult =
-        sccache::http_client::io_runtime()?.block_on(async {
-            let response = transport
-                .request(http::Method::GET, dist::http::paths::SCHEDULER_STATUS)?
-                .header("Accept", "application/json")
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await?
-                .error_for_status()?;
-            let body = sccache::http_client::read_bounded_bytes_async(
-                response,
-                dist::http::CONTROL_RESPONSE_LIMIT,
-            )
-            .await?;
-            serde_json::from_slice(&body).context("decode scheduler status")
-        })?;
-    println!("{}", serde_json::to_string(&status)?);
+    let path = if maintenance {
+        dist::http::paths::SCHEDULER_MAINTENANCE_STATUS
+    } else {
+        dist::http::paths::SCHEDULER_STATUS
+    };
+    let body = sccache::http_client::io_runtime()?.block_on(async {
+        let response = transport
+            .request(http::Method::GET, path)?
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?;
+        sccache::http_client::read_bounded_bytes_async(response, dist::http::CONTROL_RESPONSE_LIMIT)
+            .await
+    })?;
+    if maintenance {
+        let status: dist::SchedulerMaintenanceStatus =
+            serde_json::from_slice(&body).context("decode scheduler maintenance status")?;
+        println!("{}", serde_json::to_string(&status)?);
+    } else {
+        let status: dist::SchedulerStatusResult =
+            serde_json::from_slice(&body).context("decode scheduler status")?;
+        println!("{}", serde_json::to_string(&status)?);
+    }
     Ok(0)
 }
 
@@ -1123,6 +1137,7 @@ pub struct Scheduler {
     dashboard_clients:
         Mutex<BTreeMap<ServerId, (Instant, sccache::build_runtime::wire::ClientDeliveryRates)>>,
     maintenance_drain_file: Option<PathBuf>,
+    maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
     // Placement is serialized by the worker-state lock. Queue contenders
     // asynchronously instead of allocating a blocked OS thread per request.
@@ -1279,6 +1294,7 @@ impl Scheduler {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard_clients: Mutex::default(),
             maintenance_drain_file,
+            maintenance_frozen: std::sync::atomic::AtomicBool::new(false),
             queue_changed: tokio::sync::Notify::new(),
             placement_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             jobs: Mutex::new(BTreeMap::new()),
@@ -1290,19 +1306,7 @@ impl Scheduler {
     }
 
     fn is_draining(&self) -> bool {
-        let Some(path) = self.maintenance_drain_file.as_deref() else {
-            return false;
-        };
-        match path.try_exists() {
-            Ok(exists) => exists,
-            Err(error) => {
-                error!(
-                    "Could not inspect scheduler maintenance drain file {}: {error}; failing closed",
-                    path.display()
-                );
-                true
-            }
-        }
+        self.maintenance_frozen.load(Ordering::Acquire)
     }
 
     fn next_job_id(&self) -> JobId {
@@ -2561,8 +2565,16 @@ impl SchedulerIncoming for Scheduler {
         Ok(UpdateJobStateResult::Success)
     }
 
-    fn handle_is_draining(&self) -> bool {
-        self.is_draining()
+    fn maintenance_drain_file(&self) -> Option<&Path> {
+        self.maintenance_drain_file.as_deref()
+    }
+
+    fn set_maintenance_frozen(&self, frozen: bool) {
+        if self.maintenance_frozen.swap(frozen, Ordering::AcqRel) != frozen {
+            self.queue_changed.notify_waiters();
+            #[cfg(feature = "scheduler-dashboard")]
+            self.dashboard_changed();
+        }
     }
 
     #[cfg(feature = "scheduler-dashboard")]
@@ -3972,15 +3984,12 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn maintenance_drain_refuses_new_allocations_without_creating_job_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let drain = dir.path().join("scheduler-drain");
-        let scheduler = Arc::new(Scheduler::with_drain(Some(drain.clone())));
-        let server_id: ServerId = ServerId::from_digest([1; 32]);
+    async fn frozen_maintenance_refuses_allocations_until_released() {
+        let scheduler = Arc::new(Scheduler::new());
+        let server_id = ServerId::from_digest([1; 32]);
         register_test_server(&scheduler, server_id, ServerNonce::new());
 
-        std::fs::write(&drain, b"drain").unwrap();
-        assert!(scheduler.handle_is_draining());
+        scheduler.set_maintenance_frozen(true);
         assert_eq!(scheduler.handle_status().unwrap().available_jobs, 0);
         let allocation = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'c')
             .await
@@ -3988,22 +3997,11 @@ mod scheduler_tests {
         assert!(matches!(allocation, AllocJobResult::Fail { .. }));
         assert_no_assigned_jobs(&scheduler, &server_id);
 
-        std::fs::remove_file(&drain).unwrap();
-        assert!(!scheduler.handle_is_draining());
+        scheduler.set_maintenance_frozen(false);
         let allocation = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'c')
             .await
             .unwrap();
         assert!(matches!(allocation, AllocJobResult::Success { .. }));
-    }
-
-    #[test]
-    fn maintenance_drain_fails_closed_when_marker_lookup_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let not_a_directory = dir.path().join("not-a-directory");
-        std::fs::write(&not_a_directory, b"file").unwrap();
-        let scheduler = Scheduler::with_drain(Some(not_a_directory.join("drain")));
-
-        assert!(scheduler.handle_is_draining());
     }
 
     struct ReapDuringAssign<'a> {

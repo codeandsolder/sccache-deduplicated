@@ -151,9 +151,9 @@ mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
-    ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
-    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    MaintenanceLeases, ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
+    NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation,
+    SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

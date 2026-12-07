@@ -196,6 +196,7 @@ pub mod paths {
 
     pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
+    pub const SCHEDULER_MAINTENANCE_STATUS: &str = "/api/v1/scheduler/maintenance_status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
     pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
@@ -895,6 +896,7 @@ mod server {
             SocketAddr,
             Option<sccache_peer_identity::RouteSet>,
         ),
+        maintenance: Arc<native::MaintenanceGate>,
         request_count: atomic::AtomicUsize,
     }
 
@@ -1045,15 +1047,22 @@ mod server {
             .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
                 let handler = &state.handler;
                 logged(&state.request_count, request, |req_id| {
+                    try_or_500_log!(req_id, state.maintenance.status());
                     let res: SchedulerStatusResult = try_or_500_log!(req_id, handler.handle_status());
                     prepare_response(request, &res)
                 })
             }))
             .route("/api/v1/scheduler/drain_status", route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
-                let handler = &state.handler;
-                logged(&state.request_count, request, |_req_id| {
-                    let draining = u8::from(handler.handle_is_draining());
+                logged(&state.request_count, request, |req_id| {
+                    let status = try_or_500_log!(req_id, state.maintenance.status());
+                    let draining = u8::from(status.ready);
                     format!("{draining}\n").into_response()
+                })
+            }))
+            .route(paths::SCHEDULER_MAINTENANCE_STATUS, route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
+                logged(&state.request_count, request, |req_id| {
+                    let status = try_or_500_log!(req_id, state.maintenance.status());
+                    prepare_response(request, &status)
                 })
             }))
     }
@@ -1507,7 +1516,7 @@ mod server {
                         }
                     }
                 })?;
-            let (native_endpoint, sessions, network) = {
+            let (native_endpoint, sessions, network, maintenance) = {
                 let config = native_cache;
                 let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
                     requester.clone();
@@ -1524,12 +1533,13 @@ mod server {
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
+                let maintenance_handler = Arc::clone(&handler);
                 let result_handler = Arc::clone(&handler);
                 let quote_handler = Arc::clone(&handler);
                 let source_handler = Arc::clone(&handler);
                 let source_routes = Arc::clone(&requester);
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
-                let (bound, sessions) = native::spawn(
+                let (bound, sessions, maintenance) = native::spawn(
                     (&config, results, &cluster_directory, cache_socket),
                     Arc::clone(&source_routes)
                         as Arc<dyn crate::build_runtime::TreeIngressTransport>,
@@ -1562,6 +1572,7 @@ mod server {
                         }
                     },
                     native::PublicationCallbacks {
+                        scheduler: maintenance_handler,
                         quote: move |assignment,
                                      snapshot,
                                      packages: Arc<crate::build_runtime::PackageCatalog>,
@@ -1609,7 +1620,12 @@ mod server {
                     config.public_addr,
                     config.advertised_routes.as_deref(),
                 )?;
-                ((config.public_addr, bound, explicit), sessions, network)
+                (
+                    (config.public_addr, bound, explicit),
+                    sessions,
+                    network,
+                    maintenance,
+                )
             };
             #[cfg(not(feature = "scheduler-dashboard"))]
             drop((sessions, network));
@@ -1666,6 +1682,7 @@ mod server {
                     requester,
                     registry,
                     native_endpoint,
+                    maintenance,
                     request_count: atomic::AtomicUsize::new(0),
                 }),
             )?;

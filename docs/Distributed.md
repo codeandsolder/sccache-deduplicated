@@ -370,9 +370,8 @@ Use the `--config` argument to pass the path to its configuration file to the `s
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/var/lib/sccache-cluster/scheduler"
 
-# Optional maintenance admission gate. While this file exists, the scheduler
-# keeps heartbeats and job-state updates working but refuses new allocations.
-# Existing distributed jobs can therefore drain without being interrupted.
+# Optional maintenance request. Keeps heartbeats and admitted build work
+# running until a quiescent admission fence can be established.
 maintenance_drain_file = "/run/sccache-scheduler-maintenance-drain"
 
 [client_auth]
@@ -413,7 +412,29 @@ aggregate in-progress jobs.
 
 #### Maintenance drain
 
-If `maintenance_drain_file` is configured, creating that file makes the scheduler refuse new job allocations with the normal allocation-failure response while continuing to accept worker heartbeats and job-state transitions for already assigned jobs. New distributed compilations cannot be admitted during the drain; there is no local compilation fallback. Removing the file immediately restores allocations. The additive `GET /api/v1/scheduler/drain_status` endpoint returns `1` while draining and `0` otherwise; the scheduler status reports zero available admission slots while draining.
+If `maintenance_drain_file` is configured, creating that file requests a
+quiescent maintenance barrier. The scheduler continues existing native work,
+including subsequent actions, retention renewals and package/tree delivery,
+until all registered native action/admission tickets, build retention groups,
+tree offers, admitted native requests, and assigned jobs are gone. It then
+atomically fences native RPC admission; new native requests receive HTTP 503,
+while worker heartbeats and control-plane status remain available. Removing
+the marker releases the fence on the next native request or status query.
+
+Use `sccache --peer cluster-status --client-config PATH --maintenance` or
+`sccache --peer node-status --config PATH --maintenance` to inspect the
+requested/frozen/ready flags and the resource counts. The authenticated
+`GET /api/v1/scheduler/maintenance_status` returns the same state;
+`GET /api/v1/scheduler/drain_status` returns `1` only when the fence is ready,
+not merely when requested. A broken marker path cannot certify readiness.
+Do not infer quiescence from an empty compiler queue: idle build owners can
+still need retained results. The fence is a scheduler-side prerequisite,
+not a complete rollout transaction: a fleet coordinator must first stop new
+top-level build admission at every managed origin while allowing admitted
+descendants to finish, and must account for local/worker-only operations.
+Without that origin-side admission barrier, new builds can delay quiescence
+or encounter a frozen scheduler. A maintenance timeout must defer the update,
+not stop active services.
 
 The drain file path must be absolute. The scheduler only checks for its existence; a privileged service manager or deployment tool should create and remove it.
 

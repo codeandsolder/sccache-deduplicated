@@ -45,6 +45,7 @@ pub enum Command {
     },
     ClusterStatus {
         client_config: std::path::PathBuf,
+        maintenance: bool,
     },
     MigrateConfig {
         config: std::path::PathBuf,
@@ -138,5 +139,8 @@ pub enum NodeCommand {
         submission: bool,
         worker: bool,
     },
-    Status(Box<config::DistConfig>),
+    Status {
+        config: Box<config::DistConfig>,
+        maintenance: bool,
+    },
 }

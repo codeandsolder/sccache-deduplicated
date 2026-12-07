@@ -44,7 +44,9 @@ use crate::{
     },
 };
 
+mod maintenance;
 mod network;
+pub(super) use maintenance::MaintenanceGate;
 
 pub(super) type SourcePlanner<'a> = dyn Fn(BlobRef, BlobRecipient, Option<crate::dist::ServerId>) -> Result<Vec<BlobSource>>
     + Send
@@ -337,6 +339,7 @@ pub(super) struct PublicationCallbacks<S, O, Q> {
     pub quote: Q,
     pub source_plan: S,
     pub observe_result: O,
+    pub scheduler: Arc<dyn crate::dist::SchedulerIncoming>,
 }
 
 pub(super) fn spawn<Fut>(
@@ -374,7 +377,11 @@ pub(super) fn spawn<Fut>(
     tls: Arc<ClusterListener>,
     enrollment: Arc<SchedulerEnrollment>,
     network: &Arc<NetworkMeter>,
-) -> Result<(std::net::SocketAddr, Arc<NativeSessions>)>
+) -> Result<(
+    std::net::SocketAddr,
+    Arc<NativeSessions>,
+    Arc<MaintenanceGate>,
+)>
 where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
 {
@@ -383,6 +390,7 @@ where
         source_plan,
         observe_result,
         quote,
+        scheduler,
     } = publication;
     let socket = match socket {
         Some(socket) => socket,
@@ -391,6 +399,16 @@ where
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
+    let marker = scheduler
+        .maintenance_drain_file()
+        .map(std::path::Path::to_path_buf);
+    let status_scheduler = Arc::clone(&scheduler);
+    let gate = MaintenanceGate::new(
+        Arc::clone(&sessions),
+        marker,
+        move || Ok(status_scheduler.handle_status()?.in_progress),
+        move |frozen| scheduler.set_maintenance_frozen(frozen),
+    );
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
@@ -417,7 +435,7 @@ where
         tls,
         ListenerRole::Scheduler(enrollment),
         config.http_threads,
-        native_router(
+        gate.protect(native_router(
             move |request, role, operation| {
                 respond(
                     request,
@@ -451,7 +469,7 @@ where
             },
             &commit_routes,
             metadata_limit,
-        ),
+        )),
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
@@ -476,7 +494,7 @@ where
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;
-    Ok((bound, retained_sessions))
+    Ok((bound, retained_sessions, gate))
 }
 
 /// Unknown operations stay in the bulk lane; only the enumerated protocol

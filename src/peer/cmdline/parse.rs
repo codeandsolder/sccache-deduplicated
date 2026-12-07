@@ -176,6 +176,7 @@ fn node_commands(
         .subcommand(
             ClapCommand::new("node-status")
                 .about("Read scheduler status using the node submission identity")
+                .arg(flag_infer_long("maintenance").action(clap::ArgAction::SetTrue).help("Read the maintenance barrier and live lease counts"))
                 .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
 }
@@ -241,6 +242,7 @@ fn identity_commands(
         .subcommand(
             ClapCommand::new("cluster-status")
                 .about("Read scheduler status through authenticated cluster HTTPS")
+                .arg(flag_infer_long("maintenance").action(clap::ArgAction::SetTrue).help("Read the maintenance barrier and live lease counts"))
                 .arg(
                     flag_infer_long("client-config")
                         .value_parser(clap::value_parser!(PathBuf))
@@ -377,6 +379,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
                 .context("missing peer ID")?,
         },
         Some(("cluster-status", matches)) => Command::ClusterStatus {
+            maintenance: matches.get_flag("maintenance"),
             client_config: matches
                 .get_one::<PathBuf>("client-config")
                 .context("missing client config")?
@@ -471,7 +474,10 @@ fn parse_node_command(
             let submission = node
                 .submission
                 .context("node status requires submission capability")?;
-            NodeCommand::Status(Box::new(submission.config.dist))
+            NodeCommand::Status {
+                config: Box::new(submission.config.dist),
+                maintenance: matches.get_flag("maintenance"),
+            }
         }
         _ => unreachable!("node command name is enforced by clap"),
     })
