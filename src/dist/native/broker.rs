@@ -76,6 +76,7 @@ enum ResultRequest {
         descriptors: Option<u64>,
     },
     Finish,
+    Decline,
 }
 
 fn send<T: Serialize>(stream: &mut impl Write, value: &T, limit: u64) -> Result<()> {
@@ -247,15 +248,15 @@ fn serve_inner(
                 if source == NativeBuildSource::Hit {
                     let missing = match receive(inputs.stream, policy.max_metadata_bytes)? {
                         ResultRequest::Compare(missing) => missing,
-                        // The caller can decline the semantic receipt before
-                        // requesting bytes or publishing retention groups.
-                        ResultRequest::Finish => {
+                        // The caller can decline a receipt before requesting
+                        // bytes or publishing retention groups.
+                        ResultRequest::Decline => {
                             drop(renewal);
                             drop(delivery);
                             send(inputs.stream, &Event::Done, policy.max_metadata_bytes)?;
                             return Ok(());
                         }
-                        ResultRequest::Blobs { .. } => {
+                        ResultRequest::Blobs { .. } | ResultRequest::Finish => {
                             bail!("expected native result comparison before delivery")
                         }
                     };
@@ -278,14 +279,17 @@ fn serve_inner(
                 }
                 renewal.finish()?;
                 let stream = &mut *inputs.stream;
-                delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
-                    serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
-                })?;
+                let accepted =
+                    delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
+                        serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
+                    })?;
                 // Closing a connection-owned result lease is independent of local
                 // file installation. Send completion only after all transfers and
                 // their validation have finished.
-                for group in retained {
-                    delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
+                if accepted {
+                    for group in retained {
+                        delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
+                    }
                 }
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
@@ -300,10 +304,11 @@ fn serve_result_bytes(
     limit: u64,
     blobs: &BTreeMap<ContentId, u64>,
     download: &mut BlobDownload<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     loop {
         match receive(stream, limit)? {
-            ResultRequest::Finish => break,
+            ResultRequest::Finish => return Ok(true),
+            ResultRequest::Decline => return Ok(false),
             ResultRequest::Compare(_) => {
                 bail!("unexpected repeated result comparison")
             }
@@ -358,7 +363,6 @@ fn serve_result_bytes(
             }
         }
     }
-    Ok(())
 }
 
 pub struct ActionSubmission {
@@ -487,7 +491,7 @@ fn run_inner(
         match event {
             Event::Ready { source, manifest } => {
                 if requires_physical_diagnostics(spec, build_policy, source, &manifest) {
-                    send(stream, &ResultRequest::Finish, limit)?;
+                    send(stream, &ResultRequest::Decline, limit)?;
                     ensure!(
                         matches!(receive(stream, limit)?, Event::Done),
                         "unexpected declined compiler receipt response"
@@ -820,6 +824,7 @@ mod tests {
                     }
                     Ok(())
                 })
+                .map(|_| ())
             },
         )?;
         let message = exchange.read().await?;
@@ -863,6 +868,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declining_worker_result_does_not_authorize_delivery() -> Result<()> {
+        let limit = 4096;
+        let mut exchange =
+            NativeExchange::start(64, Duration::from_secs(5), None, move |mut stream| {
+                let accepted =
+                    serve_result_bytes(&mut stream, limit, &BTreeMap::new(), &mut |_| {
+                        bail!("declined result must not transfer blobs")
+                    })?;
+                ensure!(!accepted, "declined result must not authorize retention");
+                Ok(())
+            })?;
+        request(&mut exchange, &ResultRequest::Decline, limit).await?;
+        exchange.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn descriptor_delivery_uses_only_metadata_on_the_control_stream() -> Result<()> {
         let (caller, daemon) = UnixDatagram::pair()?;
         let caller = NativeDescriptors::new(caller);
@@ -888,6 +910,7 @@ mod tests {
                     }
                     Ok(())
                 })
+                .map(|_| ())
             },
         )?;
         request(
@@ -941,6 +964,7 @@ mod tests {
                         }
                         Ok(())
                     })
+                    .map(|_| ())
                 },
             )?;
             request(
