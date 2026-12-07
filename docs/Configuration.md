@@ -236,9 +236,10 @@ If no such env variable is set, sccache looks at default locations as below:
 ## Deployment and CI timeouts
 
 The shell wrapper reads its existing wrapper configuration file:
-`connect_timeout_seconds=2` bounds one TCP connection attempt;
-`drain_stale_seconds=900` controls stale maintenance drain detection.
-Maintenance and endpoint readiness consume the same readiness budget.
+`connect_timeout_seconds=2` bounds one TCP connection attempt.
+The wrapper waits for an authoritative ready generation before starting its
+readiness budget; a maintenance marker is never bypassed based on age.
+A changed generation starts a fresh readiness budget.
 
 The release updater reads `/etc/sccache/update-timeouts.conf` if present,
 or a file selected using `--timeouts FILE` before the operation flag.

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# One coordinator drives already-prepared same-protocol updates. The inventory
+# must contain every managed build origin and exactly one scheduler.
+set -Eeuo pipefail
+umask 077
+[[ $# == 1 && -r $1 ]] || { echo "usage: $0 INVENTORY" >&2; exit 64; }
+inventory=$1
+updater=/usr/local/libexec/sccache-release-update
+declare -a hosts=() roles=() inputs=() outputs=() children=() locked=() rollback_already=()
+scheduler=-1
+while read -r role host extra || [[ -n ${role:-} ]]; do
+    [[ -z "$role" || "$role" == \#* ]] && continue
+    [[ "$role" == scheduler || "$role" == origin ]] || exit 64
+    [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*$ && -z "${extra:-}" ]] || exit 64
+    for existing in "${hosts[@]}"; do [[ "$existing" != "$host" ]] || exit 64; done
+    if [[ "$role" == scheduler ]]; then
+        (( scheduler == -1 )) || exit 64
+        scheduler=${#hosts[@]}
+    fi
+    hosts+=("$host")
+    roles+=("$role")
+done <"$inventory"
+(( scheduler >= 0 )) || { echo 'fleet-update: exactly one scheduler is required' >&2; exit 64; }
+
+scratch=$(mktemp -d)
+# Closing the protocol input is an abort before the commit decision. A
+# participant with uncertain rollback deliberately retains its durable guard.
+# shellcheck disable=SC2329 # Invoked by EXIT trap.
+cleanup() {
+    local rc=$? fd child
+    trap - EXIT
+    for fd in "${inputs[@]}"; do exec {fd}>&-; done
+    for fd in "${outputs[@]}"; do exec {fd}>&-; done
+    for child in "${children[@]}"; do wait "$child" 2>/dev/null || true; done
+    if (( rc != 0 )); then
+        for log in "$scratch"/*.log; do
+            [[ -f "$log" ]] || continue
+            printf '\n--- %s ---\n' "${log##*/}" >&2
+            cat "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for i in "${!hosts[@]}"; do
+    mkfifo "$scratch/$i.in" "$scratch/$i.out"
+    # Start readers/writers concurrently. Do not retain earlier participants'
+    # pipe descriptors in later ssh children.
+    (
+        for fd in "${inputs[@]}" "${outputs[@]}"; do exec {fd}>&-; done
+        if [[ "${hosts[i]}" == local ]]; then
+            exec "$updater" --fleet-participant "${roles[i]}"
+        else
+            exec ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- "${hosts[i]}" "$updater --fleet-participant ${roles[i]}"
+        fi
+    ) <"$scratch/$i.in" >"$scratch/$i.out" 2>"$scratch/$i.log" &
+    children+=("$!")
+    exec {fd}>"$scratch/$i.in"
+    inputs+=("$fd")
+    exec {fd}<"$scratch/$i.out"
+    outputs+=("$fd")
+done
+
+send() { printf '%s\n' "$2" >&"${inputs[$1]}"; }
+receive() {
+    local i=$1 expected=$2 timeout=$3
+    IFS= read -r -t "$timeout" -u "${outputs[i]}" reply || {
+        printf 'fleet-update: %s did not answer %s\n' "${hosts[i]}" "$expected" >&2
+        return 1
+    }
+    [[ "$reply" == "$expected" ]] || {
+        printf 'fleet-update: %s expected %s, received %s\n' "${hosts[i]}" "$expected" "$reply" >&2
+        return 1
+    }
+}
+
+# Downloads, config migrations, binary staging and backup snapshots are
+# completed on every host before interrupting any work.
+sha='' changed=0
+for i in "${!hosts[@]}"; do
+    IFS= read -r -t 840 -u "${outputs[i]}" reply || { echo "fleet-update: preparation failed on ${hosts[i]}" >&2; exit 1; }
+    [[ "$reply" =~ ^READY\ ([a-f0-9]{40})\ ([01])$ ]] || exit 1
+    [[ -z "$sha" || "$sha" == "${BASH_REMATCH[1]}" ]] || { echo 'fleet-update: candidate generations differ; deferring' >&2; exit 75; }
+    sha=${BASH_REMATCH[1]}
+    changed=$((changed + BASH_REMATCH[2]))
+done
+if (( changed == 0 )); then
+    for i in "${!hosts[@]}"; do send "$i" ABORT; done
+    echo "fleet-update: $sha already installed everywhere"
+    exit 0
+fi
+
+# Publish a fresh generation at every origin. This interrupts work
+# immediately, irrespective of active builds or retained capabilities.
+for i in "${!hosts[@]}"; do send "$i" CLOSE; done
+refused=0
+for i in "${!hosts[@]}"; do
+    if receive "$i" CLOSED 5; then
+        locked+=("$i")
+    else
+        refused=1
+    fi
+done
+abort_locked() {
+    local i failed=0
+    for i in "${locked[@]}"; do send "$i" ABORT || true; done
+    for i in "${locked[@]}"; do receive "$i" ROLLED_BACK 300 || failed=1; done
+    if (( failed )); then
+        echo 'fleet-update: rollback not certified; persistent guards retained for recovery' >&2
+        return 1
+    fi
+    open_locked
+}
+open_locked() {
+    local i
+    # Every service has passed readiness and committed. Local generation
+    # markers are independent, so reopen every origin in the same round.
+    for i in "${locked[@]}"; do send "$i" OPEN; done
+    for i in "${locked[@]}"; do receive "$i" OPENED 5; done
+}
+if (( refused )); then
+    abort_locked
+    echo 'fleet-update: unresolved generation state; no services replaced'
+    exit 75
+fi
+
+for i in "${locked[@]}"; do send "$i" ACTIVATE; done
+failed=0
+for i in "${locked[@]}"; do
+    if ! receive "$i" ACTIVATED 300; then
+        failed=1
+        # A participant can finish its rollback before other hosts finish
+        # activation. Remember that acknowledgement instead of consuming it.
+        [[ "$reply" != ROLLED_BACK ]] || rollback_already[i]=1
+    fi
+done
+if (( failed )); then
+    for i in "${locked[@]}"; do send "$i" ABORT || true; done
+    rollback_failed=0
+    for i in "${locked[@]}"; do
+        [[ "${rollback_already[$i]:-0}" == 1 ]] || receive "$i" ROLLED_BACK 300 || rollback_failed=1
+    done
+    if (( rollback_failed )); then
+        echo 'fleet-update: rollback not certified; persistent guards retained for recovery' >&2
+        exit 1
+    fi
+    open_locked
+    exit 1
+fi
+
+# This decision is irreversible. Do not request rollback from any host
+# after sending COMMIT. A disconnected host retains its guard instead.
+for i in "${locked[@]}"; do send "$i" COMMIT; done
+for i in "${locked[@]}"; do receive "$i" COMMITTED 5; done
+open_locked
+echo "fleet-update: $sha activated; admission reopened"
+# Smoke checks execute after OPEN and cannot trigger rollback.
+for child in "${children[@]}"; do wait "$child" || failed=1; done
+children=()
+exit "$failed"

@@ -36,7 +36,9 @@ for ((attempt=0; attempt<100; attempt++)); do
     sleep 0.05
 done
 [[ -S "$root/listener.sock" && "$port" =~ ^[0-9]+$ ]]
+printf 'ready fixture\n' >"$root/state"
 cat >"$root/wrapper.conf" <<EOF
+update_state=$root/state
 user_endpoint=unix:$root/listener.sock
 root_endpoint=tcp:$port
 readiness_seconds=1
@@ -79,7 +81,7 @@ output="$(readlink() { printf '/rust/bin/rustc\n'; }; route compiler 1000 /usr/b
 # shellcheck disable=SC2329 # Invoked indirectly by the sourced router.
 output="$(readlink() { printf '/usr/bin/bash\n'; }; route compiler 1000 gcc -c a.c)"
 rg -Fxq 'arg=<gcc>' <<<"$output"
-printf 'user_endpoint=unix:%s/unavailable.sock\n' "$root" >"$root/wrapper.conf"
+printf 'user_endpoint=unix:%s/unavailable.sock\nupdate_state=%s/state\n' "$root" "$root" >"$root/wrapper.conf"
 if route compiler 1000 rustc --version >"$root/failed.log" 2>&1; then
     printf 'missing endpoint unexpectedly succeeded\n' >&2; exit 1
 else

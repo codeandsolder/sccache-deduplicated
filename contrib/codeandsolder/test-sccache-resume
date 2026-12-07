@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Real process-tree interruption, generation replay and unchanged failure.
+set -euo pipefail
+here=$(dirname -- "$(realpath -- "$0")")
+root=$(mktemp -d)
+pid=
+cleanup() {
+    if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+state=$root/state
+generation() {
+    printf '%s\n' "$*" > "$state.new"
+    mv -Tf "$state.new" "$state"
+}
+await() {
+    local file=$1
+    for _ in {1..100}; do [[ -e "$file" ]] && return 0; sleep .02; done
+    echo "Missing $file" >&2
+    return 1
+}
+generation ready original
+cat > "$root/build" <<'BUILD'
+#!/usr/bin/env bash
+set -euo pipefail
+root=$1
+printf 'attempt\n' >> "$root/attempts"
+# Model a completed compile in the persistent target and a partial action.
+if [[ ! -e "$root/completed" ]]; then
+    printf 'completed bytes\n' > "$root/completed"
+    printf 'incomplete\n' > "$root/partial"
+    (
+        trap '' TERM
+        while :; do sleep .05; done
+    ) &
+    printf '%s\n' "$!" > "$root/descendant"
+    touch "$root/running"
+    wait
+fi
+[[ $(<"$root/completed") == 'completed bytes' ]]
+printf 'resumed output\n' > "$root/partial"
+touch "$root/resumed"
+BUILD
+chmod +x "$root/build"
+"$here/sccache-resume" interrupt "$state" -- "$root/build" "$root" >"$root/log" 2>&1 &
+pid=$!
+await "$root/running"
+descendant=$(<"$root/descendant")
+generation updating update1
+# Prove the old tree stopped before reopening, not merely after the retry.
+for _ in {1..100}; do
+    if [[ ! -e /proc/$descendant/stat ]] || [[ $(awk '{print $3}' "/proc/$descendant/stat" 2>/dev/null || true) == Z ]]; then break; fi
+    sleep .02
+done
+if [[ -e /proc/$descendant/stat ]]; then [[ $(awk '{print $3}' "/proc/$descendant/stat") == Z ]]; fi
+[[ ! -e "$root/resumed" && $(wc -l < "$root/attempts") == 1 ]]
+generation ready update1
+wait "$pid"; pid=
+[[ $(wc -l < "$root/attempts") == 2 && $(<"$root/partial") == 'resumed output' ]]
+# A normal compiler failure must not be hidden or retried.
+rc=0
+# shellcheck disable=SC2016 # The nested shell expands the fixture argument.
+"$here/sccache-resume" retry "$state" -- bash -c 'echo failure >> "$1"; exit 42' _ "$root/failures" || rc=$?
+[[ $rc == 42 && $(wc -l < "$root/failures") == 1 ]]
+# A direct compile interrupted by daemon replacement retries once, including
+# rollback to the original binary (the generation still changes).
+cat > "$root/compile" <<'COMPILE'
+#!/usr/bin/env bash
+set -euo pipefail
+root=$1
+printf 'compile\n' >> "$root/compiles"
+if [[ $(wc -l < "$root/compiles") == 1 ]]; then
+    touch "$root/compiling"
+    while [[ ! -e "$root/disconnect" ]]; do sleep .02; done
+    exit 1
+fi
+printf 'object bytes\n' > "$root/object"
+COMPILE
+chmod +x "$root/compile"
+"$here/sccache-resume" retry "$state" -- "$root/compile" "$root" >"$root/compile-log" 2>&1 &
+pid=$!
+await "$root/compiling"
+generation updating rollback2
+touch "$root/disconnect"
+sleep .1
+[[ $(wc -l < "$root/compiles") == 1 && ! -e "$root/object" ]]
+generation ready rollback2
+wait "$pid"; pid=
+[[ $(wc -l < "$root/compiles") == 2 && $(<"$root/object") == 'object bytes' ]]
+# A fresh invocation during maintenance must wait, not run or fail.
+generation updating update3
+"$here/sccache-resume" interrupt "$state" -- touch "$root/new-build" >"$root/new-log" 2>&1 &
+pid=$!
+sleep .1
+[[ ! -e "$root/new-build" ]]
+generation ready update3
+wait "$pid"; pid=
+[[ -e "$root/new-build" ]]
+echo 'Interrupted build tree restarts, completed outputs survive, direct compile retries, new work waits, ordinary failures propagate'
