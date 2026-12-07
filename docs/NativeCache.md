@@ -1683,6 +1683,10 @@ directory and retains materialized intermediates.
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
+The owning connection can remain silent for the entire build; it is
+exempt from request-idle expiration and keeps the daemon alive while other
+connections read, authorize, or publish references. Independent builds
+release only their own leases.
 Scratch creation and reclamation serialize on the private parent directory;
 a separate launcher-owned lock protects the root while the launcher waits
 for all inherited descendant descriptors to close. Commands are consumed by
