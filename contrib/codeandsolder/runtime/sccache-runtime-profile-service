@@ -14,13 +14,22 @@ profile=${3:-/usr/local/bin/sccache-runtime-profile}
 catalog=${4:-$site/runtime-profiles}
 [[ $mode == socket || $mode == ssh ]] || exit 64
 scratch=$(mktemp -d)
+send_socket_response() {
+    # The catalog transaction has already finished. A closed reply stream is
+    # not a failed profile resolution. Keep SIGPIPE in a separate process and
+    # do not propagate a delivery failure into the service or its EXIT trap.
+    if ! cat "$scratch/response" 2>&3; then
+        printf 'Runtime profile reply could not be delivered\n' >&3 || :
+    fi
+}
 finish() {
     local status=$?
     if [[ $mode == socket ]]; then
-        cat "$scratch/error" >&3
+        cat "$scratch/error" >&3 || :
         if ((status != 0)); then
-            printf 'ERROR: profile resolution failed\n'
-            tail -n 12 "$scratch/error"
+            # Keep the resolution failure authoritative even if the caller left.
+            { printf 'ERROR: profile resolution failed\n'; tail -n 12 "$scratch/error"; } > "$scratch/response"
+            send_socket_response
         fi
     fi
     rm -rf -- "$scratch"
@@ -92,6 +101,11 @@ resolve() {
 if [[ $operation == export ]]; then
     image=$("$profile" select "$base" "$request" "$catalog")
     docker image save "$image" | zstd -q -T2 -3
+elif [[ $mode == socket ]]; then
+    # Complete validation, provisioning and catalog registration independently
+    # of the lifetime of the requesting process.
+    resolve > "$scratch/response"
+    send_socket_response
 else
     resolve
 fi

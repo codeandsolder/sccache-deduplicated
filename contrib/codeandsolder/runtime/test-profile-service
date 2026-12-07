@@ -119,6 +119,29 @@ rm "$root/client/images/$key"
 printf '%064d\n' 0 > "$root/client/images/$key"
 if ensure "$root/request" > "$root/failure" 2>&1; then exit 1; fi
 rg -q 'does not match package request' "$root/failure"
+# A caller can disappear while a new profile is being provisioned. Closing
+# its reply pipe must not turn a committed catalog transaction into a failure.
+printf 'pkg-config\n' > "$root/disconnect"
+disconnected_key=$("$profile" key "$root/disconnect")
+mkdir "$root/broker-scratch"
+{ printf '%s\n' "$base"; cat "$root/disconnect"; } |
+    TMPDIR="$root/broker-scratch" "$service" socket "$root/client" "$profile" "$root/client/catalog" |
+    head -c 0
+[[ $(ensure "$root/disconnect") == "sha256:$disconnected_key|$disconnected_key" ]]
+[[ $(rg -c "^$disconnected_key$" "$root/authority/builds") == 1 ]]
+[[ -z $(find "$root/broker-scratch" -mindepth 1 -print -quit) ]]
+# A genuine failure must still fail when the reply pipe is already closed.
+printf 'cmake\n' > "$root/disconnect-failure"
+failed_key=$("$profile" key "$root/disconnect-failure")
+touch "$root/offline"
+if { printf '%s\n' "$base"; cat "$root/disconnect-failure"; } |
+    TMPDIR="$root/broker-scratch" "$service" socket "$root/client" "$profile" "$root/client/catalog" |
+    head -c 0; then
+    exit 1
+fi
+[[ ! -e $root/client/catalog/${base#sha256:}/$failed_key ]]
+[[ -z $(find "$root/broker-scratch" -mindepth 1 -print -quit) ]]
+rm "$root/offline"
 # Validate authority-side dedup separately from the local import lock.
 rm "$root/client/images/$key"
 export TEST_SITE=authority
