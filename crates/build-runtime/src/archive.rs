@@ -8,6 +8,8 @@ use object::read::{
 use std::{borrow::Cow, io::Write};
 
 mod projection;
+#[cfg(all(test, unix, feature = "store"))]
+pub(crate) use projection::tests::small_test_archive;
 pub use projection::{ArchiveProjection, ProjectionReader};
 
 struct GnuArchive<'a, D> {
@@ -95,6 +97,7 @@ pub fn write_gnu_archive(
         symbols,
         |bytes| Ok(bytes.len()),
         |output, bytes| Ok(output.write_all(bytes)?),
+        |output, symbols, _| write_symbol_names(output, symbols),
     )?;
     Ok(output)
 }
@@ -111,6 +114,7 @@ fn serialize_gnu_archive<D, W: Write>(
     symbols: Option<&[(&[u8], usize)]>,
     size: impl Fn(&D) -> Result<usize>,
     mut emit: impl FnMut(&mut W, &D) -> Result<()>,
+    emit_symbol_names: impl FnOnce(&mut W, &[(&[u8], usize)], usize) -> Result<()>,
 ) -> Result<()> {
     let (headers, names) = gnu_member_headers(members)?;
     let symbol_name_bytes =
@@ -122,21 +126,16 @@ fn serialize_gnu_archive<D, W: Write>(
                     .and_then(|size| size.checked_add(1))
                     .context("archive index too large")
             })?;
+    let index_size = |word: usize, count: usize| -> Result<usize> {
+        word.checked_mul(count.checked_add(1).context("archive index too large")?)
+            .and_then(|offsets| offsets.checked_add(symbol_name_bytes))
+            .context("archive index too large")
+    };
     let offsets_for = |word: usize| -> Result<Vec<usize>> {
         let mut offset = 8usize;
         if let Some(symbols) = symbols {
             offset = offset
-                .checked_add(gnu_record_size(
-                    word.checked_mul(
-                        symbols
-                            .len()
-                            .checked_add(1)
-                            .context("archive index too large")?,
-                    )
-                    .context("archive index too large")?
-                    .checked_add(symbol_name_bytes)
-                    .context("archive index too large")?,
-                )?)
+                .checked_add(gnu_record_size(index_size(word, symbols.len())?)?)
                 .context("archive too large")?;
         }
         if symbols.is_none() || !names.is_empty() {
@@ -163,34 +162,32 @@ fn serialize_gnu_archive<D, W: Write>(
     }
     output.write_all(&object::archive::MAGIC)?;
     if let Some(symbols) = symbols {
-        let mut index = Vec::new();
-        let append_word = |index: &mut Vec<u8>, value: usize| -> Result<()> {
+        let length = index_size(word, symbols.len())?;
+        write_gnu_header(
+            output,
+            if word == 4 { b"/" } else { b"/SYM64/" },
+            length,
+            true,
+        )?;
+        let append_word = |output: &mut W, value: usize| -> Result<()> {
             if word == 4 {
-                index.extend_from_slice(&u32::try_from(value)?.to_be_bytes());
+                output.write_all(&u32::try_from(value)?.to_be_bytes())?;
             } else {
-                index.extend_from_slice(&u64::try_from(value)?.to_be_bytes());
+                output.write_all(&u64::try_from(value)?.to_be_bytes())?;
             }
             Ok(())
         };
-        append_word(&mut index, symbols.len())?;
+        append_word(output, symbols.len())?;
         for (_, ordinal) in symbols {
             append_word(
-                &mut index,
+                output,
                 *offsets
                     .get(*ordinal)
                     .context("archive symbol ordinal out of range")?,
             )?;
         }
-        for (name, _) in symbols {
-            index.extend_from_slice(name);
-            index.push(0);
-        }
-        append_gnu_record(
-            output,
-            if word == 4 { b"/" } else { b"/SYM64/" },
-            &index,
-            true,
-        )?;
+        emit_symbol_names(output, symbols, symbol_name_bytes)?;
+        write_gnu_padding(output, length)?;
     }
     if symbols.is_none() || !names.is_empty() {
         append_gnu_record(output, b"//", &names, true)?;
@@ -200,6 +197,14 @@ fn serialize_gnu_archive<D, W: Write>(
         write_gnu_header(output, &header, length, false)?;
         emit(output, bytes)?;
         write_gnu_padding(output, length)?;
+    }
+    Ok(())
+}
+
+fn write_symbol_names(output: &mut impl Write, symbols: &[(&[u8], usize)]) -> Result<()> {
+    for (name, _) in symbols {
+        output.write_all(name)?;
+        output.write_all(&[0])?;
     }
     Ok(())
 }

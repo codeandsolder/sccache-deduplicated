@@ -45,7 +45,10 @@ pub mod archive;
 mod graph;
 pub use graph::BuildGraph;
 mod plan;
-pub use plan::{ArtifactPublication, EnvironmentChange, PlanAction, PlanCommand, PlanNode};
+pub use plan::{
+    ArtifactPublication, EnvironmentChange, PlanAction, PlanCommand, PlanCompletion, PlanNode,
+    ScriptCompletion, ScriptOutputs,
+};
 mod identity;
 mod installation;
 mod network;
@@ -112,8 +115,7 @@ mod owner_leases;
 mod owner_test_support;
 #[cfg(all(unix, feature = "store"))]
 pub use owner_leases::OwnerLeases;
-#[cfg(all(unix, feature = "store", feature = "archive"))]
-pub use owner_leases::OwnerProjection;
+pub use wire::OwnerProjection;
 
 #[cfg(all(unix, feature = "store"))]
 mod remote_owners;
@@ -199,8 +201,8 @@ mod source;
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
     InstallationReport, InvocationDigests, MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree,
-    OpenedBlob, PinnedInput, PreparedTree, ReferenceBlobProvider, ReferenceResolver,
-    SourceDigestCache, hash_descriptor,
+    OpenedBlob, PinnedInput, PreparedTree, ReferenceBlobProvider, ReferenceReplacement,
+    ReferenceResolver, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

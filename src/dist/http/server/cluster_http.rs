@@ -31,7 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     build_runtime::TransferMeter,
     dist::cluster_routes::{Transfer, interface},
-    dist::native::ingress::FileFrames,
+    dist::native::ingress::WireFrames,
     errors::{Context, Result},
 };
 
@@ -90,9 +90,34 @@ impl Request {
         length: u64,
         meter: Option<TransferMeter>,
     ) -> Result<Response> {
-        let (encoder, header) = FileFrames::new(length, None)?;
+        self.compressed_source_body(
+            CompressedSource::File {
+                file: Arc::new(file),
+                offset: 0,
+            },
+            length,
+            meter,
+        )
+    }
+
+    pub(super) fn compressed_logical_body(
+        &self,
+        reader: Box<dyn io::Read + Send>,
+        length: u64,
+        meter: Option<TransferMeter>,
+    ) -> Result<Response> {
+        self.compressed_source_body(CompressedSource::Logical(reader), length, meter)
+    }
+
+    fn compressed_source_body(
+        &self,
+        source: CompressedSource,
+        length: u64,
+        meter: Option<TransferMeter>,
+    ) -> Result<Response> {
+        let (encoder, header) = WireFrames::new(length, None)?;
         let body =
-            compressed_reader_body(file, encoder, header, meter, Arc::clone(&self.admission));
+            compressed_reader_body(source, encoder, header, meter, Arc::clone(&self.admission));
         let mut response = (
             [(http::header::CONTENT_TYPE, "application/octet-stream")],
             body,
@@ -494,30 +519,61 @@ fn reader_body(
     ))
 }
 
+enum CompressedSource {
+    File { file: Arc<File>, offset: u64 },
+    Logical(Box<dyn io::Read + Send>),
+}
+
+impl CompressedSource {
+    async fn next(
+        self,
+        encoder: WireFrames,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> Result<Option<(Vec<u8>, Self, WireFrames)>> {
+        match self {
+            Self::File { file, offset } => Ok(encoder
+                .next_frame(Arc::clone(&file), offset, permit)
+                .await?
+                .map(|(frame, width, encoder)| {
+                    (
+                        frame,
+                        Self::File {
+                            file,
+                            offset: offset + width as u64,
+                        },
+                        encoder,
+                    )
+                })),
+            Self::Logical(reader) => Ok(encoder
+                .next_reader_frame(reader, permit)
+                .await?
+                .map(|(frame, reader, encoder)| (frame, Self::Logical(reader), encoder))),
+        }
+    }
+}
+
 /// Emit the final header immediately and drain the bounded shared read-ahead
 /// window in blob order. Slow receivers retain credits, never codec threads.
 fn compressed_reader_body(
-    file: File,
-    encoder: FileFrames,
+    source: CompressedSource,
+    encoder: WireFrames,
     header: [u8; 32],
     meter: Option<TransferMeter>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Body {
     Body::from_stream(stream::try_unfold(
-        (Arc::new(file), 0_u64, encoder, meter, permit, Some(header)),
-        |(file, offset, encoder, mut meter, permit, header)| async move {
+        (source, encoder, meter, permit, Some(header)),
+        |(source, encoder, mut meter, permit, header)| async move {
             if let Some(header) = header {
                 if let Some(meter) = &mut meter {
                     meter.observe(header.len() as u64);
                 }
                 return Ok(Some((
                     Bytes::copy_from_slice(&header),
-                    (file, offset, encoder, meter, permit, None),
+                    (source, encoder, meter, permit, None),
                 )));
             }
-            let Some((frame, count, encoder)) = encoder
-                .next_frame(Arc::clone(&file), offset, Arc::clone(&permit))
-                .await?
+            let Some((frame, source, encoder)) = source.next(encoder, Arc::clone(&permit)).await?
             else {
                 if let Some(meter) = &mut meter {
                     meter.eof();
@@ -529,7 +585,7 @@ fn compressed_reader_body(
             }
             Ok::<_, anyhow::Error>(Some((
                 Bytes::from(frame),
-                (file, offset + count as u64, encoder, meter, permit, None),
+                (source, encoder, meter, permit, None),
             )))
         },
     ))

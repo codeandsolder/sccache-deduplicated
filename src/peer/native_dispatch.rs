@@ -16,8 +16,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     build_runtime::{
-        BlobEncoding, BlobRef, CapturedExecution, ContentId, ExecutionPhase, PackageCatalog,
-        TreeIngress,
+        BlobRef, CapturedExecution, ContentId, ExecutionPhase, PackageCatalog, TreeIngress,
         wire::{
             NativeJobPhase, NativeRunRequest, NativeRunResult, OwnerLeaseReply, OwnerLeaseRequest,
         },
@@ -605,7 +604,7 @@ impl ServerIncoming for NativeDispatcher {
         self.worker().metadata_limit
     }
 
-    fn handle_native_blob(&self, blob: BlobRef) -> Result<Option<(std::fs::File, BlobEncoding)>> {
+    fn handle_native_blob(&self, blob: BlobRef) -> Result<Option<sccache::dist::WorkerBlobSource>> {
         self.worker().open_blob(blob)
     }
 

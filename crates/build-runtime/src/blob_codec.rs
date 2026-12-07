@@ -216,11 +216,7 @@ impl BlobReader {
                 "noncanonical CAS chunk position"
             );
             ensure!(
-                stored > 0
-                    && stored <= zstd::zstd_safe::compress_bound(CHUNK)
-                    && plain > 0
-                    && plain <= CHUNK
-                    && (compressed || stored == plain),
+                valid_widths(stored, plain, !compressed),
                 "invalid CAS chunk lengths"
             );
             offset = offset.checked_add(8).context("CAS chunk offset overflow")?;
@@ -413,14 +409,7 @@ fn write_physical_frame(
     raw: bool,
 ) -> Result<()> {
     ensure!(
-        plain > 0
-            && plain <= CHUNK
-            && !physical.is_empty()
-            && (if raw {
-                physical.len() == plain
-            } else {
-                physical.len() < plain
-            }),
+        valid_widths(physical.len(), plain, raw),
         "invalid encoded CAS frame"
     );
     let stored = u32::try_from(physical.len())?;
@@ -527,6 +516,24 @@ struct ChunkWidths {
     raw: bool,
 }
 
+/// Maximum canonical container length, before filesystem allocation rounding.
+pub fn physical_bound(size: u64, encoding: BlobEncoding) -> Result<u64> {
+    match encoding {
+        BlobEncoding::Raw => Ok(size),
+        BlobEncoding::ZstdChunks => {
+            let frames = size.div_ceil(CHUNK as u64);
+            u32::try_from(frames).context("too many CAS chunks")?;
+            size.checked_add(HEADER)
+                .and_then(|bytes| bytes.checked_add(frames * 8))
+                .context("CAS physical size overflow")
+        }
+    }
+}
+
+const fn valid_widths(stored: usize, plain: usize, raw: bool) -> bool {
+    plain > 0 && plain <= CHUNK && stored > 0 && if raw { stored == plain } else { stored < plain }
+}
+
 fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWidths> {
     let word = u32::from_le_bytes(widths[..4].try_into()?);
     let stored = usize::try_from(word & !RAW_CHUNK)?;
@@ -537,11 +544,7 @@ fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWid
         "noncanonical transported CAS chunk position"
     );
     ensure!(
-        stored > 0
-            && stored <= zstd::zstd_safe::compress_bound(CHUNK)
-            && plain > 0
-            && plain <= CHUNK
-            && (!raw || stored == plain),
+        valid_widths(stored, plain, raw),
         "native CAS chunk exceeds bounds"
     );
     Ok(ChunkWidths { stored, plain, raw })
@@ -786,6 +789,81 @@ pub fn corrupt_second_frame_fixture() -> Result<(BlobReader, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_container_bound_covers_all_frame_boundaries() -> Result<()> {
+        for size in [
+            0,
+            1,
+            31,
+            32,
+            4095,
+            4096,
+            CHUNK - 1,
+            CHUNK,
+            CHUNK + 1,
+            3 * CHUNK + 1,
+        ] {
+            for random in [false, true] {
+                let mut input = vec![0; size];
+                if random {
+                    blake3::Hasher::new().finalize_xof().fill(&mut input);
+                }
+                let mut file = tempfile::tempfile()?;
+                let expected = encode(input.as_slice(), &mut file, Some(size as u64))?;
+                let bound = physical_bound(expected.size, BlobEncoding::ZstdChunks)?;
+                assert!(file.metadata()?.len() <= bound);
+                assert_eq!(
+                    bound,
+                    32 + expected.size + 8 * expected.size.div_ceil(CHUNK as u64)
+                );
+                assert_eq!(
+                    physical_bound(expected.size, BlobEncoding::Raw)?,
+                    expected.size
+                );
+            }
+        }
+        let max = u64::from(u32::MAX) * CHUNK as u64;
+        assert!(physical_bound(max, BlobEncoding::ZstdChunks).is_ok());
+        assert!(physical_bound(max + 1, BlobEncoding::ZstdChunks).is_err());
+        assert!(physical_bound(u64::MAX, BlobEncoding::ZstdChunks).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn expanding_compressed_final_frame_rejected_by_all_readers() -> Result<()> {
+        let input = b"x";
+        let expected = BlobRef {
+            id: ContentId::of(input),
+            size: 1,
+        };
+        let expanded = zstd::bulk::compress(input, 1)?;
+        assert!(expanded.len() > input.len());
+        let mut wire = transport_header(expected.size)?.to_vec();
+        wire.extend_from_slice(&u32::try_from(expanded.len())?.to_le_bytes());
+        wire.extend_from_slice(&1_u32.to_le_bytes());
+        wire.extend_from_slice(&expanded);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&wire)?;
+        assert!(BlobReader::open(file, BlobEncoding::ZstdChunks).is_err());
+        assert!(
+            transfer(
+                wire.as_slice(),
+                Vec::new(),
+                Vec::new(),
+                expected,
+                BlobEncoding::ZstdChunks
+            )
+            .is_err()
+        );
+        for target in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+            let mut out = Vec::new();
+            let mut ingest = BlobIngest::new(&mut out, expected, BlobEncoding::ZstdChunks, target)?;
+            assert!(ingest.feed(&mut out, &wire).is_err());
+            assert!(out.len() as u64 <= HEADER);
+        }
+        Ok(())
+    }
 
     #[test]
     fn read_reports_successful_prefix_then_original_chunk_error() -> Result<()> {

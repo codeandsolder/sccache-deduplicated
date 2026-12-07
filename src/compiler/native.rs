@@ -425,13 +425,16 @@ impl NativeCompilerClient {
                 let group = endpoint
                     .intermediates
                     .get(unsafe { libc::geteuid() }, reference.session)?;
-                Ok(ReferenceBlobProvider::new(move |blob| {
-                    ensure!(
-                        blob == reference.blob,
-                        "different requested retained content"
-                    );
-                    Ok(Box::new(group.read(blob)?))
-                }))
+                Ok(ReferenceBlobProvider::retained(
+                    reference.session,
+                    move |blob| {
+                        ensure!(
+                            blob == reference.blob,
+                            "different requested retained content"
+                        );
+                        Ok(Box::new(group.read(blob)?))
+                    },
+                ))
             }
             Endpoint::Namespace { .. } => Ok(crate::dist::native::intermediate::source(reference)),
         }
@@ -716,8 +719,9 @@ impl NativeCompilerClient {
                 Endpoint::Direct(_) => {
                     // SAFETY: geteuid only queries process credentials.
                     let (token, group) = client.open_intermediate(unsafe { libc::geteuid() })?;
-                    let provider =
-                        ReferenceBlobProvider::new(move |blob| Ok(Box::new(group.read(blob)?)));
+                    let provider = ReferenceBlobProvider::retained(token, move |blob| {
+                        Ok(Box::new(group.read(blob)?))
+                    });
                     Ok(StageLease { token, provider })
                 }
                 Endpoint::Namespace { .. } => {
@@ -727,7 +731,7 @@ impl NativeCompilerClient {
                     // Keep the daemon-owned retention group alive for every
                     // reference handed to a dependent action.
                     let lease = std::sync::Mutex::new(connection);
-                    let provider = ReferenceBlobProvider::new(move |blob| {
+                    let provider = ReferenceBlobProvider::retained(token, move |blob| {
                         let _lease = lease
                             .lock()
                             .map_err(|_| anyhow::anyhow!("stage lease poisoned"))?;

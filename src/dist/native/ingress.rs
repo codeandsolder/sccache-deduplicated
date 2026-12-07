@@ -35,10 +35,10 @@ pub(in crate::dist) async fn compute<T: Send + 'static>(
     receive.await.context("native codec task lost")?
 }
 
-/// Shared immutable-file body adapter for uploads and downloads. With no
+/// Shared immutable-source body adapter for uploads and downloads. With no
 /// configured executor, retain the current demand-driven CPU path.
 #[cfg(unix)]
-pub(in crate::dist) struct FileFrames {
+pub(in crate::dist) struct WireFrames {
     wire: crate::build_runtime::BlobWireEncoder,
     codec: Option<std::sync::Arc<crate::build_runtime::CasCodec>>,
     window: Option<crate::build_runtime::EncodedWindow>,
@@ -46,7 +46,7 @@ pub(in crate::dist) struct FileFrames {
 }
 
 #[cfg(unix)]
-impl FileFrames {
+impl WireFrames {
     pub(in crate::dist) fn new(
         size: u64,
         deadline: Option<std::time::Instant>,
@@ -104,6 +104,53 @@ impl FileFrames {
         .await?;
         self.wire = wire;
         Ok(Some((frame, width, self)))
+    }
+
+    /// The same bounded encoder for a logical source that is not backed by a
+    /// contiguous raw file. No temporary file or whole-blob buffer is needed.
+    pub(in crate::dist) async fn next_reader_frame<
+        R: std::io::Read + Send + 'static,
+        T: Send + 'static,
+    >(
+        mut self,
+        mut reader: R,
+        retained: T,
+    ) -> Result<Option<(Vec<u8>, R, Self)>> {
+        if let Some(window) = &mut self.window
+            && let Some((frame, _)) = window.next_frame().await?
+        {
+            return Ok(Some((frame, reader, self)));
+        }
+        self.window = None;
+        let width = self.wire.next_frame_size();
+        if width == 0 {
+            return Ok(None);
+        }
+        if let Some(codec) = &self.codec {
+            let (mut window, reader) = codec
+                .read_reader_window(&mut self.wire, reader, retained, self.deadline)
+                .await?;
+            let (frame, _) = window
+                .next_frame()
+                .await?
+                .context("empty logical CAS read-ahead window")?;
+            self.window = Some(window);
+            return Ok(Some((frame, reader, self)));
+        }
+        let (reader, bytes, retained) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut bytes = vec![0; width];
+            reader.read_exact(&mut bytes)?;
+            Ok((reader, bytes, retained))
+        })
+        .await??;
+        let (frame, wire) = compute(move || {
+            let _retained = retained;
+            let frame = self.wire.frame(&bytes)?;
+            Ok((frame, self.wire))
+        })
+        .await?;
+        self.wire = wire;
+        Ok(Some((frame, reader, self)))
     }
 }
 

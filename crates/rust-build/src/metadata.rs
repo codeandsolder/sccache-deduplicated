@@ -130,7 +130,7 @@ fn dependency_metadata(
                 (None, None)
             };
             let source = if dep.git.is_some() {
-                Some(crate::source::git_source_prefix(dep)?)
+                Some(crate::source::git_metadata_source(dep)?)
             } else if dep.path.is_none() {
                 Some(registries.get(dep.registry.as_deref())?.source.clone())
             } else {

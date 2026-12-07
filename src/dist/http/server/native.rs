@@ -511,9 +511,7 @@ where
     QuoteFuture: Future<Output = Response> + Send + 'static,
 {
     let admission_sessions = Arc::clone(&commits.sessions);
-    let retention_sessions = Arc::clone(&commits.sessions);
     let recompute_sessions = Arc::clone(&commits.sessions);
-    let package_sessions = Arc::clone(&commits.sessions);
     let router = Router::new()
         .route(
             "/api/v5/native/client/admit",
@@ -522,26 +520,6 @@ where
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_add",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_package",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
                 },
             ),
         )
@@ -592,11 +570,57 @@ where
                 },
             ),
         );
+    let router = native_retention_routes(router, &commits.sessions, metadata_limit);
     let router = native_worker_metadata_routes(router, commits, metadata_limit);
     routes(
         native_tree_routes(router, &commits.sessions, metadata_limit),
         handler,
     )
+}
+
+fn native_retention_routes<F: Send + Sync + 'static>(
+    router: Router<Arc<F>>,
+    sessions: &Arc<NativeSessions>,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
+    let retention_sessions = Arc::clone(sessions);
+    let package_sessions = Arc::clone(sessions);
+    let projection_sessions = Arc::clone(sessions);
+    router
+        .route(
+            "/api/v5/native/client/retain_add",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_package",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_projection",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                move |_: Arc<F>, request| {
+                    retain_projection_response(
+                        request,
+                        Arc::clone(&projection_sessions),
+                        metadata_limit,
+                    )
+                },
+            ),
+        )
 }
 
 fn native_worker_metadata_routes<F: Send + Sync + 'static>(
@@ -697,7 +721,7 @@ pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, network, open, false)
 }
@@ -705,7 +729,7 @@ pub(super) fn serve_peer_blob(
 pub(super) fn serve_peer_archive(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, None, open, true)
 }
@@ -714,9 +738,10 @@ fn serve_peer_content(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
     original: bool,
 ) -> Result<Response> {
+    use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
     let recipient = match request.role() {
         Role::Scheduler => BlobRecipient::Scheduler,
@@ -732,7 +757,7 @@ fn serve_peer_content(
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
     match open(blob)? {
-        Some((file, encoding)) if original => {
+        Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
             let file = if encoding == BlobEncoding::Raw {
                 file
@@ -756,14 +781,46 @@ fn serve_peer_content(
             );
             Ok(response)
         }
-        Some((file, encoding)) => physical_blob_response(
+        Some(WorkerBlobSource::Physical(file, encoding)) => physical_blob_response(
             request,
             file,
             encoding,
             network.map(|meter| (meter, recipient, blob)),
         ),
-        None => Ok(StatusCode::NOT_FOUND.into_response()),
+        Some(WorkerBlobSource::Logical(reader)) if !original => {
+            let meter =
+                network.map(|network| blob_transfer_meter(request, network, recipient, blob, None));
+            let mut response = request.compressed_logical_body(reader, blob.size, meter)?;
+            set_wire_encoding(&mut response);
+            Ok(response)
+        }
+        Some(WorkerBlobSource::Logical(_)) | None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
+}
+
+fn blob_transfer_meter(
+    request: &Request,
+    network: &NetworkMeter,
+    recipient: BlobRecipient,
+    blob: BlobRef,
+    exact: Option<u64>,
+) -> crate::build_runtime::TransferMeter {
+    let peer = match recipient {
+        BlobRecipient::Client(id) => Peer::Client(id),
+        BlobRecipient::Worker(id) => Peer::Worker(id),
+        BlobRecipient::Scheduler => Peer::Other,
+    }
+    .on_path(request.path());
+    network
+        .transfer(Direction::Send, peer, blob.size, exact)
+        .with_blob(blob.id)
+}
+
+fn set_wire_encoding(response: &mut Response) {
+    response.headers_mut().insert(
+        "x-sccache-cas-encoding",
+        http::HeaderValue::from_static(BlobEncoding::ZstdChunks.http_value()),
+    );
 }
 
 pub(super) fn physical_blob_response(
@@ -774,16 +831,8 @@ pub(super) fn physical_blob_response(
 ) -> Result<Response> {
     let length = file.metadata()?.len();
     let meter = trace.map(|(network, recipient, blob)| {
-        let peer = match recipient {
-            BlobRecipient::Client(id) => Peer::Client(id),
-            BlobRecipient::Worker(id) => Peer::Worker(id),
-            BlobRecipient::Scheduler => Peer::Other,
-        }
-        .on_path(request.path());
         let exact = (encoding != BlobEncoding::Raw).then_some(length);
-        network
-            .transfer(Direction::Send, peer, blob.size, exact)
-            .with_blob(blob.id)
+        blob_transfer_meter(request, network, recipient, blob, exact)
     });
     let mut response = if encoding == BlobEncoding::Raw {
         // A raw indexed blob is compressed on demand for the wire, without
@@ -792,11 +841,7 @@ pub(super) fn physical_blob_response(
     } else {
         request.file_body(file, length, meter)
     };
-    let encoding = BlobEncoding::ZstdChunks;
-    response.headers_mut().insert(
-        "x-sccache-cas-encoding",
-        http::HeaderValue::from_static(encoding.http_value()),
-    );
+    set_wire_encoding(&mut response);
     Ok(response)
 }
 
@@ -1220,6 +1265,59 @@ async fn retain_package_response(
     }
     .await;
     native_response("retain_package", result)
+}
+
+async fn retain_projection_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_SOURCE_BATCH * 40);
+        let data = request
+            .read_bounded(body_limit)
+            .await
+            .context("archive projection body")?;
+        let (group, originals): (crate::build_runtime::wire::Ticket, Vec<BlobRef>) =
+            decode_metadata(&data, body_limit)?;
+        encode(
+            &sessions
+                .project_retained_archives(group, owner, &originals)
+                .await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("retain_projection", result)
+}
+
+/// Derivation runs in the bulk lane, separately from owner control traffic.
+pub(super) fn owner_projection_response(
+    request: &Request,
+    limit: usize,
+    handle: impl FnOnce(
+        crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<crate::build_runtime::wire::OwnerLeaseReply>,
+) -> Response {
+    use crate::build_runtime::wire::OwnerLeaseRequest;
+    if request.role() != Role::Scheduler {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = (|| {
+        let body_limit =
+            limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+        let operation = metadata(request, body_limit)?;
+        ensure!(
+            matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),
+            "expected archive projection"
+        );
+        encode(&handle(operation)?, limit)
+    })();
+    native_response("owner_projection", result)
 }
 
 async fn reserve_recompute_response(

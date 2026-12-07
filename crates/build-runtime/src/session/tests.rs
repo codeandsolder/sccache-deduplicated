@@ -130,6 +130,7 @@ impl crate::TreeIngressTransport for TestWorker {
 struct TestService {
     sessions: Arc<NativeSessions>,
     worker: NativeStore,
+    transport: Arc<TestWorker>,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
     catalog_directory: std::path::PathBuf,
@@ -257,7 +258,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     )?;
     let sessions = Arc::new(NativeSessions::new(
         results,
-        transport,
+        transport.clone(),
         SessionLimits {
             idle_timeout: Duration::from_secs(10),
             max_sessions: 8,
@@ -274,6 +275,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
         catalog_directory,
         sessions,
         worker,
+        transport,
         ingress,
         _directory: directory,
     })
@@ -557,17 +559,24 @@ fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let b = service
         .offer(Ticket(rand::random()), client, second.clone())?
         .ticket;
-    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
+    let member_forecast = store.staging_forecast(6, NativeStore::physical_encoding())?;
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(4 * member_forecast)
+    );
     let blob = |bytes: &[u8]| BlobRef {
         id: ContentId::of(bytes),
         size: bytes.len() as u64,
     };
     drop(service.prepare_upload(a, client, blob(b"object"), BlobEncoding::Raw)?);
-    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(4 * member_forecast)
+    );
     upload_encoded(&service, a, client, blob(b"object"), b"object")?;
     upload_encoded(&service, b, client, blob(b"second"), b"second")?;
     let partial = store.space_status()?;
-    assert_eq!(partial.forecast_bytes, Some(12));
+    assert_eq!(partial.forecast_bytes, Some(2 * member_forecast));
     assert_eq!(partial.reserved_bytes, Some(0));
     upload_encoded(&service, a, client, blob(b"stdout"), b"stdout")?;
     upload_encoded(&service, b, client, blob(b"stderr"), b"stderr")?;
@@ -650,6 +659,34 @@ fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
 }
 
 #[test]
+fn transfer_forecast_includes_empty_blob_and_distinct_small_inodes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, service) = managed_ingress(dir.path(), u64::MAX)?;
+    let owner = test_peer(2);
+    let tree = input_tree(&[("empty", b""), ("a", b"a"), ("b", b"b")])?;
+    let offer = service.offer(Ticket(rand::random()), owner, tree.clone())?;
+    let forecast = offer.missing.iter().try_fold(0_u64, |sum, blob| {
+        Ok::<_, anyhow::Error>(
+            sum + store.staging_forecast(blob.size, NativeStore::physical_encoding())?,
+        )
+    })?;
+    assert_eq!(offer.missing.len(), 3);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
+    for bytes in [b"".as_slice(), b"a", b"b"] {
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        upload_encoded(&service, offer.ticket, owner, blob, bytes)?;
+    }
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert_eq!(run(service.commit(offer.ticket))?, tree.id()?);
+    service.release(offer.ticket)?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
 fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (store, service) = managed_ingress(dir.path(), 12)?;
@@ -662,7 +699,10 @@ fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<
     let upload =
         service.prepare_upload(offer.ticket, client, offer.missing[0], BlobEncoding::Raw)?;
     service.release(offer.ticket)?;
-    assert_eq!(store.space_status()?.forecast_bytes, Some(6));
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(store.staging_forecast(6, NativeStore::physical_encoding())?)
+    );
     drop(upload);
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     Ok(())
@@ -2838,5 +2878,128 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
             )
             .is_err()
     );
+    Ok(())
+}
+
+fn retain_projection_fixture(
+    service: &TestService,
+    group: Ticket,
+    owner: crate::PeerId,
+    bytes: &[u8],
+) -> Result<BlobRef> {
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let result = manifest(bytes);
+    let blob = result.outputs["obj"].test_file_blob();
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        worker,
+        ActionMode::Refresh,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected fresh action");
+    };
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, bytes)])?;
+    service.commit(ticket, worker)?;
+    service.retain_result(group, ticket, result.id()?, owner)?;
+    service.close(ticket, Publisher::Client)?;
+    Ok(blob)
+}
+
+#[test]
+fn retained_archive_projection_registers_only_authorized_derived_content() -> Result<()> {
+    use crate::{
+        OwnerProjection,
+        archive::{ArchiveProjection, small_test_archive},
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(1);
+    let other = test_peer(2);
+    let group = service.open_retention(owner)?;
+    let unrelated = service.open_retention(other)?;
+    let archive = small_test_archive(b"frontend metadata")?;
+    let plain = b"ordinary content";
+    let original = retain_projection_fixture(&service, group, owner, &archive)?;
+    let plain = retain_projection_fixture(&service, group, owner, plain)?;
+    let projected = ArchiveProjection::derive(original, &archive)?
+        .context("missing archive recipe")?
+        .projected();
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, other, &[original])).is_err());
+    assert!(run(service.project_retained_archives(unrelated, other, &[original])).is_err());
+    assert!(
+        run(service.project_retained_archives(
+            group,
+            owner,
+            &[
+                original,
+                BlobRef {
+                    size: plain.size + 1,
+                    ..plain
+                }
+            ]
+        ))
+        .is_err()
+    );
+    assert!(
+        service
+            .transport
+            .leases
+            .open_projected(projected)?
+            .is_none()
+    );
+
+    let batch = [plain, original, original];
+    let expected = vec![
+        OwnerProjection::Unchanged,
+        OwnerProjection::Projected(projected),
+        OwnerProjection::Projected(projected),
+    ];
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        service.retained_sources(group, owner, &[original, projected, plain])?,
+        vec![test_peer(1); 3]
+    );
+    assert!(
+        service
+            .retained_sources(unrelated, other, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, owner, &[projected])).is_err());
+    assert!(service.worker.open_available_blob(projected)?.is_none());
+    let mut actual = Vec::new();
+    service
+        .transport
+        .leases
+        .open_projected(projected)?
+        .context("missing owner projection")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(ContentId::of(&actual), projected.id);
+    service.assert_metadata_only()?;
+    service.close_retention(group, owner)?;
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    service.close_retention(unrelated, other)?;
+    drop(service);
     Ok(())
 }

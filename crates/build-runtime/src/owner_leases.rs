@@ -23,8 +23,6 @@ const BLOB_BYTES: usize = 256;
 
 #[cfg(feature = "archive")]
 mod projection;
-#[cfg(feature = "archive")]
-pub use projection::OwnerProjection;
 
 enum ObjectPins {
     Blobs(UploadReservation),
@@ -218,6 +216,9 @@ impl OwnerLeases {
                 let removed = self.lock()?.remove(group);
                 drop(removed);
                 Ok(OwnerLeaseReply::Released)
+            }
+            OwnerLeaseRequest::ProjectArchives { group, originals } => {
+                self.project_archives(group, &originals)
             }
         }
     }

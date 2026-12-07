@@ -2,9 +2,9 @@
 //! a live group must authorize the original before deriving or retaining it.
 use super::{OwnerLeases, State};
 use crate::{
-    BlobReader, BlobRef, ContentId,
+    BlobReader, BlobRef, ContentId, OwnerProjection,
     archive::{ArchiveProjection, ProjectionReader},
-    wire::Ticket,
+    wire::{MAX_ARCHIVE_PROJECTION_BATCH, OwnerLeaseReply, Ticket},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
@@ -12,21 +12,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
-
-/// Result of deriving the link-facing archive for an exact retained original.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerProjection {
-    /// A derived identity is now retained by the group.
-    Projected(BlobRef),
-    /// The original is unchanged or does not admit a metadata-only projection.
-    Unchanged,
-    /// The original bytes could not be opened.
-    Unavailable,
-    /// The requested owner group is no longer live.
-    Expired,
-    /// Keeping this recipe would exceed the active owner metadata budget.
-    Capacity,
-}
 
 type Recipe = Arc<ArchiveProjection>;
 pub(super) type GroupProjections = BTreeMap<ContentId, BlobRef>;
@@ -294,6 +279,33 @@ fn authorized(state: &State, ticket: Ticket, original: BlobRef) -> Result<Option
         "archive original is not retained by this owner group"
     );
     Ok(Some(group))
+}
+
+impl OwnerLeases {
+    pub(super) fn project_archives(
+        &self,
+        ticket: Ticket,
+        originals: &[BlobRef],
+    ) -> Result<OwnerLeaseReply> {
+        ensure!(
+            !originals.is_empty() && originals.len() <= MAX_ARCHIVE_PROJECTION_BATCH,
+            "invalid archive projection batch"
+        );
+        // Authenticate the entire batch before performing the first derivation.
+        {
+            let state = self.lock()?;
+            for &original in originals {
+                if authorized(&state, ticket, original)?.is_none() {
+                    return Ok(OwnerLeaseReply::Expired);
+                }
+            }
+        }
+        let outcomes = originals
+            .iter()
+            .map(|&original| self.project_archive(ticket, original))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(OwnerLeaseReply::Projections(outcomes))
+    }
 }
 
 impl OwnerLeases {

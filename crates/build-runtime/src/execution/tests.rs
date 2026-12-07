@@ -869,7 +869,10 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         encoding: BlobEncoding::ZstdChunks,
     };
     drop(capture.budget);
-    assert_eq!(store.space_status()?.forecast_bytes, Some(blob.size));
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(store.staging_forecast(blob.size, NativeStore::physical_encoding())?)
+    );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     let before = result.open_file(blob.id)?.metadata()?;
     let mut existing = store.reserve_upload(&result.manifest)?;
