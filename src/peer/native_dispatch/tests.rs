@@ -634,6 +634,7 @@ fn verify_terminal_expiry(
             .context("missing active job")?;
         running.accepted_at = old;
         running.phase_since = old;
+        drop(reservations);
     }
     assert_eq!(
         dispatcher.poll(completed, NativeRunRequest::Poll)?,
