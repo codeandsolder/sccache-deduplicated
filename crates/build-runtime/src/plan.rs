@@ -61,6 +61,53 @@ pub struct ScriptCompletion {
     pub stderr: File,
 }
 
+impl ScriptCompletion {
+    /// Consume the original stdout from byte zero. Bound the reader to the
+    /// observed length and reject detected changes before accepting the parsed
+    /// result. The script's process tree must already be quiescent.
+    ///
+    /// # Errors
+    /// Nonregular diagnostic, unreadable/incomplete stream, parse failure,
+    /// or detected concurrent mutation.
+    pub fn read_stdout<T>(
+        self,
+        read: impl FnOnce(&mut dyn std::io::Read) -> Result<T>,
+    ) -> Result<T> {
+        use std::io::{Read, Seek};
+        let mut file = self.stdout;
+        let before = diagnostic_version(&file)?;
+        file.rewind()?;
+        let mut bounded = (&mut file).take(before.0);
+        let result = read(&mut bounded)?;
+        ensure!(bounded.limit() == 0, "incomplete build script stdout");
+        ensure!(
+            before == diagnostic_version(&file)?,
+            "build script stdout changed during parsing"
+        );
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn diagnostic_version(file: &File) -> Result<(u64, crate::file_version::FileVersion)> {
+    let stat = rustix::fs::fstat(file)?;
+    ensure!(
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile,
+        "build script stdout is not a regular file"
+    );
+    Ok((u64::try_from(stat.st_size)?, (&stat).into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn diagnostic_version(file: &File) -> Result<(u64, std::time::SystemTime)> {
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "build script stdout is not a regular file"
+    );
+    Ok((metadata.len(), metadata.modified()?))
+}
+
 /// Complete generated-output contract of a native build script.
 #[derive(Debug, Clone)]
 pub struct ScriptOutputs {
@@ -70,6 +117,23 @@ pub struct ScriptOutputs {
 }
 
 impl ScriptOutputs {
+    /// The generated directory is the only named artifact; stdout and
+    /// stderr use the ordinary ResultManifest diagnostic slots.
+    pub const GENERATED: &'static str = "generated";
+
+    /// Output declaration for isolated execution of the same script.
+    #[must_use = "use the exact generated tree declaration"]
+    pub fn result_outputs(&self) -> std::collections::BTreeMap<String, crate::OutputSpec> {
+        std::collections::BTreeMap::from([(
+            Self::GENERATED.into(),
+            crate::OutputSpec {
+                path: self.tree.clone(),
+                required: true,
+                kind: crate::OutputKind::Tree,
+            },
+        )])
+    }
+
     fn validate(&self, command: &CommandSpec, node: &PlanNode) -> Result<()> {
         let paths = [&self.tree, &self.stdout, &self.stderr];
         for (index, output) in paths.iter().enumerate() {
@@ -224,6 +288,54 @@ mod tests {
 
     fn path(bytes: &[u8]) -> Result<BuildPath> {
         BuildPath::new(bytes.to_vec())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completed_stdout_is_read_from_zero_and_rejects_mutation() -> Result<()> {
+        use std::{
+            fs,
+            io::{Seek, SeekFrom},
+        };
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("stdout");
+        fs::write(&path, b"original")?;
+        let completion = || -> Result<ScriptCompletion> {
+            let mut stdout = File::open(&path)?;
+            stdout.seek(SeekFrom::Start(3))?;
+            Ok(ScriptCompletion {
+                tree: File::open(root.path())?,
+                stdout,
+                stderr: File::open(&path)?,
+            })
+        };
+        let captured = completion()?;
+        fs::rename(&path, root.path().join("old"))?;
+        fs::write(&path, b"replacement")?;
+        let bytes = captured.read_stdout(|reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        assert_eq!(bytes, b"original");
+        assert!(completion()?.read_stdout(|_| Ok(())).is_err());
+        let mutated = completion()?.read_stdout(|reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            fs::write(&path, b"longer replacement")?;
+            Ok(bytes)
+        });
+        assert!(mutated.is_err_and(|error| error.to_string().contains("changed")));
+        fs::write(&path, b"")?;
+        assert_eq!(
+            completion()?.read_stdout(|reader| {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?,
+            b""
+        );
+        Ok(())
     }
 
     #[test]

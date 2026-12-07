@@ -2062,7 +2062,8 @@ impl<'a> Planner<'a> {
                     "build script completed twice: {}",
                     node.label
                 );
-                let output = ScriptOutput::read(completed.stdout)
+                let output = completed
+                    .read_stdout(|reader| ScriptOutput::read(reader))
                     .with_context(|| format!("parse completed {}", node.label))?;
                 result
                     .set(Box::new(output))

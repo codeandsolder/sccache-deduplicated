@@ -253,7 +253,7 @@ impl InstallationCatalog {
             files: BTreeMap::new(),
         };
         let mut report = InstallationReport::default();
-        for (&id, source) in prepared.sources.iter() {
+        for (&id, source) in prepared.content.sources.iter() {
             let PreparedSource::File {
                 primary,
                 alternatives,
