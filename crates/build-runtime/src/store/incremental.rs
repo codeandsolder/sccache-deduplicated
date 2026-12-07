@@ -351,7 +351,7 @@ impl NativeStore {
     }
 
     /// Cheap heartbeat hint; the durable outbox remains authoritative.
-    #[must_use]
+    #[must_use = "the heartbeat must convey pending incremental publications"]
     pub fn has_incremental_announcements(&self) -> bool {
         self.inner
             .incremental_announcements_pending

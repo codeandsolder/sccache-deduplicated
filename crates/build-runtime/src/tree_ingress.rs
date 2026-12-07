@@ -450,7 +450,7 @@ impl TreeIngress {
     }
 
     /// Heartbeat hint for outstanding incremental publication metadata.
-    #[must_use]
+    #[must_use = "the heartbeat must convey pending incremental publications"]
     pub fn has_incremental_announcements(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

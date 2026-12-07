@@ -19,7 +19,7 @@ pub struct IncrementalIdentity {
 
 impl IncrementalIdentity {
     /// Logical retention family shared by compatible and incompatible revisions.
-    #[must_use]
+    #[must_use = "use the logical retention family to locate compatible session heads"]
     pub const fn family(self) -> ContentId {
         self.family
     }

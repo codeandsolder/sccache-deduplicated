@@ -1517,6 +1517,28 @@ impl NativeStore {
         Ok(())
     }
 
+    fn initialize_content_directories(root: &Path) -> Result<()> {
+        for name in ["staging", "blobs", "mounts"] {
+            let path = root.join(name);
+            fs::create_dir_all(&path)?;
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_dir()
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o022 == 0,
+                "native store directory is not owner-controlled: {}",
+                path.display()
+            );
+            if name == "staging" || name == "mounts" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        clean_orphan_mounts(&root.join("mounts"))?;
+        File::open(root.join("blobs"))?.sync_all()?;
+        File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
     fn open_inner(
         root: &Path,
         index_directory: &Path,
@@ -1552,24 +1574,7 @@ impl NativeStore {
         log::info!("native index page cache budget: {INDEX_PAGE_CACHE_BYTES} bytes");
         Self::bind_index(&db, &root)?;
         let space_policy = managed.map(|(policy, _)| policy);
-        for name in ["staging", "blobs", "mounts"] {
-            let path = root.join(name);
-            fs::create_dir_all(&path)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.uid() == rustix::process::geteuid().as_raw()
-                    && metadata.mode() & 0o022 == 0,
-                "native store directory is not owner-controlled: {}",
-                path.display()
-            );
-            if name == "staging" || name == "mounts" {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        clean_orphan_mounts(&root.join("mounts"))?;
-        File::open(root.join("blobs"))?.sync_all()?;
-        File::open(&root)?.sync_all()?;
+        Self::initialize_content_directories(&root)?;
         if index_directory != root {
             File::open(&index_directory)?.sync_all()?;
         }
