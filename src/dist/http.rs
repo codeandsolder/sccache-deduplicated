@@ -2165,7 +2165,6 @@ mod server {
     pub struct WorkerService<S> {
         _handler: Arc<S>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
-        blocking_threads: usize,
         registration: tokio::sync::watch::Receiver<bool>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         local_content: crate::dist::native::LocalContent,
@@ -2192,11 +2191,6 @@ mod server {
             self.registration.clone()
         }
 
-        /// Blocking capacity required by the worker admission lanes.
-        #[must_use = "the node runtime must reserve this blocking capacity"]
-        pub const fn blocking_threads(&self) -> usize {
-            self.blocking_threads
-        }
         /// Drive the prepared worker until its shutdown token is cancelled or the listener fails.
         /// # Errors
         /// Returns a listener failure or an attempt to run an already consumed service.
@@ -2255,32 +2249,6 @@ mod server {
         #[must_use = "the node runtime must reserve this blocking capacity"]
         pub fn required_blocking_threads() -> usize {
             Listener::required_blocking_threads(worker_http_threads())
-        }
-
-        /// Start a standalone worker. The listener and heartbeat share one runtime.
-        /// # Errors
-        /// Returns an error for invalid credentials, listener setup or server termination.
-        pub fn start(self, socket: Option<TcpListener>) -> Result<Infallible> {
-            let stop = tokio_util::sync::CancellationToken::new();
-            let mut worker = self.prepare(socket, stop)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(num_cpus())
-                .max_blocking_threads(worker.blocking_threads())
-                .enable_all()
-                .build()?;
-            #[cfg(feature = "direct-metrics")]
-            let _runtime_metrics = crate::telemetry::register_runtime(
-                crate::telemetry::RuntimeRole::Worker,
-                runtime.handle(),
-            );
-            #[cfg(feature = "direct-metrics")]
-            let _metrics_task = crate::telemetry::spawn_runtime_only(runtime.handle());
-            let result = runtime.block_on(worker.run());
-            // The final dispatcher owner must be dropped outside any async runtime,
-            // after its admitted blocking HTTP handlers have returned.
-            drop(runtime);
-            result?;
-            Err(anyhow!("worker HTTPS listener terminated"))
         }
 
         /// Prepare worker heartbeats and the authenticated listener without starting another runtime.
@@ -2489,7 +2457,6 @@ mod server {
                     request_count: atomic::AtomicUsize::new(0),
                 }),
             )?;
-            let blocking_threads = server.blocking_threads();
             let runner = Box::pin(async move {
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
@@ -2499,7 +2466,6 @@ mod server {
             Ok(WorkerService {
                 _handler: handler,
                 runner: Some(runner),
-                blocking_threads,
                 registration,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
                 local_content,
