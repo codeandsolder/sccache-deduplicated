@@ -4502,6 +4502,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
             native_rust_opaque_lease_relocation_contract,
         ),
         (
+            "external literal Rust dependency across independent leases",
+            native_rust_external_literal_dependency_contract,
+        ),
+        (
             "literal generated Rust input roots",
             native_rust_literal_generated_root_contract,
         ),
@@ -5781,6 +5785,80 @@ fn compile_opaque_lease_consumer(
         action_report(&result)?,
         fs::read(directory.join("libconsumer.rmeta"))?,
     ))
+}
+
+/// Absolute external data and its physical symlink are ordinary immutable
+/// inputs, not a reason to pin the rest of the crate to its caller's lease.
+fn native_rust_external_literal_dependency_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let external = fixture.root.join("external-data");
+    fs::create_dir(&external)?;
+    let data = external.join("data.txt");
+    let alias = external.join("alias.txt");
+    fs::write(&data, b"external-first")?;
+    symlink("data.txt", &alias)?;
+    let source = format!(
+        "pub fn value() -> &'static str {{ include_str!({:?}) }}",
+        alias.to_str().context("external path")?
+    );
+    let compile = |name: &str, refresh: bool| -> Result<_> {
+        let workspace = fixture.cwd.join(name);
+        let lease = fixture.root.join(format!("external-lease-{name}"));
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        fs::write(workspace.join("lib.rs"), &source)?;
+        let result = fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--edition=2024",
+                "--crate-name=external_data",
+                "--crate-type=rlib",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                output.to_str().context("output path")?,
+                "lib.rs",
+            ],
+            None,
+            |command| {
+                command
+                    .current_dir(&workspace)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                    .env("CARGO_TARGET_DIR", &lease)
+                    .env_remove("CARGO_BUILD_BUILD_DIR");
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )?;
+        Ok((
+            action_report(&result)?,
+            fs::read(output.join("libexternal_data.rmeta"))?,
+            fs::read_to_string(output.join("external_data.d"))?,
+        ))
+    };
+    let ((key, origin), bytes, deps) = compile("first", false)?;
+    assert_eq!(origin, "worker");
+    assert!(deps.contains(alias.to_str().context("external alias")?));
+    for (name, refresh) in [("second", false), ("third", true)] {
+        let (report, restored, deps) = compile(name, refresh)?;
+        assert_eq!(
+            report,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(bytes, restored);
+        assert!(deps.contains(alias.to_str().context("external alias")?));
+    }
+    fs::write(&data, b"external-changed")?;
+    let ((changed, origin), changed_bytes, _) = compile("fourth", false)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(bytes, changed_bytes);
+    Ok(())
 }
 
 /// A literal generated input must not make unrelated checkout and build
