@@ -495,7 +495,7 @@ impl MountedIntermediates {
 /// resolution need only private scratch; the first retained registry tree
 /// or executable build action requires the authenticated FUSE namespace.
 #[cfg(feature = "dist-client")]
-pub(crate) struct BuildNamespace {
+pub struct BuildNamespace {
     // Drop mount and connection before reclaiming the scratch lease.
     mounted: std::sync::Mutex<Option<MountedIntermediates>>,
     scratch: ScratchLease,
@@ -547,7 +547,7 @@ impl BuildNamespace {
 /// Hold scratch and any lazily acquired filesystem/retention lease until
 /// all build descendants have exited.
 #[cfg(feature = "dist-client")]
-pub(crate) fn with_build_namespace<T>(
+pub fn with_build_namespace<T>(
     layout: ScratchLayout,
     execute: impl FnOnce(&BuildNamespace) -> Result<T>,
 ) -> Result<T> {
