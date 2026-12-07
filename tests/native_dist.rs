@@ -3220,40 +3220,71 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     Ok(compressed.stdout)
 }
 
+fn frontend_fixture_git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Git fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
 fn frontend_git_source(root: &Path) -> Result<(PathBuf, String, String)> {
-    let repo = root.join("git-upstream");
+    let upstreams = root.join("git-upstreams");
+    let child = upstreams.join("child");
+    fs::create_dir_all(child.join("src"))?;
+    fs::write(
+        child.join("Cargo.toml"),
+        "[package]\nname='leased-git-child'\nversion='1.0.0'\nedition='2024'\n",
+    )?;
+    fs::write(child.join("src/lib.rs"), "pub fn offset() -> u32 { 1 }\n")?;
+    fs::write(child.join(".sccache-runtime-packages"), "make\n")?;
+    frontend_fixture_git(&child, &["init", "--quiet", "--object-format=sha1"])?;
+    frontend_fixture_git(&child, &["add", "."])?;
+    frontend_fixture_git(&child, &["commit", "--quiet", "-m", "child"])?;
+    let child_commit = frontend_fixture_git(&child, &["rev-parse", "HEAD"])?;
+    let repo = upstreams.join("parent");
     fs::create_dir_all(repo.join("src"))?;
     fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n",
+        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n",
     )?;
-    fs::write(repo.join("src/lib.rs"), "pub fn offset() -> u32 { 1 }\n")?;
-    let git = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
-            .current_dir(&repo)
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ])
-            .args(args)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Git fixture: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    };
-    git(&["init", "--quiet", "--object-format=sha1"])?;
-    git(&["add", "."])?;
-    git(&["commit", "--quiet", "-m", "pinned"])?;
-    let commit = git(&["rev-parse", "HEAD"])?;
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn offset() -> u32 { leased_git_child::offset() }\n",
+    )?;
+    frontend_fixture_git(&repo, &["init", "--quiet", "--object-format=sha1"])?;
+    fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"child\"]\npath = vendor/child\nurl = ../child\n",
+    )?;
+    fs::create_dir_all(repo.join("vendor/child"))?;
+    frontend_fixture_git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{child_commit},vendor/child"),
+        ],
+    )?;
+    frontend_fixture_git(&repo, &["add", "."])?;
+    frontend_fixture_git(&repo, &["commit", "--quiet", "-m", "pinned"])?;
+    let commit = frontend_fixture_git(&repo, &["rev-parse", "HEAD"])?;
     let url = url::Url::from_file_path(&repo)
         .map_err(|()| anyhow::anyhow!("invalid Git fixture URL"))?
         .to_string();
-    Ok((repo, url, commit))
+    Ok((upstreams, url, commit))
 }
 
 fn write_registry_frontend_workspace(
@@ -3298,6 +3329,12 @@ checksum = "{checksum}"
 
 [[package]]
 name = "leased-git"
+version = "1.0.0"
+source = "git+{git_url}?rev={commit}#{commit}"
+dependencies = ["leased-git-child"]
+
+[[package]]
+name = "leased-git-child"
 version = "1.0.0"
 source = "git+{git_url}?rev={commit}#{commit}"
 "#
@@ -3387,7 +3424,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     )?;
     let mut service = cargo_fixture_service(&root, &fleet, None)?;
     let workspace = root.join("workspace");
-    let (git_repo, git_url, commit) = frontend_git_source(&root)?;
+    let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
     let cargo_home = LockedCargoHome::create(&root)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
@@ -3407,10 +3444,10 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         "native preflight failed: {}",
         String::from_utf8_lossy(&preflight.stderr)
     );
-    assert_eq!(preflight.stdout, b"pkg-config\n");
+    assert_eq!(preflight.stdout, b"make\npkg-config\n");
     assert!(snapshot.join("resolution").is_file());
-    assert_eq!(fs::read_dir(snapshot.join("git-objects"))?.count(), 1);
-    fs::remove_dir_all(git_repo)?;
+    assert_eq!(fs::read_dir(snapshot.join("git-objects"))?.count(), 2);
+    fs::remove_dir_all(git_upstreams)?;
     assert_eq!(upstream.count(), 1);
     let build = |target: &str| -> Result<()> {
         let target = root.join(target);
