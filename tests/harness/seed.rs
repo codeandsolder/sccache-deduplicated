@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use sccache::{
-    RELEASE_EPOCH,
+    CACHE_EPOCH,
     build_runtime::{InstallationCatalog, NativeStore, SpacePolicy, TreeId},
     dist::pkg::ToolchainPackageBuilder,
 };
@@ -226,7 +226,7 @@ pub fn fixture_storage() -> Result<FixtureStorage> {
 /// fixture, including callers that run inside a mount namespace.
 pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
     let source = fixture_directory()?
-        .join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"))
+        .join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"))
         .join("installation.catalog");
     let destination = fixture.join("fixture-installation.catalog");
     fs::copy(source, &destination)?;
@@ -274,13 +274,13 @@ pub fn service_command(binary: impl AsRef<Path>) -> Command {
 pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let start = Instant::now();
     let build = fixture_directory()?;
-    let seed = build.join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"));
+    let seed = build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"));
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(build.join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}.lock")))?;
+        .open(build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}.lock")))?;
     lock.lock()?;
     let marker = seed.join("ready.json");
     let id = if marker.is_file() && seed.join("installation.catalog").is_file() {
@@ -292,7 +292,7 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let lease = source
         .lookup_tree(id)?
         .context("missing verified toolchain seed")?;
-    let target = NativeStore::open_managed(RELEASE_EPOCH, destination, destination, space)?;
+    let target = NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?;
     target.seed_input_tree(&lease)?;
     ensure!(
         target.stats()?.actions == 0,

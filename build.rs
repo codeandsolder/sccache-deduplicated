@@ -22,11 +22,11 @@ fn main() -> io::Result<()> {
     let config = fs::read_to_string(protocol)?;
     let epoch = config
         .lines()
-        .find_map(|line| line.strip_prefix("rollout_epoch="))
+        .find_map(|line| line.strip_prefix("cache_epoch="))
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|epoch| *epoch != 0)
-        .ok_or_else(|| io::Error::other("invalid release epoch"))?;
-    fs::write(output.join("release-epoch.rs"), format!("{epoch}u64"))?;
+        .ok_or_else(|| io::Error::other("invalid persistent cache epoch"))?;
+    fs::write(output.join("cache-epoch.rs"), format!("{epoch}u64"))?;
     let revision = revision(&root)?;
     fs::write(output.join("source-revision"), &revision)?;
     fs::write(

@@ -79,7 +79,7 @@ provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
 Worker heartbeats advertise native execution capacity. Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
-release protocol and rollout epoch are recorded in
+release protocol, rollout epoch and independent persistent cache epoch are recorded in
 [release-protocol.env](../contrib/codeandsolder/release-protocol.env).
 
 There are three axes of security in this setup:

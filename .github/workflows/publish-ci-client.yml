@@ -71,9 +71,11 @@ jobs:
           rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
           [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
           echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
           echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
           echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
           [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           echo "rust_toolchain=$rust_toolchain" >> "$GITHUB_OUTPUT"
@@ -118,6 +120,7 @@ jobs:
             echo "features=dist-client,dist-server,direct-metrics"
             echo "dist_protocol=${{ steps.protocol.outputs.dist_protocol }}"
             echo "rollout_epoch=${{ steps.protocol.outputs.rollout_epoch }}"
+            echo "cache_epoch=${{ steps.protocol.outputs.cache_epoch }}"
             echo "glibc_abi_max=${{ steps.protocol.outputs.glibc_abi_max }}"
             echo "tls_backend=boringssl-static"
             echo "capabilities=$("${native_env[@]}" "$binary" --capabilities | paste -sd, -)"

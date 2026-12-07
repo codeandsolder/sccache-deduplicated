@@ -140,11 +140,25 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for a poisoned resource lock.
     pub fn telemetry(&self) -> Result<SessionStatus> {
-        let tickets = observe(&self.sessions)?.map(|sessions| {
+        let tickets = self.ticket_telemetry()?;
+        let manifests = observe(&self.manifests)?.map(|catalog| ManifestStatus {
+            entries: catalog.entries.len(),
+            bytes: catalog.bytes,
+        });
+        Ok(SessionStatus {
+            max_sessions: self.limits.max_sessions,
+            manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
+            tickets,
+            manifests,
+        })
+    }
+
+    fn ticket_telemetry(&self) -> Result<Option<TicketStatus>> {
+        let snapshot = observe(&self.sessions)?.map(|sessions| {
             // Keep map lock duration independent of individual ticket locks.
             sessions.values().map(Arc::clone).collect::<Vec<_>>()
         });
-        let tickets = tickets
+        snapshot
             .map(|tickets| -> Result<_> {
                 let now = Instant::now();
                 let mut status = TicketStatus {
@@ -173,17 +187,7 @@ impl NativeSessions {
                 }
                 Ok(status)
             })
-            .transpose()?;
-        let manifests = observe(&self.manifests)?.map(|catalog| ManifestStatus {
-            entries: catalog.entries.len(),
-            bytes: catalog.bytes,
-        });
-        Ok(SessionStatus {
-            max_sessions: self.limits.max_sessions,
-            manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
-            tickets,
-            manifests,
-        })
+            .transpose()
     }
 }
 

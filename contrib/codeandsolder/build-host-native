@@ -55,7 +55,7 @@ capabilities="$("$stage/sccache" --capabilities | paste -sd, -)"
 {
     printf 'build_kind=host-native\nsource_sha=%s\nhost=%s\ntarget=%s\nhost_fingerprint=%s\n' "$source_sha" "$(hostname)" "$target" "$host_fingerprint"
     printf 'rust_toolchain=%s\nrustflags=%s\nfeatures=%s\n' "$rust_toolchain" "$RUSTFLAGS" "$features"
-    printf 'dist_protocol=%s\nrollout_epoch=%s\ntls_backend=boringssl-static\ncapabilities=%s\n' "$dist_protocol" "$rollout_epoch" "$capabilities"
+    printf 'dist_protocol=%s\nrollout_epoch=%s\ncache_epoch=%s\ntls_backend=boringssl-static\ncapabilities=%s\n' "$dist_protocol" "$rollout_epoch" "$cache_epoch" "$capabilities"
     printf 'cflags=%s\ncxxflags=%s\n' "$CFLAGS" "$CXXFLAGS"
     printf 'native_target_features=%s\n' "$(rustc +"$rust_toolchain" --print cfg --target "$target" -C target-cpu=native | sed -n 's/^target_feature="\(.*\)"$/\1/p' | paste -sd, -)"
 } > "$stage/build.txt"
