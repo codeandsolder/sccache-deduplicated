@@ -180,13 +180,18 @@ fn node_commands(
                 .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf)))
         }))
         .subcommand(
+            ClapCommand::new("migrate-node-config")
+                .about("Convert an offline combined-process configuration to a unified node")
+                .arg(config_with_help_message("Use the previous node configuration at PATH").required(true)),
+        )
+        .subcommand(
             ClapCommand::new("validate-node-config")
                 .about("Validate node configuration and print enabled capabilities without starting either service")
                 .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
         .subcommand(
             ClapCommand::new("node-status")
-                .about("Read scheduler status using the node submission identity")
+                .about("Read scheduler status using the unified node identity")
                 .arg(flag_infer_long("maintenance").action(clap::ArgAction::SetTrue).help("Read the maintenance barrier and live lease counts"))
                 .arg(config_with_help_message("Use the node config file at PATH").required(true)),
         )
@@ -443,6 +448,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             | "node-storage-plan"
             | "node-reclaim-worker-mounts"
             | "validate-node-config"
+            | "migrate-node-config"
             | "node-status"),
             matches,
         )) => Command::Node(parse_node_command(name, matches)?),
@@ -499,6 +505,12 @@ fn parse_node_command(
                 .cloned()
                 .context("missing worker path")?,
             scheduler: matches.get_one::<PathBuf>("scheduler").cloned(),
+        },
+        "migrate-node-config" => NodeCommand::Migrate {
+            config: matches
+                .get_one::<PathBuf>("config")
+                .context("missing node config")?
+                .clone(),
         },
         "validate-node-config" => {
             load_service_config(matches, NodeConfig::from_path)?;

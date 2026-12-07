@@ -61,16 +61,7 @@ impl NodeConfig {
         mut worker: server::Config,
         trace_source: Option<TraceSource>,
     ) -> Result<Self> {
-        // A node enrolls once. Submission configuration contributes compiler
-        // policy, not another cluster identity or bootstrap credential.
-        if let Some(client) = submission.config.dist.cluster.take() {
-            anyhow::ensure!(
-                client.scheduler_id == worker.cluster.scheduler_id,
-                "submission and node must belong to the same cluster"
-            );
-        }
-        submission.config.dist.auth = super::DistAuth::default();
-        submission.config.dist.scheduler_url = Some(worker.scheduler_url.clone());
+        Self::unify_identity(&mut submission, &worker)?;
         let client_codec = submission.config.dist.cas_codec.take();
         let worker_codec = worker.cas_codec.take();
         anyhow::ensure!(
@@ -109,6 +100,38 @@ impl NodeConfig {
         };
         node.validate()?;
         Ok(node)
+    }
+
+    fn unify_identity(submission: &mut Submission, worker: &server::Config) -> Result<()> {
+        // A node enrolls once. Submission configuration contributes compiler
+        // policy, not another cluster identity or bootstrap credential.
+        if let Some(client) = submission.config.dist.cluster.take() {
+            anyhow::ensure!(
+                client.scheduler_id == worker.cluster.scheduler_id,
+                "submission and node must belong to the same cluster"
+            );
+        }
+        submission.config.dist.auth = super::DistAuth::default();
+        submission.config.dist.scheduler_url = Some(worker.scheduler_url.clone());
+        Ok(())
+    }
+
+    /// Convert a previous combined-process configuration to one node identity.
+    /// No legacy credential is read or accepted by the serving runtime.
+    /// # Errors
+    /// Invalid node settings, incompatible cluster identity or missing worker.
+    pub fn migrate(path: &Path) -> Result<Option<String>> {
+        let mut node: Self = try_read_config_file(path)?.context("missing node configuration")?;
+        if node.validate().is_ok() {
+            return Ok(None);
+        }
+        Self::unify_identity(&mut node.submission, &node.worker)?;
+        node.validate()?;
+        if path.extension().is_some_and(|ext| ext == "json") {
+            Ok(Some(serde_json::to_string_pretty(&node)?))
+        } else {
+            Ok(Some(toml::to_string_pretty(&node)?))
+        }
     }
 
     /// Load a node configuration and validate its process-wide ownership.
@@ -187,6 +210,36 @@ max_result_bytes = 1073741824
             spool_directory: PathBuf::from("/tmp").join(instance),
             max_spool_bytes: 4096,
         }
+    }
+
+    #[test]
+    fn offline_node_config_migration_preserves_storage_and_execution_capacity() -> Result<()> {
+        let (submission, mut worker) = roles()?;
+        worker.native_worker.execution_cores = Some(0);
+        let identity = worker.cluster.clone();
+        let store = worker.native_worker.directory.clone();
+        let legacy = NodeConfig {
+            submission,
+            worker,
+            cas_codec: None,
+            traces: Some(trace("node")),
+        };
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("node.toml");
+        let text = toml::to_string_pretty(&legacy)?;
+        std::fs::write(&path, &text)?;
+        assert!(NodeConfig::from_path(&path).is_err());
+        let replacement = NodeConfig::migrate(&path)?.context("missing migration")?;
+        assert_eq!(std::fs::read_to_string(&path)?, text);
+        std::fs::write(&path, replacement)?;
+        let current = NodeConfig::from_path(&path)?.context("missing node")?;
+        assert_eq!(current.worker.cluster, identity);
+        assert_eq!(current.worker.native_worker.directory, store);
+        assert_eq!(current.worker.native_worker.execution_cores(), 0);
+        assert!(current.submission.config.dist.cluster.is_none());
+        assert_eq!(current.traces, legacy.traces);
+        assert!(NodeConfig::migrate(&path)?.is_none());
+        Ok(())
     }
 
     #[test]

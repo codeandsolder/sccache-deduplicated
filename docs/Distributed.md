@@ -120,8 +120,8 @@ canceling a waiter never transfers ownership of its producer. Each link has
 (4 KiB request/reply limit). Registration, not the remote caller, determines
 receiver capacity class. Cancellation transfers the existing RPC credit to
 its FIFO cancel frame until written, so a burst of cancellations neither
-overruns the queue nor closes an unrelated lifecycle path. Client-only
-credentials do not yet accept inbound mesh connections.
+overruns the queue nor closes an unrelated lifecycle path. Every node accepts inbound authenticated mesh connections regardless of
+its configured execution core count.
 Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
 release protocol, rollout epoch and independent persistent cache epoch are recorded in
@@ -156,7 +156,7 @@ use your OS random number generator) and put it in your scheduler config file as
 follows:
 
 ```
-server_auth = { type = "jwt_hs256", secret_key = "YOUR_KEY_HERE" }
+node_identity_auth = { type = "jwt_hs256", secret_key = "YOUR_KEY_HERE" }
 ```
 
 First initialize the persistent worker key on the worker, as its service account. Then generate an enrollment token for its reported public-key ID:
@@ -196,7 +196,7 @@ Choose a 'secure token' you can share between your scheduler and all servers. Th
 Put the following in your scheduler config file:
 
 ```
-server_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
+node_identity_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
 ```
 
 Put the following in your server config file:
@@ -219,7 +219,7 @@ provides no security at all.
 Put the following in your scheduler config file:
 
 ```
-server_auth = { type = "DANGEROUSLY_INSECURE" }
+node_identity_auth = { type = "DANGEROUSLY_INSECURE" }
 ```
 
 Put the following in your server config file:
@@ -259,12 +259,12 @@ the scheduler will validate tokens from the client:
 
 ```
 # Use the known settings for Mozilla OAuth2 token validation
-client_auth = { type = "mozilla" }
+node_token_auth = { type = "mozilla" }
 
 # Will forward the valid JWT token onto another URL in the `Bearer` header, with a
 # success response indicating the token is valid. Optional `cache_secs` how long
 # to cache successful authentication for.
-client_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
+node_token_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
 ```
 
 Additionally, each client should set up an OAuth2 configuration in the with one of
@@ -301,7 +301,7 @@ Choose a 'secure token' you can share between your scheduler and all clients. Th
 Put the following in your scheduler config file:
 
 ```
-client_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
+node_token_auth = { type = "token", token = "YOUR_TOKEN_HERE" }
 ```
 
 Put the following in your client config file:
@@ -324,7 +324,7 @@ provides no security at all.
 Put the following in your scheduler config file:
 
 ```
-client_auth = { type = "DANGEROUSLY_INSECURE" }
+node_token_auth = { type = "DANGEROUSLY_INSECURE" }
 ```
 
 Remove any `auth =` setting under the `[dist]` heading in your client config file
@@ -338,10 +338,9 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 5 uses native mutual TLS for scheduler RPCs, worker RPCs and the
-native cache. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 19 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
-authenticate the role-bound leaf. A still-valid persisted identity does not
+authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
 durable enrollment registry; restore it from a consistent backup rather than
 creating an empty registry under an established CA.
@@ -358,8 +357,9 @@ sccache --peer cluster-init --directory /var/lib/sccache-cluster/scheduler
 
 Distribute only its generated `ca.pem` and the printed scheduler peer ID using
 an independently authenticated provisioning channel. Never distribute the CA
-private key. Members use separate absolute identity directories and the
-provisioned CA and scheduler ID. For key-bound worker JWT enrollment, create the
+private key. Each managed node uses one absolute identity directory and the
+provisioned CA and scheduler ID. The same key and leaf authorize both submission
+and execution, including nodes configured with zero execution cores. For key-bound worker JWT enrollment, create the
 worker identity with `sccache --peer cluster-id --directory /var/lib/sccache-cluster/worker`
 before generating the JWT.
 
@@ -390,11 +390,43 @@ forward to the same authenticated service; mTLS peer validation is unchanged.
 
 For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
-rejects revoked peers and distributes permanent revocations in heartbeats.
-Workers reject new peer requests if their scheduler revocation snapshot becomes
-stale, without interrupting authorized transfers already in progress.
+rejects revoked peers and distributes permanent revocations over a mesh
+subscription. Nodes reject new peer requests when the subscription is lost,
+without interrupting authorized transfers already in progress.
 `sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
+
+### Coordinated upgrade from split enrollment
+
+Protocol 19 changes the enrollment registry and leaf names. During the
+coordinated, drained cutover, stop all old services and retain a consistent
+backup of the registry, configurations, keys and leaves. Use the candidate
+binary, not a running older scheduler:
+
+- Run `--peer cluster-migrate-registry --directory <scheduler cluster directory>`
+  with the scheduler stopped. It retains existing worker public-key identities
+  (and thus CAS owner identity), retains all revocations, and permanently
+  retires separate submission keys. It is idempotent and takes the exclusive
+  registry lock.
+- Generate replacement configurations with `--peer migrate-scheduler-config
+  --config <old scheduler configuration>` and `--peer migrate-node-config
+  --config <old node configuration>`, then install the validated replacements
+  with their existing file permissions. These commands print a replacement
+  only when required. The scheduler migration retains its former worker
+  enrollment policy and removes the former submission-token policy; grant
+  a new optional node-token policy explicitly if needed.
+- Keep each node's former worker identity directory and its `key.pem`.
+  Move the former role-bound `leaf.der` into the offline cutover backup.
+  The node will enroll the same key with the new node certificate on startup
+  against the upgraded scheduler, using its existing key-bound bootstrap
+  authorization. Do not copy the former submission leaf or key into the node.
+- Start the upgraded scheduler, then the nodes, and verify registration,
+  reachability and configured capacity before reopening admission. Rollback
+  must restore the matching pre-cutover registry/configuration/leaf set.
+
+A host without a prior worker needs a normal node configuration and identity,
+including a local CAS, listener and `execution_cores = 0`. There is no separate
+client-only membership or legacy wire compatibility.
 
 Use matching fleet releases for incompatible transport upgrades. The scheduler
 requires the metadata listener; dashboard-enabled releases also require
@@ -419,11 +451,11 @@ cluster_directory = "/var/lib/sccache-cluster/scheduler"
 # running until a quiescent admission fence can be established.
 maintenance_drain_file = "/run/sccache-scheduler-maintenance-drain"
 
-[client_auth]
+[node_token_auth]
 type = "token"
 token = "my client token"
 
-[server_auth]
+[node_identity_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
 
@@ -483,47 +515,48 @@ not stop active services.
 
 The drain file path must be absolute. The scheduler only checks for its existence; a privileged service manager or deployment tool should create and remove it.
 
-#### [client_auth]
+#### [node_token_auth]
 
-The `[client_auth]` section can be one of (sorted by authentication method):
+The optional `[node_token_auth]` section grants full node enrollment authority.
+Omit it when the key-bound node identity policy is sufficient. It supports:
 ```toml
 # OAuth2
-[client_auth]
+[node_token_auth]
 type = "mozilla"
 
-client_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
+node_token_auth = { type = "proxy_token", url = "...", cache_secs = 60 }
 
 # JWT
-[client_auth]
+[node_token_auth]
 type = "jwt_validate"
 audience = "audience"
 issuer = "issuer"
 jwks_url = "..."
 
 # Token
-[client_auth]
+[node_token_auth]
 type = "token"
 token = "preshared token"
 
 # None
-[client_auth]
+[node_token_auth]
 type = "DANGEROUSLY_INSECURE"
 ```
 
 
-#### [server_auth]
+#### [node_identity_auth]
 
-The `[server_auth]` section can be can be one of:
+The required `[node_identity_auth]` section can be one of:
 ```toml
-[server_auth]
+[node_identity_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
 
-[server_auth]
+[node_identity_auth]
 type = "token"
 token = "preshared token"
 
-[server_auth]
+[node_identity_auth]
 type = "DANGEROUSLY_INSECURE"
 ```
 

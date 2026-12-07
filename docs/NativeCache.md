@@ -343,6 +343,8 @@ directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
 request_timeout_secs = 120
 max_metadata_bytes = 67108864
+# Omit to use detected CPUs; set zero to disable compiler execution.
+execution_cores = 8
 
 [native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
@@ -361,7 +363,11 @@ max_evictions_per_pass = 32
 gc_batch = 1024
 ```
 
-A storage-only peer omits the entire `[native_worker.execution]` table.
+A node with `execution_cores = 0` retains submission, membership, CAS and
+package services while contributing no execution capacity. It may omit the
+entire `[native_worker.execution]` table; an explicitly positive core count
+requires that contract. A unified node config places these settings under
+`[worker.native_worker]`.
 Package import and authorized upstreams are independent of execution capability.
 It advertises its CAS residency and
 serves authenticated content requests, but starts no staging, compiler or

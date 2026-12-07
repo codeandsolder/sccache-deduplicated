@@ -46,6 +46,12 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             scheduler.as_deref(),
             reclaim_stopped_views,
         ),
+        NodeCommand::Migrate { config } => {
+            if let Some(replacement) = NodeConfig::migrate(&config)? {
+                std::io::Write::write_all(&mut std::io::stdout().lock(), replacement.as_bytes())?;
+            }
+            Ok(0)
+        }
         NodeCommand::Validate { submission, worker } => {
             println!("submission={submission} worker={worker}");
             Ok(0)

@@ -924,6 +924,7 @@ impl CredentialCache {
 fn migrate_peer_config<T: DeserializeOwned>(
     path: &Path,
     retired: &[&[&str]],
+    renamed: &[(&str, &str)],
     validate: impl FnOnce(&T) -> Result<()>,
     check_retired: impl Fn(serde_json::Value) -> Result<()>,
 ) -> Result<Option<String>> {
@@ -931,6 +932,19 @@ fn migrate_peer_config<T: DeserializeOwned>(
     if path.extension().is_some_and(|ext| ext == "json") {
         let mut value: serde_json::Value =
             try_read_config_file(path)?.context("peer configuration unavailable")?;
+        let object = value
+            .as_object_mut()
+            .context("peer configuration must be an object")?;
+        for &(old, new) in renamed {
+            if let Some(value) = object.remove(old) {
+                anyhow::ensure!(
+                    !object.contains_key(new),
+                    "conflicting settings {old} and {new}"
+                );
+                object.insert(new.to_owned(), value);
+                changed = true;
+            }
+        }
         for fields in retired {
             let (key, parents) = fields.split_last().context("empty retired setting path")?;
             if let Some(removed) = parents
@@ -953,6 +967,16 @@ fn migrate_peer_config<T: DeserializeOwned>(
     }
     let mut table: toml::Table =
         try_read_config_file(path)?.context("peer configuration unavailable")?;
+    for &(old, new) in renamed {
+        if let Some(value) = table.remove(old) {
+            anyhow::ensure!(
+                !table.contains_key(new),
+                "conflicting settings {old} and {new}"
+            );
+            table.insert(new.to_owned(), value);
+            changed = true;
+        }
+    }
     for fields in retired {
         let (key, parents) = fields.split_last().context("empty retired setting path")?;
         if let Some(removed) = parents
@@ -1183,7 +1207,8 @@ pub mod scheduler {
     pub fn migrate(path: &Path) -> Result<Option<String>> {
         super::migrate_peer_config(
             path,
-            &[&["job_slack"], &["dashboard", "assets"]],
+            &[&["job_slack"], &["dashboard", "assets"], &["client_auth"]],
+            &[("server_auth", "node_identity_auth")],
             validate,
             |_| Ok(()),
         )
@@ -1237,6 +1262,28 @@ max_metadata_bytes = 67108864
                 format!("maintenance_drain_file = \"relative\"\n{legacy}"),
             )?;
             assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn unified_enrollment_migration_does_not_promote_old_submission_tokens() -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("scheduler.toml");
+            let legacy = BASE
+                .replace("[node_token_auth]", "[client_auth]")
+                .replace("[node_identity_auth]", "[server_auth]");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing enrollment migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            std::fs::write(&path, replacement)?;
+            let config = from_path(&path)?.context("missing scheduler")?;
+            assert!(config.node_token_auth.is_none());
+            assert!(matches!(
+                config.node_identity_auth,
+                NodeIdentityAuth::Insecure
+            ));
+            assert!(migrate(&path)?.is_none());
             Ok(())
         }
 
@@ -1568,6 +1615,7 @@ pub mod server {
         super::migrate_peer_config(
             path,
             &[&["builder"]],
+            &[],
             Config::validate_native_store,
             |builder| {
                 anyhow::ensure!(

@@ -146,6 +146,9 @@ pub enum NodeCommand {
         worker: std::path::PathBuf,
         scheduler: Option<std::path::PathBuf>,
     },
+    Migrate {
+        config: std::path::PathBuf,
+    },
     Validate {
         submission: bool,
         worker: bool,
