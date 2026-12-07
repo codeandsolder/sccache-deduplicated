@@ -102,7 +102,7 @@ struct Reservation {
     trace: Option<PhaseTrace>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct RemainingInputs {
     bytes: u64,
     blobs: u64,
@@ -173,6 +173,7 @@ struct Shared {
     queue: Arc<ExecutionQueue>,
     reservations: Mutex<Reservations>,
     completion_changed: tokio::sync::Notify,
+    queue_changed: tokio::sync::watch::Sender<()>,
     capacity: usize,
 }
 
@@ -192,6 +193,8 @@ impl Shared {
             if phase.inputs_ready() {
                 entry.remaining = RemainingInputs::default();
             }
+            drop(reservations);
+            self.queue_changed.send_replace(());
         }
     }
 
@@ -222,8 +225,12 @@ impl Shared {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = reservations.active.get_mut(&job) {
+        if let Some(entry) = reservations.active.get_mut(&job)
+            && entry.remaining != remaining
+        {
             entry.remaining = remaining;
+            drop(reservations);
+            self.queue_changed.send_replace(());
         }
     }
 
@@ -238,6 +245,7 @@ impl Shared {
         if let Some(entry) = completed {
             entry.changes.send_replace(NativeJobPhase::Terminal);
             self.completion_changed.notify_one();
+            self.queue_changed.send_replace(());
             if let Some(trace) = entry.trace {
                 trace.finish(failed);
             }
@@ -596,6 +604,14 @@ impl ServerIncoming for NativeDispatcher {
         }
     }
 
+    fn native_queue(&self) -> NativeQueueSnapshot {
+        self.snapshot()
+    }
+
+    fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.shared.queue_changed.subscribe())
+    }
+
     fn native_metadata_limit(&self) -> usize {
         self.worker().metadata_limit
     }
@@ -680,6 +696,7 @@ impl NativeDispatcher {
             queue,
             reservations: Mutex::new(Reservations::new(capacity, worker_result_limit)),
             completion_changed: tokio::sync::Notify::new(),
+            queue_changed: tokio::sync::watch::channel(()).0,
             capacity,
         });
         let runtime = sccache::http_client::io_runtime()?;
@@ -808,6 +825,7 @@ impl NativeDispatcher {
             anyhow::bail!("native staging dispatcher unavailable");
         }
         drop(reservations);
+        self.shared.queue_changed.send_replace(());
         Ok(())
     }
 
@@ -914,6 +932,9 @@ impl NativeDispatcher {
             );
             let released = reservations.acknowledge(id);
             drop(reservations);
+            if released.is_some() {
+                self.shared.queue_changed.send_replace(());
+            }
             drop(released);
             return Ok(NativeRunResult::Acknowledged);
         }

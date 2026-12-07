@@ -343,7 +343,8 @@ impl Incoming {
                 self.fragments.start(link, id, kind, length)?;
             }
             Frame::Part { id, reply, bytes } => {
-                if let Some((kind, body)) = self.fragments.part(link, id, reply, &bytes)? {
+                let completed = self.fragments.part(link, id, reply, &bytes)?;
+                if let Some((kind, body)) = completed {
                     match kind {
                         FragmentKind::Call(method) => self.start(mesh, link, id, method, body)?,
                         FragmentKind::Reply => link.reply(id, Ok(body.bytes)),
@@ -364,6 +365,13 @@ impl Incoming {
     }
 }
 
+// Incoming owns all in-flight handlers and assembly reservations for the
+// entire read loop. Dropping it earlier (inside a select branch) cancels
+// unrelated RPCs and abandons partially received messages.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "connection-scoped incoming calls must outlive every receive iteration"
+)]
 async fn read_loop<S, M, E>(
     mesh: Weak<Mesh>,
     link: &Arc<Link>,

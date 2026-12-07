@@ -302,15 +302,17 @@ mod tests {
             ..forward
         };
         let first = [forward];
-        assert_eq!(confirmed(&BTreeMap::from([(a, first.as_slice())])).len(), 0);
+        assert_eq!(
+            confirmed(&BTreeMap::from([(a, first.as_slice())])),
+            [] as [(PeerId, LinkInfo); 0]
+        );
         back.connection = [4; 16];
         assert_eq!(
             confirmed(&BTreeMap::from([
                 (a, first.as_slice()),
                 (b, [back].as_slice())
-            ]))
-            .len(),
-            0
+            ])),
+            [] as [(PeerId, LinkInfo); 0]
         );
         back.connection = forward.connection;
         assert_eq!(
@@ -325,9 +327,8 @@ mod tests {
             confirmed(&BTreeMap::from([
                 (a, first.as_slice()),
                 (b, [back].as_slice())
-            ]))
-            .len(),
-            0
+            ])),
+            [] as [(PeerId, LinkInfo); 0]
         );
         Ok(())
     }

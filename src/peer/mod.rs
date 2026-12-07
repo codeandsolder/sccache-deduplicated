@@ -1312,6 +1312,33 @@ impl Scheduler {
         }
     }
 
+    fn reconcile_worker_report(
+        &self,
+        details: &mut ServerDetails,
+        jobs: &mut BTreeMap<JobId, JobDetail>,
+        server: ServerId,
+        active: &[JobId],
+        now: Instant,
+    ) -> Result<HeartbeatServerResult> {
+        details.apply_milestones(now);
+        self.completed_acks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
+            .reconcile_native_queue(
+                server,
+                &mut details.capabilities.native_placement.queue,
+                now,
+            );
+        details.recent_residency.reap(now);
+        reconcile_stale_assignments(details, jobs, server, active, now);
+        let mut assigned_job_ids: Vec<_> = details.jobs_assigned.keys().copied().collect();
+        assigned_job_ids.sort_unstable();
+        Ok(HeartbeatServerResult {
+            is_new: false,
+            assigned_job_ids,
+        })
+    }
+
     fn is_draining(&self) -> bool {
         self.maintenance_frozen.load(Ordering::Acquire)
     }
@@ -1756,10 +1783,10 @@ impl Scheduler {
                 )) => {
                     // The admitted session owns the queued request. Do not
                     // reject work merely because the bounded worker queues
-                    // are full. Wake on a released reservation or heartbeat;
-                    // a short timer also observes the maintenance drain.
+                    // are full. Capacity, connectivity and maintenance
+                    // changes all notify this exact waiter.
                     assignment = pending;
-                    let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+                    changed.await;
                 }
                 Err((_, NoCapacity { servers: count, .. })) => {
                     return Ok(AllocJobResult::Fail {
@@ -2441,25 +2468,17 @@ impl SchedulerIncoming for Scheduler {
                         .adopt(details.capabilities.native_placement.timing);
                 }
                 details.capabilities = capabilities;
-                details.apply_milestones(now);
-                self.completed_acks
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
-                    .reconcile_native_queue(
-                        server_id,
-                        &mut details.capabilities.native_placement.queue,
-                        now,
-                    );
-                details.recent_residency.reap(now);
-
-                reconcile_stale_assignments(details, &mut jobs, server_id, active_job_ids, now);
-                let mut assigned_job_ids: Vec<_> = details.jobs_assigned.keys().copied().collect();
-                assigned_job_ids.sort_unstable();
+                let result = self.reconcile_worker_report(
+                    details,
+                    &mut jobs,
+                    server_id,
+                    active_job_ids,
+                    now,
+                )?;
+                drop(servers);
+                drop(jobs);
                 self.queue_changed.notify_waiters();
-                return Ok(HeartbeatServerResult {
-                    is_new: false,
-                    assigned_job_ids,
-                });
+                return Ok(result);
             }
             Some(ref mut details) if details.server_nonce != server_nonce => {
                 for job_id in details.jobs_assigned.keys() {
@@ -2498,6 +2517,48 @@ impl SchedulerIncoming for Scheduler {
             is_new: true,
             assigned_job_ids: Vec::new(),
         })
+    }
+
+    fn handle_worker_queue(
+        &self,
+        server_id: ServerId,
+        nonce: &ServerNonce,
+        queue: dist::NativeQueueSnapshot,
+    ) -> Result<Option<HeartbeatServerResult>> {
+        #[cfg(feature = "scheduler-dashboard")]
+        let _dashboard_change = DashboardChange(self);
+        anyhow::ensure!(queue.valid(), "invalid worker queue observation");
+        let active = queue
+            .jobs
+            .iter()
+            .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
+            .collect::<Vec<_>>();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("jobs mutex poisoned"))?;
+        let mut servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let Some(details) = servers
+            .get_mut(&server_id)
+            .filter(|details| &details.server_nonce == nonce)
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            details.capabilities.native_platform.is_some() == (queue.capacity != 0),
+            "worker queue platform mismatch"
+        );
+        details.capabilities.native_placement.queue = queue;
+        let now = Instant::now();
+        details.last_seen = now;
+        let result = self.reconcile_worker_report(details, &mut jobs, server_id, &active, now)?;
+        drop(servers);
+        drop(jobs);
+        self.queue_changed.notify_waiters();
+        Ok(Some(result))
     }
 
     fn install_worker_visibility(

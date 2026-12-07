@@ -639,7 +639,7 @@ impl FromStr for JobId {
     }
 }
 pub use sccache_peer_identity::PeerId as ServerId;
-#[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Hash, Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerNonce(u64);
 impl ServerNonce {
@@ -1049,6 +1049,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         job_authorizer: Box<dyn JobAuthorizer>,
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
+    /// Apply a complete worker queue observation without replacing sampled
+    /// storage and throughput telemetry.
+    /// # Errors
+    /// Invalid queue or unavailable scheduler state.
+    fn handle_worker_queue(
+        &self,
+        server_id: ServerId,
+        nonce: &ServerNonce,
+        queue: NativeQueueSnapshot,
+    ) -> ExtResult<Option<HeartbeatServerResult>, Error>;
     /// Install the process-owned live transport before accepting registrations.
     /// # Errors
     /// The scheduler already owns another transport.
@@ -1120,6 +1130,13 @@ pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
+    /// Queue changes are independent of slower external load and CAS samples.
+    fn native_queue(&self) -> NativeQueueSnapshot {
+        self.capabilities().native_placement.queue
+    }
+    fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
     /// Maximum native metadata request size, for both compute and storage peers.
     fn native_metadata_limit(&self) -> usize;
     /// Open an exact local CAS blob for an authenticated scheduler request.

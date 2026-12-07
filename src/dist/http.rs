@@ -27,34 +27,7 @@ pub use transport::CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-server")]
 mod common {
-    use http::header;
     use serde::{Deserialize, Serialize};
-    #[cfg(all(test, feature = "dist-server"))]
-    use {crate::util::BASE64_URL_SAFE_ENGINE, base64::Engine};
-
-    use crate::dist;
-    use crate::errors::{Context, Result};
-
-    // Note that content-length is necessary due to https://github.com/tiny-http/tiny-http/issues/147
-    pub trait RequestBuilderExt: Sized {
-        fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self>;
-        fn bytes(self, bytes: Vec<u8>) -> Self;
-    }
-    impl RequestBuilderExt for wreq::RequestBuilder {
-        fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self> {
-            let bytes =
-                bincode::serialize(bincode).context("Failed to serialize body to bincode")?;
-            Ok(self.bytes(bytes))
-        }
-        fn bytes(self, bytes: Vec<u8>) -> Self {
-            self.header(
-                header::CONTENT_TYPE,
-                mime::APPLICATION_OCTET_STREAM.to_string(),
-            )
-            .header(header::CONTENT_LENGTH, bytes.len())
-            .body(bytes)
-        }
-    }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -67,134 +40,12 @@ mod common {
     pub struct WorkerNameHttpResponse {
         pub worker_name: Option<String>,
     }
-
-    // Heartbeats have always required a native store at admission. Keep the
-    // existing bincode Option tag, but reject None during decoding rather
-    // than allowing an invalid request to reach the worker registry.
-    #[cfg(feature = "dist-server")]
-    mod heartbeat_placement {
-        use super::dist::NativePlacement;
-        use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-
-        pub(super) fn serialize<S: Serializer>(
-            placement: &NativePlacement,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            Some(placement).serialize(serializer)
-        }
-
-        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<NativePlacement, D::Error> {
-            Option::<NativePlacement>::deserialize(deserializer)?
-                .ok_or_else(|| D::Error::custom("peer advertises no native store"))
-        }
-    }
-
-    #[cfg(feature = "dist-server")]
-    #[derive(Clone, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct HeartbeatServerHttpRequest {
-        pub jwt_key: Vec<u8>,
-        pub cpu_capacity: f64,
-        // Executing jobs and pending jobs receiving bytes from a client.
-        pub active_job_ids: Vec<dist::JobId>,
-        #[serde(with = "heartbeat_placement")]
-        pub native_placement: dist::NativePlacement,
-        pub server_nonce: dist::ServerNonce,
-        pub routes: sccache_peer_identity::RouteSet,
-    }
-
-    #[cfg(feature = "dist-server")]
-    #[derive(Serialize, Deserialize)]
-    pub struct HeartbeatReply {
-        pub result: dist::HeartbeatServerResult,
-        pub revoked: Vec<sccache_peer_identity::PeerId>,
-    }
-
-    #[cfg(feature = "dist-server")]
-    impl std::fmt::Debug for HeartbeatServerHttpRequest {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("HeartbeatServerHttpRequest")
-                .field("cpu_capacity", &self.cpu_capacity)
-                .field("active_job_ids", &self.active_job_ids)
-                .field("server_nonce", &self.server_nonce)
-                .field("routes", &self.routes)
-                // JWT signing key is deliberately not logged.
-                .finish_non_exhaustive()
-        }
-    }
-    #[cfg(all(test, feature = "dist-server"))]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn heartbeat_requires_placement_without_changing_wire_encoding() -> Result<()> {
-            let heartbeat = HeartbeatServerHttpRequest {
-                jwt_key: vec![0x5a; 32],
-                cpu_capacity: 0.0,
-                active_job_ids: Vec::new(),
-                native_placement: dist::NativePlacement {
-                    queue: dist::NativeQueueSnapshot::storage_only(),
-                    ..Default::default()
-                },
-                server_nonce: dist::ServerNonce::new(),
-                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
-            };
-            // Bincode encodes a struct's fields in order; reproduce the
-            // original request with its optional placement field verbatim.
-            let legacy_wire = |placement: Option<&dist::NativePlacement>| {
-                bincode::serialize(&(
-                    &heartbeat.jwt_key,
-                    heartbeat.cpu_capacity,
-                    &heartbeat.active_job_ids,
-                    placement,
-                    &heartbeat.server_nonce,
-                    &heartbeat.routes,
-                ))
-            };
-            let encoded = bincode::serialize(&heartbeat)?;
-            assert_eq!(encoded, legacy_wire(Some(&heartbeat.native_placement))?);
-            let decoded: HeartbeatServerHttpRequest = bincode::deserialize(&encoded)?;
-            assert_eq!(decoded.native_placement, heartbeat.native_placement);
-            let absent = legacy_wire(None)?;
-            let error = bincode::deserialize::<HeartbeatServerHttpRequest>(&absent)
-                .expect_err("missing native placement must not decode");
-            assert!(
-                error
-                    .to_string()
-                    .contains("peer advertises no native store")
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn heartbeat_debug_redacts_jwt_signing_key() {
-            let jwt_key = b"jwt-signing-secret".to_vec();
-            let encoded_secret = BASE64_URL_SAFE_ENGINE.encode(&jwt_key);
-            let heartbeat = HeartbeatServerHttpRequest {
-                jwt_key,
-                cpu_capacity: 4.0,
-                active_job_ids: Vec::new(),
-                native_placement: dist::NativePlacement::default(),
-                server_nonce: dist::ServerNonce::new(),
-                routes: sccache_peer_identity::RouteSet::new(
-                    "127.0.0.1:10501".parse().unwrap(),
-                    [],
-                ),
-            };
-            let debug = format!("{heartbeat:?}");
-            assert!(!debug.contains(&encoded_secret));
-            assert!(!debug.contains("jwt-signing-secret"));
-        }
-    }
 }
 
 /// Cluster RPC paths, resolved only by the authenticated transport.
 pub mod paths {
     use crate::dist::JobId;
 
-    pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
     pub const SCHEDULER_MAINTENANCE_STATUS: &str = "/api/v1/scheduler/maintenance_status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
@@ -243,34 +94,27 @@ mod server {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::common::{
-        HeartbeatReply, HeartbeatServerHttpRequest, RequestBuilderExt, WorkerNameHttpResponse,
-        WorkerRouteHttpResponse,
-    };
+    use super::common::{WorkerNameHttpResponse, WorkerRouteHttpResponse};
     use super::paths;
     use super::transport::{self, send_control};
     use crate::build_runtime::{
-        BlobRef, ContentId,
+        BlobRef,
         wire::{ScheduleReply, WorkerAllocation},
     };
     use crate::dist::{
-        self, AllocJobResult, AssignJobResult, HeartbeatServerResult, JobAuthorizer, JobId,
-        JobState, NativeAssignment, SchedulerStatusResult, ServerId, ServerNonce,
-        UpdateJobStateResult,
+        self, AllocJobResult, AssignJobResult, JobAuthorizer, JobId, JobState, NativeAssignment,
+        SchedulerStatusResult, ServerId, ServerNonce, UpdateJobStateResult,
     };
     use crate::errors::{Context, Result, anyhow};
-    use crate::util::BASE64_URL_SAFE_ENGINE;
-    use base64::Engine;
     use bincode::Options;
 
     mod cluster_http;
     #[cfg(feature = "scheduler-dashboard")]
     mod dashboard;
     mod native;
+    mod worker_report;
     pub use native::PackageService;
 
-    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-    const HEARTBEAT_ERROR_INTERVAL: Duration = Duration::from_secs(10);
     pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
     // Allocating a job is a control-plane operation, not a toolchain upload.
     // A hung worker must never permanently occupy a scheduler HTTP thread.
@@ -791,7 +635,7 @@ mod server {
 
     #[test]
     fn peer_blob_token_is_exact_and_distinct_from_job_token() -> Result<()> {
-        use crate::build_runtime::wire::BlobRecipient;
+        use crate::build_runtime::{ContentId, wire::BlobRecipient};
         let authorizer = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH])?;
         let blob = BlobRef {
             id: ContentId::of(b"data"),
@@ -885,7 +729,6 @@ mod server {
     struct SchedulerHttp<S> {
         handler: Arc<S>,
         requester: Arc<SchedulerRequester>,
-        registry: Arc<SchedulerEnrollment>,
         native_endpoint: (
             SocketAddr,
             SocketAddr,
@@ -1004,73 +847,52 @@ mod server {
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
-            .route(paths::SCHEDULER_HEARTBEAT, route(MethodFilter::POST, AdmissionClass::Control, |_| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request| {
-                let handler = &state.handler;
-                let requester = &state.requester;
-                let registry = &state.registry;
-                logged(&state.request_count, request, |req_id| {
-                    if let Some(response) = role_error(request, Role::Worker) { return response; }
-                    let server_id = request.id();
-                    let worker_name = request
-                        .header("X-Sccache-Worker-Name")
-                        .map(ToOwned::to_owned);
-                    let native_platform = try_or_400_log!(req_id, request.header("X-Sccache-Native-Platform").map(|value| -> Result<ContentId> {
-                        let bytes = BASE64_URL_SAFE_ENGINE.decode(value)?;
-                        Ok(ContentId(bytes.try_into().map_err(|_| anyhow!("invalid native platform digest"))?))
-                    }).transpose());
-                    let heartbeat_server = try_bincode_input!(req_id, request);
-
-                    trace!(target: "sccache_heartbeat", "Req {req_id}: heartbeat_server: {heartbeat_server:?}");
-
-                    let HeartbeatServerHttpRequest {
-                        cpu_capacity, active_job_ids, native_placement, jwt_key,
-                        server_nonce, routes,
-                    } = heartbeat_server;
-                    let job_authorizer = try_or_400_log!(req_id, JWTJobAuthorizer::boxed(&jwt_key));
-                    try_or_400_log!(req_id, requester.register(server_id, &routes));
-                    let worker_name_nonce = server_nonce.clone();
-                    let res: HeartbeatServerResult = try_or_500_log!(req_id, handler.handle_heartbeat_server(
-                        server_id, server_nonce,
-                        cpu_capacity, &active_job_ids,
-                        job_authorizer, dist::WorkerCapabilities {
-                            native_platform, native_placement,
-                        }
-                    ));
-                    if let Some(worker_name) = worker_name
-                        && let Err(error) = handler.handle_update_worker_name(
-                            server_id,
-                            worker_name_nonce,
-                            worker_name,
-                        )
-                    {
-                        // Display metadata must never take a healthy worker offline.
-                        warn!("Could not register display name for {server_id:?}: {error:#}");
-                    }
-                    let revoked = try_or_500_log!(req_id, registry.authority().registry().revoked());
-                    prepare_response(request, &HeartbeatReply { result: res, revoked })
-                })
-            }))
-            .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
-                let handler = &state.handler;
-                logged(&state.request_count, request, |req_id| {
-                    try_or_500_log!(req_id, state.maintenance.refresh());
-                    let res: SchedulerStatusResult = try_or_500_log!(req_id, handler.handle_status());
-                    prepare_response(request, &res)
-                })
-            }))
-            .route("/api/v1/scheduler/drain_status", route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
-                logged(&state.request_count, request, |req_id| {
-                    let status = try_or_500_log!(req_id, state.maintenance.status());
-                    let draining = u8::from(status.ready);
-                    format!("{draining}\n").into_response()
-                })
-            }))
-            .route(paths::SCHEDULER_MAINTENANCE_STATUS, route(MethodFilter::GET, AdmissionClass::Control, |_| None, |state: &SchedulerHttp<S>, request| {
-                logged(&state.request_count, request, |req_id| {
-                    let status = try_or_500_log!(req_id, state.maintenance.status());
-                    prepare_response(request, &status)
-                })
-            }))
+            .route(
+                paths::SCHEDULER_STATUS,
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Metadata,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        let handler = &state.handler;
+                        logged(&state.request_count, request, |req_id| {
+                            try_or_500_log!(req_id, state.maintenance.refresh());
+                            let res: SchedulerStatusResult =
+                                try_or_500_log!(req_id, handler.handle_status());
+                            prepare_response(request, &res)
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/scheduler/drain_status",
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Control,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            let status = try_or_500_log!(req_id, state.maintenance.status());
+                            let draining = u8::from(status.ready);
+                            format!("{draining}\n").into_response()
+                        })
+                    },
+                ),
+            )
+            .route(
+                paths::SCHEDULER_MAINTENANCE_STATUS,
+                route(
+                    MethodFilter::GET,
+                    AdmissionClass::Control,
+                    |_| None,
+                    |state: &SchedulerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            let status = try_or_500_log!(req_id, state.maintenance.status());
+                            prepare_response(request, &status)
+                        })
+                    },
+                ),
+            )
     }
 
     fn scheduler_routes<S: dist::SchedulerIncoming + 'static>(state: SchedulerHttp<S>) -> Router {
@@ -1761,11 +1583,12 @@ mod server {
                 }
             })?;
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
+            let _worker_reports =
+                worker_report::register(tls.mesh(), &handler, &requester, &enrollment)?;
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
                 Arc::clone(&requester.routes),
                 roster.subscribe(),
             )?;
-            let registry = Arc::clone(&enrollment);
             let server = Listener::from_socket(
                 match control_socket {
                     Some(socket) => socket,
@@ -1777,7 +1600,6 @@ mod server {
                 scheduler_routes(SchedulerHttp {
                     handler,
                     requester,
-                    registry,
                     native_endpoint,
                     maintenance,
                     request_count: atomic::AtomicUsize::new(0),
@@ -2313,13 +2135,9 @@ mod server {
             Err(anyhow!("worker HTTPS listener terminated"))
         }
 
-        /// Prepare worker heartbeats and the authenticated listener without starting another runtime.
+        /// Prepare worker reports and the authenticated listener without starting another runtime.
         /// # Errors
         /// Returns an error for invalid credentials or listener setup.
-        #[expect(
-            clippy::too_many_lines,
-            reason = "worker startup captures the same job reservations and authentication state in the heartbeat and execution loops"
-        )]
         pub fn prepare(
             self,
             socket: Option<TcpListener>,
@@ -2340,10 +2158,7 @@ mod server {
                 None => cluster_http::bind_data_socket(public_addr, bind_address)?,
             };
             let bind_address = socket.local_addr()?;
-            let mut load_aware_capacity = LoadAwareCapacity::new();
             let handler = Arc::new(handler);
-            let heartbeat_handler = Arc::clone(&handler);
-            let heartbeat_jwt_key = jwt_key.clone();
             let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
@@ -2364,10 +2179,7 @@ mod server {
                         mesh_advertised.as_ref(),
                     )
                 });
-            let heartbeat_requester = Arc::clone(&requester);
-            let heartbeat_tls = Arc::clone(&tls);
             let revocations = Arc::new(cluster_http::Revocations::default());
-            let heartbeat_revocations = Arc::clone(&revocations);
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             let local_content = {
                 let worker = Arc::downgrade(&handler);
@@ -2396,116 +2208,19 @@ mod server {
                 )
             };
             let (registered, registration) = tokio::sync::watch::channel(false);
-            let heartbeat = async move {
-                let mut last_renewal = Instant::now();
-                let mut active = credentials;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                loop {
-                    // A new assignment can arrive after this request starts but
-                    // before its response. Never prune that assignment.
-                    let heartbeat_started_at = Instant::now();
-                    trace!(target: "sccache_heartbeat", "Performing heartbeat");
-                    let capabilities = heartbeat_handler.capabilities();
-                    let advertised_cpus = if capabilities.native_platform.is_some() {
-                        load_aware_capacity.advertised_cpus(heartbeat_handler.executing_jobs())
-                    } else {
-                        0.0
-                    };
-                    let active_job_ids = capabilities
-                        .native_placement
-                        .queue
-                        .jobs
-                        .iter()
-                        .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
-                        .collect();
-                    let heartbeat_req = HeartbeatServerHttpRequest {
-                        cpu_capacity: advertised_cpus,
-                        active_job_ids,
-                        native_placement: capabilities.native_placement,
-                        jwt_key: heartbeat_jwt_key.clone(),
-                        server_nonce: server_nonce.clone(),
-                        routes: crate::dist::cluster_routes::advertise(
-                            public_addr,
-                            bind_address,
-                            advertised_routes.as_ref(),
-                        ),
-                    };
-                    if last_renewal.elapsed() >= Duration::from_hours(1) {
-                        last_renewal = Instant::now();
-                        match peer.refresh().await {
-                            Ok(next) if !Arc::ptr_eq(&active, &next) => {
-                                if let Err(error) = heartbeat_tls.reload(&next) {
-                                    warn!("Worker TLS reload failed: {error:#}");
-                                } else {
-                                    active = next;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(error) => warn!("Worker certificate renewal failed: {error:#}"),
-                        }
-                    }
-                    let heartbeat_result: Result<HeartbeatReply> = async {
-                        let client = heartbeat_requester.endpoint()?;
-                        let mut heartbeat_request = client
-                            .request(http::Method::POST, paths::SCHEDULER_HEARTBEAT)?
-                            // A stalled scheduler must not permanently stop heartbeats.
-                            .timeout(HEARTBEAT_INTERVAL);
-                        if let Some(worker_name) = worker_name.as_ref() {
-                            heartbeat_request =
-                                heartbeat_request.header("X-Sccache-Worker-Name", worker_name);
-                        }
-                        if let Some(platform) = capabilities.native_platform {
-                            heartbeat_request = heartbeat_request.header(
-                                "X-Sccache-Native-Platform",
-                                BASE64_URL_SAFE_ENGINE.encode(platform.0),
-                            );
-                        }
-                        send_control(heartbeat_request.bincode(&heartbeat_req)?).await
-                    }
-                    .await;
-                    match heartbeat_result {
-                        Ok(HeartbeatReply {
-                            result:
-                                HeartbeatServerResult {
-                                    is_new,
-                                    assigned_job_ids,
-                                },
-                            revoked,
-                        }) => {
-                            heartbeat_revocations.update(revoked);
-                            registered.send_if_modified(|ready| {
-                                if *ready {
-                                    false
-                                } else {
-                                    *ready = true;
-                                    true
-                                }
-                            });
-                            trace!(target: "sccache_heartbeat", "Heartbeat success is_new={is_new}");
-                            match heartbeat_handler.handle_reconcile_assignments(
-                                &assigned_job_ids,
-                                heartbeat_started_at,
-                            ) {
-                                Ok(removed) if removed > 0 => {
-                                    info!("Reconciled {removed} stale worker assignments");
-                                }
-                                Err(error) => {
-                                    warn!("Unable to reconcile worker assignments: {error:#}");
-                                }
-                                _ => {}
-                            }
-                            // TODO: if is_new, terminate all running jobs
-                            if is_new {
-                                info!("Server connected to scheduler");
-                            }
-                            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                        }
-                        Err(e) => {
-                            error!(target: "sccache_heartbeat", "Failed to send heartbeat to server: {e}");
-                            tokio::time::sleep(HEARTBEAT_ERROR_INTERVAL).await;
-                        }
-                    }
-                }
+            let reporter = worker_report::Publisher {
+                handler: Arc::clone(&handler),
+                requester: Arc::clone(&requester),
+                peer,
+                tls: Arc::clone(&tls),
+                revocations: Arc::clone(&revocations),
+                registered,
+                public_addr,
+                bind_address,
+                advertised: advertised_routes,
+                jwt_key,
+                nonce: server_nonce,
+                worker_name,
             };
 
             info!("Server listening for clients on {bind_address}");
@@ -2531,7 +2246,7 @@ mod server {
                 let _job_watch = job_watch;
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
-                    () = heartbeat => Err(anyhow!("worker heartbeat terminated")),
+                    () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
                     result = membership => result,
                 }
             });
@@ -2549,16 +2264,6 @@ mod server {
     struct ServerRequester {
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
-    }
-
-    impl ServerRequester {
-        fn endpoint(&self) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
-            self.routes.endpoint(
-                self.peer.scheduler_id(),
-                Role::Scheduler,
-                crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-            )
-        }
     }
 
     #[async_trait::async_trait]

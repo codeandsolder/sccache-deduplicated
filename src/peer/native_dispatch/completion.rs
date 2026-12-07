@@ -54,6 +54,9 @@ fn acknowledge(shared: &Shared, (id, generation, result): Report) {
         receipt.retry_delay = (receipt.retry_delay * 2).min(Duration::from_secs(2));
     }
     drop(state);
+    if matches!(result, Ok(UpdateJobStateResult::Success)) {
+        shared.queue_changed.send_replace(());
+    }
     match result {
         Ok(UpdateJobStateResult::Success) => {}
         Ok(UpdateJobStateResult::Fail { msg }) => {
