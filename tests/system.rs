@@ -1586,6 +1586,28 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "relocated Cargo objects and depfiles",
             verify_cargo_native_relocated_objects_and_depfiles,
         ),
+        (
+            "independent source and build roots",
+            verify_native_source_coordinates,
+        ),
+        (
+            "nested CMake scratch roots",
+            verify_native_probe_coordinates,
+        ),
+        (
+            "GCC coverage reproducibility",
+            verify_gcc_coverage_reproducibility,
+        ),
+        ("GCC effective tuning", verify_gcc_effective_tuning),
+        (
+            "relocated compiler diagnostics",
+            verify_native_relocated_diagnostics,
+        ),
+        ("unmapped builtin file names", verify_unmapped_builtin_file),
+        (
+            "serialized compiler source coordinates",
+            verify_native_serialized_coordinates,
+        ),
     ])
 }
 
@@ -1919,6 +1941,361 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
                 assert_eq!(objects[0], objects[3]);
             }
         }
+    }
+    Ok(())
+}
+
+fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        zero_stats();
+        let mut objects = Vec::new();
+        for (index, checkout) in ["first", "second", "third", "changed"].iter().enumerate() {
+            let root = case.root.path().join(checkout);
+            let source = root.join("source");
+            let build = root.join("build");
+            fs::create_dir_all(&source)?;
+            fs::create_dir_all(&build)?;
+            let input = source.join("native.c");
+            let header = source.join("value.h");
+            fs::write(
+                &input,
+                "#include <value.h>\nconst char *name = __FILE__;\nconst char *builtin_name = __builtin_FILE();\nint value(void) { return VALUE; }\n",
+            )?;
+            fs::write(
+                &header,
+                if index == 3 {
+                    "#define VALUE 11\n"
+                } else {
+                    "#define VALUE 7\n"
+                },
+            )?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&build)
+                .arg(format!("-fmacro-prefix-map={}/=", source.display()))
+                .args(["-g", "-c", "-MD", "-MF", "native.d", "-I"])
+                .arg(&source)
+                .arg(&input)
+                .args(["-o", "native.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            let depfile = fs::read_to_string(build.join("native.d"))?;
+            assert!(depfile.contains(input.to_str().unwrap()), "{depfile}");
+            assert!(depfile.contains(header.to_str().unwrap()), "{depfile}");
+            let object = fs::read(build.join("native.o"))?;
+            assert!(
+                !object
+                    .windows(root.as_os_str().as_encoded_bytes().len())
+                    .any(|bytes| bytes == root.as_os_str().as_encoded_bytes())
+            );
+            assert!(
+                object
+                    .windows(b"native.c\0".len())
+                    .any(|bytes| bytes == b"native.c\0")
+            );
+            objects.push(object);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
+                });
+            }
+        }
+        assert_eq!(objects[0], objects[1]);
+        assert_eq!(objects[0], objects[2]);
+        assert_ne!(objects[0], objects[3]);
+    }
+    Ok(())
+}
+
+fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for name in ["physical-first", "physical-second"] {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("source.c");
+            fs::write(&input, "const char *name = __builtin_FILE();\n")?;
+            sccache_command()
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-c"])
+                .arg(&input)
+                .args(["-o", "source.o"])
+                .assert()
+                .success();
+            let object = fs::read(cwd.join("source.o"))?;
+            let physical = input.as_os_str().as_encoded_bytes();
+            assert!(
+                object
+                    .windows(physical.len())
+                    .any(|bytes| bytes == physical)
+            );
+            objects.push(object);
+        }
+        assert_ne!(objects[0], objects[1]);
+        get_stats(|info| {
+            assert_eq!(2, info.stats.cache_misses.all());
+            assert_eq!(0, info.stats.cache_hits.all());
+        });
+    }
+    Ok(())
+}
+
+fn verify_native_probe_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let root = case.root.path();
+    let target = root.join("target");
+    let out = target.join("debug/build/probe/out");
+    fs::create_dir_all(&out)?;
+    fs::write(target.join("CACHEDIR.TAG"), b"")?;
+    zero_stats();
+    let mut objects = Vec::new();
+    for (index, suffix) in ["First1", "Second", "Third3"].iter().enumerate() {
+        let probe = out.join(format!("CMakeFiles/CMakeScratch/TryCompile-{suffix}"));
+        let build = probe.join("nested");
+        fs::create_dir_all(&build)?;
+        fs::write(
+            probe.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\nproject(probe C)\n",
+        )?;
+        let source = probe.join("src.c");
+        fs::write(
+            &source,
+            "const char *name = __FILE__;\nconst char *builtin_name = __builtin_FILE();\nint probe(void) { return 7; }\n",
+        )?;
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&build)
+            .args(["-g", "-c"])
+            .arg(&source)
+            .args(["-o", "src.o"])
+            .env("OUT_DIR", &out)
+            .env("SCCACHE_CANONICAL_TARGET_ROOT", &target);
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        objects.push(fs::read(build.join("src.o"))?);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+    }
+    assert_eq!(objects[0], objects[1]);
+    assert_eq!(objects[0], objects[2]);
+    Ok(())
+}
+
+fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let cwd = case.root.path();
+    fs::write(cwd.join("native.c"), "int main(void) { return 0; }\n")?;
+    let compile = |refresh, frame_pointer: &str, seed: Option<&str>| {
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(cwd).args([
+            "--coverage",
+            "-O2",
+            frame_pointer,
+            "-c",
+            "native.c",
+            "-o",
+            "native.o",
+        ]);
+        if let Some(seed) = seed {
+            command.arg(seed);
+        }
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok::<_, anyhow::Error>((
+            fs::read(cwd.join("native.o"))?,
+            fs::read(cwd.join("native.gcno"))?,
+        ))
+    };
+    let first = compile(false, "-fomit-frame-pointer", None)?;
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(first, compile(true, "-fomit-frame-pointer", None)?);
+    assert_eq!(first, compile(true, "-fno-omit-frame-pointer", None)?);
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args(["--coverage", "native.o", "-o", "native"])
+        .assert()
+        .success();
+    Command::new(cwd.join("native"))
+        .current_dir(cwd)
+        .assert()
+        .success();
+    assert!(cwd.join("native.gcda").is_file());
+    Command::new(which("gcov")?)
+        .current_dir(cwd)
+        .arg("native.c")
+        .assert()
+        .success();
+    // Explicit user seeds remain compiler-observable in DWARF.
+    for seed in ["-frandom-seed=0x1234", "-frandom-seed=0x5678"] {
+        sccache_command()
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args(["-g", "-c", "native.c", "-o", "explicit.o", seed])
+            .assert()
+            .success();
+        let object = fs::read(cwd.join("explicit.o"))?;
+        assert!(
+            object
+                .windows(seed.len())
+                .any(|bytes| bytes == seed.as_bytes())
+        );
+    }
+    Ok(())
+}
+
+fn verify_gcc_effective_tuning(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(());
+    }
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let cwd = case.root.path();
+    fs::write(cwd.join("native.c"), "int value(int x) { return x * 7; }\n")?;
+    zero_stats();
+    let compile = |tuning: Option<&str>, refresh| {
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(cwd).args([
+            "-march=x86-64",
+            "-g",
+            "-O2",
+            "-c",
+            "native.c",
+            "-o",
+            "native.o",
+        ]);
+        if let Some(tuning) = tuning {
+            command.arg(tuning);
+        }
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok::<_, anyhow::Error>(fs::read(cwd.join("native.o"))?)
+    };
+    let implicit = compile(None, false)?;
+    assert_eq!(implicit, compile(Some("-mtune=generic"), false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    assert_eq!(implicit, compile(Some("-mtune=generic"), true)?);
+    assert_ne!(implicit, compile(Some("-mtune=haswell"), false)?);
+    Ok(())
+}
+
+fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let mut objects = Vec::new();
+    for (name, client_side, expected_worker) in [
+        ("warning-first", false, true),
+        ("warning-second", false, true),
+        ("warning-second", false, false),
+        ("warning-third", true, true),
+        ("warning-third", true, false),
+    ] {
+        let cwd = case.root.path().join(name);
+        fs::create_dir_all(&cwd)?;
+        let input = cwd.join("warning.c");
+        fs::write(&input, "int f(void) { int unused = 0; return 7; }\n")?;
+        zero_stats();
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(["-g", "-Wall", "-c"])
+            .arg(&input)
+            .args(["-o", "warning.o"]);
+        if client_side {
+            command
+                .env("SCCACHE_CONF", &case.config)
+                .env("SCCACHE_CLIENT_SIDE", "true");
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostics.contains("unused"), "{diagnostics}");
+        assert!(
+            diagnostics.contains(input.to_str().unwrap()),
+            "{diagnostics}"
+        );
+        for other in ["warning-first", "warning-second", "warning-third"] {
+            if other != name {
+                assert!(!diagnostics.contains(other), "{diagnostics}");
+            }
+        }
+        objects.push(fs::read(cwd.join("warning.o"))?);
+        get_stats(move |info| {
+            assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
+            assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
+            assert_eq!(0, info.stats.dist_errors);
+        });
+    }
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    Ok(())
+}
+
+fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for (index, name) in ["lto-first", "lto-second", "lto-second"].iter().enumerate() {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("source.c");
+            fs::write(&input, "int f(int x) { return x * 7; }\n")?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-O2", "-flto", "-c"])
+                .arg(format!("-fmacro-prefix-map={}/=", cwd.display()))
+                .arg(&input)
+                .args(["-o", "source.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            objects.push(fs::read(cwd.join("source.o"))?);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(2, info.stats.cache_misses.all());
+                    assert_eq!(0, info.stats.cache_hits.all());
+                });
+            }
+        }
+        // The serialized source filename differs even after debug mapping.
+        // A forced execution in the same source namespace is reproducible.
+        assert_ne!(objects[0], objects[1]);
+        assert_eq!(objects[1], objects[2]);
     }
     Ok(())
 }
