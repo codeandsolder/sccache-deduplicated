@@ -83,8 +83,11 @@ preflight has captured the graph. The same private session retains fetched
 Git object databases and binds the directory read-only into the runtime.
 Execution reprojects checksum-verified registry sources and pinned Git
 checkouts into its own lease, without refetching objects already captured
-by preflight. This directory is deleted with the runtime session, not a
-second persistent package cache. It reuses the resolved unit graph
+by preflight. Recursive submodule gitlinks use the same pinned object
+provider and retain their original resolved repository origins. Imported
+Git objects are also copied into the handoff so execution does not rely
+on the import cache remaining present. This directory is deleted with
+the runtime session, not a second persistent package cache. It reuses the resolved unit graph
 only when the lockfile, compiler cfg, dependency semantics and mutable
 workspace observations still match. No global Cargo package-cache lock
 is required. The ordinary Cargo launcher remains distinct during native

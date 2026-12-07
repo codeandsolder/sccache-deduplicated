@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -742,10 +741,9 @@ impl<'a> Sources<'a> {
         }
     }
 
-    fn git_object_database(&self, pin: &git::PinnedSource) -> Result<PathBuf> {
-        let key = pin.object_key();
+    fn git_object_database(&self, key: &git::ObjectKey) -> Result<PathBuf> {
         self.git_objects
-            .get(key.clone(), || self.acquire_git_objects(&key))
+            .get(key.clone(), || self.acquire_git_objects(key))
     }
 
     fn acquire_git_objects(&self, key: &git::ObjectKey) -> Result<PathBuf> {
@@ -766,6 +764,9 @@ impl<'a> Sources<'a> {
                 for entry in fs::read_dir(db)? {
                     let path = entry?.path();
                     if git::contains_commit(&path, commit)? {
+                        if matches!(self.git_handoff, Some(GitHandoff::Capture(_))) {
+                            return git::retain_locked(self.git_write_root(), key, &path);
+                        }
                         return Ok(path);
                     }
                 }
@@ -778,45 +779,8 @@ impl<'a> Sources<'a> {
         git::fetch_locked(self.git_write_root(), key)
     }
 
-    fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
-        let listing = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-tree", "-r", "-z", commit])
-            .output()?;
-        ensure!(listing.status.success(), "git tree inspection failed");
-        if listing
-            .stdout
-            .split(|b| *b == 0)
-            .any(|line| line.starts_with(b"160000 "))
-        {
-            ensure!(
-                self.download.is_some(),
-                "locked git submodules require online acquisition"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(root)
-                    .args([
-                        "submodule",
-                        "update",
-                        "--init",
-                        "--recursive",
-                        "--checkout",
-                        "--depth=1"
-                    ])
-                    .status()?
-                    .success(),
-                "cannot acquire pinned git submodules"
-            );
-        }
-        Ok(())
-    }
-
     fn git_checkout_uncached(&self, source: &str) -> Result<PathBuf> {
         let pin = git::PinnedSource::parse(source)?;
-        let url = pin.repository.as_str();
         let commit = pin.commit.as_str();
         let root = self
             .scratch
@@ -827,58 +791,9 @@ impl<'a> Sources<'a> {
                 fs::remove_dir_all(&root)?;
             }
             fs::create_dir_all(&root)?;
-            let repo = self.git_object_database(&pin)?;
-            // Use an actual isolated checkout rather than git archive:
-            // export-ignore and export-subst must not change source inputs,
-            // and build scripts must be able to query the pinned commit.
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["init", "--quiet"])
-                    .status()?
-                    .success(),
-                "git init failed"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["fetch", "--no-tags", "--depth=1", "--"])
-                    .arg(&repo)
-                    .arg(commit)
-                    .status()?
-                    .success(),
-                "cannot import locked git objects"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["remote", "add", "origin", url])
-                    .status()?
-                    .success(),
-                "cannot configure source origin"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args([
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "core.symlinks=true",
-                        "checkout",
-                        "--detach",
-                        "--force",
-                        commit
-                    ])
-                    .status()?
-                    .success(),
-                "cannot check out locked git commit"
-            );
-            self.checkout_submodules(&root, commit)?;
+            // Preserve real checkout semantics (including build-script Git queries),
+            // not git archive's export-ignore/export-subst semantics.
+            git::checkout_pinned(self, &root, &pin)?;
             fs::write(root.join(".git/sccache-source-ready"), commit)?;
         }
         Ok(root)

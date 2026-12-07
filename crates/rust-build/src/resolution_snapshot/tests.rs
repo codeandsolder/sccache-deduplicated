@@ -1,6 +1,7 @@
 use super::*;
+use crate::test_support::{add_gitlink, commit_all, git_at as git};
 use crate::{GitHandoff, LockedPackage, Lockfile, Registry, WorkspaceSnapshot};
-use std::{collections::BTreeMap, fs, process::Command};
+use std::{collections::BTreeMap, fs};
 
 fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
     fs::create_dir_all(root.join("src"))?;
@@ -10,25 +11,6 @@ fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
         format!("[package]\nname={name:?}\nversion='1.0.0'\nedition='2024'\n{extra}"),
     )?;
     Ok(())
-}
-
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "user.name=Audit",
-            "-c",
-            "user.email=audit@example.invalid",
-        ])
-        .args(args)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "git fixture: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 struct Fixture {
@@ -99,6 +81,44 @@ impl Fixture {
             app,
             lock,
         })
+    }
+
+    fn add_submodule_package(&mut self) -> Result<()> {
+        let leaf = self.root.join("leaf");
+        package(&leaf, "gitleaf", "")?;
+        git(&leaf, &["init", "--quiet", "--object-format=sha1"])?;
+        let commit = commit_all(&leaf)?;
+        let repo = self.root.join("remote");
+        add_gitlink(&repo, "vendor", "nested/vendor/leaf", "../leaf", &commit)?;
+        package(
+            &repo.join("nested"),
+            "gitdep",
+            "[dependencies]\ngitleaf={path='vendor/leaf'}\n",
+        )?;
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers=['nested','nested/vendor/leaf']\nresolver='3'\n",
+        )?;
+        let commit = commit_all(&repo)?;
+        let url =
+            url::Url::from_file_path(&repo).map_err(|()| anyhow::anyhow!("invalid fixture URL"))?;
+        let source = format!("git+{url}#{commit}");
+        let package = self
+            .lock
+            .packages
+            .iter_mut()
+            .find(|p| p.name == "gitdep")
+            .context("missing Git package")?;
+        package.source = Some(source.clone());
+        package.dependencies.push("gitleaf".into());
+        self.lock.packages.push(LockedPackage {
+            name: "gitleaf".into(),
+            version: Version::new(1, 0, 0),
+            source: Some(source),
+            checksum: None,
+            dependencies: Vec::new(),
+        });
+        Ok(())
     }
 
     fn workspace(&self) -> Result<WorkspaceSnapshot> {
@@ -218,18 +238,20 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
 
 #[test]
 fn restore_reuses_captured_git_objects_without_remote_or_original_lease() -> Result<()> {
-    let fixture = Fixture::new()?;
+    let mut fixture = Fixture::new()?;
+    fixture.add_submodule_package()?;
     let old = fixture.root.join("lease-old");
     let handoff = fixture.root.join("handoff");
     fs::create_dir(&handoff)?;
     let (bytes, units, roots) = fixture.capture(&old, Some(&handoff))?;
     let objects = handoff.join("git-objects");
-    assert_eq!(fs::read_dir(&objects)?.count(), 1);
+    assert_eq!(fs::read_dir(&objects)?.count(), 2);
     fs::remove_dir_all(&old)?;
     fs::rename(
         fixture.root.join("remote"),
         fixture.root.join("unavailable-remote"),
     )?;
+    fs::remove_dir_all(fixture.root.join("leaf"))?;
     let current = fixture.workspace()?;
     let new = fixture.root.join("lease-new");
     let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
@@ -264,8 +286,21 @@ fn restore_reuses_captured_git_objects_without_remote_or_original_lease() -> Res
         fs::read_to_string(graph.packages[index].root.join("src/lib.rs"))?,
         "pub fn value() {}"
     );
+    let leaf = graph
+        .packages
+        .iter()
+        .position(|p| p.package.name == "gitleaf")
+        .context("missing submodule package")?;
+    assert_eq!(graph.sources[leaf], graph.sources[index]);
+    assert_eq!(graph.source_roots[leaf], graph.source_roots[index]);
+    assert!(graph.packages[leaf].root.ends_with("nested/vendor/leaf"));
+    assert!(graph.packages[leaf].root.join(".git").is_file());
+    assert_eq!(
+        fs::read_to_string(graph.packages[leaf].root.join("src/lib.rs"))?,
+        "pub fn value() {}"
+    );
     assert!(!new.join("sources/git-objects").exists());
-    assert_eq!(fs::read_dir(&objects)?.count(), 1);
+    assert_eq!(fs::read_dir(&objects)?.count(), 2);
     assert!(!old.exists());
     Ok(())
 }
