@@ -4029,6 +4029,16 @@ mod reachable_stage_tests {
         TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
     }
 
+    // GCC installations may emit target-prefixed binutils names, unqualified
+    // names or absolute paths. Compare the selected physical executable,
+    // not the distribution-specific spelling of the driver's program.
+    fn gcc_selected_tool(packager: &CToolchainPackager, name: &str) -> Result<PathBuf> {
+        Ok(packager
+            .named_tool("prog", name, CToolchainScope::Preprocessed)?
+            .with_context(|| format!("missing installed GCC tool {name}"))?
+            .canonicalize()?)
+    }
+
     #[test]
     #[ignore = "requires installed GCC C and C++ frontends"]
     fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
@@ -4047,11 +4057,15 @@ mod reachable_stage_tests {
             ("assembler-with-cpp", &[][..], &["cc1", "as"][..]),
         ] {
             let selected = packager.planned_helpers(&command(&packager, language, extra)?)?;
-            let names = selected
+            let actual = selected
                 .iter()
-                .map(|(name, _)| name.as_os_str())
-                .collect::<Vec<_>>();
-            assert_eq!(names, expected, "{language} {extra:?}");
+                .map(|(_, path)| path.canonicalize())
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let expected = expected
+                .iter()
+                .map(|name| gcc_selected_tool(&packager, name))
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(actual, expected, "{language} {extra:?}");
         }
         Ok(())
     }
@@ -4079,13 +4093,7 @@ mod reachable_stage_tests {
         let cxx = command(&packager, "c++", &[])?;
         select_known(&mut packager, &cxx)?;
         let split = command(&packager, "c++", &["-g", "-gsplit-dwarf"])?;
-        let selected = packager.planned_helpers(&split)?;
-        let objcopy = selected
-            .iter()
-            .find(|(name, _)| name == "objcopy")
-            .context("missing split DWARF postprocessor")?
-            .1
-            .canonicalize()?;
+        let objcopy = gcc_selected_tool(&packager, "objcopy")?;
         let (tree, additional) = capture(&packager, &cache, Some(&split))?;
         assert_eq!(additional.first(), Some(&objcopy));
         for file in additional {
