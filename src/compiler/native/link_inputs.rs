@@ -395,7 +395,7 @@ impl LinkInputs {
                 .unwrap_or(command.arguments.len());
             command
                 .arguments
-                .insert(position, argument.as_bytes().to_vec());
+                .insert(position, argument.as_encoded_bytes().to_vec());
         }
     }
 
