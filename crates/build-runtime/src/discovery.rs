@@ -675,11 +675,11 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     Ok(rules)
 }
 
-fn next_wait() -> Result<WaitStatus> {
+fn next_wait() -> nix::Result<WaitStatus> {
     loop {
         match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Err(Errno::EINTR) => {}
-            result => return Ok(result?),
+            result => return result,
         }
     }
 }
@@ -834,23 +834,39 @@ impl<'a> Tracees<'a> {
         self.awaiting_exit.remove(&pid);
     }
 
+    fn stopped_operation<T>(
+        &mut self,
+        pid: Pid,
+        result: nix::Result<T>,
+        operation: &'static str,
+    ) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Errno::ESRCH) => {
+                // A stopped tracee can be killed before its event is read or
+                // its execution resumed. Keep ownership until the terminal
+                // wait or a nonleader exec replaces its PID.
+                self.awaiting_exit.insert(pid);
+                Ok(None)
+            }
+            Err(error) => Err(error).with_context(|| format!("{operation} for tracee {pid}")),
+        }
+    }
+
     fn resume(&mut self, pid: Pid, signal: Option<Signal>, syscall: bool) -> Result<()> {
         let result = if syscall {
             ptrace::syscall(pid, signal)
         } else {
             ptrace::cont(pid, signal)
         };
-        match result {
-            Ok(()) => Ok(()),
-            Err(Errno::ESRCH) => {
-                // A stopped tracee may disappear before PTRACE_CONT (or
-                // PTRACE_SYSCALL). Keep its pin and pending observations until
-                // waitpid reports termination or a nonleader exec replaces it.
-                self.awaiting_exit.insert(pid);
-                Ok(())
-            }
-            Err(error) => Err(error).with_context(|| format!("resume tracee {pid}")),
-        }
+        self.stopped_operation(pid, result, "resume")?;
+        Ok(())
+    }
+
+    fn event(&mut self, pid: Pid) -> Result<Option<Pid>> {
+        self.stopped_operation(pid, ptrace::getevent(pid), "read ptrace event")?
+            .map(|event| Ok(Pid::from_raw(i32::try_from(event)?)))
+            .transpose()
     }
 
     fn resume_mode(&mut self, pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
@@ -936,8 +952,12 @@ impl<'a> Tracees<'a> {
             self.resume(pid, None, false)?;
             return Ok(());
         }
-        let info =
-            ptrace::syscall_info(pid).with_context(|| format!("read syscall stop for {pid}"))?;
+        let Some(info) =
+            self.stopped_operation(pid, ptrace::syscall_info(pid), "read witness syscall")?
+        else {
+            observations.invalidate_witness();
+            return Ok(());
+        };
         ensure!(info.arch == AUDIT_ARCH, "unexpected witness syscall ABI");
         match info.op {
             libc::PTRACE_SYSCALL_INFO_ENTRY => {
@@ -986,9 +1006,12 @@ impl<'a> Tracees<'a> {
     }
 
     fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
-        let old = Pid::from_raw(i32::try_from(
-            ptrace::getevent(pid).with_context(|| format!("read ptrace event for {pid}"))?,
-        )?);
+        // A killed task cannot execute userspace after an exec stop. If
+        // the kernel no longer exposes the former TID, drain through
+        // ECHILD rather than guessing which thread disappeared.
+        let Some(old) = self.event(pid)? else {
+            return Ok(());
+        };
         let operand = match self.pending.remove(&old) {
             Some(Pending {
                 operation: Operation::Execute(_),
@@ -1432,11 +1455,11 @@ impl Observations<'_> {
     }
 }
 
-fn trace(
+fn start_trace(
     root: Pid,
     observations: &mut Observations<'_>,
     tracees: &mut Tracees<'_>,
-) -> Result<std::process::ExitStatus> {
+) -> Result<()> {
     let initial = next_wait()?;
     if let WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _) = initial {
         tracees.remove(pid);
@@ -1468,10 +1491,23 @@ fn trace(
     if !tracees.awaiting_exit.is_empty() {
         observations.invalidate_witness();
     }
+    Ok(())
+}
+
+fn trace(
+    root: Pid,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<std::process::ExitStatus> {
+    start_trace(root, observations, tracees)?;
     let mut root_status = None;
-    while !tracees.live.is_empty() {
+    loop {
         tracees.monitor.check()?;
-        let status = next_wait()?;
+        let status = match next_wait() {
+            Ok(status) => status,
+            Err(Errno::ECHILD) => break,
+            Err(error) => return Err(error).context("wait for discovery tracees"),
+        };
         tracees.validate_wait(status)?;
         match status {
             WaitStatus::Exited(pid, code) => {
@@ -1493,14 +1529,12 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
-                let child = Pid::from_raw(i32::try_from(
-                    ptrace::getevent(pid)
-                        .with_context(|| format!("read ptrace event for {pid}"))?,
-                )?);
-                if tracees.insert(child)? {
-                    tracees.newborn.insert(child);
+                if let Some(child) = tracees.event(pid)? {
+                    if tracees.insert(child)? {
+                        tracees.newborn.insert(child);
+                    }
+                    tracees.resume_mode(pid, None, observations.resume_mode())?;
                 }
-                tracees.resume_mode(pid, None, observations.resume_mode())?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 tracees.executed(pid, observations)?;
@@ -1536,6 +1570,12 @@ fn trace(
     }
     tracees.monitor.check()?;
     let status = root_status.context("missing discovery process exit")?;
+    // ECHILD proves that all tracer-owned children have been reaped. A
+    // lost nonleader-exec event may leave a formerly valid numeric TID
+    // in the map; it is no longer a live process or cancellation target.
+    for pid in std::mem::take(&mut tracees.live) {
+        tracees.remove(pid);
+    }
     tracees.completed = true;
     Ok(status)
 }
