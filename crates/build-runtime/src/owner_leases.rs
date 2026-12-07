@@ -21,6 +21,11 @@ const GROUP_BYTES: usize = 1024;
 const OBJECT_BYTES: usize = 256;
 const BLOB_BYTES: usize = 256;
 
+#[cfg(feature = "archive")]
+mod projection;
+#[cfg(feature = "archive")]
+pub use projection::OwnerProjection;
+
 enum ObjectPins {
     Blobs(UploadReservation),
     Package { _pin: TreePin },
@@ -43,6 +48,8 @@ struct Group {
     objects: BTreeMap<OwnerObjectId, ObjectPins>,
     blobs: BTreeMap<ContentId, u64>,
     bytes: usize,
+    #[cfg(feature = "archive")]
+    projections: projection::GroupProjections,
 }
 
 #[cfg(test)]
@@ -65,6 +72,8 @@ struct State {
     groups: BTreeMap<Ticket, Group>,
     expirations: BTreeSet<(Instant, Ticket)>,
     bytes: usize,
+    #[cfg(feature = "archive")]
+    projections: projection::ActiveProjections,
 }
 
 impl State {
@@ -72,6 +81,10 @@ impl State {
         let group = self.groups.remove(&ticket)?;
         self.expirations.remove(&(group.expires, ticket));
         self.bytes -= group.bytes;
+        #[cfg(feature = "archive")]
+        {
+            self.bytes -= self.projections.remove_group(ticket, &group.projections);
+        }
         Some(group)
     }
 
@@ -82,8 +95,7 @@ impl State {
                 break;
             }
             self.expirations.pop_first();
-            if let Some(group) = self.groups.remove(&ticket) {
-                self.bytes -= group.bytes;
+            if let Some(group) = self.remove(ticket) {
                 expired.push(group);
             }
         }
@@ -113,6 +125,8 @@ pub struct OwnerLeases {
     max_metadata_bytes: usize,
     package_policy: Option<PackagePolicy>,
     state: Mutex<State>,
+    #[cfg(feature = "archive")]
+    projection_memo: projection::ProjectionMemo,
 }
 
 impl OwnerLeases {
@@ -131,6 +145,8 @@ impl OwnerLeases {
             max_metadata_bytes,
             package_policy: None,
             state: Mutex::default(),
+            #[cfg(feature = "archive")]
+            projection_memo: projection::ProjectionMemo::new(max_metadata_bytes / 4),
         })
     }
 
@@ -282,6 +298,7 @@ impl OwnerLeases {
             groups,
             expirations,
             bytes,
+            ..
         } = &mut *state;
         if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(ticket) {
             if !create {
@@ -302,6 +319,8 @@ impl OwnerLeases {
                 objects: BTreeMap::from([(id, pins)]),
                 blobs,
                 bytes: charge,
+                #[cfg(feature = "archive")]
+                projections: BTreeMap::new(),
             });
             expirations.insert((expires, ticket));
             *bytes += charge;

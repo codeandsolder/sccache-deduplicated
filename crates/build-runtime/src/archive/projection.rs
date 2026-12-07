@@ -9,7 +9,10 @@ use crate::{BlobRef, ContentId};
 use anyhow::{Context, Result, ensure};
 use object::read::{ReadCache, ReadRef, archive::ArchiveMember};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::{
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
 
 mod elf;
 mod reader;
@@ -28,7 +31,7 @@ pub struct ArchiveProjection {
     version: u8,
     original: BlobRef,
     projected: BlobRef,
-    segments: Vec<Segment>,
+    segments: Arc<Vec<Segment>>,
 }
 
 impl ArchiveProjection {
@@ -73,8 +76,9 @@ impl ArchiveProjection {
             digest: blake3::Hasher::new(),
             remaining: recipe.size,
         };
+        let segments = Arc::new(recipe.segments);
         let mut reader =
-            ProjectionReader::new(source, original.size, recipe.size, &recipe.segments)?;
+            ProjectionReader::new(source, original.size, recipe.size, Arc::clone(&segments))?;
         io::copy(&mut reader, &mut sink)?;
         ensure!(sink.remaining == 0, "archive projection length mismatch");
         Ok(Some(Self {
@@ -84,7 +88,7 @@ impl ArchiveProjection {
                 id: ContentId(*sink.digest.finalize().as_bytes()),
                 size: recipe.size,
             },
-            segments: recipe.segments,
+            segments,
         }))
     }
 
@@ -100,6 +104,26 @@ impl ArchiveProjection {
         self.projected
     }
 
+    // Account allocated capacities, not the much smaller serialized recipe.
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn retained_bytes(&self) -> Result<usize> {
+        let header = self
+            .segments
+            .capacity()
+            .checked_mul(std::mem::size_of::<Segment>())
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() + 512))
+            .context("archive projection metadata overflow")?;
+        self.segments.iter().try_fold(header, |bytes, segment| {
+            let allocation = match segment {
+                Segment::Bytes(bytes) => bytes.capacity(),
+                Segment::Original { .. } => 0,
+            };
+            bytes
+                .checked_add(allocation)
+                .context("archive projection metadata overflow")
+        })
+    }
+
     /// Open a seekable projected archive backed by an authenticated original
     /// CAS blob and a trusted derivation receipt. No new resident archive is
     /// created. The normal CAS transfer/ingestion path verifies the advertised
@@ -110,7 +134,7 @@ impl ArchiveProjection {
         &self,
         original: BlobRef,
         source: R,
-    ) -> Result<ProjectionReader<'_, R>> {
+    ) -> Result<ProjectionReader<R>> {
         ensure!(self.version == 1, "unsupported archive projection version");
         ensure!(
             original == self.original,
@@ -120,7 +144,7 @@ impl ArchiveProjection {
             source,
             self.original.size,
             self.projected.size,
-            &self.segments,
+            Arc::clone(&self.segments),
         )
     }
 

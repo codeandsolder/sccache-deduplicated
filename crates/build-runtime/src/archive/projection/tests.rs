@@ -139,6 +139,10 @@ fn projection_preserves_wrapper_properties_and_index_for_both_classes_and_endian
                 encoded.len() < 2048,
                 "recipe copied the large object member"
             );
+            assert_eq!(
+                encoded,
+                bincode::serialize(&(a.version, a.original, a.projected, a.segments.as_ref()))?
+            );
             let decoded: ArchiveProjection = bincode::deserialize(&encoded)?;
             assert_eq!(a, decoded);
         }
@@ -233,7 +237,7 @@ fn recipe_rejects_wrong_source_and_corrupted_ranges() -> Result<()> {
     );
     assert!(ArchiveProjection::derive(original, &source).is_err());
     let mut bad = projection;
-    bad.segments.push(Segment::Original {
+    Arc::make_mut(&mut bad.segments).push(Segment::Original {
         offset: u64::MAX,
         length: 1,
     });
@@ -286,7 +290,7 @@ fn seekable_projection_reads_across_every_segment_boundary() -> Result<()> {
     recipe.materialize(recipe.original(), &mut Cursor::new(&source), &mut expected)?;
     let mut reader = recipe.reader(recipe.original(), Cursor::new(&source))?;
     let mut boundary = 0u64;
-    for segment in &recipe.segments {
+    for segment in recipe.segments.iter() {
         boundary += u64::try_from(segment.len()?)?;
         let start = boundary.saturating_sub(3);
         let end = (boundary + 3).min(recipe.projected().size);
@@ -332,4 +336,255 @@ fn owner_can_stage_projected_bytes_directly_from_a_pinned_cas_reader() -> Result
     )?;
     assert_eq!(staged.reference(), projected);
     Ok(())
+}
+
+#[cfg(all(unix, feature = "store"))]
+mod owners {
+    use super::*;
+    use crate::{
+        NativeStore, OwnerLeases, OwnerProjection,
+        owner_test_support::publish,
+        wire::{OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    fn retain(leases: &OwnerLeases, manifest: crate::ResultManifest) -> Result<Ticket> {
+        let group = Ticket(rand::random());
+        assert!(matches!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: true,
+                object: OwnerObject::Result {
+                    id: manifest.id()?,
+                    manifest: Arc::new(manifest),
+                },
+            })?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        Ok(group)
+    }
+
+    fn release(leases: &OwnerLeases, group: Ticket) -> Result<()> {
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Release { group })?,
+            OwnerLeaseReply::Released
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_original_authorizes_projection_and_open_reader_survives_release() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let source = archive(true, false, b"compiler metadata", 9)?;
+        let original = reference(&source)?;
+        let expected = derive(&source)?;
+        let projected = expected.projected();
+        let (action, manifest) = publish(&store, "original archive", &source)?;
+        let (_, other_manifest) = publish(&store, "other file", b"unrelated")?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 64 * 1024)?;
+        let group = retain(&leases, manifest)?;
+        let other = retain(&leases, other_manifest)?;
+
+        assert!(leases.project_archive(other, original).is_err());
+        assert!(
+            leases
+                .project_archive(
+                    group,
+                    BlobRef {
+                        size: original.size + 1,
+                        ..original
+                    }
+                )
+                .is_err()
+        );
+        assert!(leases.open_projected(projected)?.is_none());
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Projected(projected)
+        );
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Projected(projected)
+        );
+        assert!(leases.project_archive(other, original).is_err());
+        assert!(leases.project_archive(group, projected).is_err());
+        assert!(
+            leases
+                .open_projected(BlobRef {
+                    size: projected.size + 1,
+                    ..projected
+                })
+                .is_err()
+        );
+        // The derived blob has never been published or duplicated into CAS.
+        assert!(store.open_available_blob(projected)?.is_none());
+        let mut reader = leases
+            .open_projected(projected)?
+            .context("missing live projection")?;
+        store.evict(action.key()?)?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_blob(original)?.is_some());
+        release(&leases, group)?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_blob(original)?.is_none());
+        assert!(leases.open_projected(projected)?.is_none());
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Expired
+        );
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(reference(&actual)?, projected);
+        // Cached recipe metadata cannot authorize a different lease or pin bytes.
+        assert!(leases.project_archive(other, original).is_err());
+        release(&leases, other)?;
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_originals_share_projected_identity_until_last_owner_releases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let a = archive(true, false, b"first metadata", 9)?;
+        let b = archive(true, false, b"second metadata", 9)?;
+        let original_a = reference(&a)?;
+        let original_b = reference(&b)?;
+        let projected = derive(&a)?.projected();
+        let (action_a, manifest_a) = publish(&store, "first", &a)?;
+        let (action_b, manifest_b) = publish(&store, "second", &b)?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 64 * 1024)?;
+        let group_a = retain(&leases, manifest_a)?;
+        let group_b = retain(&leases, manifest_b)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let workers = (0..8)
+                .map(|index| {
+                    let leases = &leases;
+                    scope.spawn(move || {
+                        let (ticket, original) = if index % 2 == 0 {
+                            (group_a, original_a)
+                        } else {
+                            (group_b, original_b)
+                        };
+                        leases.project_archive(ticket, original)
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                assert_eq!(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("projection worker panicked"))??,
+                    OwnerProjection::Projected(projected)
+                );
+            }
+            Ok(())
+        })?;
+        store.evict(action_a.key()?)?;
+        store.evict(action_b.key()?)?;
+        release(&leases, group_a)?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_blob(original_a)?.is_none());
+        let mut data = Vec::new();
+        leases
+            .open_projected(projected)?
+            .context("remaining owner")?
+            .read_to_end(&mut data)?;
+        assert_eq!(reference(&data)?, projected);
+        release(&leases, group_b)?;
+        store.collect_garbage(32)?;
+        assert!(leases.open_projected(projected)?.is_none());
+        assert!(store.open_available_blob(original_b)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_groups_charge_one_shared_recipe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let source = archive(true, false, b"compiler metadata", 9)?;
+        let original = reference(&source)?;
+        let recipe = derive(&source)?;
+        let projected = recipe.projected();
+        let (_, manifest) = publish(&store, "archive", &source)?;
+        // Two one-blob groups and two projection bindings, but only one
+        // allocated recipe. There is no room for a duplicated recipe.
+        let limit = 2 * 1536 + 2 * 256 + recipe.retained_bytes()?;
+        let leases = OwnerLeases::new(store, Duration::from_secs(60), limit)?;
+        let a = retain(&leases, manifest.clone())?;
+        let b = retain(&leases, manifest.clone())?;
+        for group in [a, b, a, b] {
+            assert_eq!(
+                leases.project_archive(group, original)?,
+                OwnerProjection::Projected(projected)
+            );
+        }
+        release(&leases, a)?;
+        assert!(leases.open_projected(projected)?.is_some());
+        let c = retain(&leases, manifest)?;
+        assert_eq!(
+            leases.project_archive(c, original)?,
+            OwnerProjection::Projected(projected)
+        );
+        release(&leases, b)?;
+        release(&leases, c)?;
+        assert!(leases.open_projected(projected)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn projection_capacity_does_not_evict_original_group_or_publish_derived_content() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let source = archive(true, false, b"compiler metadata", 9)?;
+        let original = reference(&source)?;
+        let (_, manifest) = publish(&store, "archive", &source)?;
+        let projected = derive(&source)?.projected();
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 1536)?;
+        let group = retain(&leases, manifest)?;
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Capacity
+        );
+        assert!(leases.open_projected(projected)?.is_none());
+        assert!(matches!(
+            leases.handle(OwnerLeaseRequest::Renew { group })?,
+            OwnerLeaseReply::Renewed(_)
+        ));
+        assert!(store.open_available_blob(original)?.is_some());
+        release(&leases, group)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unprojectable_bytes_remain_exact_and_expired_groups_cannot_serve() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let (_, plain) = publish(&store, "ordinary file", b"not an archive")?;
+        let source = archive(true, false, b"compiler metadata", 9)?;
+        let original = reference(&source)?;
+        let (_, manifest) = publish(&store, "archive", &source)?;
+        let projected = derive(&source)?.projected();
+        let leases = OwnerLeases::new(store, Duration::from_secs(1), 64 * 1024)?;
+        let plain_group = retain(&leases, plain)?;
+        for _ in 0..2 {
+            assert_eq!(
+                leases.project_archive(plain_group, reference(b"not an archive")?)?,
+                OwnerProjection::Unchanged
+            );
+        }
+        let group = retain(&leases, manifest)?;
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Projected(projected)
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(leases.open_projected(projected)?.is_none());
+        assert_eq!(
+            leases.project_archive(group, original)?,
+            OwnerProjection::Expired
+        );
+        Ok(())
+    }
 }
