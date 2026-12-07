@@ -220,8 +220,8 @@ pub mod paths {
 #[cfg(feature = "dist-server")]
 mod server {
     use self::cluster_http::{
-        AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, route,
-        routes,
+        AdmissionClass, Listener, ListenerKind, ListenerRole, Request, async_route, binary,
+        path_route, route, routes,
     };
     use crate::dist::cluster::ClusterRoutes;
     use crate::util::num_cpus;
@@ -1673,7 +1673,7 @@ mod server {
                 "Scheduler listening for clients on {}",
                 server.local_addr()?
             );
-            server.run()?;
+            server.run(ListenerKind::SchedulerControl)?;
             Err(anyhow!("scheduler HTTPS listener terminated"))
         }
     }
@@ -2040,6 +2040,13 @@ mod server {
                 .max_blocking_threads(worker.blocking_threads())
                 .enable_all()
                 .build()?;
+            #[cfg(feature = "direct-metrics")]
+            let _runtime_metrics = crate::telemetry::register_runtime(
+                crate::telemetry::RuntimeRole::Worker,
+                runtime.handle(),
+            );
+            #[cfg(feature = "direct-metrics")]
+            let _metrics_task = crate::telemetry::spawn_runtime_only(runtime.handle());
             let result = runtime.block_on(worker.run());
             // The final dispatcher owner must be dropped outside any async runtime,
             // after its admitted blocking HTTP handlers have returned.
@@ -2243,7 +2250,7 @@ mod server {
             let blocking_threads = server.blocking_threads();
             let runner = Box::pin(async move {
                 tokio::select! {
-                    result = server.run_async(stop.cancelled_owned()) => result,
+                    result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = heartbeat => Err(anyhow!("worker heartbeat terminated")),
                 }
             });

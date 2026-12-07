@@ -243,8 +243,18 @@ async fn gpu_workers(config: &CasCodecConfig) -> Result<Vec<Worker>> {
 pub struct CasCodec {
     executor: Executor,
     credits: Arc<Semaphore>,
+    queue_frames: usize,
     read_ahead: usize,
     sync_cpu_fallback: AtomicU64,
+}
+
+/// Process-wide frame credits, including read-ahead, in-flight work and
+/// completed frames not yet consumed by the output stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameCredits {
+    pub capacity: usize,
+    pub occupied: usize,
+    pub read_ahead_limit: usize,
 }
 
 static CODEC: OnceLock<Arc<CasCodec>> = OnceLock::new();
@@ -303,9 +313,22 @@ impl CasCodec {
         Ok(Self {
             executor,
             credits: Arc::new(Semaphore::new(config.queue_frames)),
+            queue_frames: config.queue_frames,
             read_ahead: config.read_ahead_frames,
             sync_cpu_fallback: AtomicU64::new(0),
         })
+    }
+
+    /// Observe the real admission window independently of dispatcher residency.
+    #[must_use = "reports all currently held frame credits"]
+    pub fn frame_credits(&self) -> FrameCredits {
+        FrameCredits {
+            capacity: self.queue_frames,
+            occupied: self
+                .queue_frames
+                .saturating_sub(self.credits.available_permits()),
+            read_ahead_limit: self.read_ahead,
+        }
     }
 
     /// Current dispatcher residency and cumulative counts.
@@ -780,7 +803,14 @@ mod tests {
         let mut window = codec
             .read_window(&mut first, Arc::clone(&file), 0, (), None)
             .await?;
-        assert_eq!(codec.credits.available_permits(), 0);
+        assert_eq!(
+            codec.frame_credits(),
+            FrameCredits {
+                capacity: 2,
+                occupied: 2,
+                read_ahead_limit: 2
+            }
+        );
         let (mut second, _) = BlobWireEncoder::new(2 * CHUNK as u64)?;
         assert!(
             tokio::time::timeout(
@@ -792,7 +822,7 @@ mod tests {
         );
         assert_eq!(second.next_frame_size(), CHUNK);
         assert!(window.next_frame().await?.is_some());
-        assert_eq!(codec.credits.available_permits(), 1);
+        assert_eq!(codec.frame_credits().occupied, 1);
         let mut other = codec
             .read_window(&mut second, Arc::clone(&file), 0, (), None)
             .await?;
@@ -844,6 +874,7 @@ mod tests {
                 }],
             )?,
             credits: Arc::new(Semaphore::new(1)),
+            queue_frames: 1,
             read_ahead: 1,
             sync_cpu_fallback: AtomicU64::new(0),
         };
