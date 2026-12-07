@@ -3198,6 +3198,18 @@ async fn publish_test_early_artifact(
     Ok(lease)
 }
 
+fn assert_retained_metadata(service: &TestService, blob: BlobRef) -> Result<()> {
+    let (file, encoding) = service
+        .worker
+        .open_available_physical(blob)?
+        .context("missing early content")?;
+    let mut reader = crate::BlobReader::open(file, encoding)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"metadata");
+    Ok(())
+}
+
 #[tokio::test]
 async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() -> Result<()> {
     use crate::wire::EarlyArtifactReceipt;
@@ -3292,14 +3304,7 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
             service.retained_sources(group, owner, &[blob])?,
             vec![test_peer(1)]
         );
-        let (file, encoding) = service
-            .worker
-            .open_available_physical(blob)?
-            .context("missing early content")?;
-        let mut reader = crate::BlobReader::open(file, encoding)?;
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"metadata");
+        assert_retained_metadata(&service, blob)?;
     }
     service.close_retention(group, owner)?;
     service.close_retention(other_group, other)?;
