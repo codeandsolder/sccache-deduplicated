@@ -1627,7 +1627,7 @@ fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> 
     for _ in 0..100 {
         assert!(store.incremental_seed(family)?.is_some());
     }
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Tree(id)]);
+    assert_eq!(eviction_roots(&store, 1)?, vec![UsageRoot::Tree(id)]);
     assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
     assert!(store.incremental_seed(family)?.is_none());
     assert!(store.lookup(action)?.is_some());
