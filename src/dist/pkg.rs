@@ -631,7 +631,7 @@ mod toolchain_imp {
         builder.add_file(reported.clone())?;
         let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
         let tree = builder.into_native_mapping()?.prepare()?.import(&store)?;
-        let view = tree.materialize(temp.path())?;
+        let view = tree.materialize(temp.path(), &mut || Ok(()))?;
         assert_eq!(
             fs::read(view.root().join(reported.strip_prefix("/")?))?,
             b"fake assembler"
@@ -1245,7 +1245,7 @@ fn physical_native_tree_preserves_aliases_and_parent_traversal() -> Result<()> {
     inputs.file(&policy.join("actual.toml"), None)?;
     let store = crate::build_runtime::NativeStore::open(&root.join("store"))?;
     let tree = inputs.into_native_mapping()?.prepare()?.import(&store)?;
-    let view = tree.materialize(&root)?;
+    let view = tree.materialize(&root, &mut || Ok(()))?;
     let in_tree =
         |path: &Path| -> Result<PathBuf> { Ok(view.root().join(path.strip_prefix("/")?)) };
     assert_eq!(fs::read(in_tree(&file)?)?, b"actual policy");

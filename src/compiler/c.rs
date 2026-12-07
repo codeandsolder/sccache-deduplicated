@@ -3564,7 +3564,7 @@ fn real_cross_gcc_package_preserves_executable_helper_search_path() -> Result<()
         .mapping
         .prepare()?
         .import(&store)?;
-    let view = tree.materialize(temp.path())?;
+    let view = tree.materialize(temp.path(), &mut || Ok(()))?;
     let root = view.root();
     assert!(
         root.join(assembler.strip_prefix("/")?).is_file(),
@@ -4799,7 +4799,7 @@ mod test {
         assert_eq!(plan.source_prefix_maps, Some(prefix_maps));
         let store = NativeStore::open(&temp.path().join("store"))?;
         let tree = plan.mapping.prepare()?.import(&store)?;
-        let view = tree.materialize(temp.path())?;
+        let view = tree.materialize(temp.path(), &mut || Ok(()))?;
         assert_eq!(
             fs::read(view.root().join("work/original.c"))?,
             b"#include \"dependency.h\""
@@ -4853,7 +4853,7 @@ mod test {
             .mapping
             .prepare()?
             .import(&store)?;
-        let view = tree.materialize(temp.path())?;
+        let view = tree.materialize(temp.path(), &mut || Ok(()))?;
         assert_eq!(
             std::fs::read(view.root().join("work/empty/deep/../../source.c"))?,
             b"int f(void) { return 42; }"

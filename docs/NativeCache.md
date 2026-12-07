@@ -492,9 +492,14 @@ conservative uncompressed upper bound until staged bytes are synced.
 Recency is in-memory and unknown roots after restart rank oldest.
 The external dataset quota remains the hard limit; snapshots, open files,
 clone extents, delayed accounting and other writers can prevent reclaim.
-Compiler preparation, process polling and capture check the managed
-filesystem's physical low watermark, including executions that do not
-retain output locally. This is a pressure guard, not a hard per-job quota:
+A single worker execution deadline covers preparation, process execution and
+result capture. Lease cancellation is checked during tree preparation,
+shared preparation waits, bounded file reads and output capture. Partial
+materializations and staged results are discarded on failure. These are
+cooperative checkpoints, not interruption of an individual filesystem or
+codec operation. Compiler preparation, process polling and capture check
+the managed filesystem's physical low watermark periodically and before
+returning a result, including executions that do not retain output locally. This is a pressure guard, not a hard per-job quota:
 bursts and unrelated writers can still exhaust the content dataset. If
 scratch uses a separate filesystem, provision its capacity independently.
 

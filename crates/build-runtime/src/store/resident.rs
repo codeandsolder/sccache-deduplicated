@@ -226,10 +226,12 @@ impl ResidentRuntime {
         store: &NativeStore,
         root: &ExecutionRoot,
         inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<Arc<TreeLease>> {
         // Even a memo hit must be backed by this action's authorized
         // constituent leases, and the declared composed digest must match.
         for layer in &root.recipe.layers {
+            check()?;
             let lease = inputs
                 .get(&layer.tree)
                 .context("resident recipe input missing")?;
@@ -239,15 +241,14 @@ impl ResidentRuntime {
             );
         }
         let slot = self.recipes.slot(root.recipe.fingerprint()?)?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident recipe lock poisoned"))?;
+        let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(lease) = memo.upgrade() {
             drop(memo);
             root.verify(lease.id())?;
             return Ok(lease);
         }
         let lease = Arc::new(store.compose_leased_recipe(&root.recipe, inputs)?);
+        check()?;
         root.verify(lease.id())?;
         *memo = Arc::downgrade(&lease);
         drop(memo);
@@ -271,12 +272,11 @@ impl ResidentRuntime {
         persistent: &Path,
         scratch: &Path,
         protected: &[PathBuf],
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<MountedTree> {
         let key = lease.id();
         let slot = self.views.slot(key)?;
-        let mut memo = slot
-            .lock()
-            .map_err(|_| anyhow!("resident view lock poisoned"))?;
+        let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(view) = memo.upgrade() {
             drop(memo);
             self.retain(key, Arc::clone(&view))?;
@@ -295,6 +295,7 @@ impl ResidentRuntime {
             .collect::<Vec<_>>();
         let mut best: Option<(TreeId, Arc<ReadOnlyView>, super::trees::OverlayPlan)> = None;
         for (id, candidate) in candidates {
+            check()?;
             let Some(view) = candidate.upgrade() else {
                 continue;
             };
@@ -325,7 +326,7 @@ impl ResidentRuntime {
                 .map_err(|_| anyhow!("resident view cache lock poisoned"))?
                 .touch(base_id);
             let mut mounted = MountedTree::from_view(view, scratch);
-            let overlay = lease.materialize_overlays(&plan, scratch)?;
+            let overlay = lease.materialize_overlays(&plan, scratch, check)?;
             let stats = overlay.stats;
             mounted.attach_overlays(overlay);
             log::debug!(
@@ -338,7 +339,8 @@ impl ResidentRuntime {
             return Ok(mounted);
         }
 
-        let view = Arc::new(ReadOnlyView::mount_fuse(lease, persistent)?);
+        let view = Arc::new(ReadOnlyView::mount_fuse(lease, persistent, check)?);
+        check()?;
         *memo = Arc::downgrade(&view);
         drop(memo);
         self.retain(key, Arc::clone(&view))?;
@@ -487,20 +489,33 @@ mod tests {
             recipe,
         };
         let inputs = BTreeMap::from([(id, input)]);
-        let first = store.resident_recipe(&root, &inputs)?;
-        let second = store.resident_recipe(&root, &inputs)?;
+        let first = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
+        let second = store.resident_recipe(&root, &inputs, &mut || Ok(()))?;
         assert!(Arc::ptr_eq(&first, &second));
         let mut forged = root.clone();
         forged.id = TreeId([0; 32]);
-        assert!(store.resident_recipe(&forged, &inputs).is_err());
-        assert!(store.resident_recipe(&root, &BTreeMap::new()).is_err());
+        assert!(
+            store
+                .resident_recipe(&forged, &inputs, &mut || Ok(()))
+                .is_err()
+        );
+        assert!(
+            store
+                .resident_recipe(&root, &BTreeMap::new(), &mut || Ok(()))
+                .is_err()
+        );
         let barrier = Barrier::new(4);
         let views = std::thread::scope(|scope| {
             let handles = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        store.mount_tree_protected(Arc::clone(&first), directory.path(), &[])
+                        store.mount_tree_protected(
+                            Arc::clone(&first),
+                            directory.path(),
+                            &[],
+                            &mut || Ok(()),
+                        )
                     })
                 })
                 .collect::<Vec<_>>();

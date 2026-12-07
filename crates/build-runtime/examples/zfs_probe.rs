@@ -85,7 +85,7 @@ mod linux {
         );
         let lease = store.lookup_tree(id)?.context("published tree missing")?;
         let clone_start = Instant::now();
-        let view = lease.materialize(directory.path())?;
+        let view = lease.materialize(directory.path(), &mut || Ok(()))?;
         let clone_elapsed = clone_start.elapsed();
         for file in ["first", "second"] {
             let mut input = File::open(view.root().join(file))?;

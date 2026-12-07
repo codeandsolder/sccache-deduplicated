@@ -1234,8 +1234,9 @@ impl NativeStore {
         &self,
         root: &crate::ExecutionRoot,
         inputs: &BTreeMap<crate::TreeId, Arc<trees::TreeLease>>,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<Arc<trees::TreeLease>> {
-        self.resident.recipe(self, root, inputs)
+        self.resident.recipe(self, root, inputs, check)
     }
 
     #[cfg(target_os = "linux")]
@@ -1244,14 +1245,20 @@ impl NativeStore {
         lease: impl Into<Arc<trees::TreeLease>>,
         parent: &Path,
         protected: &[PathBuf],
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<trees::MountedTree> {
         let lease = lease.into();
         ensure!(
             lease.belongs_to(self),
             "native mount lease belongs to another store"
         );
-        self.resident
-            .mount(lease, &self.inner.root.join("mounts"), parent, protected)
+        self.resident.mount(
+            lease,
+            &self.inner.root.join("mounts"),
+            parent,
+            protected,
+            check,
+        )
     }
 
     #[cfg(target_os = "linux")]

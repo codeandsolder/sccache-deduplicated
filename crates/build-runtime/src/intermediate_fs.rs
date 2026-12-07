@@ -639,10 +639,15 @@ pub fn project_registry_package(
         intermediate_session(parent)? == Some(session),
         "package destination is outside its retained build session"
     );
-    let tree = crate::tree_fs::materialize_registry_tree(package, parent, |blob, path| {
-        let file = File::create_new(path)?;
-        attach_intermediate(&file, IntermediateReference { session, blob })
-    })?;
+    let tree = crate::tree_fs::materialize_registry_tree(
+        package,
+        parent,
+        &mut || Ok(()),
+        |blob, path, _| {
+            let file = File::create_new(path)?;
+            attach_intermediate(&file, IntermediateReference { session, blob })
+        },
+    )?;
     tree.publish(destination)
 }
 

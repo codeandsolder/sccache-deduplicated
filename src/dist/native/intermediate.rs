@@ -300,7 +300,7 @@ impl Destinations {
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
                     let tree = super::client::delivery_tree(tree, delivery_umask);
-                    let tree = materialize_tree(&tree, parent, |blob, path| {
+                    let tree = materialize_tree(&tree, parent, &mut || Ok(()), |blob, path, _| {
                         let file = File::create_new(path)?;
                         attach_intermediate(
                             &file,

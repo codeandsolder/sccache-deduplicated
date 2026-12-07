@@ -2326,7 +2326,8 @@ mod tests {
             let staged = crate::build_runtime::materialize_tree(
                 tree,
                 destination.parent().context("stage parent")?,
-                |blob, path| {
+                &mut || Ok(()),
+                |blob, path, _| {
                     std::io::copy(
                         &mut result.open_blob(blob.id)?,
                         &mut std::fs::File::create(path)?,

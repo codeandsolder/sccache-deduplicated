@@ -6082,7 +6082,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
         .mapping
         .prepare()?
         .import(&store)?;
-    let view = tree.materialize(tmp.path())?;
+    let view = tree.materialize(tmp.path(), &mut || Ok(()))?;
     assert_eq!(
         fs::read(view.root().join("work/deps/libdirect-abc.rlib"))?,
         bytes
@@ -6173,7 +6173,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     assert_eq!(metadata.mode, 0o644);
     let store = NativeStore::open(&tmp.path().join("store"))?;
     let tree = second.import(&store)?;
-    let view = tree.materialize(tmp.path())?;
+    let view = tree.materialize(tmp.path(), &mut || Ok(()))?;
     let actual = fs::metadata(view.root().join("intermediate/libdep-123.rmeta"))?;
     assert_eq!(actual.mtime(), metadata.modified.seconds);
     assert_eq!(actual.mode() & 0o777, 0o644);

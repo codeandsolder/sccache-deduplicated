@@ -478,7 +478,7 @@ fn benchmark_compressed_views_across_filesystems() -> Result<()> {
 
     for iteration in 0..6 {
         let begin = Instant::now();
-        let view = zfs_lease.materialize(zfs_dir.path())?;
+        let view = zfs_lease.materialize(zfs_dir.path(), &mut || Ok(()))?;
         let setup = begin.elapsed().as_micros();
         let start = Instant::now();
         let mut total = 0_u64;
@@ -501,7 +501,7 @@ fn benchmark_compressed_views_across_filesystems() -> Result<()> {
         for iteration in 0..6 {
             let lease = store.lookup_tree(id)?.context("benchmark tree missing")?;
             let start = Instant::now();
-            let view = store.mount_tree_protected(lease, parent, &[])?;
+            let view = store.mount_tree_protected(lease, parent, &[], &mut || Ok(()))?;
             let setup = start.elapsed().as_micros();
             let start = Instant::now();
             let mut total = 0_u64;
@@ -549,7 +549,7 @@ fn compressed_content_materializes_without_fuse() -> Result<()> {
     let lease = store
         .lookup_tree(id)?
         .context("missing compressed test tree")?;
-    let view = lease.materialize(dir.path())?;
+    let view = lease.materialize(dir.path(), &mut || Ok(()))?;
     assert_eq!(std::fs::read(view.root().join("bin/compiler"))?, original);
     assert_eq!(
         std::fs::metadata(view.root().join("bin/compiler"))?.ino(),
@@ -677,7 +677,7 @@ fn materialization_preserves_modes_links_and_timestamps_without_mutating_cas() -
     let tree = sample_tree(blob)?;
     let id = store.publish_tree(&tree, vec![staged])?;
     let lease = store.lookup_tree(id)?.context("tree missing")?;
-    let materialized = lease.materialize(dir.path())?;
+    let materialized = lease.materialize(dir.path(), &mut || Ok(()))?;
     let root = materialized.root();
     let file = root.join("bin/compiler");
     let hardlink = root.join("bin/hardlink");
