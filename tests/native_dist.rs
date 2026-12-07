@@ -4771,7 +4771,8 @@ fn verify_kbuild_output_replay(
 fn write_kbuild_macros(cwd: &Path) -> Result<()> {
     fs::write(
         cwd.join("macros.rs"),
-        r#"extern crate proc_macro;
+        r#"#[cfg(not(CONFIG_RUST = "y"))] compile_error!("missing final response-file configuration");
+        extern crate proc_macro;
         #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
         #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             proc_macro::TokenTree::Literal(proc_macro::Literal::string(
@@ -4783,12 +4784,19 @@ fn write_kbuild_macros(cwd: &Path) -> Result<()> {
 }
 
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::fmt::Write as _;
+
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
-    fs::write(
-        cwd.join("rustc_cfg"),
-        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-    )?;
+    // A real Kbuild config has tens of thousands of arguments. Keep
+    // the selected flag at the end so dropping/truncating the file cannot
+    // accidentally satisfy the compiler contract.
+    let mut config = String::new();
+    for index in 0..19_093 {
+        writeln!(&mut config, "--cfg=CONFIG_UNUSED_{index}")?;
+    }
+    config.push_str("--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n");
+    fs::write(cwd.join("rustc_cfg"), config)?;
     fs::write(
         cwd.join("core.rs"),
         "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
@@ -4989,6 +4997,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
         fs::create_dir_all(directory)?;
     }
     fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    fs::copy(fixture.cwd.join("rustc_cfg"), cwd.join("rustc_cfg"))?;
     let linker = format!(
         "-Clinker={}",
         fixture.root.join("linker-launchers/cc").display()
@@ -5012,6 +5021,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
             "--out-dir=../codegen",
             "--emit=dep-info=../artifacts/macros.d",
             "--emit=link=../artifacts/libmacros.so",
+            "@rustc_cfg",
             "macros.rs",
         ],
         &["../artifacts/macros.d", "../artifacts/libmacros.so"],

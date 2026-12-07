@@ -252,6 +252,9 @@ impl LinkCapture {
         arguments.extend(compiler_arguments);
         plan.spec.command.executable = BuildPath::new(b"/bin/sh".to_vec())?;
         plan.spec.command.arguments = arguments;
+        // The shell wrapper owns its control prefix; only the compiler's
+        // actual argument sequence may be encoded in rustc response files.
+        plan.rust_argument_offset = Some(5);
         // Original output directories are private scratch, not publication
         // targets. Capture must not upload another copy of codegen artifacts.
         for output in std::mem::take(&mut plan.spec.outputs).into_values() {
