@@ -289,6 +289,12 @@ canonicalized too, including function-like and extended names. Recording does
 not prevent independent object output relocation. Linker diagnostic traces,
 statistics and map displays may report the logical worker namespace.
 
+For standalone and preprocessed assembly, target switches are reduced only
+when the actual compiler driver selects the same assembler executable, full
+stage arguments and diagnostic policy. The original source preprocessing and
+its output remain unchanged, so target-defined macros still affect identity.
+Verified driver queries use the existing probe memo rather than a second cache.
+
 Equivalent optimization/debug options use canonical frontend arguments.
 The default diagnostic option-name display is implicit; repeated explicit
 display switches collapse to their last effective setting. Warning severity
