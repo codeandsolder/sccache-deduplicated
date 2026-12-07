@@ -983,6 +983,27 @@ impl StagingReservation {
         forecast: u64,
         allocated: u64,
     ) -> Result<()> {
+        self.adjust_staged(store, forecast, 0, allocated)
+    }
+
+    pub(super) fn replace_staged(
+        &self,
+        store: &NativeStore,
+        previous: u64,
+        actual: u64,
+    ) -> Result<()> {
+        self.adjust_staged(store, 0, previous, actual)
+    }
+
+    // One atomic update for both the per-reservation and aggregate counters.
+    // Validate every delta before changing either ledger.
+    fn adjust_staged(
+        &self,
+        store: &NativeStore,
+        forecast: u64,
+        previous: u64,
+        allocated: u64,
+    ) -> Result<()> {
         if store.inner.space_policy.is_none() {
             return Ok(());
         }
@@ -1006,63 +1027,23 @@ impl StagingReservation {
             .load(Ordering::Relaxed)
             .checked_sub(forecast)
             .context("staging forecast underflow")?;
-        let staged = self
-            .charge
-            .staged
-            .load(Ordering::Relaxed)
-            .checked_add(allocated)
-            .context("staging allocation overflow")?;
         let total_forecast = state
             .charges
             .forecast
             .checked_sub(forecast)
             .context("native write forecast underflow")?;
-        let total_staged = state
-            .charges
-            .staged
-            .checked_add(allocated)
-            .context("native staged allocation overflow")?;
+        let replace = |bytes: u64| {
+            bytes
+                .checked_sub(previous)
+                .and_then(|bytes| bytes.checked_add(allocated))
+                .context("staged allocation adjustment overflow")
+        };
+        let staged = replace(self.charge.staged.load(Ordering::Relaxed))?;
+        let total_staged = replace(state.charges.staged)?;
         self.charge.forecast.store(remaining, Ordering::Relaxed);
         self.charge.staged.store(staged, Ordering::Relaxed);
         state.charges.forecast = total_forecast;
         state.charges.staged = total_staged;
-        drop(state);
-        Ok(())
-    }
-
-    pub(super) fn replace_staged(
-        &self,
-        store: &NativeStore,
-        previous: u64,
-        actual: u64,
-    ) -> Result<()> {
-        if store.inner.space_policy.is_none() {
-            return Ok(());
-        }
-        ensure!(
-            Arc::ptr_eq(&self.charge.inner, &store.inner),
-            "foreign staging reservation"
-        );
-        let mut state = store
-            .inner
-            .space
-            .lock()
-            .map_err(|_| anyhow!("native space lock poisoned"))?;
-        store.inner.space_released.apply(&mut state.charges)?;
-        ensure!(
-            self.charge.admitted.get().is_none(),
-            "staging group already admitted"
-        );
-        let replace = |bytes: u64| {
-            bytes
-                .checked_sub(previous)
-                .and_then(|bytes| bytes.checked_add(actual))
-                .context("staged allocation adjustment overflow")
-        };
-        let staged = replace(self.charge.staged.load(Ordering::Relaxed))?;
-        let total = replace(state.charges.staged)?;
-        self.charge.staged.store(staged, Ordering::Relaxed);
-        state.charges.staged = total;
         drop(state);
         Ok(())
     }
