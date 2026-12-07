@@ -1242,6 +1242,7 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
         fixture.worker_client.begin(ticket, manifest.clone())?;
         publish_fixture_result(&endpoint.worker_store, &manifest, &[(original, &bytes)])?;
         fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
+        drop(fixture);
         let group = client.open_retention()?;
         client.retain_result(group, ticket, manifest.id()?)?;
         client.close(ticket)?;

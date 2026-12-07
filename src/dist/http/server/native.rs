@@ -511,10 +511,7 @@ where
     QuoteFuture: Future<Output = Response> + Send + 'static,
 {
     let admission_sessions = Arc::clone(&commits.sessions);
-    let retention_sessions = Arc::clone(&commits.sessions);
     let recompute_sessions = Arc::clone(&commits.sessions);
-    let package_sessions = Arc::clone(&commits.sessions);
-    let projection_sessions = Arc::clone(&commits.sessions);
     let router = Router::new()
         .route(
             "/api/v5/native/client/admit",
@@ -523,40 +520,6 @@ where
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_add",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_package",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
-                },
-            ),
-        )
-        .route(
-            "/api/v5/native/client/retain_projection",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| {
-                    retain_projection_response(
-                        request,
-                        Arc::clone(&projection_sessions),
-                        metadata_limit,
-                    )
                 },
             ),
         )
@@ -607,11 +570,57 @@ where
                 },
             ),
         );
+    let router = native_retention_routes(router, &commits.sessions, metadata_limit);
     let router = native_worker_metadata_routes(router, commits, metadata_limit);
     routes(
         native_tree_routes(router, &commits.sessions, metadata_limit),
         handler,
     )
+}
+
+fn native_retention_routes<F: Send + Sync + 'static>(
+    router: Router<Arc<F>>,
+    sessions: &Arc<NativeSessions>,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
+    let retention_sessions = Arc::clone(sessions);
+    let package_sessions = Arc::clone(sessions);
+    let projection_sessions = Arc::clone(sessions);
+    router
+        .route(
+            "/api/v5/native/client/retain_add",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_package",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_projection",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                move |_: Arc<F>, request| {
+                    retain_projection_response(
+                        request,
+                        Arc::clone(&projection_sessions),
+                        metadata_limit,
+                    )
+                },
+            ),
+        )
 }
 
 fn native_worker_metadata_routes<F: Send + Sync + 'static>(
