@@ -2205,31 +2205,54 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
     let case = fixture.case()?;
     let compiler = which("gcc")?;
     let mut objects = Vec::new();
-    for name in ["warning-first", "warning-second", "warning-second"] {
+    for (name, client_side, expected_worker) in [
+        ("warning-first", false, true),
+        ("warning-second", false, true),
+        ("warning-second", false, false),
+        ("warning-third", true, true),
+        ("warning-third", true, false),
+    ] {
         let cwd = case.root.path().join(name);
         fs::create_dir_all(&cwd)?;
         let input = cwd.join("warning.c");
         fs::write(&input, "int f(void) { int unused = 0; return 7; }\n")?;
-        let output = sccache_command()
+        zero_stats();
+        let mut command = sccache_command();
+        command
             .arg(&compiler)
             .current_dir(&cwd)
             .args(["-g", "-Wall", "-c"])
             .arg(&input)
-            .args(["-o", "warning.o"])
-            .output()?;
-        assert!(output.status.success());
+            .args(["-o", "warning.o"]);
+        if client_side {
+            command
+                .env("SCCACHE_CONF", &case.config)
+                .env("SCCACHE_CLIENT_SIDE", "true");
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         assert!(diagnostics.contains("unused"), "{diagnostics}");
         assert!(
             diagnostics.contains(input.to_str().unwrap()),
             "{diagnostics}"
         );
-        if name == "warning-second" {
-            assert!(!diagnostics.contains("warning-first"), "{diagnostics}");
+        for other in ["warning-first", "warning-second", "warning-third"] {
+            if other != name {
+                assert!(!diagnostics.contains(other), "{diagnostics}");
+            }
         }
         objects.push(fs::read(cwd.join("warning.o"))?);
+        get_stats(move |info| {
+            assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
+            assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
+            assert_eq!(0, info.stats.dist_errors);
+        });
     }
-    assert_eq!(objects[0], objects[1]);
-    assert_eq!(objects[1], objects[2]);
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }

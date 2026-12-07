@@ -905,13 +905,12 @@ impl NativeCompilerClient {
         if !physical {
             return self.execute_once(plan, mode, retained, pool).await;
         }
-        let result = Arc::clone(&self)
+        match Arc::clone(&self)
             .execute_once(plan.clone(), mode, retained.clone(), pool)
-            .await?;
-        if result.0.source != crate::protocol::NativeBuildSource::Hit
-            || (result.0.output.stdout.is_empty() && result.0.output.stderr.is_empty())
+            .await
         {
-            return Ok(result);
+            Err(error) if error.is::<crate::dist::native::PhysicalDiagnosticsRequired>() => {}
+            result => return result,
         }
         let mut exact = plan;
         exact.spec.compiler_result = None;
@@ -976,6 +975,7 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
+                        policy.exact_diagnostics = plan.relocated_diagnostics;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -1003,6 +1003,7 @@ impl NativeCompilerClient {
                     broker::ActionSubmission {
                         spec: plan.spec,
                         mode,
+                        exact_diagnostics: plan.relocated_diagnostics,
                         inputs: plan.inputs,
                         destinations: plan.destinations,
                         retained,

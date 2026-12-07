@@ -29,8 +29,8 @@ use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
-        PreparedResult, StagedResult, failed_output, prepare_result, valid_result_batch,
-        validate_manifest, verify_destinations,
+        PhysicalDiagnosticsRequired, PreparedResult, StagedResult, failed_output, prepare_result,
+        requires_physical_diagnostics, valid_result_batch, validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -116,6 +116,7 @@ impl NativeNamespacePolicy {
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
+            exact_diagnostics: false,
         }
     }
 
@@ -244,10 +245,19 @@ fn serve_inner(
                     policy.max_metadata_bytes,
                 )?;
                 if source == NativeBuildSource::Hit {
-                    let ResultRequest::Compare(missing) =
-                        receive(inputs.stream, policy.max_metadata_bytes)?
-                    else {
-                        bail!("expected native result comparison before delivery");
+                    let missing = match receive(inputs.stream, policy.max_metadata_bytes)? {
+                        ResultRequest::Compare(missing) => missing,
+                        // The caller can decline the semantic receipt before
+                        // requesting bytes or publishing retention groups.
+                        ResultRequest::Finish => {
+                            drop(renewal);
+                            drop(delivery);
+                            send(inputs.stream, &Event::Done, policy.max_metadata_bytes)?;
+                            return Ok(());
+                        }
+                        ResultRequest::Blobs { .. } => {
+                            bail!("expected native result comparison before delivery")
+                        }
                     };
                     ensure!(
                         missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
@@ -354,6 +364,7 @@ fn serve_result_bytes(
 pub struct ActionSubmission {
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
+    pub exact_diagnostics: bool,
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -369,11 +380,16 @@ pub async fn run_action(
     let ActionSubmission {
         spec,
         mode,
+        exact_diagnostics,
         inputs,
         destinations,
         retained,
         native_descriptors,
     } = submission;
+    let build_policy = NativeBuildPolicy {
+        exact_diagnostics,
+        ..policy.build_policy(mode)
+    };
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -398,27 +414,27 @@ pub async fn run_action(
                 &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors, action),
                 &policy,
                 &spec,
-                mode,
+                &build_policy,
                 &inputs,
                 &destinations,
                 retained,
             );
-            let request = if result.is_ok() {
+            let completed = result
+                .as_ref()
+                .map_or_else(|error| error.is::<PhysicalDiagnosticsRequired>(), |_| true);
+            let request = if completed {
                 TransferRequest::NativeEnd
             } else {
                 TransferRequest::Abort
             };
             let close = connection.transfer(request);
-            match result {
-                Ok(result) => {
-                    ensure!(
-                        matches!(close?, TransferReply::Ack),
-                        "unexpected native stream end response"
-                    );
-                    Ok(result)
-                }
-                Err(error) => Err(error),
+            if completed {
+                ensure!(
+                    matches!(close?, TransferReply::Ack),
+                    "unexpected native stream end response"
+                );
             }
+            result
         })
     })
     .await;
@@ -430,7 +446,7 @@ fn run_inner(
     stream: &mut pipe::CallerStream<'_>,
     policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
-    mode: ActionMode,
+    build_policy: &NativeBuildPolicy,
     inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -445,7 +461,7 @@ fn run_inner(
         &(
             crate::server::activity::trace_context(),
             spec,
-            mode,
+            build_policy.mode,
             selected,
             retained,
         ),
@@ -470,6 +486,14 @@ fn run_inner(
         };
         match event {
             Event::Ready { source, manifest } => {
+                if requires_physical_diagnostics(spec, build_policy, source, &manifest) {
+                    send(stream, &ResultRequest::Finish, limit)?;
+                    ensure!(
+                        matches!(receive(stream, limit)?, Event::Done),
+                        "unexpected declined semantic receipt response"
+                    );
+                    return Err(PhysicalDiagnosticsRequired.into());
+                }
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
                 let (prepared, _) = prepare_result(
                     spec,
