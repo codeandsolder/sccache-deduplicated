@@ -53,6 +53,18 @@ mod broadcast;
 mod metrics;
 pub(crate) mod traces;
 
+/// A nonblocking snapshot was skipped because scheduler state was busy.
+#[derive(Debug)]
+pub struct SnapshotBusy;
+
+impl std::fmt::Display for SnapshotBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scheduler snapshot busy")
+    }
+}
+
+impl std::error::Error for SnapshotBusy {}
+
 #[derive(Clone)]
 pub(crate) struct DashboardState {
     feed: Arc<broadcast::Feed<DashboardData>>,
@@ -94,6 +106,24 @@ impl DashboardState {
                         return Ok(None);
                     }
                     make_patch(state, Some(&snapshot), Some(timestamp), sample, None)
+                }
+                Err(error) if error.is::<SnapshotBusy>() => {
+                    if !history && telemetry.is_none() {
+                        return Ok(None);
+                    }
+                    // Retain the last real sample and record the actual gap.
+                    // A single missed observation is normal; persistent
+                    // contention is visible without inventing a failure.
+                    let message = state.error.clone().or_else(|| {
+                        state
+                            .history
+                            .last()
+                            .filter(|last| last.totals.is_none())
+                            .map(|_| {
+                                "Scheduler snapshot busy; showing last successful sample".into()
+                            })
+                    });
+                    make_patch(state, None, None, sample, message)
                 }
                 Err(error) => {
                     // A change wake-up is an optional low-latency projection.
@@ -402,6 +432,35 @@ mod tests {
                 .history
                 .last()
                 .is_some_and(|sample| sample.totals.is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn busy_snapshots_preserve_history_and_recover() -> Result<()> {
+        let state = DashboardState::default();
+        state.publish(Ok(Snapshot::default()), true, None, 10)?;
+        state.publish(Err(SnapshotBusy.into()), true, None, 12)?;
+        let busy = state.snapshot();
+        assert_eq!(busy.sampled_at, Some(10));
+        assert!(busy.snapshot.is_some());
+        assert!(busy.error.is_none());
+        assert!(
+            busy.history
+                .last()
+                .is_some_and(|sample| sample.totals.is_none())
+        );
+        state.publish(Err(SnapshotBusy.into()), true, None, 14)?;
+        assert!(state.snapshot().error.is_some());
+        state.publish(Ok(Snapshot::default()), true, None, 16)?;
+        let recovered = state.snapshot();
+        assert_eq!(recovered.sampled_at, Some(16));
+        assert!(recovered.error.is_none());
+        assert!(
+            recovered
+                .history
+                .last()
+                .is_some_and(|sample| sample.totals.is_some())
         );
         Ok(())
     }

@@ -1430,10 +1430,7 @@ fn is_version_probe(args: &[OsString]) -> bool {
                 bytes
                     .strip_prefix(*prefix)
                     .is_some_and(|value| !value.is_empty())
-            }) =>
-            {
-                ()
-            }
+            }) => {}
             _ => return false,
         }
     }

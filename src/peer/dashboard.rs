@@ -1,6 +1,6 @@
 //! Read-only projection of the scheduler's authoritative state.
 use std::{
-    sync::atomic::Ordering,
+    sync::{Mutex, MutexGuard, TryLockError, atomic::Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -297,19 +297,20 @@ fn project_job(
     }
 }
 
+fn snapshot_lock<'a, T>(mutex: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::WouldBlock) => Err(sccache_dashboard::server::SnapshotBusy.into()),
+        Err(TryLockError::Poisoned(_)) => Err(anyhow!("dashboard {name} mutex poisoned")),
+    }
+}
+
 pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
-    // The dedicated dashboard sampler can wait for a coherent projection.
-    // Follow the scheduler's jobs -> servers lock order; never hold either
-    // lock across filesystem checks, sorting, telemetry or publication.
+    // Never block scheduling to serve dashboard data. Contention is a
+    // missed observation, distinct from a broken scheduler.
     let draining = scheduler.is_draining();
-    let jobs = scheduler
-        .jobs
-        .lock()
-        .map_err(|_| anyhow!("dashboard jobs mutex poisoned"))?;
-    let servers = scheduler
-        .servers
-        .lock()
-        .map_err(|_| anyhow!("dashboard servers mutex poisoned"))?;
+    let jobs = snapshot_lock(&scheduler.jobs, "jobs")?;
+    let servers = snapshot_lock(&scheduler.servers, "servers")?;
     let now = Instant::now();
     let mut snapshot = Snapshot::default();
     snapshot.totals.draining = draining;
@@ -345,10 +346,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     }
     drop(servers);
     drop(jobs);
-    let clients = scheduler
-        .dashboard_clients
-        .lock()
-        .map_err(|_| anyhow!("dashboard client registry mutex poisoned"))?;
+    let clients = snapshot_lock(&scheduler.dashboard_clients, "client registry")?;
     for (&id, (seen, rates)) in clients.iter() {
         if now.saturating_duration_since(*seen) > dist::http::HEARTBEAT_TIMEOUT {
             continue;

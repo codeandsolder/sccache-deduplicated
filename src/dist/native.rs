@@ -1187,7 +1187,7 @@ fn interrupted_http(error: &wreq::Error) -> bool {
 
 /// A scheduler has definitively rejected a lease. An interrupted or timed-out
 /// request is not evidence that the lease was released.
-#[must_use]
+#[must_use = "revoked leases must not be retried as transport errors"]
 pub fn lease_revoked(error: &anyhow::Error) -> bool {
     use crate::build_runtime::NativeLeaseRejected;
     error.downcast_ref::<NativeLeaseRejected>() == Some(&NativeLeaseRejected::Expired)
