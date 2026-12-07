@@ -404,7 +404,19 @@ allocation against resident capacity; incomplete transfers do not hold
 resident reservations. A compressed object can therefore fit even when its
 logical size exceeds the resident budget. The dashboard shows forecasts,
 verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
-package trees, fetching missing inputs only. Access frequency and recency are
+package trees, fetching missing inputs only.
+
+Opportunistic result retention is opt-in. Set `native_worker.replication.ephemeral`
+on short-lived compute peers and `native_worker.replication.max_replica_bytes`
+on persistent recipients (a positive logical closure-size bound). The scheduler
+must explicitly allow the recipient identity in `native_cache.replica_receivers`.
+The receiver verifies and retains a complete closure through the ordinary CAS
+without publishing a fabricated action receipt. It charges only missing bytes
+against its measured route costs and declines copies exceeding the cost of one
+observed execution or its existing resource budgets. No result body passes
+through the scheduler. Retention uses ordinary eviction utility and remains
+recoverable through exact owner discovery after the producing peer disappears.
+ Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
 hold admission reservations through publication; their releases are applied

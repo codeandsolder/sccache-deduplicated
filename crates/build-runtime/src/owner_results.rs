@@ -488,6 +488,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replica_retention_survives_producer_loss_without_local_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = NativeStore::open(&dir.path().join("producer"))?;
+        let destination = dir.path().join("replica");
+        let replica = NativeStore::open(&destination)?;
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(a, first.clone())?;
+        let results = OwnerResults::new(
+            ResultCatalog::open(&dir.path().join("scheduler"), 11, 64 * 1024)?,
+            fleet.clone(),
+            Duration::from_millis(10),
+            2,
+        )?;
+        let fingerprint = action("replicated-action");
+        let manifest = publish_worker(&first, &fingerprint, b"immutable result")?;
+        let committed = publish(
+            &results,
+            fingerprint.clone(),
+            manifest.clone(),
+            a,
+            None,
+            ActionMode::Reuse,
+        )
+        .await?;
+        let closure = manifest.blobs()?;
+        let root = NativeStore::replica_retention_manifest(&closure)?;
+        assert!(replica.publish_tree(&root, Vec::new()).is_err());
+        assert!(replica.lookup_tree(root.id()?)?.is_none());
+        replica.publish_tree(&root, vec![replica.stage(b"immutable result".as_slice())?])?;
+        assert!(replica.lookup(fingerprint.key()?)?.is_none());
+        assert_eq!(replica.stats()?.actions, 0);
+        drop(replica);
+        drop(committed);
+        fleet.remove(a);
+        drop(first);
+        let reopened = NativeStore::open(&destination)?;
+        fleet.add(b, reopened.clone())?;
+        let OwnerLookup::Hit(hit) = results.lookup(fingerprint.key()?).await? else {
+            anyhow::bail!("replica did not recover exact result");
+        };
+        assert_eq!(hit.worker(), b);
+        assert_eq!(hit.manifest(), &manifest);
+        assert_eq!(reopened.stats()?.actions, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn metadata_only_publication_and_owner_loss_recover_exact_result() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let scheduler = dir.path().join("scheduler");
