@@ -861,55 +861,95 @@ mod tests {
         let package = resolver.package(ws.package(&root)?, None);
         let parent = resolver.unit(package, BuildDomain::Target, BTreeSet::new(), true);
         let (sender, receiver) = mpsc::channel();
-        assert_eq!(resolver.work.pop_first(), Some(parent));
-        resolver.expand(parent, &sender)?;
-        let first = receiver.recv()?;
-        let second = receiver.recv()?;
-        assert_eq!(first.parent.dependencies[first.key.1].name, "a");
-        assert_eq!(second.parent.dependencies[second.key.1].name, "b");
-        // B completes first. The parent must not be requeued.
+        let drain = |resolver: &mut Resolver<'_, '_>| -> Result<()> {
+            for _ in 0..16 {
+                let Some(unit) = resolver.work.pop_first() else {
+                    return Ok(());
+                };
+                resolver.expand(unit, &sender)?;
+            }
+            anyhow::bail!("dependency expansion failed to converge")
+        };
+        let receive = || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .context("missing acquisition request")
+        };
+        drain(&mut resolver)?;
+        let mut requests = BTreeMap::new();
+        for _ in 0..2 {
+            let request = receive()?;
+            let name = request.parent.dependencies[request.key.1].name.clone();
+            assert!(requests.insert(name, request.key).is_none());
+        }
+        let a_key = requests.remove("a").context("missing a request")?;
+        let b_key = requests.remove("b").context("missing b request")?;
+        // Complete B while A remains pending. B's transitive dependency must
+        // proceed independently, even when A receives a late feature request.
         resolver.acquired(Acquired {
-            key: second.key,
+            key: b_key,
             result: Ok((
                 sources.immutable_manifest(&trees["b"])?,
                 Some("registry".into()),
             )),
         })?;
-        assert!(!resolver.work.contains(&parent));
-        assert_eq!(resolver.progress[parent].edges.len(), 1);
-        // A feature request arrives before A's acquisition finishes.
-        assert_eq!(
-            resolver.unit(
-                package,
-                BuildDomain::Target,
-                BTreeSet::from(["forward".into()]),
-                true
-            ),
-            parent
+        resolver.unit(
+            package,
+            BuildDomain::Target,
+            BTreeSet::from(["forward".into()]),
+            true,
         );
-        assert!(resolver.work.remove(&parent));
-        resolver.expand(parent, &sender)?;
-        assert!(receiver.try_recv().is_err());
+        drain(&mut resolver)?;
+        let request = receive()?;
+        assert_eq!(request.parent.package.name, "b");
+        assert_eq!(request.parent.dependencies[request.key.1].name, "c");
+        assert!(
+            receiver.try_recv().is_err(),
+            "in-flight acquisition was repeated"
+        );
         resolver.acquired(Acquired {
-            key: first.key,
+            key: request.key,
+            result: Ok((
+                sources.immutable_manifest(&trees["c"])?,
+                Some("registry".into()),
+            )),
+        })?;
+        resolver.acquired(Acquired {
+            key: a_key,
             result: Ok((sources.immutable_manifest(a)?, Some("registry".into()))),
         })?;
-        assert!(!resolver.work.contains(&parent));
-        assert!(resolver.waiting.is_empty());
-        let a_unit = resolver.progress[parent].edges[&(DependencyKind::Normal, "a".into())].1;
-        assert_eq!(
-            resolver.progress[a_unit].requested,
-            BTreeSet::from(["extra".into()])
+        drain(&mut resolver)?;
+        assert!(
+            receiver.try_recv().is_err(),
+            "completed acquisition was repeated"
         );
         resolver.finish_edges();
-        assert_eq!(
-            resolver.graph.units[parent]
-                .edges
-                .iter()
-                .map(|edge| edge.alias.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
+        let graph = resolver.graph;
+        assert_acquired_graph(&graph, parent)?;
+        Ok(())
+    }
+
+    fn assert_acquired_graph(graph: &Graph, parent: usize) -> Result<()> {
+        let edges = &graph.units[parent].edges;
+        assert_eq!(edges.len(), 2);
+        for edge in edges {
+            assert_eq!(graph.manifest(edge.unit).package.name, edge.alias);
+            assert_eq!(edge.kind, DependencyKind::Normal);
+            let unit = &graph.units[edge.unit];
+            match edge.alias.as_str() {
+                "a" => {
+                    assert_eq!(unit.features, BTreeSet::from([String::from("extra")]));
+                    assert_eq!(unit.edges, Vec::<Edge>::new());
+                }
+                "b" => {
+                    assert!(unit.features.is_empty());
+                    assert_eq!(unit.edges.len(), 1);
+                    assert_eq!(graph.manifest(unit.edges[0].unit).package.name, "c");
+                }
+                other => anyhow::bail!("unexpected dependency {other}"),
+            }
+        }
+        assert_eq!(graph.units.len(), 4);
         Ok(())
     }
 
