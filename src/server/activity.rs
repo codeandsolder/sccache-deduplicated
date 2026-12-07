@@ -1195,7 +1195,6 @@ pub(crate) fn scope<F: Future>(
     CURRENT.scope(Some(Arc::clone(activity)), future)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn current() -> Option<Arc<Activity>> {
     CURRENT.try_with(Clone::clone).ok().flatten()
 }
