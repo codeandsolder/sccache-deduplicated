@@ -382,6 +382,7 @@ fn request() -> Result<ActionRequest> {
     let root = empty_root();
     let id = root.id()?;
     Ok(ActionRequest {
+        early_outputs: BTreeSet::new(),
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
             schema: "test-native-v1".into(),
@@ -3167,6 +3168,202 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     );
     service.close(read, worker)?;
     service.close(ticket, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+async fn publish_test_early_artifact(
+    service: &TestService,
+    ticket: Ticket,
+    publisher: Publisher,
+    receipt: &crate::wire::EarlyArtifactReceipt,
+) -> Result<crate::TreeLease> {
+    let tree = NativeStore::blob_retention_manifest(receipt.blob)?;
+    let stage = service
+        .worker
+        .stage_expected(receipt.blob, &b"metadata"[..])?;
+    let lease = service.worker.publish_tree_pinned(&tree, vec![stage])?;
+    let mut undeclared = receipt.clone();
+    undeclared.name = "not-declared".into();
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, undeclared)
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, receipt.clone())
+            .await?
+    );
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, receipt.clone())
+            .await?
+    );
+    Ok(lease)
+}
+
+fn assert_retained_metadata(service: &TestService, blob: BlobRef) -> Result<()> {
+    let (file, encoding) = service
+        .worker
+        .open_available_physical(blob)?
+        .context("missing early content")?;
+    let mut reader = crate::BlobReader::open(file, encoding)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"metadata");
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() -> Result<()> {
+    use crate::wire::EarlyArtifactReceipt;
+    let temp = tempfile::tempdir()?;
+    let service = service(temp.path())?;
+    let owner = test_peer(3);
+    let other = test_peer(2);
+    let group = service.open_retention(owner)?;
+    let other_group = service.open_retention(other)?;
+    let mut request = request()?;
+    request.early_outputs.insert("obj".into());
+    let output = manifest(b"metadata");
+    let blob = output.outputs["obj"].test_file_blob();
+    let receipt = EarlyArtifactReceipt {
+        name: "obj".into(),
+        blob,
+        mode: 0o644,
+    };
+    for success in [true, false] {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Refresh,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected compilation");
+        };
+        let publisher = delegate_input(&service, ticket, &request, owner, 42)?;
+        let selection = BTreeSet::from(["obj".to_owned()]);
+        assert!(
+            service
+                .retain_next_early_artifact(other_group, ticket, other, selection.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .publish_early_artifact(ticket, Publisher::Client, receipt.clone())
+                .await
+                .is_err()
+        );
+        let waiting = {
+            let service = Arc::clone(&service.sessions);
+            let selection = selection.clone();
+            tokio::spawn(async move {
+                service
+                    .retain_next_early_artifact(group, ticket, owner, selection)
+                    .await
+            })
+        };
+        // A claimed digest alone is not deliverable content.
+        assert!(!waiting.is_finished());
+        if success {
+            assert!(
+                service
+                    .publish_early_artifact(ticket, publisher, receipt.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        let lease = publish_test_early_artifact(&service, ticket, publisher, &receipt).await?;
+        let seen = tokio::time::timeout(Duration::from_secs(5), waiting).await???;
+        assert_eq!(seen, Some(receipt.clone()));
+        assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
+        drop(lease);
+        assert_eq!(
+            service.retained_sources(group, owner, &[blob])?,
+            vec![test_peer(1)]
+        );
+        assert!(
+            service
+                .retained_sources(other_group, other, &[blob])
+                .is_err()
+        );
+        assert!(
+            service
+                .begin(ticket, publisher, manifest(b"different"))
+                .is_err()
+        );
+        if success {
+            service.begin(ticket, publisher, output.clone())?;
+            service.publish_worker(ticket, &output, &[(blob, b"metadata")])?;
+            assert_eq!(service.commit(ticket, publisher)?, output);
+        } else {
+            service.fail(ticket, publisher)?;
+            assert_eq!(service.status(ticket)?, NativeStatus::Failed);
+        }
+        service.close(ticket, Publisher::Client)?;
+        assert_eq!(
+            service.retained_sources(group, owner, &[blob])?,
+            vec![test_peer(1)]
+        );
+        assert_retained_metadata(&service, blob)?;
+    }
+    service.close_retention(group, owner)?;
+    service.close_retention(other_group, other)?;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_wait_finishes_without_notification_on_terminal_transition() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let service = service(temp.path())?;
+    let owner = test_peer(3);
+    let group = service.open_retention(owner)?;
+    let mut request = request()?;
+    request.early_outputs.insert("obj".into());
+    for failure in [true, false] {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Refresh,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected compilation");
+        };
+        let publisher = delegate_input(&service, ticket, &request, owner, 43)?;
+        let waiting = {
+            let service = Arc::clone(&service.sessions);
+            tokio::spawn(async move {
+                service
+                    .retain_next_early_artifact(
+                        group,
+                        ticket,
+                        owner,
+                        BTreeSet::from(["obj".to_owned()]),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        if failure {
+            service.fail(ticket, publisher)?;
+        } else {
+            service.begin(ticket, publisher, manifest(b"final"))?;
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiting).await???,
+            None
+        );
+        service.close(ticket, Publisher::Client)?;
+    }
+    service.close_retention(group, owner)?;
     drop(service);
     Ok(())
 }

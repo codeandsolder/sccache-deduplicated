@@ -23,6 +23,7 @@ use crate::{
 fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -2473,6 +2474,7 @@ impl DirectUploadFixture<'_> {
 
 fn admit_empty_action(
     client: &NativeCacheClient,
+    early: bool,
 ) -> Result<(
     crate::build_runtime::wire::Ticket,
     crate::build_runtime::wire::Ticket,
@@ -2489,7 +2491,10 @@ fn admit_empty_action(
     };
     let offered = client.offer_tree(&root)?;
     client.commit_tree(offered.ticket)?;
-    let spec = action(&root)?;
+    let mut spec = action(&root)?;
+    if early {
+        spec.early_outputs.insert("obj".into());
+    }
     let NativeAdmission::Compile { ticket } = client.admit(
         None,
         &spec,
@@ -2504,6 +2509,87 @@ fn admit_empty_action(
         ScheduleReply::Assigned(_)
     ));
     Ok((ticket, offered.ticket))
+}
+
+#[test]
+fn http_early_receipt_retains_bytes_independently_of_action() -> Result<()> {
+    use crate::build_runtime::wire::EarlyArtifactReceipt;
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let (ticket, offered) = admit_empty_action(&client, true)?;
+        let group = client.open_retention()?;
+        let bytes = b"early metadata";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let receipt = EarlyArtifactReceipt {
+            name: "obj".into(),
+            blob,
+            mode: 0o644,
+        };
+        let tree = NativeStore::blob_retention_manifest(blob)?;
+        let staged = endpoint.worker_store.stage_expected(blob, &bytes[..])?;
+        let lease = endpoint
+            .worker_store
+            .publish_tree_pinned(&tree, vec![staged])?;
+        assert!(
+            crate::http_client::io_runtime()?
+                .block_on(
+                    worker
+                        .clone()
+                        .for_worker(JobId(43))
+                        .publish_early_artifact(ticket, receipt.clone())
+                )
+                .is_err()
+        );
+        let observed =
+            observe_delayed_early_receipt(endpoint, &worker, ticket, group, receipt.clone())?;
+        assert_eq!(observed, Some(receipt));
+        assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
+        drop(lease);
+        worker.fail(ticket)?;
+        client.close(ticket)?;
+        let mut actual = Vec::new();
+        client
+            .download_retained(group, blob)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        client.close_retention(group)?;
+        client.close_tree(offered)?;
+        Ok(())
+    })
+}
+
+// A passive watch has the action's lifetime, not the short RPC deadline.
+fn observe_delayed_early_receipt(
+    endpoint: &TestEndpoint,
+    worker: &NativeCacheClient,
+    ticket: Ticket,
+    group: Ticket,
+    receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
+) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+    let watcher = NativeCacheClient::new(
+        &endpoint.url,
+        Arc::clone(&endpoint.client),
+        Duration::from_millis(25),
+        1024 * 1024,
+    )?;
+    let worker = worker.clone();
+    crate::http_client::io_runtime()?.block_on(async {
+        let (observed, published) = tokio::join!(
+            watcher.retain_early_artifact(group, ticket, "obj", Duration::from_secs(5)),
+            async move {
+                // Deliberately exceed the ordinary RPC budget while the
+                // action is still live, then publish through the worker API.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                worker.publish_early_artifact(ticket, receipt).await
+            }
+        );
+        assert!(published?);
+        observed
+    })
 }
 
 fn publish_append_fixture(
@@ -2660,7 +2746,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         let traffic_before = scheduler_body_bytes(network);
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
-        let (ticket, offered) = admit_empty_action(&client)?;
+        let (ticket, offered) = admit_empty_action(&client, false)?;
         let blob = |bytes: &[u8]| BlobRef {
             id: ContentId::of(bytes),
             size: bytes.len() as u64,
@@ -2697,7 +2783,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         assert_eq!(sessions.results().stats()?.entries, 0);
         client.close(ticket)?;
         client.close_tree(offered)?;
-        let (ticket, offered) = admit_empty_action(&client)?;
+        let (ticket, offered) = admit_empty_action(&client, false)?;
         publish_fixture_result(
             &endpoint.worker_store,
             &manifest,

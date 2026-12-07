@@ -15,7 +15,7 @@ dynamic-library exception that switches compiler results to exact identity.
 ## Diagnostic evidence
 
 Use native action trace key evidence (`sccache.key.*` and
-`rust-input-details-v1`) to compare actual frontend identities and input roles.
+`c-input-details-v4`, `rust-input-details-v4`) to compare actual frontend identities and input roles.
 Compare the worker-owned native result manifests to establish output equality;
 the retired ZIP cache and its shadow JSONL analyzer are not part of this model.
 
