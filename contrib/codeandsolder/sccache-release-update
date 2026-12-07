@@ -331,25 +331,34 @@ latest_release() {
         printf '%s|\n' "$SCCACHE_AUTOUPDATE_TAG"
         return
     fi
-    curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    local releases selected
+    if ! releases="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
         -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" \
-        "$api/releases?per_page=50" |
-    python3 -c 'import json,sys
-prefix=sys.argv[1]
-required={"sccache-linux-x86_64-v2","SHA256SUMS","build.txt"}
-eligible=[r for r in json.load(sys.stdin)
-          if not r.get("draft") and not r.get("prerelease")
-          and r.get("tag_name","").startswith(prefix)
-          and required <= {a.get("name") for a in r.get("assets",[])}
-          and not any(a.get("name") == "sccache-dist-linux-x86_64-v2" for a in r.get("assets",[]))]
-if not eligible:
-    raise SystemExit("no eligible sccache CI release found")
-eligible.sort(key=lambda r:r.get("published_at") or "", reverse=True)
-r=eligible[0]
-print("{}|{}".format(r["tag_name"], r.get("published_at") or ""))' "$TAG_PREFIX"
+        "$api/releases?per_page=50")"; then
+        echo 'sccache-release-update: release metadata request failed; keeping installed release' >&2
+        return 1
+    fi
+    if ! selected="$(jq -er --arg prefix "$TAG_PREFIX" '
+        if type != "array" then error("release response is not an array") else . end
+        | map(select(
+            (.draft | not) and (.prerelease | not)
+            and (.tag_name | startswith($prefix))
+            and ([.assets[].name] as $assets
+                | (["sccache-linux-x86_64-v2", "SHA256SUMS", "build.txt"] - $assets | length == 0)
+                and ($assets | index("sccache-dist-linux-x86_64-v2") | not))
+        ))
+        | sort_by(.published_at // "") | last
+        | if . == null then error("no eligible sccache CI release found") else . end
+        | "\(.tag_name)|\(.published_at // "")"
+    ' <<< "$releases")"; then
+        echo 'sccache-release-update: no usable release metadata; keeping installed release' >&2
+        return 1
+    fi
+    printf '%s\n' "$selected"
 }
 
-IFS='|' read -r tag published_at < <(latest_release)
+release_selection="$(latest_release)"
+IFS='|' read -r tag published_at <<< "$release_selection"
 [[ "$tag" == "$TAG_PREFIX"* ]] || {
     echo "sccache-release-update: invalid release tag: $tag" >&2
     exit 1

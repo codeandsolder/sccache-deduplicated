@@ -1400,6 +1400,46 @@ fn dependency_forwarding_only(kind: CCompilerKind, forwarded: &[(OsString, bool)
     operand.is_none()
 }
 
+// Driver version probes may include target selectors but must not contain
+// input files, stdin, forwarded options or options with unrelated operands.
+fn is_version_probe(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    let mut version = false;
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        match bytes {
+            b"--version" | b"-v" | b"-V" | b"-qversion" | b"-version" => version = true,
+            b"-m32" | b"-m64" | b"-mx32" => (),
+            b"-target" | b"--target" | b"--sysroot" | b"-arch" => {
+                if !args.next().is_some_and(|value| {
+                    let bytes = value.as_encoded_bytes();
+                    !bytes.is_empty() && !bytes.starts_with(b"-") && !bytes.starts_with(b"@")
+                }) {
+                    return false;
+                }
+            }
+            _ if [
+                b"--target=".as_slice(),
+                b"--sysroot=",
+                b"-march=",
+                b"-mcpu=",
+                b"-mtune=",
+            ]
+            .iter()
+            .any(|prefix| {
+                bytes
+                    .strip_prefix(*prefix)
+                    .is_some_and(|value| !value.is_empty())
+            }) =>
+            {
+                ()
+            }
+            _ => return false,
+        }
+    }
+    version
+}
+
 /// Recognize explicit no-codegen driver queries before the compilation
 /// parser rejects them. Parse option operands, so an output filename or
 /// a forwarded option named "-E" is not mistaken for preprocessing.
@@ -1409,6 +1449,9 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         clang,
         gcc::{self, ArgData},
     };
+    if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) && is_version_probe(args) {
+        return true;
+    }
     if args.len() == 1 {
         let arg = args[0].to_string_lossy();
         return matches!(

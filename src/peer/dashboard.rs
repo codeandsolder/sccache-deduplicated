@@ -298,16 +298,18 @@ fn project_job(
 }
 
 pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
-    // Filesystem checks and ordering work must not hold the scheduler mutexes.
+    // The dedicated dashboard sampler can wait for a coherent projection.
+    // Follow the scheduler's jobs -> servers lock order; never hold either
+    // lock across filesystem checks, sorting, telemetry or publication.
     let draining = scheduler.is_draining();
     let jobs = scheduler
         .jobs
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard jobs lock unavailable: {error}"))?;
+        .lock()
+        .map_err(|_| anyhow!("dashboard jobs mutex poisoned"))?;
     let servers = scheduler
         .servers
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard servers lock unavailable: {error}"))?;
+        .lock()
+        .map_err(|_| anyhow!("dashboard servers mutex poisoned"))?;
     let now = Instant::now();
     let mut snapshot = Snapshot::default();
     snapshot.totals.draining = draining;
@@ -345,8 +347,8 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     drop(jobs);
     let clients = scheduler
         .dashboard_clients
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard client registry unavailable: {error}"))?;
+        .lock()
+        .map_err(|_| anyhow!("dashboard client registry mutex poisoned"))?;
     for (&id, (seen, rates)) in clients.iter() {
         if now.saturating_duration_since(*seen) > dist::http::HEARTBEAT_TIMEOUT {
             continue;

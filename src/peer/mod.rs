@@ -3341,6 +3341,37 @@ mod scheduler_tests {
     }
 
     #[cfg(feature = "scheduler-dashboard")]
+    #[test]
+    fn dashboard_snapshot_waits_for_scheduler_state() -> Result<()> {
+        let scheduler = Scheduler::new();
+        // Exercise real sampler contention without a scheduler mutation or
+        // synthetic failure. A busy scheduler must not produce an error.
+        std::thread::scope(|scope| {
+            let jobs = scheduler.jobs.lock().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let scheduler = &scheduler;
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                result_tx
+                    .send(scheduler.handle_dashboard_snapshot())
+                    .unwrap();
+            });
+            started_rx.recv()?;
+            let premature = result_rx.recv_timeout(Duration::from_millis(100));
+            drop(jobs);
+            assert!(matches!(
+                premature,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            let snapshot = result_rx.recv_timeout(Duration::from_secs(5))??;
+            assert!(snapshot.jobs.is_empty());
+            assert!(snapshot.workers.is_empty());
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "scheduler-dashboard")]
     fn assert_example_crate_dashboard(scheduler: &Scheduler) -> Result<()> {
         let snapshot = scheduler.handle_dashboard_snapshot()?;
         let job = &snapshot.jobs[0];

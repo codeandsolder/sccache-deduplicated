@@ -981,7 +981,8 @@ impl NativeCompilerClient {
                 )
                 .await
             }
-        }?;
+        }
+        .context(crate::errors::DistributedActionError)?;
         let result = if let Some(provenance) = provenance
             && result.output.status.success()
         {
