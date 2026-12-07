@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    os::unix::{ffi::OsStrExt, process::ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
 };
 
@@ -127,6 +127,7 @@ fn prepare_stdin(
     source: Option<PathBuf>,
     inputs: &mut Vec<PreparedTree>,
     physical_inputs: &mut Vec<PathBuf>,
+    check: &mut crate::build_runtime::Checkpoint<'_>,
 ) -> Result<Option<CommandInput>> {
     let stdin = source
         .map(|source| -> Result<_> {
@@ -135,7 +136,7 @@ fn prepare_stdin(
             let source = base.join(source).canonicalize()?;
             physical_inputs.push(source.clone());
             input.add_file(path.clone(), source, MappedMetadata::Preserve)?;
-            let tree = input.prepare()?;
+            let tree = input.prepare_checked(check)?;
             let Some(TreeEntry::File { blob, .. }) = tree.manifest().entries.get(&path) else {
                 anyhow::bail!("stdin is not a regular file");
             };
@@ -150,7 +151,37 @@ fn prepare_stdin(
     Ok(stdin)
 }
 
-fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, Option<PathBuf>)> {
+fn prepare_outputs(
+    base: &Path,
+    declared: BTreeMap<String, DeclaredOutput>,
+) -> Result<(BTreeMap<String, OutputSpec>, BTreeMap<String, PathBuf>)> {
+    let mut outputs = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    for (name, output) in declared {
+        ensure!(
+            matches!(output.kind, OutputKind::File | OutputKind::Tree),
+            "command actions require complete file or tree outputs"
+        );
+        let path = sandbox_path(output.path)?;
+        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
+        outputs.insert(
+            name,
+            OutputSpec {
+                path,
+                required: output.required,
+                kind: output.kind,
+            },
+        );
+    }
+    Ok((outputs, destinations))
+}
+
+fn prepare(
+    declaration: Declaration,
+    base: &Path,
+    check: &mut crate::build_runtime::Checkpoint<'_>,
+) -> Result<(ActionSubmission, Option<PathBuf>)> {
+    check()?;
     ensure!(
         declaration.reproducible && !declaration.platform_contract.is_empty(),
         "native action requires an explicit reproducibility and platform declaration"
@@ -180,7 +211,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
         physical_inputs.push(source.clone());
         let tree = PreparedTree::capture_directory(
             &File::open(&source).with_context(|| format!("open input {}", source.display()))?,
-            &mut || Ok(()),
+            check,
             |_, _| Ok(None),
         )?;
         let tree = match mount.timestamps {
@@ -190,26 +221,15 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
         mounts.insert(target, tree.id());
         inputs.push(tree);
     }
-    let mut outputs = BTreeMap::new();
-    let mut destinations = BTreeMap::new();
-    for (name, output) in declaration.outputs {
-        ensure!(
-            matches!(output.kind, OutputKind::File | OutputKind::Tree),
-            "command actions require complete file or tree outputs"
-        );
-        let path = sandbox_path(output.path)?;
-        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
-        outputs.insert(
-            name,
-            OutputSpec {
-                path,
-                required: output.required,
-                kind: output.kind,
-            },
-        );
-    }
-    let stdin = prepare_stdin(base, declaration.stdin, &mut inputs, &mut physical_inputs)?;
-    let root = skeleton.prepare()?;
+    let (outputs, destinations) = prepare_outputs(base, declaration.outputs)?;
+    let stdin = prepare_stdin(
+        base,
+        declaration.stdin,
+        &mut inputs,
+        &mut physical_inputs,
+        check,
+    )?;
+    let root = skeleton.prepare_checked(check)?;
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
     let spec = ExecutionSpec {
@@ -255,37 +275,30 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
 
 fn run(path: &Path) -> Result<i32> {
     let path = path.canonicalize()?;
-    let declaration = serde_json::from_reader(File::open(&path)?)?;
-    let (submission, receipt) = prepare(
-        declaration,
-        path.parent().context("missing manifest parent")?,
-    )?;
-    let fingerprint = submission.spec.action_request()?.action_fingerprint()?;
-    let key = fingerprint.key()?;
+    let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
     let identity = CompileIdentity {
         client_pid: std::process::id(),
-        exe: std::ffi::OsStr::from_bytes(submission.spec.command.executable.as_bytes()).to_owned(),
-        cwd: std::ffi::OsStr::from_bytes(submission.spec.command.cwd.as_bytes()).to_owned(),
+        exe: declaration.executable.as_str().into(),
+        cwd: declaration.cwd.as_str().into(),
     };
     let address = crate::commands::get_addr();
     let connection = connect_to_server(&address).context("managed native daemon required")?;
     let observer = CompileObserver::connect(&address, &identity)?;
-    let result = crate::http_client::io_runtime()?.block_on(observer.run(async {
+    let runtime = crate::http_client::io_runtime()?;
+    let (result, key, receipt) = runtime.block_on(observer.run(async {
+        use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
         let session = IpcSession::connect(connection).await?;
-        crate::server::activity::key_evidence(
-            &fingerprint.schema,
-            blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
-            fingerprint
-                .components
-                .iter()
-                .map(|(name, digest)| {
-                    (
-                        name.as_str(),
-                        blake3::Hash::from_bytes(digest.0).to_hex().to_string(),
-                    )
-                })
-                .collect(),
-        );
+        activity::phase(Phase::HashInputs);
+        let (submission, receipt) = crate::compiler::preparation::blocking(runtime, move || {
+            let _capture = TraceInterval::new(IntervalKind::MappedInputCapture);
+            prepare(
+                declaration,
+                path.parent().context("missing manifest parent")?,
+                &mut crate::compiler::preparation::checkpoint,
+            )
+        })
+        .await??;
+        let (_, key) = crate::server::activity::record_action_fingerprint(&submission.spec)?;
         let started = std::time::Instant::now();
         let result = session.run_declared_action(submission).await?;
         let report = crate::server::activity::native_stage(NativeCompileReport {
@@ -302,7 +315,7 @@ fn run(path: &Path) -> Result<i32> {
             result.output.status.signal(),
             &result.output.stderr,
         );
-        Ok(result)
+        Ok((result, key, receipt))
     }))?;
     std::io::stdout().lock().write_all(&result.output.stdout)?;
     std::io::stderr().lock().write_all(&result.output.stderr)?;
@@ -370,7 +383,7 @@ mod tests {
     }
 
     fn key(declaration: Declaration, base: &Path) -> Result<crate::build_runtime::ActionKey> {
-        prepare(declaration, base)?
+        prepare(declaration, base, &mut || Ok(()))?
             .0
             .spec
             .action_request()?
@@ -427,8 +440,15 @@ mod tests {
         assert_ne!(baseline()?, negative);
         let mut changed = declaration("relocated", "different-output")?;
         changed.reproducible = false;
-        assert!(prepare(changed, base).is_err());
-        assert!(prepare(declaration("relocated", "relocated/input")?, base).is_err());
+        assert!(prepare(changed, base, &mut || Ok(())).is_err());
+        assert!(
+            prepare(
+                declaration("relocated", "relocated/input")?,
+                base,
+                &mut || Ok(())
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

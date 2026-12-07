@@ -1459,6 +1459,27 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
     });
 }
 
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) fn record_action_fingerprint(
+    spec: &crate::build_runtime::ExecutionSpec,
+) -> Result<(
+    crate::build_runtime::ActionFingerprint,
+    crate::build_runtime::ActionKey,
+)> {
+    let fingerprint = spec.action_request()?.action_fingerprint()?;
+    let key = fingerprint.key()?;
+    key_evidence(
+        &fingerprint.schema,
+        blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
+        fingerprint
+            .components
+            .iter()
+            .map(|(name, digest)| (name.as_str(), digest.to_hex()))
+            .collect(),
+    );
+    Ok((fingerprint, key))
+}
+
 /// Retain the completed stage in the executor's bounded observation history,
 /// including successful stages of a request that later fails.
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
