@@ -23,9 +23,9 @@ pub struct PlanNode {
 
 #[derive(Debug, Clone)]
 pub enum PlanAction {
-    /// A logical dependency with no process (for example an overridden
-    /// build script whose outputs are already supplied by configuration).
-    Noop,
+    /// An explicitly configured result needs a fresh output directory, but
+    /// no executable or captured process streams.
+    CreateDirectory { path: BuildPath },
     /// Use the normal sccache compiler frontend and admission path.
     Compile { command: CommandSpec },
     /// A build script owns a fresh generated tree and two captured streams.
@@ -174,7 +174,18 @@ impl PlanNode {
             );
         }
         match &self.action {
-            PlanAction::Noop => {}
+            PlanAction::CreateDirectory { path } => {
+                ensure!(
+                    outputs.len() == 1 && outputs.contains(path),
+                    "directory action must declare exactly its directory"
+                );
+                ensure!(
+                    self.directories
+                        .iter()
+                        .all(|directory| !directory.within(path.as_bytes())),
+                    "directory action must not be precreated"
+                );
+            }
             PlanAction::Compile { command } | PlanAction::Process { command, .. } => {
                 command.validate_plan()?;
             }
@@ -213,6 +224,28 @@ mod tests {
 
     fn path(bytes: &[u8]) -> Result<BuildPath> {
         BuildPath::new(bytes.to_vec())
+    }
+
+    #[test]
+    fn directory_action_requires_one_fresh_output() -> Result<()> {
+        let directory = path(b"/lease/out")?;
+        let mut node = PlanNode {
+            label: "configured script output".into(),
+            dependencies: vec![],
+            estimated_cost: 1,
+            directories: vec![path(b"/lease")?],
+            required_outputs: vec![directory.clone()],
+            action: PlanAction::CreateDirectory {
+                path: directory.clone(),
+            },
+        };
+        node.validate()?;
+        node.directories.push(directory);
+        assert!(node.validate().is_err());
+        node.directories.pop();
+        node.required_outputs.push(path(b"/other")?);
+        assert!(node.validate().is_err());
+        Ok(())
     }
 
     #[test]

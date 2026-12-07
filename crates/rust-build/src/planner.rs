@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Debug)]
@@ -32,7 +32,7 @@ enum Action {
     },
     Script {
         unit: usize,
-        compiler: usize,
+        execution: ScriptExecution,
     },
     Publish {
         compiler: usize,
@@ -46,6 +46,17 @@ enum Action {
         unit: usize,
         target: usize,
         test: bool,
+    },
+}
+
+#[derive(Debug)]
+enum ScriptExecution {
+    Process {
+        compiler: usize,
+    },
+    Configured {
+        target: usize,
+        output: Arc<ScriptOutput>,
     },
 }
 
@@ -149,9 +160,13 @@ type SelectedTarget = (usize, usize, usize, bool);
 
 /// Concrete execution state belongs only to actions in the selected closure.
 struct ScriptState {
+    out: PathBuf,
+    capture: Option<ScriptCapture>,
+}
+
+struct ScriptCapture {
     stdout: PathBuf,
     stderr: PathBuf,
-    out: PathBuf,
     result: OnceLock<Box<ScriptOutput>>,
 }
 
@@ -591,7 +606,7 @@ impl<'a> Planner<'a> {
     }
 
     fn allocate(&mut self) -> Result<()> {
-        self.allocate_dependency_units();
+        self.allocate_dependency_units()?;
         if self.options.mode == Mode::Doc {
             return self.allocate_docs();
         }
@@ -614,7 +629,12 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn allocate_dependency_units(&mut self) {
+    fn allocate_dependency_units(&mut self) -> Result<()> {
+        let host_overrides = self.settings.script_overrides(&self.toolchain.host)?;
+        let distinct_target = (self.toolchain.target.triple != self.toolchain.host.triple)
+            .then(|| self.settings.script_overrides(&self.toolchain.target))
+            .transpose()?;
+        let target_overrides = distinct_target.as_ref().unwrap_or(&host_overrides);
         for unit in 0..self.graph.units.len() {
             let manifest = self.unit_manifest(unit);
             let library = manifest
@@ -629,18 +649,53 @@ impl<'a> Planner<'a> {
                 self.libraries[unit] = Some(self.compile(unit, target, false, false));
             }
             if let Some(target) = script {
-                let compiler = self.compile(unit, target, false, true);
+                let overrides = if self.host(unit, false) {
+                    &host_overrides
+                } else {
+                    target_overrides
+                };
+                let configured = self
+                    .unit_manifest(unit)
+                    .package
+                    .links
+                    .as_ref()
+                    .and_then(|links| overrides.get(links))
+                    .map(Arc::clone);
+                let (execution, deps) = configured.map_or_else(
+                    || {
+                        let compiler = self.compile(unit, target, false, true);
+                        (
+                            ScriptExecution::Process { compiler },
+                            BTreeSet::from([compiler]),
+                        )
+                    },
+                    |output| {
+                        (
+                            ScriptExecution::Configured { target, output },
+                            BTreeSet::new(),
+                        )
+                    },
+                );
                 let index = self.nodes.len();
-                let label = format!("{} build script run", self.unit_manifest(unit).package.name);
+                let label = format!(
+                    "{} {}",
+                    self.unit_manifest(unit).package.name,
+                    if matches!(&execution, ScriptExecution::Configured { .. }) {
+                        "configured build script"
+                    } else {
+                        "build script run"
+                    }
+                );
                 self.nodes.push(Node {
-                    action: Action::Script { unit, compiler },
-                    deps: BTreeSet::from([compiler]),
+                    action: Action::Script { unit, execution },
+                    deps,
                     outputs: Vec::new(),
                     label,
                 });
                 self.scripts[unit] = Some(index);
             }
         }
+        Ok(())
     }
 
     fn selects(&self, unit: usize, target: &Target) -> bool {
@@ -980,7 +1035,10 @@ impl<'a> Planner<'a> {
                         }
                     }
                 }
-                Action::Script { unit, .. } => {
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { .. },
+                } => {
                     for edge in &self.graph.units[unit].edges {
                         if edge.kind != DependencyKind::Dev
                             && let Some(script) = self.scripts[edge.unit]
@@ -1008,7 +1066,12 @@ impl<'a> Planner<'a> {
                         deps.insert(lib);
                     }
                 }
-                Action::Publish { .. } | Action::Run { .. } => {}
+                Action::Script {
+                    execution: ScriptExecution::Configured { .. },
+                    ..
+                }
+                | Action::Publish { .. }
+                | Action::Run { .. } => {}
             }
             self.nodes[index].deps = deps;
         }
@@ -1077,23 +1140,43 @@ impl<'a> Planner<'a> {
         Ok(outputs)
     }
 
-    fn lower_script(&mut self, unit: usize, compiler: usize) -> Result<Vec<PathBuf>> {
-        self.cache_profile(unit, false)?;
-        let directory = self
-            .intermediate
-            .join("scripts")
-            .join(self.compiler_tag(compiler)?);
-        let state = ScriptState {
-            stdout: directory.join("stdout"),
-            stderr: directory.join("stderr"),
-            out: directory.join("out"),
-            result: OnceLock::new(),
+    fn lower_script(&mut self, index: usize) -> Result<Vec<PathBuf>> {
+        let Action::Script { unit, .. } = self.nodes[index].action else {
+            bail!("not a script action");
         };
-        let outputs = vec![
-            state.out.clone(),
-            state.stdout.clone(),
-            state.stderr.clone(),
-        ];
+        self.cache_profile(unit, false)?;
+        let Action::Script { ref execution, .. } = self.nodes[index].action else {
+            bail!("not a script action");
+        };
+        let (tag, process) = match execution {
+            ScriptExecution::Process { compiler } => {
+                (self.compiler_tag(*compiler)?.to_owned(), true)
+            }
+            ScriptExecution::Configured { target, .. } => (
+                self.compile_tag(
+                    unit,
+                    self.target(unit, *target),
+                    false,
+                    false,
+                    self.host(unit, false),
+                    self.profile(unit, false)?,
+                )?,
+                false,
+            ),
+        };
+        let directory = self.intermediate.join("scripts").join(tag);
+        let out = directory.join("out");
+        let mut outputs = vec![out.clone()];
+        let capture = process.then(|| {
+            let capture = ScriptCapture {
+                stdout: directory.join("stdout"),
+                stderr: directory.join("stderr"),
+                result: OnceLock::new(),
+            };
+            outputs.extend([capture.stdout.clone(), capture.stderr.clone()]);
+            capture
+        });
+        let state = ScriptState { out, capture };
         ensure!(
             self.script_states.insert(unit, state).is_none(),
             "duplicate script action for unit {unit}"
@@ -1106,7 +1189,7 @@ impl<'a> Planner<'a> {
         for index in readiness.reverse_topological().rev() {
             let outputs = match self.nodes[index].action {
                 Action::Compile { .. } => self.lower_compiler(index)?,
-                Action::Script { unit, compiler } => self.lower_script(unit, compiler)?,
+                Action::Script { .. } => self.lower_script(index)?,
                 Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len())
                     .map(|ordinal| self.publication_destination(compiler, ordinal))
                     .collect::<Result<_>>()?,
@@ -1178,7 +1261,10 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|node| match node.action {
                 Action::Compile { .. } => 10,
-                Action::Script { .. } => 5,
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                } => 5,
                 _ => 1,
             })
             .collect::<Vec<_>>();
@@ -1209,19 +1295,35 @@ impl<'a> Planner<'a> {
             .map(|state| state.out.as_path())
     }
 
+    fn script_capture(&self, unit: usize) -> Result<&ScriptCapture> {
+        self.script_state(unit)?
+            .capture
+            .as_ref()
+            .context("configured script has no process capture")
+    }
+
     fn script_result(&self, unit: usize) -> Result<Option<&ScriptOutput>> {
-        if self.scripts[unit].is_none() {
+        let Some(index) = self.scripts[unit] else {
             return Ok(None);
+        };
+        let Action::Script { execution, .. } = &self.nodes[index].action else {
+            bail!("invalid script action");
+        };
+        match execution {
+            ScriptExecution::Configured { output, .. } => Ok(Some(output)),
+            ScriptExecution::Process { .. } => Ok(Some(
+                self.script_capture(unit)?
+                    .result
+                    .get()
+                    .map(Box::as_ref)
+                    .with_context(|| {
+                        format!(
+                            "build script for {} has not completed",
+                            self.unit_manifest(unit).package.name
+                        )
+                    })?,
+            )),
         }
-        let state = self.script_state(unit)?;
-        Ok(Some(state.result.get().map(Box::as_ref).with_context(
-            || {
-                format!(
-                    "build script for {} has not completed",
-                    self.unit_manifest(unit).package.name
-                )
-            },
-        )?))
     }
 
     fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
@@ -1747,18 +1849,17 @@ impl<'a> Planner<'a> {
     }
 
     fn script_features(&self, unit: usize, env: &mut BTreeMap<OsString, OsString>) {
-        if !self.graph.units[unit].features.is_empty() {
-            env.insert(
-                "CARGO_CFG_FEATURE".into(),
-                self.graph.units[unit]
-                    .features
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
-                    .into(),
-            );
-        }
+        // Cargo exports the feature cfg even for an empty feature set.
+        env.insert(
+            "CARGO_CFG_FEATURE".into(),
+            self.graph.units[unit]
+                .features
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+                .into(),
+        );
         for feature in &self.graph.units[unit].features {
             env.insert(
                 format!("CARGO_FEATURE_{}", envify(feature)).into(),
@@ -1768,12 +1869,9 @@ impl<'a> Planner<'a> {
     }
 
     fn script_action(&self, unit: usize, compiler: usize) -> Result<PlanAction> {
-        let ScriptState {
-            stdout,
-            stderr,
-            out,
-            ..
-        } = self.script_state(unit)?;
+        let state = self.script_state(unit)?;
+        let out = &state.out;
+        let ScriptCapture { stdout, stderr, .. } = self.script_capture(unit)?;
         let manifest = self.unit_manifest(unit);
         let target = manifest
             .targets
@@ -1903,7 +2001,16 @@ impl<'a> Planner<'a> {
         let node = self.nodes.get(index).context("unknown build action")?;
         let action = match &node.action {
             Action::Compile { .. } => self.compile_action(index)?,
-            Action::Script { unit, compiler } => self.script_action(*unit, *compiler)?,
+            Action::Script {
+                unit,
+                execution: ScriptExecution::Process { compiler },
+            } => self.script_action(*unit, *compiler)?,
+            Action::Script {
+                unit,
+                execution: ScriptExecution::Configured { .. },
+            } => PlanAction::CreateDirectory {
+                path: path(&self.script_state(*unit)?.out)?,
+            },
             Action::Publish { compiler } => PlanAction::Publish {
                 artifacts: self.nodes[*compiler]
                     .outputs
@@ -1959,8 +2066,14 @@ impl<'a> Planner<'a> {
     pub fn complete(&self, index: usize, completion: PlanCompletion) -> Result<()> {
         let node = self.nodes.get(index).context("unknown build action")?;
         match (&node.action, completion) {
-            (Action::Script { unit, .. }, PlanCompletion::BuildScript(completed)) => {
-                let result = &self.script_state(*unit)?.result;
+            (
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { .. },
+                },
+                PlanCompletion::BuildScript(completed),
+            ) => {
+                let result = &self.script_capture(*unit)?.result;
                 ensure!(
                     result.get().is_none(),
                     "build script completed twice: {}",
@@ -1979,7 +2092,13 @@ impl<'a> Planner<'a> {
                     eprintln!("warning: {}: {warning}", node.label);
                 }
             }
-            (Action::Script { .. }, PlanCompletion::Finished)
+            (
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                },
+                PlanCompletion::Finished,
+            )
             | (_, PlanCompletion::BuildScript(_)) => {
                 bail!("completion does not match {}", node.label)
             }
@@ -2000,6 +2119,9 @@ fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
         LinkScope::Cdylib => target.crate_types.iter().any(|t| t == "cdylib"),
     }
 }
+
+#[cfg(test)]
+mod configured_scripts_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2341,15 +2463,16 @@ default-run = "shared"
             bail!("not a script action");
         };
         let state = planner.script_state(*unit)?;
-        let stdout = &state.stdout;
+        let capture = planner.script_capture(*unit)?;
+        let stdout = &capture.stdout;
         fs::create_dir_all(&state.out)?;
-        fs::write(&state.stderr, b"")?;
+        fs::write(&capture.stderr, b"")?;
         let completion = || -> Result<PlanCompletion> {
             Ok(PlanCompletion::BuildScript(
                 sccache_build::ScriptCompletion {
                     tree: fs::File::open(&state.out)?,
                     stdout: fs::File::open(stdout)?,
-                    stderr: fs::File::open(&state.stderr)?,
+                    stderr: fs::File::open(&capture.stderr)?,
                 },
             ))
         };
@@ -2439,8 +2562,12 @@ default-run = "shared"
         while let Some(index) = ready.take_ready() {
             let node = &planner.nodes[index];
             assert!(node.deps.iter().all(|dep| seen.contains(dep)));
-            if let Action::Script { unit, .. } = node.action {
-                let stdout = &planner.script_state(unit)?.stdout;
+            if let Action::Script {
+                unit,
+                execution: ScriptExecution::Process { .. },
+            } = node.action
+            {
+                let stdout = &planner.script_capture(unit)?.stdout;
                 fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
                 fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
             }
@@ -2475,7 +2602,13 @@ default-run = "shared"
                         .all(|p| seen.contains(p))
                 );
             }
-            if matches!(node.action, Action::Script { .. }) {
+            if matches!(
+                node.action,
+                Action::Script {
+                    execution: ScriptExecution::Process { .. },
+                    ..
+                }
+            ) {
                 assert_script_completion(planner, index)?;
             } else {
                 planner.complete(index, PlanCompletion::Finished)?;
@@ -2521,7 +2654,10 @@ default-run = "shared"
                         )?
                     );
                 }
-                Action::Script { unit, compiler } => {
+                Action::Script {
+                    unit,
+                    execution: ScriptExecution::Process { compiler },
+                } => {
                     profiles.insert(planner.profile_key(unit, false));
                     scripts.insert(unit);
                     let expected = planner

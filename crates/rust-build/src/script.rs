@@ -16,6 +16,33 @@ pub enum LinkScope {
     Cdylib,
 }
 
+impl LinkScope {
+    fn directive(key: &str) -> Option<Self> {
+        Some(match key {
+            "rustc-link-arg" => Self::All,
+            "rustc-link-arg-bins" => Self::Kind(TargetKind::Binary),
+            "rustc-link-arg-tests" => Self::Kind(TargetKind::Test),
+            "rustc-link-arg-examples" => Self::Kind(TargetKind::Example),
+            "rustc-link-arg-benches" => Self::Kind(TargetKind::Bench),
+            "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => Self::Cdylib,
+            _ => return None,
+        })
+    }
+}
+
+fn config_string(value: &toml::Value) -> Result<&str> {
+    let value = value.as_str().context("expected a string")?;
+    ensure!(!value.contains('\0'), "NUL in build script override value");
+    Ok(value)
+}
+
+fn config_strings(value: &toml::Value, mut insert: impl FnMut(String)) -> Result<()> {
+    for value in value.as_array().context("expected an array of strings")? {
+        insert(config_string(value)?.to_owned());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ScriptOutput {
     pub env: BTreeMap<String, String>,
@@ -63,11 +90,91 @@ impl ScriptOutput {
         Ok(output)
     }
 
+    fn link_flags(&mut self, value: &str) -> Result<()> {
+        let mut flags = value.split_whitespace();
+        while let Some(flag) = flags.next() {
+            let (key, value) = if flag == "-l" || flag == "-L" {
+                (flag, flags.next().context("missing rustc-flags value")?)
+            } else {
+                ensure!(
+                    flag.len() > 2 && flag.is_char_boundary(2),
+                    "invalid rustc-flags"
+                );
+                flag.split_at(2)
+            };
+            match key {
+                "-l" => self.links.push(LinkDirective::Library(value.into())),
+                "-L" => self.links.push(LinkDirective::Search(value.into())),
+                _ => bail!("unsupported rustc-flags option {key}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The static result of an explicit target/links configuration. Unlike
+    /// rerun-if hints, this replaces execution by definition.
+    pub(crate) fn from_override(table: &toml::Table) -> Result<Self> {
+        let mut output = Self::default();
+        // Configuration has no emitted directive order. Sort keys and retain
+        // array order, independent of the TOML map's implementation.
+        let ordered: BTreeMap<_, _> = table.iter().collect();
+        for (key, value) in ordered {
+            output
+                .override_field(key, value)
+                .with_context(|| format!("invalid build script override {key}"))?;
+        }
+        Ok(output)
+    }
+
+    fn override_field(&mut self, key: &str, value: &toml::Value) -> Result<()> {
+        match key {
+            "rustc-flags" => self.link_flags(config_string(value)?)?,
+            "rustc-link-search" => {
+                config_strings(value, |value| self.links.push(LinkDirective::Search(value)))?;
+            }
+            "rustc-link-lib" => config_strings(value, |value| {
+                self.links.push(LinkDirective::Library(value));
+            })?,
+            "rustc-cfg" => config_strings(value, |value| self.cfg.push(value))?,
+            "rustc-check-cfg" => config_strings(value, |value| self.check_cfg.push(value))?,
+            "rustc-env" => {
+                for (name, value) in value.as_table().context("expected environment table")? {
+                    ensure!(
+                        !name.is_empty() && !name.contains(['=', '\0']),
+                        "invalid build script variable"
+                    );
+                    self.env
+                        .insert(name.clone(), config_string(value)?.to_owned());
+                }
+            }
+            "warning" | "rerun-if-changed" | "rerun-if-env-changed" => {
+                bail!("{key} is not supported in a build script override")
+            }
+            _ => {
+                if let Some(scope) = LinkScope::directive(key) {
+                    config_strings(value, |value| {
+                        self.links
+                            .push(LinkDirective::Argument(scope.clone(), value));
+                    })?;
+                } else {
+                    self.metadata
+                        .insert(key.to_owned(), config_string(value)?.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn directive(&mut self, line: &[u8], modern: bool) -> Result<()> {
         let line = std::str::from_utf8(line).context("invalid UTF-8 build script directive")?;
         let (key, value) = line
             .split_once('=')
             .context("build script directive lacks '='")?;
+        if let Some(scope) = LinkScope::directive(key) {
+            self.links
+                .push(LinkDirective::Argument(scope, value.into()));
+            return Ok(());
+        }
         match key {
             "rustc-env" | "metadata" => {
                 let (name, value) = value
@@ -87,9 +194,6 @@ impl ScriptOutput {
             "rustc-check-cfg" => self.check_cfg.push(value.into()),
             "rustc-link-search" => self.links.push(LinkDirective::Search(value.into())),
             "rustc-link-lib" => self.links.push(LinkDirective::Library(value.into())),
-            "rustc-link-arg" => self
-                .links
-                .push(LinkDirective::Argument(LinkScope::All, value.into())),
             "rustc-link-arg-bin" => {
                 let (name, arg) = value
                     .split_once('=')
@@ -99,44 +203,7 @@ impl ScriptOutput {
                     arg.into(),
                 ));
             }
-            "rustc-link-arg-bins" => self.links.push(LinkDirective::Argument(
-                LinkScope::Kind(TargetKind::Binary),
-                value.into(),
-            )),
-            "rustc-link-arg-tests" => self.links.push(LinkDirective::Argument(
-                LinkScope::Kind(TargetKind::Test),
-                value.into(),
-            )),
-            "rustc-link-arg-examples" => self.links.push(LinkDirective::Argument(
-                LinkScope::Kind(TargetKind::Example),
-                value.into(),
-            )),
-            "rustc-link-arg-benches" => self.links.push(LinkDirective::Argument(
-                LinkScope::Kind(TargetKind::Bench),
-                value.into(),
-            )),
-            "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => self
-                .links
-                .push(LinkDirective::Argument(LinkScope::Cdylib, value.into())),
-            "rustc-flags" => {
-                let mut flags = value.split_whitespace();
-                while let Some(flag) = flags.next() {
-                    let (key, value) = if flag == "-l" || flag == "-L" {
-                        (flag, flags.next().context("missing rustc-flags value")?)
-                    } else {
-                        ensure!(
-                            flag.len() > 2 && flag.is_char_boundary(2),
-                            "invalid rustc-flags"
-                        );
-                        flag.split_at(2)
-                    };
-                    match key {
-                        "-l" => self.links.push(LinkDirective::Library(value.into())),
-                        "-L" => self.links.push(LinkDirective::Search(value.into())),
-                        _ => bail!("unsupported rustc-flags option {key}"),
-                    }
-                }
-            }
+            "rustc-flags" => self.link_flags(value)?,
             "warning" => self.warnings.push(value.into()),
             "error" => bail!("build script: {value}"),
             "rerun-if-changed" => self.tracked_paths.push(PathBuf::from(value)),
@@ -184,6 +251,74 @@ fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configured_result_parses_all_link_scopes_and_preserves_array_order() -> Result<()> {
+        let table = toml::from_str(
+            r#"
+rustc-link-search = ["first", "second"]
+rustc-flags = "-L flags -l flaglib"
+rustc-link-lib = ["a", "b", "a"]
+rustc-cfg = ['feature="x"']
+rustc-check-cfg = ['cfg(feature, values("x"))']
+rustc-env = { TOKEN = "line\nvalue" }
+rustc-link-arg = ["all"]
+rustc-link-arg-bins = ["bin"]
+rustc-link-arg-tests = ["test"]
+rustc-link-arg-examples = ["example"]
+rustc-link-arg-benches = ["bench"]
+rustc-cdylib-link-arg = ["cdylib"]
+rustc-link-arg-cdylib = ["cdylib-alias"]
+token = "metadata"
+"#,
+        )?;
+        let result = ScriptOutput::from_override(&table)?;
+        assert_eq!(result.env["TOKEN"], "line\nvalue");
+        assert_eq!(result.metadata["token"], "metadata");
+        assert_eq!(result.cfg, ["feature=\"x\""]);
+        assert_eq!(result.check_cfg, ["cfg(feature, values(\"x\"))"]);
+        let links = result
+            .links
+            .iter()
+            .filter_map(|directive| match directive {
+                LinkDirective::Library(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let search = result
+            .links
+            .iter()
+            .filter_map(|directive| match directive {
+                LinkDirective::Search(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(links, ["flaglib", "a", "b", "a"]);
+        assert_eq!(search, ["flags", "first", "second"]);
+        assert_eq!(
+            result
+                .links
+                .iter()
+                .filter(|directive| matches!(directive, LinkDirective::Argument(_, _)))
+                .count(),
+            7
+        );
+        for (key, value) in [
+            ("rustc-link-lib", "1"),
+            ("rustc-cfg", "[1]"),
+            ("rustc-env", "{ TOKEN = 1 }"),
+            ("rustc-flags", "'-C opt-level=3'"),
+            ("rustc-link-arg", "'invalid scalar'"),
+            ("token", "true"),
+            ("warning", "'unsupported'"),
+            ("rerun-if-changed", "['path']"),
+            ("rerun-if-env-changed", "['ENV']"),
+        ] {
+            let config = toml::from_str(&format!("{key} = {value}"))?;
+            assert!(ScriptOutput::from_override(&config).is_err(), "{key}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn ordinary_output_is_not_accumulated_in_directive_buffer() -> Result<()> {
         let mut bytes = vec![b'x'; 1024 * 1024];

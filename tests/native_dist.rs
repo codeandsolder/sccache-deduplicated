@@ -3516,6 +3516,57 @@ fn run_native_plan_fixture(
     Ok(output)
 }
 
+fn verify_native_links_override(service: &LocalService, root: &Path) -> Result<()> {
+    let workspace = root.join("links-override");
+    fs::create_dir(&workspace)?;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-links-override");
+    ensure!(
+        Command::new("cp")
+            .arg("-a")
+            .arg(fixture.join("."))
+            .arg(&workspace)
+            .status()?
+            .success(),
+        "copy configured script fixture"
+    );
+    let rustc = Command::new("rustc").arg("-vV").output()?;
+    ensure!(rustc.status.success(), "locate fixture host target");
+    let version = std::str::from_utf8(&rustc.stdout)?;
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .context("missing fixture host triple")?;
+    fs::create_dir(workspace.join(".cargo"))?;
+    fs::write(
+        workspace.join(".cargo/config.toml"),
+        format!(
+            r#"
+[target.{host}.fixture]
+rustc-env = {{ OVERRIDE = "configured" }}
+token = "configured"
+rustc-link-search = ["/unused/first", "/unused/second"]
+rustc-flags = "-L /unused/flags"
+rustc-cfg = ['custom="value"']
+"#
+        ),
+    )?;
+    run_native_plan_fixture(service, &workspace, root, &["build", "--offline"])?;
+    let output = Command::new(workspace.join("target/debug/override-app")).output()?;
+    ensure!(
+        output.status.success(),
+        "configured script fixture binary failed"
+    );
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    ensure!(
+        stdout
+            .strip_prefix("configured ")
+            .is_some_and(|path| !path.trim().is_empty()),
+        "configured script did not supply environment and OUT_DIR: {stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires real FUSE and an isolated distributed test fleet"]
 fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
@@ -3566,6 +3617,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     run(&["build", "--offline"])?;
     assert!(workspace.join("Cargo.lock").is_file());
     verify(b"native-plan-OK\n")?;
+    verify_native_links_override(&service, &root)?;
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
