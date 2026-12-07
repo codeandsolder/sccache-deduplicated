@@ -61,6 +61,7 @@ fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
         Path::new("/usr/bin/bwrap"),
         &invocation(vec![("X".into(), "1".into())])?,
         tempfile::tempfile()?,
+        None,
     )?;
     let arguments: Vec<_> = command.get_args().collect();
     assert!(arguments.contains(&OsStr::new("--clearenv")));
@@ -74,10 +75,7 @@ fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
-fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
-    use std::{io::Seek, os::unix::fs::PermissionsExt};
+fn sandbox_fixture() -> Result<(tempfile::TempDir, tempfile::TempDir, SandboxPlan)> {
     let root = tempfile::tempdir()?;
     let output = tempfile::tempdir()?;
     for path in ["usr", "proc", "dev", "workspace", "out", "tmp"] {
@@ -110,6 +108,15 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
     )?;
     plan.tmpfs(SandboxPath::new(Path::new("/tmp"))?)?;
 
+    Ok((root, output, plan))
+}
+
+#[test]
+#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
+fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
+    use std::{io::Seek, os::unix::fs::PermissionsExt};
+    let (root, output, plan) = sandbox_fixture()?;
+
     let invocation = SandboxInvocation::new(
         "/bin/sh".into(),
         vec!["-c".into(), "test \"$PRESENT\" = value && test \"${EMPTY+x}\" = x && test -z \"${HOST_SENTINEL+x}\" && test \"$(/usr/bin/id -u)\" = 1000 && test \"$(/usr/bin/hostname)\" = sccache-build && ! (echo bad > /workspace/input) && /usr/bin/cat /workspace/input > /out/result && echo tmp > /tmp/scratch".into()],
@@ -123,6 +130,7 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
             Path::new("/usr/bin/bwrap"),
             &invocation,
             status.try_clone()?,
+            None,
         )?
         .env("HOST_SENTINEL", "must-not-leak")
         .output()?;
@@ -162,5 +170,76 @@ fn compiler_failure_is_distinct_from_sandbox_failure() -> Result<()> {
     ] {
         assert!(verify_status(invalid, failure).is_err());
     }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed Bubblewrap, ptrace and enabled Linux user namespaces"]
+fn observes_worker_namespace_lookup_outcomes_and_directory_entries() -> Result<()> {
+    use crate::discovery::worker::{
+        ExecutionObservation, LookupOutcome, ObservationIo, ObservationLimits, observe_sandbox,
+    };
+    use std::{process::Stdio, time::Duration};
+
+    let (root, output, plan) = sandbox_fixture()?;
+    let invocation = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec!["-c".into(), "test -e input && ! test -e missing && ! test -e input/child && /usr/bin/ls -a . >/dev/null && /usr/bin/cat input >/out/result && echo scratch >/tmp/transient && ! /workspace/missing-command".into()],
+        Path::new("/workspace"),
+        [],
+        0o077,
+    )?;
+    let observed = observe_sandbox(
+        &plan,
+        Path::new("/usr/bin/bwrap"),
+        &invocation,
+        output.path(),
+        ObservationIo {
+            stdin: Stdio::null(),
+            stdout: Stdio::null(),
+            stderr: Stdio::inherit(),
+        },
+        ObservationLimits {
+            timeout: Duration::from_secs(10),
+            max_receipt_bytes: 8 << 20,
+        },
+    )?;
+    assert!(observed.status.success(), "{:?}", observed.status);
+    let lookup = |path: &str, outcome: LookupOutcome| {
+        observed.observations.iter().any(|entry| matches!(entry, ExecutionObservation::Lookup { path: actual, outcome: actual_outcome, .. } if actual == Path::new(path) && *actual_outcome == outcome))
+    };
+    assert!(lookup("/workspace/input", LookupOutcome::Success));
+    assert!(lookup(
+        "/workspace/missing",
+        LookupOutcome::Error(libc::ENOENT)
+    ));
+    assert!(lookup(
+        "/workspace/input/child",
+        LookupOutcome::Error(libc::ENOTDIR)
+    ));
+    assert!(lookup(
+        "/workspace/missing-command",
+        LookupOutcome::Error(libc::ENOENT)
+    ));
+    assert!(lookup("/tmp/transient", LookupOutcome::Success));
+    assert!(observed.observations.iter().any(|entry| matches!(entry, ExecutionObservation::Directory {path, entries, ..} if path == Path::new("/workspace") && entries.iter().any(|entry| entry.name == b"input"))));
+    assert!(observed.observations.iter().any(|entry| matches!(entry, ExecutionObservation::Directory {path, end: true, ..} if path == Path::new("/workspace"))));
+    assert!(observed.observations.iter().any(|entry| matches!(entry, ExecutionObservation::Executed {path, interpreter: Some(_), ..} if path == Path::new("/bin/sh"))));
+    assert!(observed.observations.iter().any(|entry| matches!(entry, ExecutionObservation::Executed {path, ..} if path == Path::new("/usr/bin/cat"))));
+    assert!(
+        !observed.observations.iter().any(|entry| match entry {
+            ExecutionObservation::Lookup { path, .. }
+            | ExecutionObservation::Directory { path, .. }
+            | ExecutionObservation::Executed { path, .. } =>
+                path.starts_with(root.path()) || path.starts_with(output.path()),
+        }),
+        "host backing paths leaked into runtime receipt"
+    );
+    assert_eq!(fs::read(output.path().join("result"))?, b"original");
     Ok(())
 }

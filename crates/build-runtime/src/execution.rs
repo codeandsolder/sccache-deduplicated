@@ -874,7 +874,12 @@ pub fn execute(
     let mut child = RunningChild(
         build
             .plan
-            .command(&policy.bubblewrap, &invocation, sandbox_status.try_clone()?)?
+            .command(
+                &policy.bubblewrap,
+                &invocation,
+                sandbox_status.try_clone()?,
+                None,
+            )?
             .stdin(build.stdin)
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?)

@@ -32,6 +32,8 @@ use std::{
 };
 
 mod executable;
+#[cfg(feature = "mapping")]
+pub mod worker;
 
 /// Successful observations of immutable filesystem objects during a query.
 #[derive(Default, Debug)]
@@ -86,10 +88,24 @@ enum Operation {
     },
     Observe(PathArgument),
     Execute(PathArgument),
+    #[cfg(feature = "mapping")]
+    Enumerate {
+        path: PathArgument,
+        buffer: usize,
+        format: DirectoryFormat,
+    },
     Metadata {
         path: PathArgument,
         result: Metadata,
     },
+}
+
+#[cfg(feature = "mapping")]
+#[derive(Clone, Copy)]
+enum DirectoryFormat {
+    Native64,
+    #[cfg(target_arch = "x86_64")]
+    Legacy,
 }
 
 impl Operation {
@@ -112,6 +128,14 @@ impl Operation {
         let number = libc::c_long::try_from(number).ok()?;
         #[cfg(target_arch = "x86_64")]
         match number {
+            #[cfg(feature = "mapping")]
+            libc::SYS_getdents => {
+                return Some(Self::Enumerate {
+                    path: PathArgument::Descriptor(descriptor(0)),
+                    buffer: address(1),
+                    format: DirectoryFormat::Legacy,
+                });
+            }
             libc::SYS_open => {
                 return Some(Self::Open {
                     path: named(0),
@@ -134,7 +158,14 @@ impl Operation {
             _ => {}
         }
         Some(match number {
+            libc::SYS_execve => Self::Execute(named(0)),
             libc::SYS_execveat => Self::Execute(at(0, 1)),
+            #[cfg(feature = "mapping")]
+            libc::SYS_getdents64 => Self::Enumerate {
+                path: PathArgument::Descriptor(descriptor(0)),
+                buffer: address(1),
+                format: DirectoryFormat::Native64,
+            },
             libc::SYS_openat => Self::Open {
                 path: at(0, 1),
                 flags: args[2],
@@ -169,6 +200,8 @@ impl Operation {
             | Self::Metadata { path, .. }
             | Self::Observe(path)
             | Self::Execute(path) => path,
+            #[cfg(feature = "mapping")]
+            Self::Enumerate { path, .. } => path,
         }
     }
 
@@ -418,7 +451,7 @@ impl Metadata {
     }
 }
 
-fn filter() -> Result<Vec<libc::sock_filter>> {
+fn filter(runtime: bool) -> Result<Vec<libc::sock_filter>> {
     let statement = |code, k| libc::sock_filter {
         code,
         jt: 0,
@@ -476,6 +509,13 @@ fn filter() -> Result<Vec<libc::sock_filter>> {
         libc::SYS_access,
         libc::SYS_readlink,
     ]);
+    if runtime {
+        // Bubblewrap installs this filter after namespace construction.
+        // Its first compiler exec is therefore safe to intercept at entry.
+        calls.extend([libc::SYS_execve, libc::SYS_getdents64]);
+        #[cfg(target_arch = "x86_64")]
+        calls.push(libc::SYS_getdents);
+    }
     for call in calls {
         rules.push(equal(u32::try_from(call)?));
         rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
@@ -494,6 +534,8 @@ fn next_wait() -> Result<WaitStatus> {
 }
 
 struct Pending {
+    #[cfg(feature = "mapping")]
+    number: u64,
     operation: Operation,
     path: Result<Option<PathBuf>>,
     flags: Result<Option<u64>>,
@@ -522,6 +564,8 @@ impl Tracees {
         self.pending.insert(
             pid,
             Pending {
+                #[cfg(feature = "mapping")]
+                number: event.nr,
                 operation,
                 path: operation.path().resolve(pid),
                 flags: operation.open_flags(pid),
@@ -531,7 +575,7 @@ impl Tracees {
         Ok(())
     }
 
-    fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+    fn executed(&mut self, pid: Pid, observations: &mut impl Observer) -> Result<()> {
         let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
         let operand = match self.pending.remove(&old) {
             Some(Pending {
@@ -552,22 +596,16 @@ impl Tracees {
         Ok(())
     }
 
-    fn leave_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+    fn leave_syscall(&mut self, pid: Pid, observations: &mut impl Observer) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
-            let Pending {
-                operation,
-                path,
-                flags,
-            } = self
+            let pending = self
                 .pending
                 .remove(&pid)
                 .context("missing discovery syscall entry")?;
             // SAFETY: the kernel reports an exit event.
             let exit = unsafe { info.u.exit };
-            if exit.is_error == 0 {
-                observations.successful(pid, operation, path?, flags?)?;
-            }
+            observations.syscall(pid, pending, exit.sval, exit.is_error != 0)?;
             ptrace::cont(pid, None)?;
         } else {
             ptrace::syscall(pid, None)?;
@@ -613,6 +651,11 @@ impl Drop for Tracees {
     }
 }
 
+trait Observer {
+    fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()>;
+    fn syscall(&mut self, pid: Pid, pending: Pending, result: i64, failed: bool) -> Result<()>;
+}
+
 struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
@@ -621,7 +664,7 @@ struct Observations<'a> {
     normalize_metadata: bool,
 }
 
-impl Observations<'_> {
+impl Observer for Observations<'_> {
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
         let invoked = match operand {
@@ -657,6 +700,15 @@ impl Observations<'_> {
         Ok(())
     }
 
+    fn syscall(&mut self, pid: Pid, pending: Pending, _result: i64, failed: bool) -> Result<()> {
+        if !failed {
+            self.successful(pid, pending.operation, pending.path?, pending.flags?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Observations<'_> {
     fn successful(
         &mut self,
         pid: Pid,
@@ -708,7 +760,7 @@ impl Observations<'_> {
     }
 }
 
-fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process::ExitStatus> {
+fn trace(root: Pid, observations: &mut impl Observer) -> Result<std::process::ExitStatus> {
     let mut tracees = Tracees::default();
     tracees.live.insert(root);
     ensure!(
@@ -831,7 +883,7 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
-    let rules = filter()?;
+    let rules = filter(false)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
     // storage is inherited by fork and remains live through installation.

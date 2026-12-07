@@ -210,6 +210,7 @@ impl SandboxPlan {
         bubblewrap: &Path,
         invocation: &SandboxInvocation,
         status: File,
+        seccomp: Option<File>,
     ) -> Result<Command> {
         ensure!(
             bubblewrap.is_absolute(),
@@ -219,6 +220,9 @@ impl SandboxPlan {
         let mask = rustix::fs::Mode::from_bits_truncate(invocation.umask);
         let status_fd = status.as_raw_fd();
         command.arg("--json-status-fd").arg(status_fd.to_string());
+        if let Some(filter) = &seccomp {
+            command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+        }
         // SAFETY: umask is an async-signal-safe syscall; the child alone
         // changes its creation mask before exec, never the worker process.
         unsafe {
@@ -226,6 +230,9 @@ impl SandboxPlan {
                 rustix::process::umask(mask);
                 // Only the child inherits this private status descriptor.
                 rustix::io::fcntl_setfd(&status, rustix::io::FdFlags::empty())?;
+                if let Some(filter) = &seccomp {
+                    rustix::io::fcntl_setfd(filter, rustix::io::FdFlags::empty())?;
+                }
                 Ok(())
             });
         }
