@@ -82,14 +82,15 @@ impl Drop for TreeReadGuard {
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
-async fn wait_for_staging<T>(
+async fn wait_for_worker_phase<T>(
     (deadline, check): (Instant, &LeaseCheck<'_>),
+    phase: &str,
     work: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     check()?;
     ensure!(
         Instant::now() < deadline,
-        "native input staging deadline exceeded"
+        "native {phase} deadline exceeded"
     );
     let cancelled = async {
         loop {
@@ -101,7 +102,7 @@ async fn wait_for_staging<T>(
         biased;
         result = cancelled => result,
         result = tokio::time::timeout_at(deadline.into(), work) => {
-            result.context("native input staging deadline exceeded")?
+            result.with_context(|| format!("native {phase} deadline exceeded"))?
         }
     }
 }
@@ -1393,24 +1394,41 @@ async fn staging_control_bounds_stalled_attempts_and_reports_recovery() -> Resul
 
 #[cfg(all(test, target_os = "linux", feature = "native-store"))]
 #[tokio::test]
-async fn staging_owner_interrupts_stalled_work_on_lease_cancellation() -> Result<()> {
+async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let cancelled = AtomicBool::new(false);
     let check = || {
         ensure!(!cancelled.load(Ordering::Acquire), "worker lease cancelled");
         Ok(())
     };
-    let work = wait_for_staging::<()>(
-        (Instant::now() + Duration::from_secs(30), &check),
+    for phase in ["input staging", "result publication"] {
+        cancelled.store(false, Ordering::Release);
+        let work = wait_for_worker_phase::<()>(
+            (Instant::now() + Duration::from_secs(30), &check),
+            phase,
+            std::future::pending(),
+        );
+        let cancel = async {
+            tokio::task::yield_now().await;
+            cancelled.store(true, Ordering::Release);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(work, cancel) })
+                .await?;
+        assert_eq!(result.unwrap_err().to_string(), "worker lease cancelled");
+    }
+    let result = wait_for_worker_phase::<()>(
+        (Instant::now() + Duration::from_millis(20), &|| Ok(())),
+        "result publication",
         std::future::pending(),
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("result publication deadline exceeded")
     );
-    let cancel = async {
-        tokio::task::yield_now().await;
-        cancelled.store(true, Ordering::Release);
-    };
-    let (result, ()) =
-        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(work, cancel) }).await?;
-    assert_eq!(result.unwrap_err().to_string(), "worker lease cancelled");
     Ok(())
 }
 

@@ -599,6 +599,7 @@ mod tests {
     async fn discovery_fixture(
         root: &std::path::Path,
         release: std::sync::Arc<tokio::sync::Notify>,
+        extra: axum::Router,
     ) -> Result<(
         NativeCacheClient,
         RouteSet,
@@ -655,7 +656,8 @@ mod tests {
                 .route(
                     "/api/v5/native/client/route_test",
                     axum::routing::post(|| std::future::ready(vec![7_u8])),
-                ),
+                )
+                .merge(extra),
         )?;
         let server = crate::util::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -699,8 +701,12 @@ mod tests {
     -> Result<()> {
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server) =
-            discovery_fixture(directory.path(), std::sync::Arc::clone(&release)).await?;
+        let (client, advertised, _server) = discovery_fixture(
+            directory.path(),
+            std::sync::Arc::clone(&release),
+            axum::Router::new(),
+        )
+        .await?;
         assert_eq!(client.cache_routes(), RouteSet::new(advertised.primary, []));
         // The discovery reply cannot arrive until the control future has
         // selected the unreachable configured route. Recovery must wait for
@@ -711,6 +717,43 @@ mod tests {
         );
         assert_eq!(reply?, 7);
         assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-server", target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn cancelled_tree_owner_closes_ticket_over_authenticated_transport() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let routes = axum::Router::new().route(
+            "/api/v5/native/client/close",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    let _ = sent.send(body);
+                    Vec::<u8>::new()
+                }
+            }),
+        );
+        let (client, _, _server) =
+            discovery_fixture(directory.path(), release.clone(), routes).await?;
+        release.notify_one();
+        client
+            .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
+            .await?;
+        let control = super::super::action::ActionControl::new(Duration::from_secs(60))?;
+        let client = client.for_action(control.clone());
+        let ticket = crate::build_runtime::wire::Ticket([7; 32]);
+        let guard = super::super::TreeReadGuard { client, ticket };
+        control.cancellation().cancel();
+        drop(guard);
+        let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await?
+            .context("cancelled tree ticket was not closed")?;
+        let request: super::super::CloseRequest = codec().deserialize(&body)?;
+        assert_eq!(request.ticket, ticket);
+        assert!(request.delivery.is_none());
         Ok(())
     }
 

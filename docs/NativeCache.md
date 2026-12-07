@@ -623,7 +623,8 @@ The caller alone discovers sources and installs outputs. The daemon verifies wor
 streams, the caller independently verifies them, and final completion
 precedes publication. No client or daemon archive staging is required.
 The stream has bounded queues, frame limits and an absolute deadline;
-disconnect releases or expires the native action pins.
+all channel and actor-join waits observe the action cancellation token.
+Disconnect releases or expires the native action pins.
 
 ## Toolchain discovery and mapped trees
 
@@ -1172,6 +1173,10 @@ worker's CAS. Captured bytes are verified and synced, the complete closure
 is admitted against allocated resident capacity atomically, and independently
 published duplicates are pinned instead of charged twice. Transient
 resident pressure is retryable without recompiling or re-encoding outputs.
+Local sealing, resident admission, durable CAS publication and scheduler
+commit use the same publication deadline and observe lease cancellation.
+An already queued durable CAS transaction retains its own resources until
+completion, even when the action stops waiting.
 An impossible closure or a worker storage failure is an infrastructure
 failure, not permission to publish from unowned scratch bytes. Failed
 compiler processes still return their diagnostics without publishing a result.
