@@ -977,6 +977,11 @@ impl Inner {
         let mut pins = self.lock_pins()?;
         let pinned = match root {
             space::Root::Action(action) => pins.actions.contains_key(&action),
+            space::Root::Result(result) => {
+                let read = self.db.begin_read()?;
+                let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
+                space::result_has_pinned_alias(&pins, aliases.get(&result.0)?)?
+            }
             space::Root::Tree(tree) => pins.trees.contains_key(&tree),
         };
         if pinned {
@@ -2320,7 +2325,9 @@ impl NativeStore {
         prepared: &mut Option<ResultSnapshot>,
     ) -> Result<ResultPin> {
         let mut pins = self.inner.lock_pins()?;
-        if pins.evicting == Some(space::Root::Action(action)) {
+        if pins.evicting == Some(space::Root::Action(action))
+            || pins.evicting == Some(space::Root::Result(result))
+        {
             return Ok(ResultPin::Missing);
         }
         // Avoid a second index read if the immutable snapshot still needs
@@ -2379,10 +2386,6 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent metadata or storage failures.
     pub fn evict(&self, action: ActionKey) -> Result<Eviction> {
-        self.evict_action(action, None)
-    }
-
-    fn evict_action(&self, action: ActionKey, expected: Option<ResultId>) -> Result<Eviction> {
         let Some(mut claim) = self.inner.claim_eviction(space::Root::Action(action))? else {
             return Ok(Eviction::Pinned);
         };
@@ -2398,11 +2401,6 @@ impl NativeStore {
                 };
                 encoding().deserialize(record.value())?
             };
-            // Ranking is an advisory read snapshot. Never remove a new
-            // result just because its predecessor was a good candidate.
-            if expected.is_some_and(|id| id != record.result) {
-                return Ok(Eviction::Missing);
-            }
             ensure!(
                 actions.remove(&action.0)?.is_some(),
                 "missing eviction action"
@@ -2438,6 +2436,57 @@ impl NativeStore {
         Ok(Eviction::Removed {
             unreferenced_logical_bytes,
         })
+    }
+
+    // Space reclamation selects immutable results, not individual aliases.
+    // The mutation claim excludes concurrent publication and prevents new
+    // action leases for the entire selected generation.
+    fn evict_result(&self, result: ResultId) -> Result<(Eviction, u64)> {
+        let Some(mut claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
+            return Ok((Eviction::Pinned, 0));
+        };
+        let write = self.inner.db.begin_write()?;
+        let (manifest, count) = {
+            let mut results = write.open_table(RESULTS)?;
+            let Some(value) = results.remove(&result.0)? else {
+                return Ok((Eviction::Missing, 0));
+            };
+            let manifest: ResultManifest = encoding().deserialize(value.value())?;
+            drop(value);
+            let mut actions = write.open_table(ACTIONS)?;
+            let mut aliases = write.open_multimap_table(RESULT_ACTIONS)?;
+            let removed = aliases.remove_all(&result.0)?;
+            ensure!(!removed.is_empty(), "missing native result alias");
+            let count = removed.len();
+            let limit = self.inner.result_history_limit.load(Ordering::Acquire);
+            for alias in removed {
+                let action = ActionKey(*alias?.value());
+                let record = actions
+                    .remove(&action.0)?
+                    .context("missing eviction action")?;
+                let record: ActionRecord = encoding().deserialize(record.value())?;
+                ensure!(record.result == result, "inconsistent result reverse index");
+                if limit == 0 {
+                    duplicate_results::forget(&write, action)?;
+                } else {
+                    history::remember(&write, action, &manifest, None, limit, None)?;
+                }
+            }
+            (manifest, count)
+        };
+        let unreferenced_logical_bytes = Self::detach_blobs(&write, &result.0, manifest.blobs()?)?;
+        write
+            .open_table(USAGE)?
+            .remove(&space::UsageRoot::Result(result).key())?;
+        write.commit()?;
+        claim.retired_usage = Some(space::UsageRoot::Result(result));
+        drop(claim);
+        Ok((
+            Eviction::Removed {
+                unreferenced_logical_bytes,
+            },
+            count,
+        ))
     }
 
     fn release_result_reference(

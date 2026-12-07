@@ -438,10 +438,13 @@ reclamation, and compiler input leases are released before output publication.
 
 Under cache pressure, eviction ranks roots by the expected reuse cost per
 byte that deleting them could actually reclaim. It follows the transactional
-reverse-reference index: multiple action aliases for one result are not
-counted as independent copies, content shared between trees or results is
-not double-counted, and original package archives are included with their
-own tree's eviction. Active content pins cannot free their underlying inode
+reverse-reference index: all action aliases of an immutable result share one
+reuse score and are removed atomically as one reclaimable root. A lease on
+any current alias excludes the group from eviction. The maintenance pass
+limit counts result groups and trees, not individual aliases; explicit
+single-action eviction still removes only the requested alias. Content
+shared between different trees or results is not double-counted, and
+original package archives are included with their own tree's eviction. Active content pins cannot free their underlying inode
 immediately and are excluded from reclaim estimates. Under either resident or filesystem free-space pressure the score uses exclusively
 reclaimable allocated blocks from the transactional index, so transparent ZFS
 compression influences ranking. Logical bytes remain useful for transfer and
