@@ -1604,6 +1604,10 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             verify_compiler_provenance_defaults,
         ),
         (
+            "relocatable split DWARF companions",
+            verify_native_split_dwarf_companions,
+        ),
+        (
             "Clang deterministic COFF timestamps",
             verify_clang_coff_timestamps,
         ),
@@ -2442,5 +2446,62 @@ fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result
         .assert()
         .success();
     assert!(cwd.join("coff.exe").is_file());
+    Ok(())
+}
+
+fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for name in ["gcc", "clang"] {
+        let compiler = which(name)?;
+        zero_stats();
+        let mut artifacts = Vec::new();
+        for (root, directory, absolute, refresh) in [
+            ("first", "out", true, false),
+            ("second", "out", false, false),
+            ("second", "out", true, true),
+            ("second", "other", true, false),
+        ] {
+            let cwd = case.root.path().join(name).join(root);
+            fs::create_dir_all(cwd.join(directory))?;
+            fs::write(
+                cwd.join("unit.c"),
+                "#ifdef _gsplit_dwarf_path\n#error synthetic macro leaked\n#endif\nint f(int x) { return x * 7; }\n",
+            )?;
+            let relative = PathBuf::from(directory).join("unit.o");
+            let output = if absolute {
+                cwd.join(&relative)
+            } else {
+                relative.clone()
+            };
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-O2", "-gsplit-dwarf", "-c", "unit.c", "-o"])
+                .arg(&output);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            let object = fs::read(cwd.join(&relative))?;
+            let dwo = fs::read(cwd.join(relative.with_extension("dwo")))?;
+            let companion = relative.with_extension("dwo");
+            let companion = companion.as_os_str().as_encoded_bytes();
+            assert!(
+                object
+                    .windows(companion.len())
+                    .any(|bytes| bytes == companion)
+            );
+            assert!(!dwo.is_empty());
+            artifacts.push((object, dwo));
+        }
+        assert_eq!(artifacts[0], artifacts[1]);
+        assert_eq!(artifacts[0], artifacts[2]);
+        assert_ne!(artifacts[0].0, artifacts[3].0);
+        get_stats(|info| {
+            assert_eq!(1, info.stats.cache_hits.all());
+            assert_eq!(3, info.stats.cache_misses.all());
+        });
+    }
     Ok(())
 }

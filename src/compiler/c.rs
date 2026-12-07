@@ -1841,6 +1841,9 @@ where
             )
         };
         if let Some(paths) = &canonical_native {
+            if native_identity {
+                super::c_reproducibility::normalize_split_dwarf_outputs(&mut parsed_args, &cwd);
+            }
             parsed_args.common_args.extend(paths.compiler_options());
         }
 
@@ -2531,6 +2534,10 @@ where
         {
             common_and_arch_args.push(seed.clone());
             parsed_args.common_args.push(seed);
+        }
+
+        if let Some(identity) = super::c_reproducibility::split_dwarf_identity(&parsed_args) {
+            extra_hashes.push(identity);
         }
 
         let key = HashKeyParams::new(

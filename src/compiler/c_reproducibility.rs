@@ -174,6 +174,52 @@ fn recording_switch(kind: CCompilerKind, flag: &[u8]) -> Option<(usize, bool)> {
     }
 }
 
+/// Split DWARF references the compiler's output operand, not simply the
+/// companion basename. Lower an absolute descendant of the working directory
+/// to an equivalent relative operand when using our canonical debug namespace.
+/// Preserve caller-selected debug coordinates and profiling/extension policies.
+pub(super) fn normalize_split_dwarf_outputs(args: &mut ParsedArguments, cwd: &Path) {
+    if args.profile_generate
+        || super::canonical_native::observes_invocation(args)
+        || super::canonical_native::serialized_compiler_paths(args)
+        || !args.outputs.contains_key("dwo")
+    {
+        return;
+    }
+    let Some(object) = args.outputs.get("obj") else {
+        return;
+    };
+    let Ok(relative) = object.path.strip_prefix(cwd) else {
+        return;
+    };
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return;
+    }
+    for name in ["obj", "dwo"] {
+        if let Some(output) = args.outputs.get_mut(name)
+            && let Ok(path) = output.path.strip_prefix(cwd)
+        {
+            output.path = path.to_owned();
+        }
+    }
+}
+
+/// DWO lookup includes directory components. Never represent this relationship
+/// with a synthetic preprocessor macro: the source can observe macro names.
+pub(super) fn split_dwarf_identity(args: &ParsedArguments) -> Option<ContentId> {
+    let dwo = args.outputs.get("dwo")?;
+    let object = args.outputs.get("obj")?;
+    let mut digest = CompilerKeyHasher::new();
+    digest.delimiter(b"native-split-dwarf-output-relationship-v1");
+    hash_length_prefixed(&mut digest, object.path.as_os_str().as_encoded_bytes());
+    hash_length_prefixed(&mut digest, dwo.path.as_os_str().as_encoded_bytes());
+    Some(digest.finish())
+}
+
 fn random_seed_option(argument: &OsStr) -> bool {
     let bytes = argument.as_encoded_bytes();
     bytes.starts_with(b"-frandom-seed=") || matches!(bytes, b"-frandom-seed" | b"-fno-random-seed")
