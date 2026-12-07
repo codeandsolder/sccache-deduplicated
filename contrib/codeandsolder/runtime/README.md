@@ -144,7 +144,7 @@ actual integration test normally through the managed Cargo launcher:
 
 ```sh
 cargo test --locked -p sccache --no-default-features --features dist-tests \
-    --test native_dist -- native_exact_script_replays_verified_tree_and_diagnostics --ignored --exact
+    --test native_dist -- native_action_result_contracts --ignored --exact
 ```
 
 This runs compilation and the fixture's isolated scheduler, worker and CAS
