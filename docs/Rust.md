@@ -229,9 +229,11 @@ derives two advisory identities:
   Versioned dependency and generated-output paths, crate versions, compiler
   revisions and rustc metadata disambiguators do not themselves create
   additional retained families.
-- The compatibility identity includes the toolchain tree and rustc metadata
-  disambiguators. An incompatible predecessor is not restored, but is retired
-  when a successful successor is published.
+- The compatibility identity includes the toolchain tree, rustc metadata
+  disambiguators and the native Clippy metadata operand. A changed
+  content-addressed lint projection replaces the old retention family head
+  without restoring its incompatible seed. An incompatible predecessor is
+  retired when a successful successor is published.
 
 All actual compiler inputs remain in the exact result identity. Native
 planning uses version-independent disambiguators for local workspace
@@ -269,8 +271,13 @@ save-temps modes retain their original bytes.
 
 Real sandbox tests verify cross-version query-graph loading, byte-identical
 warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
-Split-linked generated artifacts, Clippy, dependency-change workloads and
-workload speedup require further qualification.
+Stock Clippy also loads the previous query graph and produces identical
+warm/cold current-source diagnostics. Split-link qualification confirms
+identical CGU object content and final executable bytes, but rustc's
+invocation-specific filenames and opaque .rlink serialization still
+fragment exact intermediate identities ([#1098](https://github.com/codeandsolder/sccache-deduplicated/issues/1098)).
+Patched native Clippy integration, dependency-change workloads and workload
+speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
 seed. The scheduler probes live workers for the compatible identity and
 leases the verified manifest and its closure; the receiver transfers only
