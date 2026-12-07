@@ -87,7 +87,7 @@ pub struct ExecutionTimings {
 
 impl CapturedExecution {
     /// Whether a previous incremental session was materialized before execution.
-    #[must_use]
+    #[must_use = "the result identifies whether an incremental seed was materialized"]
     pub fn incremental_seed_used(&self) -> bool {
         self.incremental
             .as_ref()

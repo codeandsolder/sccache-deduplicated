@@ -2963,7 +2963,7 @@ impl<L> Seek for LeasedReader<'_, L> {
 mod duplicate_results;
 mod history;
 #[cfg(target_os = "linux")]
-pub(crate) mod incremental;
+pub mod incremental;
 pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;

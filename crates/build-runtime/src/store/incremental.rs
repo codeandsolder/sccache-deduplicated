@@ -21,7 +21,7 @@ const SKETCH_SIZE: usize = 64;
 /// Bottom-k sample of actual input contents. This is used only to rank
 /// candidate sessions; rustc independently validates every reused query.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct InputSketch(Vec<u64>);
+pub struct InputSketch(Vec<u64>);
 
 impl InputSketch {
     pub(crate) fn from_trees<'a>(trees: impl IntoIterator<Item = &'a TreeManifest>) -> Self {
