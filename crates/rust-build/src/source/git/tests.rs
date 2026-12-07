@@ -673,12 +673,16 @@ fn resolves_git_objects_and_exact_refs_once() -> Result<()> {
     let first = sources.git_manifests(&source, "audit-dep")?;
     let second = sources.git_manifests(&source, "audit-dep")?;
     assert_eq!(first.len(), 1);
-    assert!(std::sync::Arc::ptr_eq(&first[0], &second[0]));
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].package.name, "audit-dep");
+    assert_eq!(first[0].root, checkout);
+    assert_eq!(first[0].root, second[0].root);
+    assert_eq!(first[0].package.version, second[0].package.version);
     assert!(sources.git_manifests(&source, "absent")?.is_empty());
-    assert!(std::sync::Arc::ptr_eq(
-        &first[0],
-        &sources.immutable_manifest(&checkout)?
-    ));
+    let loaded = sources.immutable_manifest(&checkout)?;
+    assert_eq!(loaded.root, checkout);
+    assert_eq!(loaded.package.name, "audit-dep");
+    assert_eq!(loaded.package.version, first[0].package.version);
     assert_eq!(
         fs::read_to_string(checkout.join("src/lib.rs"))?,
         "pub fn example() {}"

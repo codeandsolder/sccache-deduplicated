@@ -9353,119 +9353,91 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
-    fn test_generate_hash_key() {
+    fn rust_cache_key_tracks_semantic_inputs_and_ignores_operational_environment() -> Result<()> {
         use ar::{Builder, Header};
-        const FAKE_DIGEST: &str = "abcd1234";
-        const BAZ_O_SIZE: u64 = 1024;
-        drop(env_logger::try_init());
         let f = TestFixture::new();
-        // We'll just use empty files for each of these.
-        for s in &["foo.rs", "bar.rs", "bar.rlib"] {
-            f.touch(s).unwrap();
-        }
-        // libbaz.a needs to be a valid archive.
-        create_file(f.tempdir.path(), "libbaz.a", |f| {
-            let mut builder = Builder::new(f);
-            let hdr = Header::new(b"baz.o".to_vec(), BAZ_O_SIZE);
-            builder.append(&hdr, io::repeat(0).take(BAZ_O_SIZE))?;
+        let source = f.touch("foo.rs")?;
+        let dependency = f.touch("bar.rs")?;
+        let external = f.touch("bar.rlib")?;
+        let write_archive = |byte: u8| -> Result<()> {
+            create_file(f.tempdir.path(), "libbaz.a", |file| {
+                let mut builder = Builder::new(file);
+                builder.append(
+                    &Header::new(b"baz.o".to_vec(), 1024),
+                    io::repeat(byte).take(1024),
+                )?;
+                Ok(())
+            })?;
             Ok(())
-        })
-        .unwrap();
-        let mut m = CompilerKeyHasher::new();
-        m.delimiter(b"archive-members-v2");
-        m.update(&5u128.to_le_bytes());
-        m.update(b"baz.o");
-        m.update(blake3::hash(&vec![0; usize::try_from(BAZ_O_SIZE).unwrap()]).as_bytes());
-        let libbaz_a_digest = m.finish();
-
-        let mut hasher = hash_key_fixture(&f, FAKE_DIGEST);
-        let creator = new_creator();
-        mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
-        mock_file_names(&creator, &["foo.rlib", "foo.a"]);
-        mock_file_names(
-            &creator,
-            &["libfoo-sccache_native_archive_probe.a", "/toolchain/lib"],
-        );
+        };
+        write_archive(0)?;
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
-        let res = hasher
-            .generate_hash_key(GenerateHashKeyContext {
-                intent: DiscoveryIntent::KeyOnly,
-                creator: &creator,
-                cwd: f.tempdir.path().to_owned(),
-                env_vars: [
-                    (OsString::from("CARGO_PKG_NAME"), OsString::from("foo")),
-                    (OsString::from("FOO"), OsString::from("bar")),
-                    (OsString::from("CARGO_BLAH"), OsString::from("abc")),
-                    (
-                        OsString::from("CARGO_REGISTRIES_A_TOKEN"),
-                        OsString::from("ignored"),
-                    ),
-                    (
-                        OsString::from("CARGO_BUILD_JOBS"),
-                        OsString::from("ignored"),
-                    ),
-                ]
-                .to_vec(),
-                pool: &pool,
-                session: CompilationSession::for_test(),
-            })
-            .wait()
-            .unwrap();
-        let empty_digest = ContentId::of(b"");
-
-        let mut m = CompilerKeyHasher::new();
-        // Version.
-        m.update(CACHE_VERSION);
-        // sysroot shlibs digests.
-        m.update(ContentId::of(FAKE_DIGEST.as_bytes()).as_bytes());
-        // Arguments, with cfgs sorted at the end.
-        let args = [
-            (OsString::from("a"), None),
-            (OsString::from("b"), None),
-            (OsString::from("--cfg"), Some(OsString::from("abc"))),
-            (OsString::from("--cfg"), Some(OsString::from("xyz"))),
-        ];
-        hash_rust_argument_pairs(&mut m, args.len(), args.iter());
-        // Source inputs, extern crates, archives and target JSON retain their
-        // group identities even when their digests happen to match.
-        // Ordinary compilation binds the normalized source names as well as
-        // their contents. Encode the expected record format independently.
-        m.delimiter(b"rust-observable-source-bindings-v2");
-        m.update(&2u128.to_le_bytes());
-        for name in ["bar.rs", "foo.rs"] {
-            m.update(&[0]);
-            super::super::c::hash_length_prefixed(
-                &mut m,
-                f.tempdir.path().join(name).as_os_str().as_encoded_bytes(),
+        let key = |compiler_digest: &str, env_vars: &[(&str, &str)]| -> Result<ContentId> {
+            let mut hasher = hash_key_fixture(&f, compiler_digest);
+            let creator = new_creator();
+            mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
+            mock_file_names(&creator, &["foo.rlib", "foo.a"]);
+            mock_file_names(
+                &creator,
+                &["libfoo-sccache_native_archive_probe.a", "/toolchain/lib"],
             );
-            super::super::c::hash_length_prefixed(&mut m, empty_digest.as_bytes());
+            let res = hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::KeyOnly,
+                    creator: &creator,
+                    cwd: f.tempdir.path().to_owned(),
+                    env_vars: env_vars
+                        .iter()
+                        .map(|(name, value)| ((*name).into(), (*value).into()))
+                        .collect(),
+                    pool: &pool,
+                    session: CompilationSession::for_test(),
+                })
+                .wait()?;
+            let mut outputs = res
+                .compilation
+                .outputs()
+                .map(|output| output.key)
+                .collect::<Vec<_>>();
+            outputs.sort();
+            assert_eq!(outputs, ["foo.a", "foo.rlib", "foo.rmeta"]);
+            Ok(res.key)
+        };
+        let env = [
+            ("CARGO_PKG_NAME", "foo"),
+            ("FOO", "bar"),
+            ("CARGO_REGISTRIES_A_TOKEN", "original"),
+            ("CARGO_BUILD_JOBS", "1"),
+        ];
+        let baseline = key("compiler-a", &env)?;
+        let operational_change = [
+            ("CARGO_BUILD_JOBS", "16"),
+            ("CARGO_REGISTRIES_A_TOKEN", "renewed"),
+            ("FOO", "changed"),
+            ("CARGO_PKG_NAME", "foo"),
+        ];
+        assert_eq!(baseline, key("compiler-a", &operational_change)?);
+        assert_ne!(baseline, key("compiler-b", &env)?);
+        let mut package_change = env;
+        package_change[0].1 = "other";
+        assert_ne!(baseline, key("compiler-a", &package_change)?);
+        for path in [source, dependency, external] {
+            fs::write(&path, b"changed input")?;
+            assert_ne!(
+                baseline,
+                key("compiler-a", &env)?,
+                "input {} was ignored",
+                path.display()
+            );
+            fs::write(&path, b"")?;
+            assert_eq!(baseline, key("compiler-a", &env)?);
         }
-        hash_rust_extern_bindings(
-            &mut m,
-            &[(
-                "bar".into(),
-                input_roles::ExternIdentity::Selected(empty_digest),
-            )],
-        );
-        m.delimiter(b"rust-selected-staticlibs-v3");
-        m.update(&1u128.to_le_bytes());
-        m.update(&[1]);
-        m.update(libbaz_a_digest.as_bytes());
-        hash_rust_input_group(&mut m, b"rust-target-json-v2", &[]);
-        // Env vars
-        OsStr::new("CARGO_BLAH").hash(&mut HashToDigest { digest: &mut m });
-        m.update(b"=");
-        OsStr::new("abc").hash(&mut HashToDigest { digest: &mut m });
-        OsStr::new("CARGO_PKG_NAME").hash(&mut HashToDigest { digest: &mut m });
-        m.update(b"=");
-        OsStr::new("foo").hash(&mut HashToDigest { digest: &mut m });
-        f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
-        let digest = m.finish();
-        assert_eq!(res.key, digest);
-        let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
-        out.sort();
-        assert_eq!(out, vec!["foo.a", "foo.rlib", "foo.rmeta"]);
+        write_archive(1)?;
+        assert_ne!(baseline, key("compiler-a", &env)?);
+        write_archive(0)?;
+        assert_eq!(baseline, key("compiler-a", &env)?);
+        Ok(())
     }
 
     fn hash_key_fixture(f: &TestFixture, compiler_digest: &str) -> Box<RustHasher> {

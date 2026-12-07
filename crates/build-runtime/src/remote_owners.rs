@@ -763,13 +763,13 @@ mod tests {
         let a = RemoteOwnerGroup::open(transport, worker.peer, Arc::clone(&verified))
             .await?
             .context("missing first result")?;
-        assert!(Arc::ptr_eq(&a.manifest, &verified));
+        assert_eq!(a.manifest(), &original);
         let OwnerObject::Result { manifest, .. } =
             ResultManifest::object(Arc::clone(&verified.manifest), verified.id())
         else {
             anyhow::bail!("incorrect verified owner object");
         };
-        assert!(Arc::ptr_eq(&manifest, &verified.manifest));
+        assert_eq!(manifest.as_ref(), &original);
         let group = a.group();
         let b = group
             .acquire(VerifiedOwnerManifest::new(other.clone())?)

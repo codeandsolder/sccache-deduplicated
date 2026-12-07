@@ -460,8 +460,9 @@ mod tests {
         peer.install_test_credential(expired_leaf(&ca, open_identity(&config)?)?)?;
         let (first, second) = tokio::join!(peer.refresh(), peer.refresh());
         let (first, second) = (first?, second?);
-        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.id()?, member_id);
+        assert_eq!(second.id()?, member_id);
+        assert_eq!(first.certificate.to_der()?, second.certificate.to_der()?);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let reloaded = TlsCredentials::load(
             open_identity(&config)?,

@@ -4816,10 +4816,10 @@ mod test {
             stdin: Some(Arc::clone(&stdin)),
             prefix_maps: prefix_maps.clone(),
         };
-        assert!(Arc::ptr_eq(
-            &source.stdin().context("missing replay stdin")?,
-            &stdin
-        ));
+        assert_eq!(
+            source.stdin().context("missing replay stdin")?.as_ref(),
+            stdin.as_ref()
+        );
         let mut path_transformer = dist::PathTransformer::new();
         path_transformer.add_root_mapping(root, "/work");
         let plan = CInputsPackager {
@@ -4849,6 +4849,7 @@ mod test {
         let second = source.stdin().context("missing stdin")?;
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.len(), 1024 * 1024);
+        assert!(first.iter().all(|&byte| byte == b'x'));
         let assembly = CSourceInput::new(
             None,
             Some(b".text\n".to_vec()),

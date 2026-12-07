@@ -772,16 +772,6 @@ where
     /// Explicit transparent launcher mappings from the local configuration.
     compiler_aliases: Arc<CompilerAliases>,
 
-    /// Bounded memo of verified native compiler query results. No compiler
-    /// object or proxy resolver survives independently of its observations.
-    #[cfg(all(
-        feature = "dist-client",
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    compiler_probes: Arc<crate::compiler::probe_memo::ProbeMemo>,
-
     /// Task pool for blocking (used mostly for disk I/O-bound tasks) and
     // non-blocking tasks
     rt: tokio::runtime::Handle,
@@ -1052,13 +1042,6 @@ where
             native_client,
             session,
             compiler_aliases: Arc::new(compiler_aliases),
-            #[cfg(all(
-                feature = "dist-client",
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            compiler_probes: Arc::default(),
             rt,
             creator: C::new(client),
             tx,
@@ -1083,33 +1066,11 @@ where
             native_client,
             session,
             compiler_aliases: Arc::default(),
-            #[cfg(all(
-                feature = "dist-client",
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            compiler_probes: Arc::default(),
             rt,
             creator: C::new(&client),
             tx,
             _info: info,
         }
-    }
-
-    #[cfg(all(
-        feature = "dist-client",
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    #[must_use = "the returned service uses the shared probe memo"]
-    pub(crate) fn with_compiler_probes(
-        mut self,
-        probes: Arc<crate::compiler::probe_memo::ProbeMemo>,
-    ) -> Self {
-        self.compiler_probes = probes;
-        self
     }
 
     async fn bind<T>(self, socket: T) -> Result<()>
@@ -1602,13 +1563,12 @@ where
                 ))]
                 native_probes: self
                     .native_compiler()
-                    .map(|_| Arc::clone(&self.compiler_probes)),
+                    .map(|client| client.compiler_probes()),
             },
         );
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let result = if let Some(client) = self.native_compiler() {
-            crate::compiler::preparation::limit_detection(client.namespace_policy(), detection)
-                .await
+            crate::compiler::preparation::limit_detection(client, detection).await
         } else {
             detection.await
         };
@@ -3182,8 +3142,8 @@ mod tests {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    #[test]
-    fn native_client_clones_share_the_compiler_capability() -> Result<()> {
+    #[tokio::test]
+    async fn configured_native_client_clone_survives_original_drop() -> Result<()> {
         let endpoint = config::HTTPUrl::from_url(url::Url::parse("https://127.0.0.1:1")?);
         let mut config = Config::default();
         config.dist.native = Some(config::NativeClientConfig {
@@ -3196,14 +3156,12 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
         });
         let client = NativeClient::from_config(&config);
-        let native = client.native().context("missing native compiler")?;
-        assert_eq!(Arc::strong_count(native), 1);
         let cloned = client.clone();
-        let other = cloned.native().context("missing cloned native compiler")?;
-        assert!(Arc::ptr_eq(native, other));
-        assert_eq!(Arc::strong_count(native), 2);
-        drop(cloned);
-        assert_eq!(Arc::strong_count(native), 1);
+        drop(client);
+        assert!(matches!(
+            cloned.status().await,
+            DistInfo::NotConnected(_, _)
+        ));
         Ok(())
     }
 

@@ -489,19 +489,22 @@ mod path_transform {
     #[test]
     fn inventory_forward_lookup_does_not_record_reverse_paths() -> crate::errors::Result<()> {
         let mut transformer = PathTransformer::new();
-        transformer.add_root_mapping(PathBuf::from("/physical/project"), "/build");
-        let input = Path::new("/physical/project/input.rs");
+        transformer.add_root_mapping(PathBuf::from("/first"), "/build");
+        transformer.add_root_mapping(PathBuf::from("/second"), "/build");
+        let input = Path::new("/second/input.rs");
         assert_eq!(
             transformer.logical_absolute_path(input).as_deref(),
             Some("/build/input.rs")
         );
-        assert!(transformer.dist_to_local_path.is_empty());
+        assert_eq!(
+            transformer.to_local("/build/input.rs")?,
+            Path::new("/first/input.rs")
+        );
         assert_eq!(
             transformer.as_dist_abs(input).as_deref(),
             Some("/build/input.rs")
         );
         assert_eq!(transformer.to_local("/build/input.rs")?, input);
-        assert_eq!(transformer.dist_to_local_path.len(), 1);
         assert_eq!(
             transformer.logical_absolute_path(Path::new("relative")),
             None
@@ -521,11 +524,8 @@ mod path_transform {
         );
         assert_eq!(original.to_local("/build/file")?, Path::new("/second/file"));
         let mut fork = original.fork_layout();
-        assert!(Arc::ptr_eq(&fork.layout.roots, &original.layout.roots));
-        assert!(fork.dist_to_local_path.is_empty());
         assert_eq!(fork.to_local("/build/file")?, Path::new("/first/file"));
         fork.add_root_mapping("/first/nested".into(), "/other");
-        assert!(!Arc::ptr_eq(&fork.layout.roots, &original.layout.roots));
         assert_eq!(
             fork.logical_absolute_path(Path::new("/first/nested/file"))
                 .as_deref(),

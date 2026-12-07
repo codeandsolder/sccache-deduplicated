@@ -118,13 +118,12 @@ impl ElfLoader {
         let Some(interpreter) = &self.interpreter else {
             return Ok(Selection::new());
         };
-        let mut command = Command::new(interpreter);
-        command.current_dir(cwd).env_clear().envs(environment);
-        command
-            .args(loader_prefix(interpreter, host_cache))
-            .arg("--list")
-            .arg(cwd.join(&self.executable));
-        let output = capture(command, cwd)?;
+        let mut arguments = loader_prefix(interpreter, host_cache);
+        arguments.extend([
+            OsString::from("--list"),
+            cwd.join(&self.executable).into_os_string(),
+        ]);
+        let output = resolve_loader(interpreter, arguments, environment, cwd)?;
         ensure!(
             output.status.success(),
             "loader could not resolve {}: {}",
@@ -140,6 +139,42 @@ impl ElfLoader {
         selected.insert(b"\0interpreter".to_vec(), interpreter.clone());
         Ok(selected)
     }
+}
+
+/// Execute the actual interpreter with its exact effective search inputs.
+/// Verified lookup witnesses cover both selected files and unsuccessful
+/// candidates; a changed library search path is never a cached selection.
+fn resolve_loader(
+    interpreter: &Path,
+    arguments: Vec<OsString>,
+    environment: &BTreeMap<OsString, OsString>,
+    cwd: &Path,
+) -> Result<Output> {
+    #[cfg(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(memo) = super::preparation::probe_memo()
+        && !environment.iter().any(|(name, value)| {
+            matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
+        })
+    {
+        return memo.run_sync(super::probe_memo::Invocation::from_environment(
+            interpreter,
+            cwd,
+            environment.clone(),
+            arguments,
+            None,
+        ));
+    }
+    let mut command = Command::new(interpreter);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .args(arguments);
+    capture(command, cwd)
 }
 
 // Capture uses the same bounded tracer as compiler preparation, but no

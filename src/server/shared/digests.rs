@@ -390,7 +390,7 @@ impl MemoTransport {
         result.map(|(result, _)| result)
     }
 
-    pub(super) fn digest_provider(&self) -> DescriptorDigestProvider {
+    pub(crate) fn digest_provider(&self) -> DescriptorDigestProvider {
         let stream = Arc::clone(&self.stream);
         Arc::new(move |files, resolve| {
             ensure!(
@@ -728,17 +728,24 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("tool");
+        let successor = dir.path().join("successor");
         let catalog_path = dir.path().join("catalog");
         fs::write(&source, b"compiler")?;
+        fs::write(&successor, b"replacement")?;
         std::thread::sleep(std::time::Duration::from_secs(3));
         let source = source.canonicalize()?;
-        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-        mapping.add_file(
-            TreePath::new(b"tool".to_vec())?,
-            source.clone(),
-            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
-        )?;
-        let (catalog, _) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+        let successor = successor.canonicalize()?;
+        let make_catalog = |path: &Path| -> Result<_> {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_file(
+                TreePath::new(b"tool".to_vec())?,
+                path.to_owned(),
+                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+            )?;
+            InstallationCatalog::from_prepared(&mapping.prepare()?)
+        };
+        let (catalog, _) = make_catalog(&source)?;
+        let (next_catalog, _) = make_catalog(&successor)?;
         let catalogs = Catalogs::new(vec![catalog_path.clone()]);
         // Exercise the reload logic as an ordinary test user; production
         // always uses the root-owned file and directory validation.
@@ -752,8 +759,6 @@ mod tests {
         catalog.write(replacement.as_file())?;
         replacement.persist(&catalog_path)?;
         let first = catalogs.snapshot_with(open)?;
-        assert!(!Arc::ptr_eq(&empty, &first));
-        assert!(Arc::ptr_eq(&first, &catalogs.snapshot_with(open)?));
         let memo = DescriptorMemo::default();
         let file = File::open(&source)?;
         let (probe, _) = memo.probe(ContentId::of(b"scope"), &file)?;
@@ -762,24 +767,51 @@ mod tests {
             .context("missing attestation")?;
         assert_eq!(blob.id, ContentId::of(b"compiler"));
         assert!(probe.attested(&empty, &source, &file)?.is_none());
+        assert_eq!(
+            probe.attested(catalogs.snapshot_with(open)?.as_ref(), &source, &file)?,
+            Some(blob)
+        );
+        let next_file = File::open(&successor)?;
+        let (next_probe, _) = memo.probe(ContentId::of(b"scope"), &next_file)?;
+        assert!(
+            next_probe
+                .attested(&first, &successor, &next_file)?
+                .is_none()
+        );
         let replacement = tempfile::NamedTempFile::new_in(dir.path())?;
-        catalog.write(replacement.as_file())?;
+        next_catalog.write(replacement.as_file())?;
         replacement.persist(&catalog_path)?;
         let second = catalogs.snapshot_with(open)?;
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(probe.attested(&second, &source, &file)?, Some(blob));
+        assert!(probe.attested(&second, &source, &file)?.is_none());
+        let next_blob = next_probe
+            .attested(&second, &successor, &next_file)?
+            .context("missing replacement attestation")?;
+        assert_eq!(next_blob.id, ContentId::of(b"replacement"));
         fs::remove_file(&catalog_path)?;
         let removed = catalogs.snapshot_with(open)?;
-        assert!(!Arc::ptr_eq(&second, &removed));
         assert!(probe.attested(&removed, &source, &file)?.is_none());
-        // A request already holding a generation retains its snapshot.
+        assert!(
+            next_probe
+                .attested(&removed, &successor, &next_file)?
+                .is_none()
+        );
+        // Requests already holding a generation retain their snapshot.
         assert_eq!(probe.attested(&first, &source, &file)?, Some(blob));
+        assert_eq!(
+            next_probe.attested(&second, &successor, &next_file)?,
+            Some(next_blob)
+        );
         let mut file = file;
         assert_eq!(file.stream_position()?, 0);
         // A malformed replacement must not inherit the previous catalog.
         fs::write(&catalog_path, b"invalid catalog")?;
         let invalid = catalogs.snapshot_with(open)?;
         assert!(probe.attested(&invalid, &source, &file)?.is_none());
+        assert!(
+            next_probe
+                .attested(&invalid, &successor, &next_file)?
+                .is_none()
+        );
         Ok(())
     }
 

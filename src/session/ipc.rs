@@ -80,7 +80,7 @@ impl IpcSession {
         catalogs: &[std::path::PathBuf],
         provenance_directory: Option<std::path::PathBuf>,
         aliases: crate::config::CompilerAliases,
-        digest_provider: Option<crate::build_runtime::DescriptorDigestProvider>,
+        memos: Option<crate::server::shared::digests::MemoTransport>,
         preparation: Option<crate::jobserver::remote::RemoteClient>,
         native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
     ) -> crate::server::NativeClient {
@@ -89,19 +89,31 @@ impl IpcSession {
             .native
             .as_ref()
             .map_or_else(NativeClient::default, |policy| {
-                NativeClient::from_native(
-                    crate::compiler::NativeCompilerClient::from_namespace(
-                        self.conn(),
-                        self.handshake.transfer_chunk_bytes,
-                        policy.clone(),
-                        catalogs,
-                        digest_provider,
-                        aliases,
-                    )
-                    .with_preparation_budget(preparation)
-                    .with_native_descriptors(native_descriptors)
-                    .with_provenance_directory(provenance_directory),
+                let client = crate::compiler::NativeCompilerClient::from_namespace(
+                    self.conn(),
+                    self.handshake.transfer_chunk_bytes,
+                    policy.clone(),
+                    catalogs,
+                    memos
+                        .as_ref()
+                        .map(crate::server::shared::digests::MemoTransport::digest_provider),
+                    aliases,
                 )
+                .with_preparation_budget(preparation)
+                .with_native_descriptors(native_descriptors)
+                .with_provenance_directory(provenance_directory);
+                #[cfg(all(
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                let client = if let Some(memos) = memos {
+                    client.with_compiler_probes(Arc::new(
+                        crate::compiler::probe_memo::ProbeMemo::shared(memos),
+                    ))
+                } else {
+                    client
+                };
+                NativeClient::from_native(client)
             })
     }
 
