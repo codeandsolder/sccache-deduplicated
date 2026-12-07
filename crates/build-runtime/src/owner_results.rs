@@ -29,7 +29,7 @@ pub enum OwnerLookup {
 pub enum OwnerAdmission {
     Hit(RemoteResult),
     InFlight(Option<TraceContext>),
-    Compile(OwnerCompilePermit),
+    Compile(Box<OwnerCompilePermit>),
 }
 
 impl RecomputeWitness {
@@ -221,17 +221,19 @@ impl OwnerResults {
         };
         Ok(match reservation {
             FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
-            FlightAdmission::Reserved(flight) => OwnerAdmission::Compile(OwnerCompilePermit {
-                flight,
-                fingerprint,
-                previous,
-                owner_miss: owner_miss.map(Box::new),
-                mode,
-                recompute_target: None,
-                results: self.clone(),
-                trace,
-                admission_generation,
-            }),
+            FlightAdmission::Reserved(flight) => {
+                OwnerAdmission::Compile(Box::new(OwnerCompilePermit {
+                    flight,
+                    fingerprint,
+                    previous,
+                    owner_miss: owner_miss.map(Box::new),
+                    mode,
+                    recompute_target: None,
+                    results: self.clone(),
+                    trace,
+                    admission_generation,
+                }))
+            }
         })
     }
 
