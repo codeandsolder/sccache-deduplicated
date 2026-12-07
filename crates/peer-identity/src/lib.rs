@@ -4,6 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Immutable identity of an enrolled public key, independent of the leaf certificate.
+///
+/// # Examples
+///
+/// A textual identity names the same enrolled key regardless of its route.
+/// Parsing a digest does not authenticate the key or grant a role.
+///
+/// ```
+/// use sccache_peer_identity::{PeerId, Role};
+///
+/// let peer = PeerId::from_digest([0x42; 32]);
+/// let text = peer.to_string();
+/// assert_eq!(text.len(), 64);
+/// assert_eq!(text.parse::<PeerId>()?, peer);
+/// assert!("not-a-digest".parse::<PeerId>().is_err());
+/// assert_ne!(Role::Worker.tls_name(peer), Role::Client.tls_name(peer));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PeerId([u8; 32]);
 

@@ -56,6 +56,19 @@ pub(crate) use validated_path;
 validated_path!(
     /// An exact relative POSIX path encoded as bytes, without traversal or
     /// ambiguous spellings. Non-UTF-8 filenames are supported.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sccache_build::TreePath;
+    ///
+    /// let path = TreePath::new(b"lib/obj-\xff.o".to_vec())?;
+    /// assert_eq!(path.as_bytes(), b"lib/obj-\xff.o");
+    /// assert!(TreePath::new(b"/lib/object.o".to_vec()).is_err());
+    /// assert!(TreePath::new(b"lib/../object.o".to_vec()).is_err());
+    /// assert!(TreePath::new(b"lib//object.o".to_vec()).is_err());
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     TreePath
 );
 

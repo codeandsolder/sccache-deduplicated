@@ -13,6 +13,18 @@ use crate::{
 
 crate::tree::validated_path!(
     /// Exact canonical absolute POSIX path, including non-UTF-8 names.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sccache_build::BuildPath;
+    ///
+    /// let output = BuildPath::new(b"/out/object.o".to_vec())?;
+    /// assert_eq!(output.as_bytes(), b"/out/object.o");
+    /// assert!(BuildPath::new(b"out/object.o".to_vec()).is_err());
+    /// assert!(BuildPath::new(b"/out/../object.o".to_vec()).is_err());
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     BuildPath
 );
 
@@ -197,6 +209,62 @@ pub struct CompilerResultIdentity {
 /// incompatible kernel/CPU/runtime assumptions; an arbitrary digest does not
 /// establish reproducibility. The immutable root and mounts identify the
 /// actual files, and scratch, output and namespace policy are schema-fixed.
+///
+/// # Examples
+///
+/// A compiler frontend may prove that two different delivery paths have the
+/// same compiler result. The exact execution request remains distinct. This
+/// is a declaration example; it does not execute the illustrative compiler.
+///
+/// ```
+/// use sccache_build::{BuildPath, CompilerResultIdentity, ContentId, ExecutionSpec};
+/// # use sccache_build::{BlobRef, CommandSpec, ExecutionRoot, OutputKind, OutputSpec,
+/// #     TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeRecipe};
+/// # use std::collections::{BTreeMap, BTreeSet};
+/// # fn example_spec() -> anyhow::Result<ExecutionSpec> {
+/// #     let root = TreeManifest {
+/// #         root: TreeMetadata::COMPILER_DIRECTORY,
+/// #         entries: BTreeMap::from([(
+/// #             TreePath::new(b"compiler".to_vec())?,
+/// #             TreeEntry::File {
+/// #                 blob: BlobRef { id: ContentId::of(b"example compiler"), size: 16 },
+/// #                 metadata: TreeMetadata::compiler_file(0o755),
+/// #             },
+/// #         )]),
+/// #     };
+/// #     let id = root.id()?;
+/// #     Ok(ExecutionSpec {
+/// #         compiler_result: None,
+/// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #         platform: ContentId::of(b"example-linux-runtime-v1"),
+/// #         root: ExecutionRoot::resolve(
+/// #             TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]),
+/// #             &BTreeMap::from([(id, &root)]),
+/// #         )?,
+/// #         mounts: BTreeMap::new(),
+/// #         command: CommandSpec {
+/// #             umask: 0o022, stdin: None, executable: BuildPath::new(b"/compiler".to_vec())?,
+/// #             arguments: vec![], cwd: BuildPath::new(b"/".to_vec())?, environment: BTreeMap::new(),
+/// #         },
+/// #         outputs: BTreeMap::from([("obj".into(), OutputSpec {
+/// #             path: BuildPath::new(b"/first.o".to_vec())?, required: true, kind: OutputKind::File,
+/// #         })]),
+/// #     })
+/// # }
+/// let mut first = example_spec()?;
+/// let mut second = first.clone();
+/// second.outputs.get_mut("obj").unwrap().path = BuildPath::new(b"/second.o".to_vec())?;
+/// let cache_key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+/// assert_ne!(cache_key(&first)?, cache_key(&second)?);
+///
+/// // Only a frontend that has proved relocation-safe semantics may supply this.
+/// let semantic = CompilerResultIdentity { semantic: ContentId::of(b"proven result inputs") };
+/// first.compiler_result = Some(semantic);
+/// second.compiler_result = Some(semantic);
+/// assert_eq!(cache_key(&first)?, cache_key(&second)?);
+/// assert_ne!(first.action_request()?, second.action_request()?);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub compiler_result: Option<CompilerResultIdentity>,
