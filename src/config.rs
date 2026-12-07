@@ -222,6 +222,10 @@ pub struct NativeClientConfig {
     pub build_timeout_secs: u64,
     #[serde(default = "default_native_renewal_interval_secs")]
     pub renewal_interval_secs: u64,
+    /// Root-managed runtime file consumed by the build-attempt supervisor.
+    #[serde(default)]
+    pub scheduler_recovery_state: Option<PathBuf>,
+
     pub max_metadata_bytes: u64,
     pub max_result_bytes: u64,
 }
@@ -246,6 +250,12 @@ impl NativeClientConfig {
                 && self.max_result_bytes > 0
                 && self.max_result_bytes < u64::MAX,
             "invalid native compiler client limits or platform contract"
+        );
+        anyhow::ensure!(
+            self.scheduler_recovery_state
+                .as_ref()
+                .is_none_or(|path| path.is_absolute()),
+            "scheduler recovery state path must be absolute"
         );
         Ok(())
     }

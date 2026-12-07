@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
     let root = TreeId([0; 32]);
     Ok(ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),

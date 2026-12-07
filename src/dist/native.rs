@@ -41,6 +41,8 @@ mod peer_delivery;
 mod replica;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
 pub use replica::ReplicaReceiver;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) mod recovery;
 mod transport;
 mod upload;
 pub use batch::map_bounded;
@@ -276,6 +278,9 @@ pub struct NativeCacheClient {
     metadata_limit: u64,
     timeout: Duration,
     action: Option<action::ActionControl>,
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    recovery: Option<std::sync::Arc<recovery::Recovery>>,
+
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     local_content: Option<LocalContent>,
 }
@@ -307,6 +312,9 @@ impl NativeCacheClient {
             metadata_limit,
             timeout,
             action: None,
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            recovery: None,
+
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             local_content: None,
         })
@@ -315,6 +323,15 @@ impl NativeCacheClient {
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     pub(crate) fn with_local_content(mut self, content: Option<LocalContent>) -> Self {
         self.local_content = content;
+        self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) fn with_recovery(
+        mut self,
+        recovery: Option<std::sync::Arc<recovery::Recovery>>,
+    ) -> Self {
+        self.recovery = recovery;
         self
     }
 
@@ -404,6 +421,36 @@ impl NativeCacheClient {
         if let Err(error) = crate::dist::cluster::refresh_blocking(&self.peer) {
             warn!("Native client certificate renewal will be retried: {error:#}");
         }
+    }
+
+    /// Observe the authenticated scheduler process incarnation. When the
+    /// caller already knows that incarnation the scheduler may hold the
+    /// response until the liveness interval expires or transport closes.
+    ///
+    /// # Errors
+    /// The authenticated scheduler transport or response failed.
+    #[cfg(feature = "dist-client")]
+    pub async fn scheduler_incarnation(
+        &self,
+        known: Option<u64>,
+    ) -> Result<super::SchedulerIncarnation> {
+        use super::http::paths;
+        let client = self.routes.endpoint(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
+        )?;
+        let mut request = client
+            .request(http::Method::GET, paths::SCHEDULER_INCARNATION)?
+            .timeout(known.map_or(Duration::from_secs(2), |_| {
+                paths::INCARNATION_WATCH_INTERVAL + Duration::from_secs(5)
+            }));
+        if let Some(known) = known {
+            request = request.header("X-Sccache-Incarnation", known.to_string());
+        }
+        let response = request.send().await?.error_for_status()?;
+        let bytes = crate::http_client::read_bounded_bytes_async(response, 9).await?;
+        Ok(bincode::deserialize(&bytes)?)
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.
@@ -1046,6 +1093,34 @@ impl NativeCacheClient {
     /// Returns an error when the scheduler cannot admit the lease.
     pub fn open_retention(&self) -> Result<Ticket> {
         self.control("retain_open", &())
+    }
+
+    /// Publish a verified immutable early output for an assigned action.
+    /// # Errors
+    /// Invalid publication authority or unavailable immutable content.
+    pub async fn publish_early_artifact(
+        &self,
+        ticket: Ticket,
+        receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
+    ) -> Result<bool> {
+        self.control_with_timeout_async("early_artifact", &(ticket, receipt), self.timeout)
+            .await
+    }
+
+    /// Retain the requested output in the build group before returning its receipt.
+    /// # Errors
+    /// Invalid action, build lease or transport failure.
+    pub async fn retain_early_artifact(
+        &self,
+        group: Ticket,
+        action: Ticket,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+        let names = std::collections::BTreeSet::from([name.to_owned()]);
+        let deadline = transport::RequestDeadline::new(self.action_timeout(timeout)?)?;
+        self.control_until("retain_early", &(group, action, names), deadline)
+            .await
     }
 
     /// Pin the exact committed result under the build lease.

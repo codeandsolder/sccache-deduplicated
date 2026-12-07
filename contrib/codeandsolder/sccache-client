@@ -42,6 +42,7 @@ sccache_wrapper_main() {
     local drain='/dev/shm/sccache-maintenance-drain'
     local fleet_guard='/etc/systemd/system/sccache-fleet-rollout-drain'
     local update_state=/etc/sccache/update-state/state
+    local scheduler_state=/run/sccache-shared/scheduler-state
     local resume_helper=/usr/local/libexec/sccache-resume
     local generation build_work=0 whole_build=0
 
@@ -68,6 +69,7 @@ sccache_wrapper_main() {
                 readiness_seconds) readiness_seconds="$value" ;;
                 connect_timeout_seconds) connect_timeout_seconds="$value" ;;
                 update_state) update_state="$value" ;;
+                scheduler_state) scheduler_state="$value" ;;
                 rustup) rustup="$value" ;;
                 *) printf 'sccache: unknown wrapper setting %s\n' "$key" >&2; return 78 ;;
             esac
@@ -179,7 +181,7 @@ sccache_wrapper_main() {
     if (( build_work )) && [[ ! -e /run/sccache-runtime-session ]]; then
         local policy=retry
         if (( whole_build )); then policy=interrupt; fi
-        exec "$resume_helper" "$policy" "$update_state" -- "$binary" "${args[@]}"
+        exec "$resume_helper" "$policy" "$update_state" --scheduler-state "$scheduler_state" -- "$binary" "${args[@]}"
     fi
     exec "$binary" "${args[@]}"
 }
