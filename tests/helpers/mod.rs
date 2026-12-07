@@ -7,7 +7,7 @@ use log::trace;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
@@ -48,64 +48,36 @@ static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
     Ok(())
 });
 
-/// Used as a test setup fixture. The drop implementation cleans up after a _successful_ test.
-/// We catch the panic to ensure that the drop runs and the `TempDir` is cleaned up.
+/// A Cargo stage using a fresh client on a retained distributed fleet.
 pub struct SccacheTest<'a> {
-    /// Tempdir used for Sccache cache and cargo output. It is kept in the struct only to have the
-    /// destructor run when `SccacheTest` goes out of scope, but is never used otherwise.
-    _system: harness::DistSystem,
-    pub tempdir: tempfile::TempDir,
-    pub env: Vec<(&'a str, std::ffi::OsString)>,
+    case: harness::WarmDistCase<'a>,
+    pub env: Vec<(&'static str, OsString)>,
 }
 
-impl SccacheTest<'_> {
-    /// Construct and start the isolated test system.
-    ///
+impl<'a> SccacheTest<'a> {
+    /// Construct and start the isolated client session.
     /// # Errors
     /// Returns an error if fixture directories cannot be created.
-    ///
     /// # Panics
-    /// Panics if logger initialization, fixture provisioning or daemon startup fails.
-    pub fn new(additional_envs: Option<&[(&'static str, std::ffi::OsString)]>) -> Result<Self> {
+    /// Panics if logger initialization or daemon startup fails.
+    pub fn new(fleet: &'a mut harness::WarmDistFixture) -> Result<Self> {
         assert!(LOGGER.is_ok());
-
-        // Create an isolated native scheduler/worker fixture.
-        let tempdir = tempfile::Builder::new()
-            .prefix("sccache_test_rust_cargo")
-            .tempdir()
-            .context("Failed to create tempdir")?;
-        let cargo_dir = tempdir.path().join("cargo");
+        let case = fleet.case()?;
+        let cargo_dir = case.root.path().join("cargo");
         fs::create_dir(&cargo_dir)?;
-
-        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-        system.add_scheduler();
-        system.add_server(&[]);
-        let mut config = harness::sccache_client_cfg();
-        system.configure_client(&mut config);
-        harness::write_json_cfg(tempdir.path(), "sccache-cfg.json", &config);
-        harness::start_local_daemon(
-            &tempdir.path().join("sccache-cfg.json"),
-            &tempdir.path().join("cached-config"),
-        );
-
-        let mut env = vec![
-            ("CARGO_TARGET_DIR", cargo_dir.as_os_str().to_owned()),
+        let env = vec![
+            ("CARGO_TARGET_DIR", cargo_dir.into_os_string()),
             ("RUSTC_WRAPPER", harness::sccache_path().into_os_string()),
-            // Explicitly disable incremental compilation because sccache is unable to cache it at
-            // the time of writing.
             ("CARGO_INCREMENTAL", OsString::from("0")),
             ("TEST_ENV_VAR", OsString::from("1")),
         ];
+        Ok(Self { case, env })
+    }
 
-        if let Some(vec) = additional_envs {
-            env.extend_from_slice(vec);
-        }
-
-        Ok(SccacheTest {
-            _system: system,
-            tempdir,
-            env,
-        })
+    /// The private output root for this stage.
+    #[must_use = "the path identifies the stage output root"]
+    pub fn path(&self) -> &Path {
+        self.case.root.path()
     }
 
     /// Read statistics from this fixture while it is alive.
@@ -144,16 +116,8 @@ impl SccacheTest<'_> {
 
     fn stats_command(&self) -> Command {
         let mut command = test_sccache_command();
-        command.current_dir(self.tempdir.path());
+        command.current_dir(self.path());
         command
-    }
-}
-
-impl Drop for SccacheTest<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = stop_sccache() {
-            eprintln!("failed to stop sccache test server during cleanup: {error:#}");
-        }
     }
 }
 
