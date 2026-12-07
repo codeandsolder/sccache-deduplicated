@@ -1344,6 +1344,25 @@ pub mod server {
         pub timeout_secs: u64,
     }
 
+    /// Worker compiler threads and their subprocesses only. Shared node I/O,
+    /// submission and scheduler control threads retain the service priority.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ExecutionPriority {
+        pub nice: u8,
+        pub batch: bool,
+        pub idle_io: bool,
+    }
+
+    impl ExecutionPriority {
+        /// The managed fleet's background compiler priority.
+        pub const BACKGROUND: Self = Self {
+            nice: 10,
+            batch: true,
+            idle_io: true,
+        };
+    }
+
     /// Compute capability of a native peer. A storage-only peer omits it.
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
@@ -1358,6 +1377,7 @@ pub mod server {
         pub artifact_grace_secs: u64,
         pub artifact_grace_bytes: Option<u64>,
         pub max_inflight_jobs: Option<std::num::NonZeroUsize>,
+        pub priority: Option<ExecutionPriority>,
     }
 
     /// Native peer store and optional compute capability.
@@ -1389,7 +1409,10 @@ pub mod server {
                     || execution.platform_contract.is_empty()
                     || execution.renewal_interval_secs == 0
                     || execution.execution_timeout_secs == 0
-                    || execution.max_result_bytes == 0)
+                    || execution.max_result_bytes == 0
+                    || execution
+                        .priority
+                        .is_some_and(|priority| priority.nice > 19))
             {
                 bail!("invalid native peer execution configuration");
             }

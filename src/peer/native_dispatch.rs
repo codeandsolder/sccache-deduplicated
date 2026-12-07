@@ -33,6 +33,9 @@ use sccache::{
 
 use super::NativeWorker;
 
+mod priority;
+use sccache::config::server::ExecutionPriority;
+
 const RESULT_RETENTION: Duration = Duration::from_mins(5);
 
 enum Terminal {
@@ -376,6 +379,7 @@ fn spawn_pool<T: Send + 'static>(
     name: &str,
     width: usize,
     receiver: Receiver<T>,
+    priority: Option<ExecutionPriority>,
     operation: impl Fn(T) + Send + Sync + 'static,
 ) -> Result<Vec<JoinHandle<()>>> {
     ensure!(width > 0, "native dispatcher pool must be nonempty");
@@ -385,10 +389,16 @@ fn spawn_pool<T: Send + 'static>(
     for index in 0..width {
         let receiver = Arc::clone(&receiver);
         let operation = Arc::clone(&operation);
+        let (ready, initialized) = mpsc::sync_channel(0);
         threads.push(
             thread::Builder::new()
                 .name(format!("{name}-{index}"))
                 .spawn(move || {
+                    let result = priority.map_or(Ok(()), priority::apply);
+                    let failed = result.is_err();
+                    if ready.send(result).is_err() || failed {
+                        return;
+                    }
                     loop {
                         let next = receiver
                             .lock()
@@ -401,6 +411,9 @@ fn spawn_pool<T: Send + 'static>(
                     }
                 })?,
         );
+        initialized
+            .recv()
+            .context("compiler thread exited during initialization")??;
     }
     Ok(threads)
 }
@@ -524,6 +537,7 @@ impl ComputePipeline {
                 "native-compile",
                 shared.queue.width().get(),
                 ready_rx,
+                shared.worker.execution_priority(),
                 move |task| {
                     shared.compile(task, &publishing);
                 },

@@ -200,6 +200,7 @@ fn native_worker_config(
                 artifact_grace_secs: 300,
                 artifact_grace_bytes: None,
                 max_inflight_jobs: None,
+                priority: None,
             }),
             package_import: Some(package_limits(true)),
             package_upstreams: BTreeMap::new(),
