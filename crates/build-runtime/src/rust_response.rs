@@ -5,10 +5,12 @@ use std::{
     path::Path,
 };
 
-/// Keep the compiler process argv comfortably below both Bubblewrap's
-/// parsed-argument ceiling and platform exec limits. The same lossless
-/// representation is used by local discovery and immutable worker inputs.
-#[must_use]
+/// Determine whether the compiler argv needs response-file lowering.
+///
+/// Keep the process comfortably below Bubblewrap's argument ceiling and
+/// platform exec limits. Local discovery and worker execution use the same
+/// lossless representation.
+#[must_use = "the caller must lower arguments when required"]
 pub fn needs_response_file<'a>(arguments: impl ExactSizeIterator<Item = &'a [u8]>) -> bool {
     if arguments.len() >= 4096 {
         return true;
@@ -23,12 +25,8 @@ pub fn needs_response_file<'a>(arguments: impl ExactSizeIterator<Item = &'a [u8]
     false
 }
 
-/// Clippy reads these controls before rustc expands response files. The
-/// companion driver additionally removes its metadata operand at that point.
-/// Keep the original raw option and separated value together, including
-/// occurrences after other options (the driver scans the raw argv).
 /// Recognize the managed Clippy driver by its executable name.
-#[must_use]
+#[must_use = "the managed driver has a distinct metadata contract"]
 pub fn is_native_clippy_driver(executable: &Path) -> bool {
     executable
         .file_stem()
@@ -37,7 +35,7 @@ pub fn is_native_clippy_driver(executable: &Path) -> bool {
 }
 
 /// Recognize both stock and managed Clippy driver names.
-#[must_use]
+#[must_use = "Clippy needs its raw driver controls"]
 pub fn is_clippy_driver(executable: &Path) -> bool {
     is_native_clippy_driver(executable)
         || executable
@@ -46,6 +44,10 @@ pub fn is_clippy_driver(executable: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
 }
 
+/// Clippy reads these controls before rustc expands response files. The
+/// companion driver additionally removes its metadata operand at that point.
+/// Keep the original raw option and separated value together, including
+/// occurrences after other options (the driver scans the raw argv).
 fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {
     let mut visible = vec![false; arguments.len()];
     if !is_clippy_driver(executable) {
@@ -83,9 +85,10 @@ fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {
     visible
 }
 
-/// Encode maximal contiguous groups into rustc's non-recursive plain
-/// response-file grammar. Preserve arguments the driver observes directly
-/// and those that cannot be represented on one line. An emitter returns the
+/// Encode contiguous argument groups using rustc's plain response files.
+///
+/// Preserve arguments the driver observes directly and those that cannot
+/// be represented on one line. An emitter returns the
 /// actual @file operand: local scratch paths or content-addressed worker paths.
 ///
 /// # Errors

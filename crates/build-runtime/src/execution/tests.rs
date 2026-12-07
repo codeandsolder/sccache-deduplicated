@@ -1653,7 +1653,27 @@ fn execute_rustc_test(
     store: &NativeStore,
     policy: &ExecutionPolicy,
 ) -> Result<CapturedExecution> {
-    let result = execute_test(spec, store, policy, None, || Ok(()))?;
+    let mut early_artifacts = BTreeMap::new();
+    let mut observe = |early: EarlyArtifact| -> Result<()> {
+        assert!(early_artifacts.insert(early.name, early.artifact).is_none());
+        Ok(())
+    };
+    let inputs = acquire_execution_inputs(spec, store)?;
+    let result = execute(
+        spec,
+        store,
+        policy,
+        &inputs,
+        None,
+        || Ok(()),
+        ExecutionObserver {
+            phase: |_| {},
+            early: (!spec.early_outputs.is_empty()).then_some(EarlyArtifactObserver {
+                outputs: &spec.early_outputs,
+                ready: &mut observe,
+            }),
+        },
+    )?;
     if result.successful_result().is_none() {
         let mut diagnostic = String::new();
         if let Some(stderr) = result.diagnostics().1 {
@@ -1662,6 +1682,20 @@ fn execute_rustc_test(
                 .read_to_string(&mut diagnostic)?;
         }
         anyhow::bail!("rustc failed: {diagnostic}");
+    }
+    let completed = result
+        .successful_result()
+        .context("missing successful result")?;
+    for name in &spec.early_outputs {
+        assert_eq!(
+            early_artifacts.get(name),
+            completed.outputs.get(name),
+            "metadata must have been published early and remain identical at completion"
+        );
+        assert!(
+            early_artifacts.contains_key(name),
+            "missing early metadata delivery"
+        );
     }
     Ok(result)
 }
@@ -1696,6 +1730,8 @@ pub extern "C" fn invoke() -> u32 { incremental_probe::value() }
         BuildPath::new(b"/src".to_vec())?,
         store.capture_tree(source)?.id(),
     );
+    spec.early_outputs.clear();
+    spec.outputs.remove("metadata");
     spec.command.arguments = [
         "--sysroot=/compiler",
         "--crate-name=incremental_consumer",
@@ -1747,10 +1783,21 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
         &[
             "--crate-name=incremental_probe",
             "-Ccodegen-units=16",
-            "--emit=link=/out/nested/object",
+            "--emit=link=/out/nested/object,metadata=/out/nested/metadata.rmeta",
+            "--error-format=json",
+            "--json=artifacts",
         ],
     )?;
     spec.rust_argument_offset = Some(0);
+    spec.outputs.insert(
+        "metadata".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested/metadata.rmeta".to_vec())?,
+            required: true,
+            kind: OutputKind::File,
+        },
+    );
+    spec.early_outputs.insert("metadata".into());
     spec.command
         .arguments
         .extend((0..4096).map(|i| format!("--cfg=fixture_flag_{i}").into_bytes()));

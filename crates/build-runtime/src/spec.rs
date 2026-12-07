@@ -300,6 +300,18 @@ impl ExecutionSpec {
         })
     }
 
+    fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
+        let mut components = self.command.input_components()?;
+        components.insert("platform".into(), self.platform);
+        if let Some(offset) = self.rust_response_offset() {
+            components.insert(
+                "command/rust-argument-offset".into(),
+                ContentId::of(&u64::try_from(offset)?.to_le_bytes()),
+            );
+        }
+        Ok(components)
+    }
+
     /// Validate the complete declaration.
     ///
     /// # Errors
@@ -523,14 +535,7 @@ impl ExecutionSpec {
     /// Returns an error for an invalid or unencodable specification.
     pub fn action_request(&self) -> Result<ActionRequest> {
         self.validate()?;
-        let mut components = self.command.input_components()?;
-        components.insert("platform".into(), self.platform);
-        if let Some(offset) = self.rust_response_offset() {
-            components.insert(
-                "command/rust-argument-offset".into(),
-                ContentId::of(&u64::try_from(offset)?.to_le_bytes()),
-            );
-        }
+        let mut components = self.action_input_components()?;
         let incremental_mode = self
             .rust_incremental_enabled()
             .then(|| ContentId::of(b"rustc-incremental-v2"));
