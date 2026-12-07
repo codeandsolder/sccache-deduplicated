@@ -545,7 +545,7 @@ pub struct MaintenanceLeases {
 }
 
 impl MaintenanceLeases {
-    #[must_use]
+    #[must_use = "maintenance must preserve outstanding capabilities"]
     pub const fn is_empty(self) -> bool {
         self.actions_and_admissions == 0
             && self.build_retention_groups == 0
