@@ -99,16 +99,34 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn progress_resets_deadline_and_stall_times_out() -> anyhow::Result<()> {
         let (sender, mut receiver) = tokio::io::duplex(1);
-        let mut stream = IdleWrite::new(sender, Duration::from_millis(50));
+        let timeout = Duration::from_secs(1);
+        let mut stream = IdleWrite::new(sender, timeout);
         stream.write_all(b"a").await?;
-        assert_eq!(receiver.read_u8().await?, b'a');
-        stream.write_all(b"b").await?;
-        let error = stream.write_all(b"c").await.unwrap_err();
+        let start = tokio::time::Instant::now();
+        // Each write blocks for most of an idle interval, but progress
+        // must permit a stream lasting longer than the original deadline.
+        for (previous, next) in [(b'a', b'b'), (b'b', b'c'), (b'c', b'd')] {
+            let data = [next];
+            let (write, read) = tokio::join!(stream.write_all(&data), async {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                receiver.read_u8().await
+            });
+            write?;
+            assert_eq!(read?, previous);
+        }
+        assert!(start.elapsed() > timeout);
+        // No reader now: fail with the idle-write error before the outer
+        // test watchdog, not the overall duration of the stream.
+        let stalled = tokio::time::Instant::now();
+        let error = tokio::time::timeout(timeout * 2, stream.write_all(b"e"))
+            .await?
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(receiver.read_u8().await?, b'b');
+        assert!(stalled.elapsed() >= timeout);
+        assert_eq!(receiver.read_u8().await?, b'd');
         Ok(())
     }
 }
