@@ -255,8 +255,22 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
         store: worker.clone(),
         other_workers: Mutex::default(),
     });
+    let sessions = test_sessions(&catalog_directory, &transport)?;
+    Ok(TestService {
+        sessions,
+        worker,
+        transport,
+        ingress,
+        _directory: directory,
+    })
+}
+
+fn test_sessions(
+    catalog_directory: &std::path::Path,
+    transport: &Arc<TestWorker>,
+) -> Result<Arc<NativeSessions>> {
     let results = OwnerResults::new(
-        crate::ResultCatalog::open(&catalog_directory, 11, 1024 * 1024)?,
+        crate::ResultCatalog::open(catalog_directory, 11, 1024 * 1024)?,
         transport.clone(),
         Duration::ZERO,
         2,
@@ -276,13 +290,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
         },
     )?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
-    Ok(TestService {
-        sessions,
-        worker,
-        transport,
-        ingress,
-        _directory: directory,
-    })
+    Ok(sessions)
 }
 
 fn ingress_service(store: NativeStore) -> Result<Arc<crate::TreeIngress>> {
@@ -3390,5 +3398,164 @@ fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<
     assert_eq!(run(service.supersede_incremental(worker, notice))?, 0);
     service.fail(ticket, worker)?;
     drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Result<()> {
+    use crate::{IncrementalIdentity, IncrementalSupersession};
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let target = test_peer(2);
+    let producer = test_peer(3);
+    let predecessor_store = NativeStore::open(&directory.path().join("predecessor"))?;
+    let successor_store = NativeStore::open(&directory.path().join("successor"))?;
+    let predecessor_ingress = ingress_service(predecessor_store.clone())?;
+    let successor_ingress = ingress_service(successor_store.clone())?;
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .extend([
+            (target, Arc::clone(&predecessor_ingress)),
+            (producer, Arc::clone(&successor_ingress)),
+        ]);
+    let identity = IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"rustc"),
+    };
+    let root = directory.path().join("session");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"previous")?;
+    predecessor_store.remember_incremental(
+        identity,
+        predecessor_store.begin_incremental()?,
+        predecessor_store.capture_tree(&root)?,
+    )?;
+    let previous = predecessor_store
+        .incremental_head(identity.family)?
+        .context("missing predecessor")?;
+    let target_publisher = Publisher::Worker {
+        peer: target,
+        job: 41,
+    };
+    // A first publication with no predecessor must still establish residency
+    // evidence, so a later compile can remember an offline worker's stamp.
+    assert_eq!(
+        run(service.supersede_incremental(
+            target_publisher,
+            IncrementalSupersession {
+                identity,
+                successor: previous,
+                predecessors: Vec::new(),
+            }
+        ))?,
+        0
+    );
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .remove(&target);
+    let producer_publisher = Publisher::Worker {
+        peer: producer,
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request,
+        producer_publisher,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected native compilation")
+    };
+    let predecessors = run(service.incremental_predecessors(ticket, producer_publisher))?;
+    assert_eq!(
+        predecessors,
+        vec![crate::IncrementalPredecessor {
+            worker: target,
+            head: previous
+        }]
+    );
+    std::fs::write(root.join("query-cache"), b"replacement")?;
+    successor_store.remember_incremental(
+        identity,
+        successor_store.begin_incremental()?,
+        successor_store.capture_tree(&root)?,
+    )?;
+    let successor = successor_store
+        .incremental_head(identity.family)?
+        .context("missing successor")?;
+    assert_eq!(
+        run(service.supersede_incremental(
+            producer_publisher,
+            IncrementalSupersession {
+                identity,
+                successor,
+                predecessors,
+            }
+        ))?,
+        0
+    );
+    assert_eq!(
+        predecessor_store.incremental_head(identity.family)?,
+        Some(previous)
+    );
+    service.fail(ticket, producer_publisher)?;
+    // Close the scheduler database and open it again with the same worker
+    // transport. The original notification and its source proof must persist.
+    let TestService {
+        sessions,
+        transport,
+        _directory: worker_directory,
+        ..
+    } = service;
+    drop(sessions);
+    let restarted = test_sessions(&directory.path().join("catalog"), &transport)?;
+    {
+        let mut routes = transport
+            .other_workers
+            .lock()
+            .map_err(|_| anyhow!("test routes poisoned"))?;
+        routes.remove(&producer);
+        routes.insert(target, predecessor_ingress);
+    }
+    run(restarted.retry_incremental_retirements(target))?;
+    assert_eq!(
+        predecessor_store.incremental_head(identity.family)?,
+        Some(previous),
+        "must keep predecessor until a successor can be verified"
+    );
+    transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(producer, successor_ingress);
+    run(restarted.retry_incremental_retirements(target))?;
+    assert!(
+        predecessor_store
+            .incremental_head(identity.family)?
+            .is_none()
+    );
+    assert_eq!(
+        successor_store.incremental_head(identity.family)?,
+        Some(successor)
+    );
+    // The retirement was discharged; reconnecting repeatedly is harmless.
+    run(restarted.retry_incremental_retirements(target))?;
+    assert_eq!(
+        successor_store.incremental_head(identity.family)?,
+        Some(successor)
+    );
+    drop(restarted);
+    drop(transport);
+    drop(worker_directory);
     Ok(())
 }

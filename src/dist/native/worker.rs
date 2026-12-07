@@ -1174,9 +1174,7 @@ impl CompletedWorker {
                 lease.finish().await;
                 match captured.retain_incremental(store, policy.timeout).await {
                     Ok(Some(successor)) => {
-                        if let Some(identity) = identity
-                            && !predecessors.is_empty()
-                        {
+                        if let Some(identity) = identity {
                             let notice = crate::build_runtime::IncrementalSupersession {
                                 identity,
                                 successor,
@@ -1196,7 +1194,7 @@ impl CompletedWorker {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        log::warn!("could not retain advisory incremental state: {error:#}")
+                        log::warn!("could not retain advisory incremental state: {error:#}");
                     }
                 }
                 Ok(captured)

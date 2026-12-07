@@ -663,6 +663,7 @@ impl NativeSessions {
         limits.validate()?;
         let tree_offers = RemoteTreeOffers::new(
             results.owners().clone(),
+            results.catalog(),
             transport,
             limits.idle_timeout,
             limits.max_sessions,
@@ -1493,13 +1494,22 @@ impl NativeSessions {
             unique.len() == notice.predecessors.len() && !unique.contains(&peer),
             "invalid incremental predecessor list"
         );
-        if unique.is_empty() {
-            return Ok(0);
-        }
         self.tree_offers
             .supersede_incremental(
                 peer,
                 notice,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+    }
+
+    /// Reconcile unacknowledged advisory invalidations on a worker heartbeat.
+    /// # Errors
+    /// Durable journal lookup or acknowledgement failed.
+    pub async fn retry_incremental_retirements(&self, worker: crate::PeerId) -> Result<()> {
+        self.tree_offers
+            .retry_incremental_retirements(
+                worker,
                 self.limits.idle_timeout.min(Duration::from_secs(2)),
             )
             .await

@@ -804,6 +804,8 @@ struct Inner {
     #[cfg(target_os = "linux")]
     incremental_generation: AtomicU64,
     #[cfg(target_os = "linux")]
+    incremental_incarnation: [u8; 16],
+    #[cfg(target_os = "linux")]
     incremental_retirement_pending: AtomicBool,
     // Releases never acquire the space admission lock, avoiding lock-order
     // inversion with transactional publication and eviction.
@@ -1580,6 +1582,8 @@ impl NativeStore {
         #[cfg(target_os = "linux")]
         let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
         #[cfg(target_os = "linux")]
+        let incremental_incarnation = incremental::incarnation(&db)?;
+        #[cfg(target_os = "linux")]
         let incremental_retirement_pending = AtomicBool::new(incremental::has_retired(&db)?);
         let inner = Arc::new(Inner {
             root,
@@ -1601,6 +1605,8 @@ impl NativeStore {
             space_wakeup: tokio::sync::Notify::new(),
             #[cfg(target_os = "linux")]
             incremental_generation,
+            #[cfg(target_os = "linux")]
+            incremental_incarnation,
             #[cfg(target_os = "linux")]
             incremental_retirement_pending,
             space_released: space::SpaceReleases::default(),
@@ -2976,6 +2982,7 @@ mod duplicate_results;
 mod history;
 #[cfg(target_os = "linux")]
 mod incremental;
+pub(crate) use history::Retirement;
 pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;

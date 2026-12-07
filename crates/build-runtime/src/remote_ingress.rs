@@ -223,6 +223,8 @@ impl RemoteInputOffer {
 pub struct RemoteTreeOffers {
     owners: OwnerDirectory,
     transport: Arc<dyn TreeIngressTransport>,
+    catalog: Arc<crate::ResultCatalog>,
+    retirement_slots: Semaphore,
     lifetime: Duration,
     sessions: Arc<Semaphore>,
     metadata: Arc<Semaphore>,
@@ -230,11 +232,19 @@ pub struct RemoteTreeOffers {
     entries: Mutex<BTreeMap<Ticket, Arc<Entry>>>,
 }
 
+fn retirement_request(retirement: &crate::store::Retirement) -> TreeIngressRequest {
+    TreeIngressRequest::IncrementalRetire {
+        family: retirement.family,
+        expected: retirement.target.head,
+    }
+}
+
 impl RemoteTreeOffers {
     /// # Errors
     /// Invalid lease or metadata capacity.
     pub fn new(
         owners: OwnerDirectory,
+        catalog: Arc<crate::ResultCatalog>,
         transport: Arc<dyn TreeIngressTransport>,
         lifetime: Duration,
         max_sessions: usize,
@@ -250,6 +260,8 @@ impl RemoteTreeOffers {
         Ok(Self {
             owners,
             transport,
+            catalog,
+            retirement_slots: Semaphore::new(4),
             lifetime,
             sessions: Arc::new(Semaphore::new(max_sessions)),
             metadata: Arc::new(Semaphore::new(max_metadata_bytes)),
@@ -363,29 +375,47 @@ impl RemoteTreeOffers {
         family: crate::ContentId,
         budget: Duration,
     ) -> Vec<crate::IncrementalPredecessor> {
-        let Ok(workers) = self.workers() else {
-            return Vec::new();
-        };
-        let requests = workers
-            .into_keys()
-            .filter(|worker| *worker != requester)
-            .map(|worker| (worker, TreeIngressRequest::IncrementalStamp(family)));
-        self.incremental_controls(requests, budget)
-            .await
-            .into_iter()
-            .filter_map(|(worker, reply)| {
-                if let TreeIngressReply::IncrementalStamp(Some(head)) = reply {
-                    Some(crate::IncrementalPredecessor { worker, head })
-                } else {
-                    None
+        let catalog = Arc::clone(&self.catalog);
+        let mut known: BTreeMap<_, _> =
+            match tokio::task::spawn_blocking(move || catalog.incremental_known(family)).await {
+                Ok(Ok(heads)) => heads
+                    .into_iter()
+                    .map(|previous| (previous.worker, previous.head))
+                    .collect(),
+                Ok(Err(error)) => {
+                    log::warn!("incremental head directory unavailable: {error:#}");
+                    BTreeMap::new()
                 }
-            })
+                Err(error) => {
+                    log::warn!("incremental head directory task failed: {error:#}");
+                    BTreeMap::new()
+                }
+            };
+        known.remove(&requester);
+        if let Ok(workers) = self.workers() {
+            let requests = workers
+                .into_keys()
+                .filter(|worker| *worker != requester)
+                .map(|worker| (worker, TreeIngressRequest::IncrementalStamp(family)));
+            for (worker, reply) in self.incremental_controls(requests, budget).await {
+                if let TreeIngressReply::IncrementalStamp(head) = reply {
+                    if let Some(head) = head {
+                        known.insert(worker, head);
+                    } else {
+                        known.remove(&worker);
+                    }
+                }
+            }
+        }
+        known
+            .into_iter()
+            .map(|(worker, head)| crate::IncrementalPredecessor { worker, head })
             .collect()
     }
 
     /// Retire only explicit predecessors, after verifying the successful
-    /// producer still advertises the successor. Unreachable peers are not
-    /// assumed to have acknowledged retirement.
+    /// producer still advertises the successor. Record the notice durably
+    /// before contacting any target; reconnects can retry unacknowledged work.
     pub(crate) async fn supersede_incremental(
         &self,
         producer: PeerId,
@@ -404,28 +434,116 @@ impl RemoteTreeOffers {
         if reply != TreeIngressReply::IncrementalStamp(Some(notice.successor)) {
             return Ok(0);
         }
-        let requests = notice
+        let catalog = Arc::clone(&self.catalog);
+        let notice = tokio::task::spawn_blocking(move || {
+            catalog.incremental_publish(producer, &notice)?;
+            Ok::<_, anyhow::Error>(notice)
+        })
+        .await??;
+        let retirements = notice
             .predecessors
             .into_iter()
-            .filter(|previous| previous.worker != producer)
-            .map(|previous| {
-                (
-                    previous.worker,
-                    TreeIngressRequest::IncrementalRetire {
-                        family: notice.identity.family,
-                        expected: previous.head,
-                    },
-                )
-            });
-        Ok(self
+            .map(|target| crate::store::Retirement {
+                family: notice.identity.family,
+                target,
+                producer,
+                successor: notice.successor,
+            })
+            .collect::<Vec<_>>();
+        let requests = retirements
+            .iter()
+            .map(|retirement| (retirement.target.worker, retirement_request(retirement)));
+        let replies = self
             .incremental_controls(
                 requests,
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
-            .await
-            .into_iter()
-            .filter(|(_, reply)| *reply == TreeIngressReply::IncrementalRetired(true))
-            .count())
+            .await;
+        let mut retired = 0;
+        for (worker, reply) in replies {
+            if let TreeIngressReply::IncrementalRetired(removed) = reply {
+                if let Some(retirement) = retirements
+                    .iter()
+                    .find(|notice| notice.target.worker == worker)
+                {
+                    self.ack_retirement(*retirement).await?;
+                    retired += usize::from(removed);
+                }
+            }
+        }
+        Ok(retired)
+    }
+
+    async fn ack_retirement(&self, retirement: crate::store::Retirement) -> Result<()> {
+        let catalog = Arc::clone(&self.catalog);
+        tokio::task::spawn_blocking(move || catalog.incremental_ack(retirement)).await?
+    }
+
+    /// Heartbeat-triggered, bounded retry. No worker queries are performed
+    /// for a peer without a pending notice.
+    pub(crate) async fn retry_incremental_retirements(
+        &self,
+        worker: PeerId,
+        budget: Duration,
+    ) -> Result<()> {
+        let Ok(_slot) = self.retirement_slots.try_acquire() else {
+            return Ok(());
+        };
+        let catalog = Arc::clone(&self.catalog);
+        let pending =
+            tokio::task::spawn_blocking(move || catalog.incremental_pending(worker, 32)).await??;
+        let deadline = tokio::time::Instant::now() + budget;
+        for retirement in pending {
+            let result = tokio::time::timeout_at(deadline, async {
+                // A different current head (or an already retired one) can
+                // acknowledge this notice without needing a live successor.
+                let current = self
+                    .transport
+                    .ingress(
+                        worker,
+                        TreeIngressRequest::IncrementalStamp(retirement.family),
+                    )
+                    .await?;
+                if let TreeIngressReply::IncrementalStamp(head) = current {
+                    if head != Some(retirement.target.head) {
+                        return Ok::<_, anyhow::Error>(true);
+                    }
+                } else {
+                    return Ok(false);
+                }
+                let source = self
+                    .transport
+                    .ingress(
+                        retirement.producer,
+                        TreeIngressRequest::IncrementalStamp(retirement.family),
+                    )
+                    .await?;
+                let TreeIngressReply::IncrementalStamp(Some(head)) = source else {
+                    return Ok(false);
+                };
+                if head != retirement.successor
+                    && (head.incarnation != retirement.successor.incarnation
+                        || head.generation <= retirement.successor.generation)
+                {
+                    return Ok(false);
+                }
+                let reply = self
+                    .transport
+                    .ingress(worker, retirement_request(&retirement))
+                    .await?;
+                Ok(matches!(reply, TreeIngressReply::IncrementalRetired(_)))
+            })
+            .await;
+            match result {
+                Ok(Ok(true)) => self.ack_retirement(retirement).await?,
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => {
+                    log::debug!("incremental retirement retry unavailable: {error:#}");
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     async fn incremental_controls(

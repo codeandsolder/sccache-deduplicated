@@ -21,6 +21,8 @@ const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
 // Keep a compact generation watermark even if the physical head is evicted.
 const WATERMARKS: TableDefinition<'static, &[u8; 32], u64> =
     TableDefinition::new("rust_incremental_watermarks");
+const INCARNATION: TableDefinition<'static, u8, &[u8; 16]> =
+    TableDefinition::new("rust_incremental_incarnation");
 const GENERATION: TableDefinition<'static, u8, u64> =
     TableDefinition::new("rust_incremental_generation");
 
@@ -32,8 +34,9 @@ struct Head {
 }
 
 impl Head {
-    const fn stamp(self) -> IncrementalHead {
+    const fn stamp(self, incarnation: [u8; 16]) -> IncrementalHead {
         IncrementalHead {
+            incarnation,
             tree: self.tree,
             generation: self.generation,
         }
@@ -45,11 +48,25 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_multimap_table(TREE_FAMILIES)?;
     write.open_table(RETIRED)?;
     write.open_table(WATERMARKS)?;
+    let mut incarnations = write.open_table(INCARNATION)?;
+    if incarnations.get(0)?.is_none() {
+        let incarnation: [u8; 16] = rand::random();
+        incarnations.insert(0, &incarnation)?;
+    }
     let mut generations = write.open_table(GENERATION)?;
     if generations.get(0)?.is_none() {
         generations.insert(0, 0)?;
     }
     Ok(())
+}
+
+pub(super) fn incarnation(db: &Database) -> Result<[u8; 16]> {
+    let read = db.begin_read()?;
+    let table = read.open_table(INCARNATION)?;
+    Ok(*table
+        .get(0)?
+        .context("missing incremental incarnation")?
+        .value())
 }
 
 pub(super) fn generation(db: &Database) -> Result<u64> {
@@ -240,7 +257,7 @@ impl NativeStore {
             .get(&family.0)?
             .map(|value| encoding().deserialize::<Head>(value.value()))
             .transpose()?
-            .map(Head::stamp))
+            .map(|head| head.stamp(self.inner.incremental_incarnation)))
     }
 
     /// Compare and retire an observed predecessor. A delayed or replayed
@@ -257,7 +274,8 @@ impl NativeStore {
                 .get(&family.0)?
                 .map(|value| encoding().deserialize::<Head>(value.value()))
                 .transpose()?;
-            if current.map(Head::stamp) != Some(expected) {
+            if current.map(|head| head.stamp(self.inner.incremental_incarnation)) != Some(expected)
+            {
                 return Ok(false);
             }
             families.remove(&family.0)?;
@@ -486,6 +504,47 @@ mod tests {
         assert_eq!(store.incremental_head(identity.family)?, Some(current));
         assert!(store.retire_incremental(identity.family, current)?);
         assert!(store.incremental_head(identity.family)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_stamp_cannot_cross_cas_reset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        fs::write(root.join("query-cache"), b"same state")?;
+        let identity = IncrementalIdentity {
+            family: ContentId::of(b"crate"),
+            disambiguator: ContentId::of(b"compiler"),
+        };
+        let location = temp.path().join("cas");
+        let store = NativeStore::open(&location)?;
+        store.remember_incremental(
+            identity,
+            store.begin_incremental()?,
+            store.capture_tree(&root)?,
+        )?;
+        let original = store
+            .incremental_head(identity.family)?
+            .context("missing old head")?;
+        drop(store);
+        let reopened = NativeStore::open(&location)?;
+        assert_eq!(reopened.incremental_head(identity.family)?, Some(original));
+        drop(reopened);
+        let fresh = NativeStore::open(&temp.path().join("replacement-cas"))?;
+        fresh.remember_incremental(
+            identity,
+            fresh.begin_incremental()?,
+            fresh.capture_tree(&root)?,
+        )?;
+        let replacement = fresh
+            .incremental_head(identity.family)?
+            .context("missing replacement head")?;
+        assert_eq!(replacement.tree, original.tree);
+        assert_eq!(replacement.generation, original.generation);
+        assert_ne!(replacement.incarnation, original.incarnation);
+        assert!(!fresh.retire_incremental(identity.family, original)?);
+        assert_eq!(fresh.incremental_head(identity.family)?, Some(replacement));
         Ok(())
     }
 

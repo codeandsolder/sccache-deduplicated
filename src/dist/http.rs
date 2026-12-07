@@ -897,6 +897,7 @@ mod server {
             Option<sccache_peer_identity::RouteSet>,
         ),
         maintenance: Arc<native::MaintenanceGate>,
+        incremental_sessions: Arc<crate::build_runtime::NativeSessions>,
         request_count: atomic::AtomicUsize,
     }
 
@@ -1026,6 +1027,12 @@ mod server {
                         // Display metadata must never take a healthy worker offline.
                         warn!("Could not register display name for {server_id:?}: {error:#}");
                     }
+                    let sessions = Arc::clone(&state.incremental_sessions);
+                    tokio::spawn(async move {
+                        if let Err(error) = sessions.retry_incremental_retirements(server_id).await {
+                            log::debug!("incremental heartbeat reconciliation failed: {error:#}");
+                        }
+                    });
                     let revoked = try_or_500_log!(req_id, registry.authority().registry().revoked());
                     prepare_response(request, &HeartbeatReply { result: res, revoked })
                 })
@@ -1663,6 +1670,7 @@ mod server {
                     maintenance,
                 )
             };
+            let incremental_sessions = Arc::clone(&sessions);
             #[cfg(not(feature = "scheduler-dashboard"))]
             drop((sessions, network));
             #[cfg(feature = "scheduler-dashboard")]
@@ -1719,6 +1727,7 @@ mod server {
                     registry,
                     native_endpoint,
                     maintenance,
+                    incremental_sessions,
                     request_count: atomic::AtomicUsize::new(0),
                 }),
             )?;

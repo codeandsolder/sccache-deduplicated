@@ -123,15 +123,11 @@ impl CapturedExecution {
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
             // Always register a committed tree so it remains reclaimable.
-            let published = crate::IncrementalHead {
-                tree: lease.id(),
-                generation: workspace.generation,
-            };
+            let tree = lease.id();
             store.remember_incremental(workspace.identity, workspace.generation, lease)?;
-            Ok(
-                (store.incremental_head(workspace.identity.family)? == Some(published))
-                    .then_some(published),
-            )
+            Ok(store
+                .incremental_head(workspace.identity.family)?
+                .filter(|head| head.tree == tree && head.generation == workspace.generation))
         })
         .await?
     }

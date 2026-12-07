@@ -3514,10 +3514,14 @@ mod tests {
             verify_incremental_link(
                 &fixture,
                 &cwd,
-                (&second, warm_link.context("missing warm link plan")?, &warm),
+                (
+                    &second,
+                    &warm_link.context("missing warm link plan")?,
+                    &warm,
+                ),
                 (
                     &cold_plan,
-                    cold_link.context("missing cold link plan")?,
+                    &cold_link.context("missing cold link plan")?,
                     &cold,
                 ),
                 &cold_store,
@@ -3546,12 +3550,12 @@ mod tests {
         cwd: &Path,
         warm: (
             &CompilerPlan,
-            NativeLink,
+            &NativeLink,
             &crate::build_runtime::CapturedExecution,
         ),
         cold: (
             &CompilerPlan,
-            NativeLink,
+            &NativeLink,
             &crate::build_runtime::CapturedExecution,
         ),
         cold_store: &NativeStore,
@@ -3584,7 +3588,7 @@ mod tests {
         assert_eq!(objects(warm.2)?, objects(cold.2)?);
         assert_eq!(warm.2.diagnostics(), cold.2.diagnostics());
         let warm_linked = verify_fixture_link(
-            &warm.1,
+            warm.1,
             warm.0,
             &fixture.store,
             warm.2,
@@ -3593,7 +3597,7 @@ mod tests {
             false,
         )?;
         let cold_linked =
-            verify_fixture_link(&cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
+            verify_fixture_link(cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
         assert_eq!(
             warm_linked
                 .iter()

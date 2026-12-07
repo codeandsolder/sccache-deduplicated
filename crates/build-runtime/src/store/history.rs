@@ -22,6 +22,9 @@ use crate::{
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
+mod incremental;
+pub(crate) use incremental::Retirement;
+
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
@@ -397,6 +400,7 @@ impl ResultCatalog {
         let write = db.begin_write()?;
         initialize(&write)?;
         duplicate_results::initialize(&write, false)?;
+        incremental::initialize(&write)?;
         trim(&write, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;

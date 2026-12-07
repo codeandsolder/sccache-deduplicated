@@ -21,6 +21,9 @@ pub struct IncrementalIdentity {
 /// prevents a delayed retirement from deleting an identical republished tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalHead {
+    /// Durable random identity of the worker CAS instance; a reset can reuse
+    /// generation numbers but must never reuse retirement capabilities.
+    pub incarnation: [u8; 16],
     pub tree: crate::TreeId,
     pub generation: u64,
 }
