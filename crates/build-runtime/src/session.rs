@@ -770,6 +770,7 @@ impl NativeSessions {
             state.kind == Kind::Action && state.admission_owner == Some(owner),
             NativeLeaseRejected::Unauthorized
         );
+        drop(state);
         Ok(())
     }
 

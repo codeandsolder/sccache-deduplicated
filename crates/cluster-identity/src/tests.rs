@@ -137,7 +137,7 @@ fn discover_peer_role_requires_the_exact_single_key_bound_dns_name() -> Result<(
 
     let canonical = Role::Node.tls_name(id);
     let incorrect = Role::Node.tls_name(other.id()?);
-    let unknown = canonical.replace(".worker.", ".unknown.");
+    let unknown = canonical.replace(".node.", ".unknown.");
     let malformed = format!("extra.{canonical}");
     let upper = canonical.to_ascii_uppercase();
     for dns_names in [

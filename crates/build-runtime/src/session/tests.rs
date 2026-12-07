@@ -167,7 +167,18 @@ impl TestService {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        let owner = crate::PeerId::from_digest([3; 32]);
+        self.admit_as(test_peer(3), trace, request, publisher, mode, declared)
+    }
+
+    fn admit_as(
+        &self,
+        owner: crate::PeerId,
+        trace: Option<crate::wire::TraceContext>,
+        request: ActionRequest,
+        publisher: Publisher,
+        mode: ActionMode,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<NativeAdmission> {
         let ticket = self.sessions.open_admission(owner)?;
         let result = run(self
             .sessions
@@ -1830,7 +1841,8 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
         recipe: TreeRecipe::union(metadata, [id]),
     };
     request.input_trees = BTreeSet::from([id]);
-    let NativeAdmission::Compile { ticket } = service.admit(
+    let NativeAdmission::Compile { ticket } = service.admit_as(
+        sender,
         None,
         request.clone(),
         Publisher::Client,
@@ -2337,7 +2349,8 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         .insert("second".into(), ContentId::of(b"second"));
     let sender_a = test_peer(2);
     let sender_b = test_peer(3);
-    let NativeAdmission::Compile { ticket: a } = service.admit(
+    let NativeAdmission::Compile { ticket: a } = service.admit_as(
+        sender_a,
         None,
         first.clone(),
         Publisher::Client,
@@ -2347,7 +2360,8 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     else {
         bail!("first admission failed")
     };
-    let NativeAdmission::Compile { ticket: b } = service.admit(
+    let NativeAdmission::Compile { ticket: b } = service.admit_as(
+        sender_b,
         None,
         second.clone(),
         Publisher::Client,
