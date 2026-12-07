@@ -38,13 +38,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn readiness_notification_arrives_at_service_manager() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("notify");
-        let listener = UnixDatagram::bind(&path)?;
+    fn verify_notification(listener: &UnixDatagram, socket: &OsStr) -> Result<()> {
         listener.set_read_timeout(Some(Duration::from_secs(2)))?;
-        send(path.as_os_str())?;
+        send(socket)?;
         let mut bytes = [0; 128];
         let count = listener.recv(&mut bytes)?;
         assert!(
@@ -53,5 +49,20 @@ mod tests {
                 .any(|line| line == "READY=1")
         );
         Ok(())
+    }
+
+    #[test]
+    fn readiness_notification_arrives_at_service_manager() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("notify");
+        let listener = UnixDatagram::bind(&path)?;
+        verify_notification(&listener, path.as_os_str())?;
+
+        // systemd may use a Linux abstract socket instead of a pathname.
+        let name = path.as_os_str().as_bytes();
+        let listener = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?)?;
+        let mut socket = b"@".to_vec();
+        socket.extend_from_slice(name);
+        verify_notification(&listener, OsStr::from_bytes(&socket))
     }
 }
