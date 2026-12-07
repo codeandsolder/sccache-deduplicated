@@ -14,7 +14,18 @@ fn execute_test(
     progress: impl FnMut() -> Result<()>,
 ) -> Result<CapturedExecution> {
     let inputs = acquire_execution_inputs(spec, store)?;
-    execute(spec, store, policy, &inputs, budget, progress, |_| {})
+    execute(
+        spec,
+        store,
+        policy,
+        &inputs,
+        budget,
+        progress,
+        ExecutionObserver {
+            phase: |_| {},
+            early: None,
+        },
+    )
 }
 
 fn metadata(mode: u32) -> TreeMetadata {
@@ -686,7 +697,11 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
             baseline: None,
         },
     )]);
-    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
+    assert!(
+        capture
+            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .is_err()
+    );
     fs::remove_file(&output)?;
     rustix::fs::mknodat(
         rustix::fs::CWD,
@@ -695,7 +710,11 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         Mode::RUSR | Mode::WUSR,
         0,
     )?;
-    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
+    assert!(
+        capture
+            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -771,7 +790,12 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             },
         )]);
         Ok(ResultManifest {
-            outputs: capture.outputs(&locations, spec, &mut || Ok(()))?,
+            outputs: capture.remaining_outputs(
+                &locations,
+                spec,
+                BTreeMap::new(),
+                &mut || Ok(()),
+            )?,
             stdout: None,
             stderr: None,
         })
@@ -869,6 +893,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         files: capture.files,
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
+        _early_leases: Vec::new(),
     };
     drop(capture.budget);
     assert_eq!(
@@ -931,7 +956,7 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
                     spec.command.arguments[1] = script.into_bytes();
                     barrier.wait();
                     let mut phases = Vec::new();
-                    let captured = execute(&spec, store, policy, inputs, None, || Ok(()), |phase| phases.push(phase))?;
+                    let captured = execute(&spec, store, policy, inputs, None, || Ok(()), ExecutionObserver { phase: |phase| phases.push(phase), early: None })?;
                     assert_eq!(phases, [ExecutionPhase::Preparation, ExecutionPhase::Process, ExecutionPhase::Capture]);
                     let result = captured.successful_result().context("isolated job failed")?;
                     let mut output = Vec::new();
@@ -1118,6 +1143,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         files: capture.files,
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
+        _early_leases: Vec::new(),
     };
     drop(capture.budget);
     let mut staged = result.seal_staged(existing.missing()).await?;

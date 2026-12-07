@@ -499,7 +499,18 @@ mod linux {
         let started = Instant::now();
         let inputs = acquire_execution_inputs(spec, store)?;
         let admission = started.elapsed();
-        let execution = execute(spec, store, policy, &inputs, None, || Ok(()), |_| {})?;
+        let execution = execute(
+            spec,
+            store,
+            policy,
+            &inputs,
+            None,
+            || Ok(()),
+            sccache_build::ExecutionObserver {
+                phase: |_| {},
+                early: None,
+            },
+        )?;
         let elapsed = started.elapsed();
         let timing = execution.timings();
         println!(

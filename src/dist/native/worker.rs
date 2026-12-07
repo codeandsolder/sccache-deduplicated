@@ -853,7 +853,10 @@ fn compile(
         inputs,
         budget,
         check,
-        on_phase,
+        crate::build_runtime::ExecutionObserver {
+            phase: on_phase,
+            early: None,
+        },
     )?;
     let duration = started.elapsed();
     if captured.successful_result().is_some()

@@ -1,0 +1,552 @@
+//! Early artifacts are independent immutable tree leases. The compiler's JSON
+//! event selects a declared output; its pathname is never opened directly.
+use super::{Capture, OutputLocation};
+use crate::{
+    Artifact, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec, NativeStore, OutputKind,
+    TreeEntry, TreeLease, TreeManifest, TreeMetadata, TreePath, checkpoint::CheckedReader,
+};
+use anyhow::{Context, Result, ensure};
+use rustix::{
+    fd::OwnedFd,
+    fs::{FileType, fstat, inotify},
+    io::Errno,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
+    mem::MaybeUninit,
+    os::unix::{ffi::OsStrExt, fs::FileExt},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+/// An independently pinned snapshot, not evidence of producer success.
+/// The tree has one entry, named "artifact", containing the exact bytes.
+pub struct EarlyArtifact {
+    pub name: String,
+    pub path: BuildPath,
+    pub artifact: Artifact,
+    pub lease: Arc<TreeLease>,
+}
+
+/// Select the precise declared file outputs eligible for early metadata.
+pub struct EarlyArtifactObserver<'a> {
+    pub outputs: &'a BTreeSet<String>,
+    pub ready: &'a mut dyn FnMut(EarlyArtifact) -> Result<()>,
+}
+
+struct Retained {
+    artifact: Artifact,
+    lease: Arc<TreeLease>,
+}
+
+pub(super) struct EarlyCapture<'a, 'b> {
+    requested: BTreeMap<BuildPath, String>,
+    retained: BTreeMap<String, Retained>,
+    cwd: &'a Path,
+    locations: &'a BTreeMap<String, OutputLocation>,
+    store: &'a NativeStore,
+    remaining: u64,
+    ready: &'b mut dyn FnMut(EarlyArtifact) -> Result<()>,
+}
+
+impl<'a, 'b> EarlyCapture<'a, 'b> {
+    pub(super) fn new(
+        spec: &'a ExecutionSpec,
+        locations: &'a BTreeMap<String, OutputLocation>,
+        store: &'a NativeStore,
+        remaining: u64,
+        observer: EarlyArtifactObserver<'b>,
+    ) -> Result<Self> {
+        let requested = observer
+            .outputs
+            .iter()
+            .map(|name| {
+                let output = spec.outputs.get(name).context("unknown early output")?;
+                ensure!(
+                    output.required && output.kind == OutputKind::File,
+                    "early output must be a required file"
+                );
+                Ok((output.path.clone(), name.clone()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            requested,
+            retained: BTreeMap::new(),
+            cwd: spec.command.cwd.as_path(),
+            locations,
+            store,
+            remaining,
+            ready: observer.ready,
+        })
+    }
+
+    fn line(&mut self, line: &[u8], check: &mut Checkpoint<'_>) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Message<'a> {
+            #[serde(rename = "$message_type")]
+            kind: &'a str,
+            emit: &'a str,
+            artifact: std::borrow::Cow<'a, str>,
+        }
+        let Ok(message) = serde_json::from_slice::<Message<'_>>(line) else {
+            return Ok(());
+        };
+        if message.kind != "artifact" || message.emit != "metadata" {
+            return Ok(());
+        }
+        let Some(path) = absolute_path(self.cwd, Path::new(message.artifact.as_ref())) else {
+            return Ok(());
+        };
+        let Some(name) = self.requested.get(&path) else {
+            return Ok(());
+        };
+        if self.retained.contains_key(name) {
+            return Ok(());
+        }
+        check()?;
+        let location = self
+            .locations
+            .get(name)
+            .context("missing early output location")?;
+        // A notification may be malformed or arrive before a file is ready.
+        // Never follow a symlink, nor block opening a special file.
+        let Some(file) = location.open(OutputKind::File, false)? else {
+            return Ok(());
+        };
+        let before = fstat(&file)?;
+        ensure!(
+            FileType::from_raw_mode(before.st_mode) == FileType::RegularFile,
+            "early output is not regular"
+        );
+        let size = u64::try_from(before.st_size)?;
+        if size > self.remaining {
+            return Ok(());
+        }
+        let stage = match self.store.stage_compressed_inner(
+            CheckedReader::new(file.take(size.saturating_add(1)), check),
+            Some(size),
+            self.store.reserve_staging(0)?,
+        ) {
+            Ok(stage) => stage,
+            Err(error)
+                if error.is::<crate::StageSpaceExhausted>()
+                    || error.is::<crate::StageSpaceTooLarge>()
+                    || error.is::<crate::NativeServiceBusy>() =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let blob = stage.reference();
+        // Reopen the anchored location: reject a replacement inode, not only
+        // changes to the opened file's byte count.
+        let Some(after) = location.open(OutputKind::File, false)? else {
+            return Ok(());
+        };
+        crate::source::unchanged(&before, &fstat(&after)?)?;
+        ensure!(blob.size == size, "early artifact size changed");
+        let mode = before.st_mode & 0o777;
+        let artifact = Artifact::File {
+            blob,
+            mode: Some(mode),
+        };
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([(
+                TreePath::new(b"artifact".to_vec())?,
+                TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata::compiler_file(mode),
+                },
+            )]),
+        };
+        let lease = Arc::new(self.store.publish_tree_pinned(&manifest, vec![stage])?);
+        check()?;
+        (self.ready)(EarlyArtifact {
+            name: name.clone(),
+            path,
+            artifact: artifact.clone(),
+            lease: Arc::clone(&lease),
+        })?;
+        self.remaining -= size;
+        self.retained
+            .insert(name.clone(), Retained { artifact, lease });
+        Ok(())
+    }
+
+    /// The published result must contain exactly what speculative consumers
+    /// saw. Rehash final bytes (without compressing them again) and reuse the
+    /// pinned CAS file. This also catches a producer replacing an output.
+    pub(super) fn finish(
+        self,
+        capture: &mut Capture,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<(BTreeMap<String, Artifact>, Vec<Arc<TreeLease>>)> {
+        let mut verified = BTreeMap::new();
+        let mut leases = Vec::new();
+        for (name, retained) in self.retained {
+            let Artifact::File { blob, mode } = retained.artifact else {
+                anyhow::bail!("early artifact is not a file");
+            };
+            let mut file = self.locations[&name]
+                .open(OutputKind::File, true)?
+                .context("missing final early output")?;
+            let before = fstat(&file)?;
+            ensure!(
+                FileType::from_raw_mode(before.st_mode) == FileType::RegularFile,
+                "final early output is not regular"
+            );
+            ensure!(
+                mode == Some(before.st_mode & 0o777) && u64::try_from(before.st_size)? == blob.size,
+                "early artifact changed before producer completion"
+            );
+            ensure!(
+                blob.size <= capture.remaining,
+                "native result byte limit exceeded"
+            );
+            let mut hasher = blake3::Hasher::new();
+            let mut reader = CheckedReader::new(&mut file, check);
+            let mut buffer = vec![0; 256 * 1024];
+            let mut size = 0u64;
+            loop {
+                let read = reader.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                size += u64::try_from(read)?;
+                ensure!(size <= blob.size, "early artifact grew before completion");
+                hasher.update(&buffer[..read]);
+            }
+            crate::source::unchanged(&before, &fstat(&file)?)?;
+            let final_blob = BlobRef {
+                id: ContentId(*hasher.finalize().as_bytes()),
+                size,
+            };
+            ensure!(
+                final_blob == blob,
+                "early artifact bytes changed before producer completion"
+            );
+            // Content ingested by this capture uses the canonical encoding.
+            ensure!(
+                retained.lease.physical_encoding(blob.id)? == NativeStore::physical_encoding(),
+                "early artifact encoding mismatch"
+            );
+            capture
+                .files
+                .entry(blob.id)
+                .or_insert(Arc::new(retained.lease.open_file(blob.id)?));
+            capture.remaining -= blob.size;
+            verified.insert(name, Artifact::File { blob, mode });
+            leases.push(retained.lease);
+        }
+        Ok((verified, leases))
+    }
+}
+
+fn absolute_path(cwd: &Path, path: &Path) -> Option<BuildPath> {
+    let path = cwd.join(path);
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => result.push(component),
+            Component::CurDir => {}
+            Component::ParentDir if result.pop() => {}
+            _ => return None,
+        }
+    }
+    BuildPath::new(result.as_os_str().as_bytes().to_vec()).ok()
+}
+
+/// Watch the existing stderr spool. Inotify wakes the same poll as the
+/// child pidfd; no extra polling thread, stderr pipe or backpressure.
+pub(super) struct MetadataEvents {
+    pub(super) watch: OwnedFd,
+    position: u64,
+    line: Vec<u8>,
+    discard: bool,
+}
+
+impl MetadataEvents {
+    pub(super) fn new(stderr: &File) -> Result<Self> {
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+        inotify::add_watch(
+            &watch,
+            crate::source::descriptor_path(stderr),
+            inotify::WatchFlags::MODIFY,
+        )?;
+        Ok(Self {
+            watch,
+            position: 0,
+            line: Vec::new(),
+            discard: false,
+        })
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        stderr: &File,
+        capture: &mut EarlyCapture<'_, '_>,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<()> {
+        // Drain/coalesce notifications first. Concurrent writes after this
+        // drain remain visible to the next poll.
+        let mut events = [MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.watch, &mut events);
+        loop {
+            match reader.next() {
+                Ok(_) => {}
+                Err(Errno::WOULDBLOCK) => break,
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Snapshot the available extent so a verbose compiler cannot starve
+        // the pidfd/lease checks. Positional reads never disturb stderr's
+        // shared write cursor or its later diagnostic capture.
+        let end = stderr.metadata()?.len();
+        let mut buffer = [0; 8192];
+        while self.position < end {
+            check()?;
+            let limit = usize::try_from((end - self.position).min(buffer.len() as u64))?;
+            let read = stderr.read_at(&mut buffer[..limit], self.position)?;
+            if read == 0 {
+                break;
+            }
+            self.position += u64::try_from(read)?;
+            for &byte in &buffer[..read] {
+                if byte == b'\n' {
+                    if !self.discard {
+                        capture.line(&self.line, check)?;
+                    }
+                    self.line.clear();
+                    self.discard = false;
+                } else if !self.discard {
+                    // Enough for any Linux pathname even JSON-escaped. Long
+                    // diagnostics are preserved in stderr, not buffered here.
+                    if self.line.len() == 64 * 1024 {
+                        self.line.clear();
+                        self.discard = true;
+                    } else {
+                        self.line.push(byte);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CommandSpec, ExecutionRoot, OutputSpec, TreeRecipe};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    fn fixture(root: &Path) -> Result<(ExecutionSpec, BTreeMap<String, OutputLocation>)> {
+        let path = BuildPath::new(root.join("lib.rmeta").as_os_str().as_bytes().to_vec())?;
+        let spec = ExecutionSpec {
+            compiler_result: None,
+            working_inputs: BTreeSet::new(),
+            scratch: BTreeSet::new(),
+            platform: ContentId::of(b"early fixture"),
+            root: ExecutionRoot {
+                id: crate::TreeId([0; 32]),
+                recipe: TreeRecipe::union(
+                    TreeMetadata::COMPILER_DIRECTORY,
+                    [crate::TreeId([0; 32])],
+                ),
+            },
+            mounts: BTreeMap::new(),
+            command: CommandSpec {
+                umask: 0o022,
+                stdin: None,
+                executable: BuildPath::new(b"/bin/sh".to_vec())?,
+                arguments: Vec::new(),
+                cwd: BuildPath::new(root.as_os_str().as_bytes().to_vec())?,
+                environment: BTreeMap::new(),
+            },
+            outputs: BTreeMap::from([(
+                "metadata".into(),
+                OutputSpec {
+                    path,
+                    kind: OutputKind::File,
+                    required: true,
+                },
+            )]),
+        };
+        let locations = BTreeMap::from([(
+            "metadata".into(),
+            OutputLocation {
+                directory: File::open(root)?,
+                relative: "lib.rmeta".into(),
+                baseline: None,
+            },
+        )]);
+        Ok((spec, locations))
+    }
+
+    fn capture_buffer(root: &Path) -> Capture {
+        Capture {
+            files: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            budget: None,
+            remaining: 4096,
+            scratch: root.to_path_buf(),
+        }
+    }
+
+    // Child cannot terminate until the consumer has opened the leased bytes.
+    // This exercises actual notification wakeup, not merely a post-exit parse.
+    #[test]
+    fn metadata_event_releases_immutable_bytes_before_process_exit() -> Result<()> {
+        for (after, outcome) in [
+            ("printf object > object.o", "success"),
+            ("printf changed! > lib.rmeta", "mutation"),
+            ("exit 7", "failure"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let store = NativeStore::open(&root.join("store"))?;
+            let (spec, locations) = fixture(root)?;
+            let stderr = tempfile::tempfile_in(root)?;
+            let script = format!(
+                r#"
+                printf original > lib.rmeta
+                printf '%s\n' '{{"$message_type":"artifact","emit":"metadata","artifact":"not-declared.rmeta"}}' >&2
+                printf '%s' '{{"$message_type":"artifact","emit":"metadata",' >&2
+                printf '%s\n' '"artifact":"./lib.rmeta"}}' >&2
+                read -r signal || exit 9
+                test "$signal" = release || exit 10
+                printf '%s\n' '{{"$message_type":"artifact","emit":"metadata","artifact":"lib.rmeta"}}' >&2
+                {after}
+            "#
+            );
+            let mut child = super::super::RunningChild(
+                Command::new("/bin/sh")
+                    .current_dir(root)
+                    .args(["-c", &script])
+                    .stdin(Stdio::piped())
+                    .stderr(stderr.try_clone()?)
+                    .stdout(Stdio::null())
+                    .spawn()?,
+            );
+            let mut release = child.0.stdin.take().context("missing release pipe")?;
+            let mut observed = None;
+            let mut ready = |artifact: EarlyArtifact| -> Result<()> {
+                ensure!(observed.is_none(), "duplicate early event");
+                assert_eq!(artifact.path, spec.outputs["metadata"].path);
+                let Artifact::File { blob, .. } = artifact.artifact else {
+                    anyhow::bail!("expected file");
+                };
+                let mut bytes = Vec::new();
+                artifact.lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, b"original");
+                assert_eq!(blob.id, ContentId::of(b"original"));
+                observed = Some(artifact);
+                release.write_all(b"release\n")?;
+                release.flush()?;
+                Ok(())
+            };
+            let outputs = BTreeSet::from(["metadata".into()]);
+            let mut early = EarlyCapture::new(
+                &spec,
+                &locations,
+                &store,
+                4096,
+                EarlyArtifactObserver {
+                    outputs: &outputs,
+                    ready: &mut ready,
+                },
+            )?;
+            let status = child.wait(
+                Instant::now() + Duration::from_secs(5),
+                &stderr,
+                Some(&mut early),
+                &mut || Ok(()),
+            )?;
+            let mut final_capture = capture_buffer(root);
+            match outcome {
+                "success" => {
+                    assert!(status.success());
+                    let (verified, leases) = early.finish(&mut final_capture, &mut || Ok(()))?;
+                    assert_eq!(verified.len(), 1);
+                    assert_eq!(leases.len(), 1);
+                    assert!(final_capture.staged.is_empty(), "metadata compressed again");
+                    assert_eq!(
+                        verified["metadata"],
+                        observed.as_ref().context("no early event")?.artifact
+                    );
+                    assert_eq!(final_capture.remaining, 4096 - 8);
+                }
+                "mutation" => {
+                    assert!(status.success());
+                    let result = early.finish(&mut final_capture, &mut || Ok(()));
+                    assert!(result.is_err_and(|error| {
+                        error.to_string().contains("early artifact bytes changed")
+                    }));
+                }
+                _ => {
+                    assert_eq!(status.code(), Some(7));
+                    drop(early);
+                }
+            }
+            // The producer can fail or mutate its own output without changing
+            // the independent lease received by the consumer.
+            let observed = observed.context("no early event")?;
+            let Artifact::File { blob, .. } = observed.artifact else {
+                anyhow::bail!("expected file");
+            };
+            let mut bytes = Vec::new();
+            observed.lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"original");
+            assert!(stderr.metadata()?.len() > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn notification_does_not_authorize_undeclared_or_symlink_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let store = NativeStore::open(&root.join("store"))?;
+        let (spec, locations) = fixture(root)?;
+        std::fs::write(root.join("unrelated"), b"unrelated data")?;
+        std::os::unix::fs::symlink("unrelated", root.join("lib.rmeta"))?;
+        let outputs = BTreeSet::from(["metadata".into()]);
+        let mut ready =
+            |_: EarlyArtifact| -> Result<()> { anyhow::bail!("unexpected notification") };
+        let mut early = EarlyCapture::new(
+            &spec,
+            &locations,
+            &store,
+            4096,
+            EarlyArtifactObserver {
+                outputs: &outputs,
+                ready: &mut ready,
+            },
+        )?;
+        early.line(
+            br#"{"$message_type":"artifact","emit":"metadata","artifact":"unrelated"}"#,
+            &mut || Ok(()),
+        )?;
+        early.line(
+            br#"{"$message_type":"artifact","emit":"link","artifact":"lib.rmeta"}"#,
+            &mut || Ok(()),
+        )?;
+        assert!(
+            early
+                .line(
+                    br#"{"$message_type":"artifact","emit":"metadata","artifact":"lib.rmeta"}"#,
+                    &mut || Ok(())
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+}
