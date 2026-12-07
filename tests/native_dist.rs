@@ -1942,6 +1942,14 @@ fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> R
     Ok(())
 }
 
+fn report_compiler_phases(output: &std::process::Output) {
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.starts_with("compiler phase ") {
+            eprintln!("{line}");
+        }
+    }
+}
+
 const COMPILER_SCRIPT: &str = include_str!("fixtures/native-compiler-replay.sh");
 
 /// Exercise the real catalog command and configured namespace caller using
@@ -2955,6 +2963,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         .env("SCCACHE_CONF", &direct_config)
         .output()?;
     eprintln!("direct compiler elapsed {:.2?}", start.elapsed());
+    report_compiler_phases(&output);
     ensure!(
         output.status.success(),
         "direct native compiler path failed: {}",
@@ -2980,6 +2989,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let start = Instant::now();
     let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
     eprintln!("namespace compiler elapsed {:.2?}", start.elapsed());
+    report_compiler_phases(&output);
     ensure!(
         output.status.success(),
         "native namespace compiler path failed: {}",
@@ -3066,16 +3076,9 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
-#[test]
-#[ignore = "requires a real FUSE mount, stock Cargo and native distributed test fleet"]
-fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
-    let temp = tempfile::Builder::new()
-        .prefix("native-cargo-")
-        .tempdir_in("/tmp")?;
-    let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
-    let workspace = root.join("workspace");
+fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Path) -> Result<()> {
+    let before = service.stats()?;
+    let workspace = root.join("simple-workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
     fs::write(
@@ -3096,7 +3099,6 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
     )?;
     let binary = workspace.join("target/debug/leased-app");
     let direct_config = root.join("direct.toml");
-    fs::write(&direct_config, "client_side_mode = false\n")?;
     for round in 0..2 {
         let mut command = service.command(executable::sccache());
         command
@@ -3106,10 +3108,10 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", workspace.join("target"))
-            .env("TMPDIR", &root);
+            .env("TMPDIR", root);
         // CI installs the pinned toolchain using rustup. Preserve only the
         // toolchain discovery environment, never its compiler-cache socket.
-        configure_cargo_fixture_command(&mut command, &root)?;
+        configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -3124,11 +3126,12 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         fs::remove_dir_all(workspace.join("target"))?;
     }
     let stats = service.stats()?;
-    assert_eq!(stats.dist_errors, 0);
-    assert!(stats.dist_compiles.values().sum::<usize>() >= 2);
-    assert!(stats.cache_hits.all() >= 2);
-    service.stop()?;
-    fleet.finish()?;
+    assert_eq!(stats.dist_errors, before.dist_errors);
+    let executed =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    assert!(executed(&stats) >= executed(&before) + 2);
+    assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
+    verify_expired_cargo_leases(root)?;
     Ok(())
 }
 
@@ -3958,6 +3961,12 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     assert_eq!(retained.dist_errors, 0);
     assert_eq!(retained.dist_compiles, all.dist_compiles);
     assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
+    let start = Instant::now();
+    cargo_leased_intermediates_recreate_target(&service, &root)?;
+    eprintln!(
+        "pure Rust target recreation elapsed {:.2?}",
+        start.elapsed()
+    );
     service.stop()?;
     fleet.finish()?;
     Ok(())

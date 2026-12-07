@@ -48,16 +48,22 @@ if [ "$4" = catalog ]; then
     test "$(build/consumer)" = "$PWD"
     exit 0
 fi
+started=$(date +%s)
 "$2" -c probe.c -o build/probe.o -MMD -MF build/probe-c.d
 "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link --out-dir build --remap-path-prefix="$PWD=/sccache/cwd" probe.rs
 cp build/probe.o gcc-reference.o
 cp build/libprobe.rlib rust-reference.rlib
-for i in 1 2 3 4; do
-    expectation=hit
-    if [ "$i" = 1 ] && [ "$4" = cold ]; then expectation=worker; fi
-    if [ "$i" = 3 ]; then
+# Direct mode establishes cold, warm, forced refresh and refreshed replay.
+# Relocation starts warm: repeating the same pre-refresh hit twice cannot
+# distinguish an additional cache state or namespace behavior.
+case "$4" in
+    cold) expectations="worker hit refresh hit" ;;
+    relocated) expectations="hit refresh hit" ;;
+    *) exit 2 ;;
+esac
+for expectation in $expectations; do
+    if [ "$expectation" = refresh ]; then
         export SCCACHE_RECACHE=1
-        expectation=refresh
     else
         unset SCCACHE_RECACHE
     fi
@@ -69,6 +75,8 @@ for i in 1 2 3 4; do
     test -s build/probe-c.d
     test -s build/probe.d
 done
+printf "compiler phase probe/refresh: %ss\n" "$(($(date +%s) - started))"
+started=$(date +%s)
 
 # The two calls have exactly the same Rust codegen inputs and arguments.
 # Change the native archive, response-file contents, and literal linker
@@ -91,6 +99,8 @@ for value in 17 42; do
     test -s build/linked-stage.dwp
     test ! -e build/linked-stage.rlink
 done
+printf "compiler phase archive/link: %ss\n" "$(($(date +%s) - started))"
+started=$(date +%s)
 # A test harness is an ordinary executable despite its explicit lib
 # crate type. Its actual output must also be independently cacheable.
 for i in 1 2; do
@@ -102,6 +112,8 @@ for i in 1 2; do
     build/testcase-stage --quiet
     test ! -e build/testcase-stage.rlink
 done
+printf "compiler phase test harness: %ss\n" "$(($(date +%s) - started))"
+started=$(date +%s)
 # All managed linked crates have the same split-codegen metadata identity.
 # Build the full dependency chain twice to verify both execution and reuse.
 for i in 1 2; do
@@ -120,4 +132,4 @@ for i in 1 2; do
     test "$(build/consumer)" = "$PWD"
     test ! -e build/identity-stage.rlink
 done
-
+printf "compiler phase proc-macro graph: %ss\n" "$(($(date +%s) - started))"
