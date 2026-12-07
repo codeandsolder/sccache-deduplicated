@@ -111,7 +111,15 @@ connectivity does not by itself prove bulk transfer throughput. Execution
 credits are independent of terminal receipt storage and scheduler completion
 reporting. Terminal receipts are retained until acknowledged by the consumer
 or released by the scheduler's exact action-ticket ownership watch. A transport
-error is not proof of release. Client-only credentials do not yet accept inbound mesh connections.
+error is not proof of release. Single-flight admission watches the exact
+producer generation through an authenticated reservation; reconnecting or
+canceling a waiter never transfers ownership of its producer. Each link has
+1,024 ordinary RPC credits and 64 independent short lifecycle RPC credits
+(4 KiB request/reply limit). Registration, not the remote caller, determines
+receiver capacity class. Cancellation transfers the existing RPC credit to
+its FIFO cancel frame until written, so a burst of cancellations neither
+overruns the queue nor closes an unrelated lifecycle path. Client-only
+credentials do not yet accept inbound mesh connections.
 Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
 release protocol, rollout epoch and independent persistent cache epoch are recorded in

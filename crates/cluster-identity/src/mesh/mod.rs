@@ -16,6 +16,7 @@ use tokio::sync::watch;
 
 mod fragments;
 mod link;
+mod queue;
 mod session;
 mod wire;
 pub use link::Link;

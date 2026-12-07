@@ -194,13 +194,13 @@ where
     loop {
         let frame = tokio::select! {
             biased;
-            frame = priority.recv() => frame,
+            frame = priority.recv() => frame.map(super::queue::QueuedFrame::from),
             frame = async { tokio::select! { frame = urgent.recv() => frame, frame = data.recv() => frame } } => frame,
         };
         let Some(frame) = frame else {
             return Ok(());
         };
-        wire::write(&mut writer, &frame).await?;
+        wire::write(&mut writer, &frame.frame).await?;
     }
 }
 

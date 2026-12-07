@@ -1573,9 +1573,10 @@ mod server {
             use sccache_cluster_identity::mesh::{decode, encode};
             let body = encode(&request)?;
             let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |_| async {
-                let link = match self.routes.existing_mesh_link(worker, Role::Worker)? {
-                    Some(link) => link,
-                    None => {
+                let link =
+                    if let Some(link) = self.routes.existing_mesh_link(worker, Role::Worker)? {
+                        link
+                    } else {
                         let routes = self.addresses(worker).map_err(|error| {
                             std::io::Error::new(std::io::ErrorKind::NotConnected, error)
                         })?;
@@ -1585,8 +1586,7 @@ mod server {
                             .map_err(|error| {
                                 std::io::Error::new(std::io::ErrorKind::NotConnected, error)
                             })?
-                    }
-                };
+                    };
                 let bytes = link.call_control(method, body.clone()).await?;
                 decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
             })

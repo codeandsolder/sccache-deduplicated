@@ -1,5 +1,6 @@
 use super::{
     Lane, LinkInfo, RemotePeer,
+    queue::{FrameQueue, QueuedFrame},
     wire::{CHUNK, Fault, FragmentKind, Frame, MAX_BODY, MAX_MESSAGE, Reply},
 };
 use crate::PeerId;
@@ -13,7 +14,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CALLS: usize = 1024;
@@ -23,8 +24,8 @@ const QUEUE_DEPTH: usize = 16;
 pub(super) const LARGE_CALLS: usize = 4;
 static REPLY_BYTES: Semaphore = Semaphore::const_new(256 * 1024 * 1024);
 pub(super) type Queues = (
-    mpsc::Receiver<Frame>,
-    mpsc::Receiver<Frame>,
+    mpsc::UnboundedReceiver<QueuedFrame>,
+    mpsc::UnboundedReceiver<QueuedFrame>,
     mpsc::Receiver<Frame>,
 );
 type Rank = (bool, [u8; 16]);
@@ -36,12 +37,12 @@ pub struct Link {
     pub(super) rank: Rank,
     initiated_by: PeerId,
     pub(super) stop: CancellationToken,
-    pub(super) out: mpsc::Sender<Frame>,
+    out: FrameQueue,
     pub(super) control: mpsc::Sender<Frame>,
-    lifecycle: mpsc::Sender<Frame>,
+    lifecycle: FrameQueue,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
-    slots: Semaphore,
-    control_slots: Semaphore,
+    slots: Arc<Semaphore>,
+    control_slots: Arc<Semaphore>,
     large: Semaphore,
     pub(super) pending_changed: Notify,
     next_id: AtomicU64,
@@ -59,9 +60,9 @@ impl Link {
         initiated_by: PeerId,
         nonce: [u8; 16],
     ) -> (Arc<Self>, Queues) {
-        let (out, data) = mpsc::channel(QUEUE_DEPTH);
+        let (out, data) = FrameQueue::new(QUEUE_DEPTH);
         let (control, priority) = mpsc::channel(QUEUE_DEPTH);
-        let (lifecycle, urgent) = mpsc::channel(MAX_CONTROL_CALLS);
+        let (lifecycle, urgent) = FrameQueue::new(MAX_CONTROL_CALLS);
         let rank = (initiated_by != local.min(remote.id), nonce);
         (
             Arc::new(Self {
@@ -73,8 +74,8 @@ impl Link {
                 control,
                 lifecycle,
                 pending: Mutex::default(),
-                slots: Semaphore::new(MAX_CALLS),
-                control_slots: Semaphore::new(MAX_CONTROL_CALLS),
+                slots: Arc::new(Semaphore::new(MAX_CALLS)),
+                control_slots: Arc::new(Semaphore::new(MAX_CONTROL_CALLS)),
                 large: Semaphore::new(LARGE_CALLS),
                 pending_changed: Notify::new(),
                 next_id: AtomicU64::new(1),
@@ -145,7 +146,7 @@ impl Link {
             .contains_key(&id)
     }
 
-    pub(super) fn queue(&self, lane: Lane) -> &mpsc::Sender<Frame> {
+    pub(super) const fn queue(&self, lane: Lane) -> &FrameQueue {
         match lane {
             Lane::Ordinary => &self.out,
             Lane::Control => &self.lifecycle,
@@ -232,7 +233,7 @@ impl Link {
             Lane::Ordinary => &self.slots,
             Lane::Control => &self.control_slots,
         };
-        let _slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = slots.acquire() => permit? };
+        let slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = Arc::clone(slots).acquire_owned() => permit? };
         let id = self
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -245,7 +246,7 @@ impl Link {
         } else {
             None
         };
-        let permit = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.queue(lane).reserve() => result.map_err(|_| disconnected())? };
+        let permit = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.queue(lane).reserve() => result? };
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
@@ -255,18 +256,23 @@ impl Link {
             link: self,
             id,
             lane,
+            credit: Some(slot),
         };
         if large.is_some() {
-            permit.send(Frame::Start {
-                id,
-                kind: FragmentKind::Call(method),
-                length: u32::try_from(body.len())?,
-            });
+            self.queue(lane).enqueue(
+                Frame::Start {
+                    id,
+                    kind: FragmentKind::Call(method),
+                    length: u32::try_from(body.len())?,
+                },
+                permit,
+            )?;
             self.parts(id, false, &body).await?;
             drop(body);
             drop(large);
         } else {
-            permit.send(Frame::Call { id, method, body });
+            self.queue(lane)
+                .enqueue(Frame::Call { id, method, body }, permit)?;
         }
         let reply = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = receiver => result.map_err(|_| disconnected())? };
         match reply {
@@ -285,6 +291,7 @@ struct Pending<'a> {
     link: &'a Link,
     id: u64,
     lane: Lane,
+    credit: Option<OwnedSemaphorePermit>,
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
@@ -295,15 +302,15 @@ impl Drop for Pending<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id)
             .is_some();
-        // Cancel shares the Call queue, so it can never overtake that call.
-        // If backpressure prevents cancellation, close the link instead of
-        // leaving an unbounded remote operation with no owner.
-        if pending {
+        // The cancellation retains the call credit until it has been written.
+        // This reserves room for every admitted call even when the data queue
+        // is full, without allowing an unbounded cancellation backlog.
+        if pending && let Some(credit) = self.credit.take() {
             self.link.pending_changed.notify_one();
             if self
                 .link
                 .queue(self.lane)
-                .try_send(Frame::Cancel(self.id))
+                .enqueue(Frame::Cancel(self.id), credit)
                 .is_err()
             {
                 self.link.close();

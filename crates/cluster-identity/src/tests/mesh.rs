@@ -240,6 +240,13 @@ async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     Ok(())
 }
 
+struct CountExit(Arc<tokio::sync::Semaphore>);
+impl Drop for CountExit {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
+}
+
 #[tokio::test]
 async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> {
     use tokio::sync::Semaphore;
@@ -251,17 +258,17 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
     let endpoint = Endpoint::start(&b).await?;
     let mesh = b.mesh()?;
     let entered = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
+    let exited = Arc::new(Semaphore::new(0));
     let _watch = mesh.register(8, {
         let entered = Arc::clone(&entered);
-        let release = Arc::clone(&release);
-        move |_, body| {
+        let exited = Arc::clone(&exited);
+        move |_, _| {
             let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
+            let exited = Arc::clone(&exited);
             async move {
+                let _guard = CountExit(exited);
                 entered.add_permits(1);
-                release.acquire().await?.forget();
-                Ok(body)
+                std::future::pending::<Result<Vec<u8>>>().await
             }
         }
     })?;
@@ -291,14 +298,22 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
         tokio::time::timeout(Duration::from_secs(5), link.call_control(7, vec![42])).await??,
         [42]
     );
-    release.add_permits(1024);
+    // Cancel a full connection's worth of watches at once. All remote
+    // ownership must be released without breaking the lifecycle path.
+    watches.abort_all();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(result) = watches.join_next().await {
-            result??;
+            assert!(result.is_err_and(|error| error.is_cancelled()));
         }
-        Ok::<(), anyhow::Error>(())
     })
-    .await??;
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), exited.acquire_many(1024))
+        .await??
+        .forget();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), link.call_control(7, vec![43])).await??,
+        [43]
+    );
     assert!(!link.closed());
     Ok(())
 }
