@@ -782,7 +782,7 @@ mod test {
             .wait_with_output()
             .wait()
             .unwrap();
-        assert_eq!(1, output.status.code().unwrap());
+        assert_eq!(exit_status(1), output.status);
         assert_eq!(b"different".to_vec(), output.stdout);
         assert_eq!(b"failure".to_vec(), output.stderr);
     }
