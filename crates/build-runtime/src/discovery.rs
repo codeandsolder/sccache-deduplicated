@@ -1222,7 +1222,16 @@ struct Observations<'a> {
 }
 
 impl Observations<'_> {
-    fn finalize(&mut self, control: &QueryControl<'_>) -> Result<()> {
+    fn finalize(
+        mut self,
+        status: std::process::ExitStatus,
+        control: &QueryControl<'_>,
+    ) -> Result<DiscoveryPaths> {
+        if status.success()
+            && let Some(error) = self.incomplete.take()
+        {
+            return Err(error).context("incomplete filesystem observation after tracee exit");
+        }
         // Physical queries can create transient objects (for example Cargo's
         // scratch manifests). Only surviving input paths are reconstructible.
         if self.mode == DiscoveryMode::Observe {
@@ -1241,7 +1250,7 @@ impl Observations<'_> {
             self.paths.directories.retain(|path| path.is_dir());
             control.check()?;
         }
-        Ok(())
+        Ok(self.paths)
     }
 
     fn excludes_path(&self, path: &Path) -> bool {
@@ -1882,13 +1891,8 @@ fn query_on_tracer(
             stderr,
         })
     })?;
-    if output.status.success()
-        && let Some(error) = observations.incomplete.take()
-    {
-        return Err(error).context("incomplete filesystem observation after tracee exit");
-    }
-    observations.finalize(control)?;
-    Ok((output, observations.paths))
+    let paths = observations.finalize(output.status, control)?;
+    Ok((output, paths))
 }
 
 #[cfg(test)]
