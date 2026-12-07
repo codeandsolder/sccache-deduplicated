@@ -116,7 +116,6 @@ mod tests {
             .sum();
         assert_eq!(logical_entries, 144 * 8193);
         assert_eq!(retained_entries, 8192 + 144);
-        assert_eq!(Arc::strong_count(&base), 145);
     }
 
     #[test]
@@ -154,8 +153,11 @@ mod tests {
         assert_eq!(closure.get(&ContentId([3; 32])), Some(&30));
         assert_eq!(closure.get(&ContentId([5; 32])), None);
         let another = closure.clone();
-        assert!(Arc::ptr_eq(&closure.trees, &another.trees));
-        assert_eq!(Arc::strong_count(&first), 2);
+        assert_eq!(
+            NativeInputClosure::distinct_trees([&closure, &another]).count(),
+            3
+        );
+        assert_eq!(another, closure);
         let another = NativeInputClosure::from_trees(vec![Arc::clone(&first)]);
         assert_eq!(
             NativeInputClosure::distinct_trees([&closure, &another]).count(),

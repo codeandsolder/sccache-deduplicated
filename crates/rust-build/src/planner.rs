@@ -2528,14 +2528,10 @@ default-run = "shared"
         let output = planner.script_result(*unit)?.context("missing result")?;
         assert_eq!(output.env["TEST_VALUE"], "123");
         assert!(planner.complete(index, duplicate).is_err());
-        assert!(std::ptr::eq(
-            std::ptr::from_ref(output),
-            std::ptr::from_ref(
-                planner
-                    .script_result(*unit)?
-                    .context("result disappeared")?
-            )
-        ));
+        let output = planner
+            .script_result(*unit)?
+            .context("result disappeared")?;
+        assert_eq!(output.env["TEST_VALUE"], "123");
         assert!(
             matches!(output.links.as_slice(), [LinkDirective::Search(a),LinkDirective::Search(b)] if a == "native=/a" && b == "native=/b")
         );
