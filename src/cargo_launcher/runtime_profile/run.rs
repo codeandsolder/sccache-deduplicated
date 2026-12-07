@@ -469,20 +469,24 @@ crate-type = ["lib"]
         Ok(())
     }
 
-    fn request(root: &Path, command: &str, extra: &[&str]) -> Vec<OsString> {
-        let mut args = [
-            "+nightly-2026-11-26",
-            "--color",
-            "never",
-            command,
-            "--offline",
-            "--manifest-path",
-        ]
-        .map(OsString::from)
-        .to_vec();
+    fn repository_toolchain() -> Result<OsString> {
+        let pin: toml::Value = toml::from_str(include_str!("../../../rust-toolchain.toml"))?;
+        let channel = pin
+            .get("toolchain")
+            .and_then(|toolchain| toolchain.get("channel"))
+            .and_then(toml::Value::as_str)
+            .context("missing repository toolchain channel")?;
+        Ok(format!("+{channel}").into())
+    }
+
+    fn request(root: &Path, command: &str, extra: &[&str]) -> Result<Vec<OsString>> {
+        let mut args = vec![repository_toolchain()?];
+        args.extend(
+            ["--color", "never", command, "--offline", "--manifest-path"].map(OsString::from),
+        );
         args.push(root.join("Cargo.toml").into_os_string());
         args.extend(extra.iter().map(OsString::from));
-        args
+        Ok(args)
     }
 
     fn compare(
@@ -492,10 +496,10 @@ crate-type = ["lib"]
         expected: &[&str],
         packages: &[&str],
     ) -> Result<()> {
-        let args = request(root, command, actual);
+        let args = request(root, command, actual)?;
         let index = command_index(&args).context("run command index")?;
         let discovery = plan(&args, index)?.context("run discovery plan")?;
-        let mut expected = request(root, "build", expected);
+        let mut expected = request(root, "build", expected)?;
         expected.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
         let want: serde_json::Value = json(expected)?;
         let got: serde_json::Value = json(discovery.graph.clone())?;
@@ -605,13 +609,13 @@ crate-type = ["lib"]
                 "aarch64-unknown-linux-gnu",
             ],
         ] {
-            let args = request(root, "run", extra);
+            let args = request(root, "run", extra)?;
             assert!(
                 plan(&args, command_index(&args).context("run command")?).is_err(),
                 "{extra:?}"
             );
         }
-        let args = request(root, "run", &[]);
+        let args = request(root, "run", &[])?;
         let plan = plan(&args, command_index(&args).context("run command")?)?
             .context("default-run plan")?;
         assert!(
@@ -638,13 +642,13 @@ crate-type = ["lib"]
                 "-C",
                 "missing",
             ],
-        );
+        )?;
         assert_eq!(
             project_directory(&args, command_index(&args).context("run command")?)?,
             root.canonicalize()?
         );
         let args = vec![
-            "+nightly-2026-11-26".into(),
+            repository_toolchain()?,
             "-Zunstable-options".into(),
             "-C".into(),
             root.as_os_str().to_owned(),
