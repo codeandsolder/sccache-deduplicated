@@ -260,6 +260,7 @@ install_topology() {
         printf 'ownership\n' | record "$stage/ownership-started"
         storage_transfer "$worker_owner" 0:0 "${worker_roots[@]}"
         for root in "${worker_roots[@]}"; do sync -f "$root"; done
+        printf 'ownership complete\n' | record "$stage/ownership-complete"
     fi
     install_atomic "$stage/node.toml" "$node_config" 0600
     install_atomic "$stage/client.conf" "$client_override" 0644
@@ -286,7 +287,16 @@ rollback_topology() {
         remove_installed "$stage/client.conf" "$client_override"
         remove_installed "$stage/worker.conf" "$worker_override"
         if [[ -e "$stage/ownership-started" ]]; then
-            reclaim_stopped_views
+            # Forward transfer starts only after all old native views have
+            # been detached. No target can open the store before ownership
+            # completes and its unit is installed. A partial transfer can
+            # have mixed directory owners, so do not re-open the native
+            # reclamation path in that state. Likewise persist the rollback
+            # detachment before beginning the reverse transfer.
+            if [[ -f "$stage/ownership-complete" && ! -f "$stage/rollback-views-reclaimed" ]]; then
+                reclaim_stopped_views
+                printf 'views reclaimed\n' | record "$stage/rollback-views-reclaimed"
+            fi
             storage_transfer 0:0 "$worker_owner" "${worker_roots[@]}"
             for root in "${worker_roots[@]}"; do sync -f "$root"; done
         fi

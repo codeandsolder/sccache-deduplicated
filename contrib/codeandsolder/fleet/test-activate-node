@@ -24,6 +24,9 @@ case "$*" in
         [[ "$*" == *' --delegate-compiler-cgroup'* ]]
         printf 'fixture node config\n' ;;
     '--peer node-storage-plan '*|'--peer node-reclaim-worker-mounts '*)
+        if [[ "$*" == '--peer node-reclaim-worker-mounts '* ]]; then
+            [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) ]]
+        fi
         printf '{"worker_roots":["/var/lib/mock-worker/store","/var/lib/mock-worker/index"]}\n' ;;
     '--peer validate-node-config '*) printf 'submission=true worker=true\n' ;;
     '--peer node-status '*)
@@ -98,6 +101,19 @@ cat > "$tmp/bin/install" <<'MOCK'
 set -eu
 if [[ -f /var/lib/mock-systemd/fail-install && "$*" == *'/worker.conf '* ]]; then exit 1; fi
 exec /usr/bin/install "$@"
+MOCK
+# Simulate loss during the ownership traversal after mutating one real
+# directory inode. Recovery must accept both recorded ownership states.
+cat > "$tmp/bin/chown" <<'MOCK'
+#!/bin/bash
+set -eu
+state=/var/lib/mock-systemd
+if [[ -f "$state/interrupt-ownership" && "$*" == *'--from='* ]]; then
+    rm "$state/interrupt-ownership"
+    /usr/bin/chown -h "$3" /var/lib/mock-worker/store
+    exit 1
+fi
+exec /usr/bin/chown "$@"
 MOCK
 chmod 755 "$tmp/bin/"*
 mkdir -p "$tmp/var-lib/mock-systemd"
@@ -237,6 +253,39 @@ if (( real_root )); then
     restore_split
     [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
     [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 65534:65534 ]]
+    [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
+
+    # Power loss part-way through forward ownership transfer.
+    reset_fixture
+    touch "$state/nonroot"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+    prepare
+    close_generation
+    phase retire
+    stop_split
+    touch "$state/interrupt-ownership"
+    if phase install; then exit 1; fi
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 0:0 ]]
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
+    restore_split
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 65534:65534 ]]
+    [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
+
+    # A second interruption during reverse transfer must also recover.
+    reset_fixture
+    touch "$state/nonroot"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+    prepare
+    close_generation
+    phase retire
+    stop_split
+    phase install
+    touch "$state/interrupt-ownership"
+    if phase rollback; then exit 1; fi
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 65534:65534 ]]
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 0:0 ]]
+    restore_split
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
     [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
 fi
 
