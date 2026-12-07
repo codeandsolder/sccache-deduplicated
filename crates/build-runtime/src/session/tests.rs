@@ -824,6 +824,7 @@ fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
         ActionMode::Reuse,
         BTreeMap::new(),
     );
+    drop(service);
     assert!(
         matches!(result, Err(error) if format!("{error:#}").contains("native result logical byte limit exceeded"))
     );
