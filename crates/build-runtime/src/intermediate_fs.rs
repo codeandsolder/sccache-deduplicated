@@ -486,6 +486,11 @@ impl IntermediateFs {
     }
 }
 
+/// Owns the background filesystem and unmounts it on drop.
+pub struct IntermediateMount {
+    _session: BackgroundSession,
+}
+
 /// Mount a build-scoped intermediate filesystem over a private empty directory.
 /// The returned session must outlive Cargo and its child processes.
 /// # Errors
@@ -496,15 +501,16 @@ pub fn mount_intermediates(
     scratch: &Path,
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
-) -> Result<BackgroundSession> {
-    mount_with_limits(
+) -> Result<IntermediateMount> {
+    let session = mount_with_limits(
         mount,
         backing,
         scratch,
         session,
         content,
         spool::Limits::for_scratch(scratch)?,
-    )
+    )?;
+    Ok(IntermediateMount { _session: session })
 }
 
 fn mount_with_limits(

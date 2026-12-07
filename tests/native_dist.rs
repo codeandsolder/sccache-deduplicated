@@ -3390,6 +3390,100 @@ fn native_fixture_command(
     Ok(command)
 }
 
+/// Local dependency planning must not require a daemon or a mounted CAS.
+/// A real executable action from the same graph still requires a lease.
+#[test]
+fn native_local_preflight_needs_no_retention_session() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-local-preflight-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let workspace = root.join("workspace");
+    let dependency = workspace.join("dependency");
+    for package in [&workspace, &dependency] {
+        fs::create_dir_all(package.join("src"))?;
+        fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
+    }
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='local-preflight'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nlocal-dependency={path='dependency'}\n",
+    )?;
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='local-dependency'\nversion='1.0.0'\nedition='2024'\n",
+    )?;
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home)?;
+    let socket = root.join("absent-daemon.sock");
+    let rustc = compiler()?;
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+        command
+            .env_clear()
+            .env("HOME", &root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("TMPDIR", &root)
+            .env("SCCACHE_SERVER_UDS", &socket)
+            .env("SCCACHE_NO_AUTO_START_SERVER", "1")
+            .current_dir(&workspace);
+        command
+    };
+    let snapshot = root.join("resolution");
+    let preflight = command()
+        .args(["--native-runtime-packages", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--offline", "--rustc"])
+        .arg(&rustc)
+        .output()?;
+    ensure!(
+        preflight.status.success(),
+        "local preflight failed: {}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert!(preflight.stdout.is_empty());
+    assert!(snapshot.join("resolution").is_file());
+    assert!(workspace.join("Cargo.lock").is_file());
+    assert!(!socket.exists());
+    let metadata = command()
+        .args([
+            "--native-rust",
+            "--",
+            "metadata",
+            "--locked",
+            "--offline",
+            "--rustc",
+        ])
+        .arg(&rustc)
+        .output()?;
+    ensure!(
+        metadata.status.success(),
+        "local metadata failed: {}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
+    assert_eq!(
+        metadata["packages"]
+            .as_array()
+            .context("missing packages")?
+            .len(),
+        2
+    );
+    let build = command()
+        .args(["--native-rust", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--locked", "--offline", "--rustc"])
+        .arg(&rustc)
+        .output()?;
+    assert!(!build.status.success());
+    assert!(
+        String::from_utf8_lossy(&build.stderr).contains("connect to managed intermediate daemon"),
+        "unexpected build failure: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(!socket.exists());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
 fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
