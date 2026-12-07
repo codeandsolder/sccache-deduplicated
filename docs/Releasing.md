@@ -49,3 +49,31 @@ and both build and integration execution times.
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.
+
+## Native performance contracts
+
+The [native performance workflow](../.github/workflows/benchmarks.yml) is
+independent of release publication and routine PR qualification. It runs
+weekly on main and can also compare the selected workflow revision against
+an explicitly supplied full baseline SHA. Both revisions must use the same
+pinned Rust toolchain and release profile. The scheduled run compares the
+previous first-parent commit; on a toolchain transition it measures the same
+revision twice as a noise control.
+
+Only the `sccache-build` library test binary is built per revision, using
+managed sccache and the existing optimized `release-shared` profile. The
+explicit workload inventory in `scripts/native-performance-cases.txt`
+includes prepared tree composition, result validation, CAS publication and
+metadata contention, package lookup, and directory pagination. The driver
+requires every case to exist in both binaries and to pass its correctness
+assertions, then executes them serially with alternating revision order.
+
+The workflow summary contains the median of three process wall/CPU samples
+per workload and revision. The retained artifact includes exact commits,
+toolchain, target, runner CPU/filesystem, profile, per-sample TSV and the
+workload-specific native metrics. Process timings include fixture setup;
+use the inner workload measurements when attributing a regression. Timing
+noise is not a CI failure threshold, and the synthetic workloads are not a
+substitute for fleet measurements. Workloads requiring a real ZFS pool,
+FUSE or an external compiler fleet remain separately qualified on suitable
+hosts. No CodSpeed service or additional profiling dependency is required.

@@ -1,58 +1,115 @@
-name: Benchmarks
-
-# spell-checker:ignore codspeed dtolnay Swatinem
+name: Native performance contracts
 
 on:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Exact baseline commit SHA (same pinned toolchain)
+        required: true
+        type: string
+  schedule:
+    - cron: '30 5 * * 1'
 
 permissions:
-  contents: read # to fetch code (actions/checkout)
+  contents: read
 
-# End the current execution if there is a new changeset in the PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: native-performance-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   benchmarks:
-    if: github.repository == 'mozilla/sccache'
-    name: Run ${{ matrix.mode }} benchmarks (CodSpeed)
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        mode:
-          - simulation
-          - memory
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
-
       - uses: ./.github/actions/rust-toolchain
         id: rust
-
+      - name: Configure isolated job directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cargo-target" "$RUNNER_TEMP/native-performance" "$RUNNER_TEMP/benchmark-binaries"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/cargo-target" >> "$GITHUB_ENV"
+          echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
         uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
-
-      - name: Install cargo-codspeed
+          cache-scope: sccache-native-performance
+      - name: Resolve exact revisions and record comparison conditions
         shell: bash
-        run: cargo +${{ steps.rust.outputs.name }} install cargo-codspeed --locked
-
-      - name: Build benchmarks
-        shell: bash
-        run: cargo +${{ steps.rust.outputs.name }} codspeed build
-
-      - name: Run benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5
         env:
-          CODSPEED_LOG: debug
+          REQUESTED_BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/native-performance"
+          candidate=$(git rev-parse HEAD)
+          baseline="$REQUESTED_BASELINE"
+          if [[ -z "$baseline" ]]; then
+            baseline=$(git rev-parse HEAD^1)
+            # Never attribute compiler-version effects to source changes.
+            # A pin transition produces a same-revision noise-control sample.
+            if ! git show "$baseline:rust-toolchain.toml" | cmp -s - rust-toolchain.toml; then
+              baseline="$candidate"
+            fi
+          fi
+          [[ "$baseline" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "$baseline^{commit}")" = "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/benchmark-baseline" "$baseline"
+          cmp rust-toolchain.toml "$RUNNER_TEMP/benchmark-baseline/rust-toolchain.toml"
+          profile() {
+            awk '/^\[/{active=($0=="[profile.release]" || $0=="[profile.release-shared]")} active' "$1"
+          }
+          diff -u <(profile Cargo.toml) <(profile "$RUNNER_TEMP/benchmark-baseline/Cargo.toml")
+          {
+            printf 'baseline=%s\ncandidate=%s\nprofile=release-shared\ntarget=x86_64-unknown-linux-gnu\nrustflags=%s\n' "$baseline" "$candidate" "$RUSTFLAGS"
+            rustc -vV
+            cargo -V
+            uname -a
+            lscpu
+            stat -f -c 'benchmark filesystem=%T' "$RUNNER_TEMP"
+            profile Cargo.toml
+          } > "$report/conditions.txt"
+          cp scripts/native-performance-cases.txt "$report/cases.txt"
+          echo "BENCHMARK_BASELINE=$baseline" >> "$GITHUB_ENV"
+      - name: Build each revision once
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/native-performance"
+          binaries="$RUNNER_TEMP/benchmark-binaries"
+          scripts/ci-native-performance.sh build "$GITHUB_WORKSPACE" "$binaries/candidate" "$report/candidate-build.log"
+          if [[ "$BENCHMARK_BASELINE" == "$(git rev-parse HEAD)" ]]; then
+            cp "$binaries/candidate" "$binaries/baseline"
+          else
+            scripts/ci-native-performance.sh build "$RUNNER_TEMP/benchmark-baseline" "$binaries/baseline" "$report/baseline-build.log"
+          fi
+      - name: Measure native workloads serially on the same host
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/native-performance"
+          binaries="$RUNNER_TEMP/benchmark-binaries"
+          scripts/ci-native-performance.sh compare "$binaries/baseline" "$binaries/candidate" "$report/cases.txt" "$report" 3
+          {
+            printf 'Baseline: `%s`\n\nCandidate: `%s`\n\n' "$BENCHMARK_BASELINE" "$(git rev-parse HEAD)"
+            cat "$report/summary.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve measurements and correctness logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          mode: ${{ matrix.mode }}
-          run: cargo +${{ steps.rust.outputs.name }} codspeed run > /dev/null
-          token: ${{ secrets.CODSPEED_TOKEN }}
-
+          name: native-performance-${{ github.sha }}
+          path: ${{ runner.temp }}/native-performance/
+          retention-days: 30
+          if-no-files-found: warn
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
