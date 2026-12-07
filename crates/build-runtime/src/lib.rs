@@ -159,12 +159,13 @@ pub use session::{
 mod store;
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
-    CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, GarbageCollected,
-    NativeIndexAudit, NativeStore, PackageArchiveLease, PackageDecoder, PackageImport,
-    PackageImportLimits, PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published,
-    ResultCatalog, ResultCatalogStats, ResultLease, ResultReceipt, SchemaInventory, SpaceReport,
-    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease,
-    UploadReservation, VerifiedPackage, decode_package_process,
+    CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, EvictionObservation,
+    EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore, PackageArchiveLease,
+    PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy, PackagePreparation,
+    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultCatalogStats, ResultLease,
+    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
+    decode_package_process,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

@@ -178,7 +178,7 @@ impl NativeWorker {
         }
         self.owner_leases.reap()?;
         self.tree_ingress.reap()?;
-        match self.store.maintain_space() {
+        match self.store.maintain_space_observed(trace_eviction) {
             Ok(report) => {
                 if let Some(report) = report
                     && !report.minimum_satisfied
@@ -540,6 +540,46 @@ impl PlacementCache {
         temporary.persist(&self.path)?;
         Ok(())
     }
+}
+
+/// Record exact committed root removal without claiming physical blob deletion.
+fn trace_eviction(event: sccache::build_runtime::EvictionObservation) {
+    use sccache::{
+        build_runtime::EvictionTarget,
+        latency_trace::{self, LatencySpan, TraceContext},
+    };
+    if !latency_trace::enabled() {
+        return;
+    }
+    let mut attributes = vec![(
+        "sccache.unreferenced_logical_bytes",
+        event.unreferenced_logical_bytes.to_string(),
+    )];
+    let name = match event.target {
+        EvictionTarget::Action(action, result) => {
+            attributes.push(("sccache.action_key", ContentId(action.0).to_hex()));
+            attributes.push(("sccache.result_id", ContentId(result.0).to_hex()));
+            "native_action_evicted"
+        }
+        EvictionTarget::Tree(tree) => {
+            attributes.push(("sccache.tree_id", ContentId(tree.0).to_hex()));
+            "native_tree_evicted"
+        }
+    };
+    let now = latency_trace::unix_nanos();
+    let context =
+        TraceContext::request(&format!("eviction-{name}-{now}-{}", rand::random::<u64>()));
+    latency_trace::submit(vec![LatencySpan {
+        context,
+        parent: None,
+        links: Vec::new(),
+        service: "sccache-worker",
+        name,
+        start: now,
+        end: now,
+        attributes,
+        error: false,
+    }]);
 }
 
 #[cfg(test)]

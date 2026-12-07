@@ -24,8 +24,21 @@ pub struct Toolchain {
     pub version: String,
     pub release: Version,
     pub explicit_target: Option<OsString>,
-    host_flags: Vec<OsString>,
-    target_flags: Vec<OsString>,
+    host_flags: Arc<CompilerFlags>,
+    target_flags: Arc<CompilerFlags>,
+}
+
+#[derive(Debug)]
+struct CompilerFlags {
+    arguments: Vec<OsString>,
+    encoded: OsString,
+}
+
+impl CompilerFlags {
+    fn new(arguments: Vec<OsString>) -> Self {
+        let encoded = arguments.join(OsStr::new("\u{1f}"));
+        Self { arguments, encoded }
+    }
 }
 
 fn output(command: &mut Command) -> Result<String> {
@@ -202,11 +215,14 @@ impl CompilerIdentity {
             .to_owned();
         let (host, host_flags) =
             resolve_platform(&rustc, cwd, settings, &host, None, target.is_some())?;
+        let host_flags = Arc::new(CompilerFlags::new(host_flags));
         let (target_platform, target_flags) = if let Some(target) = target {
             let triple = target_name(target)?;
-            resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?
+            let (platform, flags) =
+                resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?;
+            (platform, Arc::new(CompilerFlags::new(flags)))
         } else {
-            (host.clone(), host_flags.clone())
+            (host.clone(), Arc::clone(&host_flags))
         };
         Ok(Toolchain {
             rustc,
@@ -252,6 +268,14 @@ impl Toolchain {
     /// Compiler flags used to derive this exact platform configuration.
     #[must_use = "use the flags belonging to the selected platform"]
     pub fn rustflags(&self, host: bool) -> &[OsString] {
+        &self.compiler_flags(host).arguments
+    }
+
+    pub(crate) fn encoded_rustflags(&self, host: bool) -> &OsStr {
+        &self.compiler_flags(host).encoded
+    }
+
+    fn compiler_flags(&self, host: bool) -> &CompilerFlags {
         if host {
             &self.host_flags
         } else {

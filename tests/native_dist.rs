@@ -3757,6 +3757,7 @@ fn run_mixed_cargo(
     subcommands: &[&str],
 ) -> Result<()> {
     for &subcommand in subcommands {
+        let start = Instant::now();
         let mut command = service.command(executable::sccache());
         command
             .current_dir(workspace)
@@ -3792,6 +3793,11 @@ fn run_mixed_cargo(
         }
         configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
+        eprintln!(
+            "mixed Cargo {mode} {subcommand} ({}) elapsed {:.2?}",
+            target.display(),
+            start.elapsed()
+        );
         ensure!(
             output.status.success(),
             "mixed Cargo {mode} {subcommand} failed for {}: {}\n{}",
@@ -3823,6 +3829,9 @@ fn run_mixed_cargo(
 fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path) -> Result<()> {
     let warm_left = root.join("warm-left");
     let warm_right = root.join("warm-right");
+    // Both independent targets still build the same complete graph concurrently.
+    // Exercise both test frontends across those sessions rather than running
+    // both frontends on both targets and rebuilding the same test graph twice.
     thread::scope(|scope| -> Result<()> {
         let left = scope.spawn(|| {
             run_mixed_cargo(
@@ -3832,7 +3841,7 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
                 &warm_left,
                 "--cargo-final",
                 None,
-                &["build", "test", "nextest"],
+                &["build", "test"],
             )
         });
         let right = scope.spawn(|| {
@@ -3843,7 +3852,7 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
                 &warm_right,
                 "--cargo-final",
                 None,
-                &["build", "test", "nextest"],
+                &["build", "nextest"],
             )
         });
         let left = left

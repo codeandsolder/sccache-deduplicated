@@ -28,3 +28,23 @@ pub(super) fn fixture_graph(
         },
     )
 }
+
+pub(super) fn complete_script_fixture(
+    planner: &super::Planner<'_>,
+    index: usize,
+    outputs: &super::ScriptOutputs,
+    directives: &[u8],
+) -> Result<()> {
+    use std::fs;
+    fs::create_dir_all(outputs.tree.as_path())?;
+    fs::write(outputs.stdout.as_path(), directives)?;
+    fs::write(outputs.stderr.as_path(), b"")?;
+    planner.complete(
+        index,
+        super::PlanCompletion::BuildScript(sccache_build::ScriptCompletion {
+            tree: fs::File::open(outputs.tree.as_path())?,
+            stdout: fs::File::open(outputs.stdout.as_path())?,
+            stderr: fs::File::open(outputs.stderr.as_path())?,
+        }),
+    )
+}

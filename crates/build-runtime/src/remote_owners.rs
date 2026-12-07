@@ -494,6 +494,7 @@ pub struct OwnerDirectory {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnerMissEvidence {
     pub live_workers: usize,
+    pub preferred_worker: Option<PeerId>,
     pub preferred_live: Option<bool>,
     pub missing_content: usize,
     pub capacity: usize,
@@ -550,6 +551,7 @@ impl OwnerDirectory {
         candidates.dedup();
         let mut evidence = OwnerMissEvidence {
             live_workers: candidates.len(),
+            preferred_worker: preferred,
             preferred_live: preferred.map(|peer| candidates.binary_search(&peer).is_ok()),
             ..OwnerMissEvidence::default()
         };
@@ -739,6 +741,7 @@ mod tests {
                 evidence,
                 OwnerMissEvidence {
                     live_workers: 4,
+                    preferred_worker: Some(PeerId::from_digest([preferred; 32])),
                     preferred_live: Some(live),
                     missing_content: 1,
                     capacity: 1,
