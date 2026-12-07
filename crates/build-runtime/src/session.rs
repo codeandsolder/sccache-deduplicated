@@ -1682,7 +1682,9 @@ impl NativeSessions {
             Phase::Ready(Ready::Result(lease)) => {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 ensure!(declared(lease.blobs()), "undeclared result source");
-                Ok(vec![Some(lease.worker()); blobs.len()])
+                let producer = lease.worker();
+                drop(state);
+                Ok(vec![Some(producer); blobs.len()])
             }
             Phase::Ready(Ready::Tree(delivery)) => {
                 ensure!(declared(&delivery.input.blobs), "undeclared input source");
@@ -1701,6 +1703,7 @@ impl NativeSessions {
                     declared(&preview.blobs()?),
                     "undeclared negotiated result source"
                 );
+                drop(state);
                 Ok(vec![producer; blobs.len()])
             }
         }

@@ -3005,27 +3005,13 @@ fn retained_archive_projection_registers_only_authorized_derived_content() -> Re
     Ok(())
 }
 
-#[test]
-fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<()> {
-    use crate::{OwnerProjection, TreeEntry, TreePath, archive::small_test_archive};
-    let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let origin = test_peer(2);
-    let unrelated = test_peer(3);
-    let group = service.open_retention(origin)?;
-    let other_group = service.open_retention(unrelated)?;
-    let original = retain_projection_fixture(
-        &service,
-        group,
-        origin,
-        &small_test_archive(b"frontend metadata")?,
-    )?;
-    let projected =
-        match run(service.project_retained_archives(group, origin, &[original]))?.as_slice() {
-            [OwnerProjection::Projected(blob)] => *blob,
-            _ => bail!("expected a projected archive"),
-        };
-    let other = retain_projection_fixture(&service, other_group, unrelated, b"other owner")?;
+fn retained_input_action(
+    service: &TestService,
+    origin: crate::PeerId,
+    projected: BlobRef,
+    other: BlobRef,
+) -> Result<(Ticket, Ticket, Publisher)> {
+    use crate::{TreeEntry, TreePath};
     let metadata = empty_root().root;
     let tree = TreeManifest {
         root: metadata,
@@ -3075,21 +3061,52 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
             auth: "test".into(),
         }))
     })?;
-    let read = service.open_tree(id, worker, ticket)?;
+    Ok((
+        ticket,
+        service.open_tree(id, worker, ticket)?.ticket,
+        worker,
+    ))
+}
+
+#[test]
+fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<()> {
+    use crate::{OwnerProjection, archive::small_test_archive};
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let origin = test_peer(2);
+    let unrelated = test_peer(3);
+    let group = service.open_retention(origin)?;
+    let other_group = service.open_retention(unrelated)?;
+    let original = retain_projection_fixture(
+        &service,
+        group,
+        origin,
+        &small_test_archive(b"frontend metadata")?,
+    )?;
+    let projected =
+        match run(service.project_retained_archives(group, origin, &[original]))?.as_slice() {
+            [OwnerProjection::Projected(blob)] => *blob,
+            _ => bail!("expected a projected archive"),
+        };
+    let other = retain_projection_fixture(&service, other_group, unrelated, b"other owner")?;
+    let (ticket, read, worker) = retained_input_action(&service, origin, projected, other)?;
+    let Publisher::Worker { peer, .. } = worker else {
+        bail!("expected delegated worker");
+    };
     let batch = [projected, other, projected];
     assert_eq!(
-        service.authorize_blob_sources(read.ticket, worker, &batch)?,
+        service.authorize_blob_sources(read, worker, &batch)?,
         vec![Some(test_peer(1)), None, Some(test_peer(1))]
     );
     assert!(
         service
-            .authorize_blob_sources(read.ticket, worker, &[original])
+            .authorize_blob_sources(read, worker, &[original])
             .is_err()
     );
     assert!(
         service
             .authorize_blob_sources(
-                read.ticket,
+                read,
                 worker,
                 &[BlobRef {
                     size: projected.size + 1,
@@ -3100,7 +3117,7 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     );
     assert!(
         service
-            .authorize_blob_sources(read.ticket, Publisher::Worker { peer, job: 18 }, &batch)
+            .authorize_blob_sources(read, Publisher::Worker { peer, job: 18 }, &batch)
             .is_err()
     );
     assert_eq!(
@@ -3110,10 +3127,11 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
         2
     );
     assert_eq!(
-        service.authorize_blob_sources(read.ticket, worker, &batch)?,
+        service.authorize_blob_sources(read, worker, &batch)?,
         vec![None; 3]
     );
-    service.close(read.ticket, worker)?;
+    service.close(read, worker)?;
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
