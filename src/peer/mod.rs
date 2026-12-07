@@ -306,6 +306,19 @@ fn verify_dashboard(assets: Option<&Path>, source: Option<&Path>, manifest: bool
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
+fn sync_system_packages(
+    client_config: &Path,
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    jobs: std::num::NonZeroUsize,
+) -> Result<i32> {
+    let client = package_client(client_config)?;
+    let report = system_packages::sync_packages(&client, paths, cache_dir, jobs)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}
+
 unsafe fn run(command: Command) -> Result<i32> {
     match command {
         #[cfg(feature = "scheduler-dashboard")]
@@ -364,12 +377,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             paths,
             cache_dir,
             jobs,
-        } => {
-            let client = package_client(&client_config)?;
-            let report = system_packages::sync_packages(&client, &paths, &cache_dir, jobs)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(0)
-        }
+        } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
         Command::NativeSyncRust {
             root,
             client_config,
