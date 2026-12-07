@@ -46,6 +46,7 @@ pub(super) enum DirectDriverStage {
 pub(super) struct SelectedToolchain {
     pub(super) package: NativeToolchain,
     pub(super) preprocessed_c: bool,
+    pub(super) additional_code: Vec<std::path::PathBuf>,
 }
 
 /// Input discovery runs before the toolchain scope is selected from the
@@ -121,10 +122,7 @@ impl NativePackaging {
 
 impl DeferredToolchain {
     pub(super) const fn uses_opaque_scope(&self) -> bool {
-        matches!(
-            self,
-            Self::Rust(..) | Self::C(_, CPackagingPolicy::Preprocessed)
-        )
+        matches!(self, Self::Rust(..) | Self::C(..))
     }
 
     pub(super) const fn preserves_environment(&self) -> bool {
@@ -148,8 +146,12 @@ impl DeferredToolchain {
         })
     }
 
-    pub(super) fn discover(self, opaque: bool) -> Result<SelectedToolchain> {
-        let (package, preprocessed_c) = match self {
+    pub(super) fn discover(
+        self,
+        opaque: bool,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<SelectedToolchain> {
+        let (package, preprocessed_c, additional_code) = match self {
             Self::C(toolchain, policy) => {
                 let preprocessed = policy == CPackagingPolicy::SourceReplay
                     || (policy == CPackagingPolicy::Preprocessed && !opaque);
@@ -158,12 +160,14 @@ impl DeferredToolchain {
                 } else {
                     CToolchainScope::Full
                 };
-                let package = toolchain.package_builder(scope)?.into_native_toolchain()?;
+                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(command);
+                let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                let package = builder.into_native_toolchain()?;
                 anyhow::ensure!(
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed)
+                (package, preprocessed, additional_code)
             }
             Self::Rust(toolchain, _) => {
                 let scope = if opaque {
@@ -174,13 +178,15 @@ impl DeferredToolchain {
                 (
                     toolchain.package_builder(scope)?.into_native_toolchain()?,
                     false,
+                    Vec::new(),
                 )
             }
-            Self::DirectDriver(toolchain) => (toolchain, false),
+            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new()),
         };
         Ok(SelectedToolchain {
             package,
             preprocessed_c,
+            additional_code,
         })
     }
 }
@@ -241,7 +247,14 @@ mod tests {
         assert!(inputs.codegen_only.is_empty());
         assert!(inputs.link_metadata.is_empty());
         assert!(inputs.source_prefix_maps.is_none());
-        let selection = toolchain.discover(false)?;
+        let command = crate::compiler::NativeCommand {
+            executable: "/tools/driver".into(),
+            arguments: Vec::new(),
+            env_vars: Vec::new(),
+            cwd: "/".into(),
+        }
+        .into_spec()?;
+        let selection = toolchain.discover(false, &command)?;
         assert!(!selection.preprocessed_c);
         let toolchain = selection.package;
         assert_eq!(toolchain.mapping.prepare()?.id(), expected_toolchain);

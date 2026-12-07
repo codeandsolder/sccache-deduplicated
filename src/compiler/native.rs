@@ -968,7 +968,7 @@ fn prepare_toolchain(
     digests: &SourceDigestCache,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
-) -> Result<PreparedTree> {
+) -> Result<(PreparedTree, Option<ContentId>)> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
     let before = digests.catalog_hits();
@@ -976,7 +976,8 @@ fn prepare_toolchain(
     let super::packaging::SelectedToolchain {
         package,
         preprocessed_c,
-    } = packager.discover(opaque)?;
+        additional_code,
+    } = packager.discover(opaque, command)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
             command.environment.insert(b"PATH".to_vec(), path);
@@ -1035,7 +1036,88 @@ fn prepare_toolchain(
         after.0,
         after.1
     );
-    Ok(prepared)
+    let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
+    Ok((prepared, additional_identity))
+}
+
+/// Bind supplementary compiler code to the exact prepared tree, not a
+/// second read of paths that may have changed since that tree was captured.
+fn additional_stage_identity(
+    manifest: &TreeManifest,
+    paths: &[PathBuf],
+) -> Result<Option<ContentId>> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut digest = crate::util::Digest::new();
+    digest.delimiter(b"native-additional-driver-stages-v1");
+    for path in paths {
+        let path = TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
+        let entry = manifest
+            .entries
+            .get(&path)
+            .context("selected stage code missing from prepared toolchain")?;
+        let entry = match entry {
+            TreeEntry::Hardlink(target) => manifest
+                .entries
+                .get(target)
+                .context("missing stage hardlink target")?,
+            entry => entry,
+        };
+        let TreeEntry::File { blob, .. } = entry else {
+            anyhow::bail!("selected stage code is not an immutable regular file");
+        };
+        digest.update(&blob.id.0);
+    }
+    Ok(Some(ContentId::of(digest.finish().as_bytes())))
+}
+
+fn extend_compiler_identity(
+    mut identity: CompilerResultIdentity,
+    additional: Option<ContentId>,
+) -> CompilerResultIdentity {
+    if let Some(additional) = additional {
+        let mut digest = crate::util::Digest::new();
+        digest.delimiter(b"native-extended-compiler-identity-v1");
+        digest.update(&identity.semantic.0);
+        digest.update(&additional.0);
+        identity.semantic = ContentId::of(digest.finish().as_bytes());
+    }
+    identity
+}
+
+#[cfg(test)]
+#[test]
+fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
+    use crate::build_runtime::TreeMetadata;
+    let base = CompilerResultIdentity {
+        semantic: ContentId::of(b"base"),
+    };
+    assert_eq!(extend_compiler_identity(base, None), base);
+    let path = PathBuf::from("/tools/helper");
+    let key = TreePath::new(b"tools/helper".to_vec())?;
+    let make = |bytes: &[u8]| -> Result<PreparedTree> {
+        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        mapping.add_bytes(
+            key.clone(),
+            bytes.to_vec(),
+            TreeMetadata::compiler_file(0o755),
+        )?;
+        mapping.prepare()
+    };
+    let a = make(b"first")?;
+    let b = make(b"second")?;
+    let first = additional_stage_identity(a.manifest(), std::slice::from_ref(&path))?;
+    let second = additional_stage_identity(b.manifest(), std::slice::from_ref(&path))?;
+    assert!(first.is_some());
+    assert_ne!(first, second);
+    assert_ne!(
+        extend_compiler_identity(base, first),
+        extend_compiler_identity(base, second)
+    );
+    assert_ne!(extend_compiler_identity(base, first), base);
+    assert!(additional_stage_identity(a.manifest(), &[PathBuf::from("/absent")]).is_err());
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1420,7 +1502,7 @@ impl CompilerPlan {
         } else {
             mapped.prepare()?
         };
-        let toolchain = {
+        let (toolchain, additional_identity) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
                 toolchain,
@@ -1441,6 +1523,8 @@ impl CompilerPlan {
             }
             None => compiler_result,
         };
+        let compiler_result =
+            compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),

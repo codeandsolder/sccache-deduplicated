@@ -1,6 +1,7 @@
 //! Resolve named GNU/LLVM linker inputs in search order. This is discovery:
 //! it never launches the linker or recursively inventories a library directory.
 //! The caller supplies the path mapping and any already-declared virtual files.
+use crate::compiler::response_files::gnu_response_words as response_words;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
@@ -80,51 +81,6 @@ fn split_paths(value: &OsStr) -> Vec<PathBuf> {
         .split(|byte| *byte == b':')
         .map(|path| PathBuf::from(OsStr::from_bytes(path)))
         .collect()
-}
-
-// GNU response files support backslash quoting and either quote style.
-// Unlike a shell, '#' is not a comment delimiter and there is no expansion.
-pub(super) fn response_words(bytes: &[u8]) -> Result<Vec<OsString>> {
-    let mut result = Vec::new();
-    let mut word = Vec::new();
-    let mut started = false;
-    let mut quote = None;
-    let mut escaped = false;
-    for &byte in bytes {
-        if escaped {
-            word.push(byte);
-            escaped = false;
-            started = true;
-        } else if byte == b'\\' {
-            escaped = true;
-            started = true;
-        } else if let Some(delimiter) = quote {
-            if byte == delimiter {
-                quote = None;
-            } else {
-                word.push(byte);
-            }
-        } else if matches!(byte, b'\'' | b'"') {
-            quote = Some(byte);
-            started = true;
-        } else if byte.is_ascii_whitespace() {
-            if started {
-                result.push(OsString::from_vec(std::mem::take(&mut word)));
-                started = false;
-            }
-        } else {
-            word.push(byte);
-            started = true;
-        }
-    }
-    ensure!(
-        !escaped && quote.is_none(),
-        "unterminated linker response-file quoting"
-    );
-    if started {
-        result.push(OsString::from_vec(word));
-    }
-    Ok(result)
 }
 
 #[derive(Clone, Copy, Default)]

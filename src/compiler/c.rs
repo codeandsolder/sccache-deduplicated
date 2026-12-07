@@ -1159,6 +1159,8 @@ struct CCompilation<I: CCompilerImpl> {
     relocate_native_object: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     source: CSourceInput,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    known_executables: Option<HashSet<PathBuf>>,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -1814,6 +1816,7 @@ where
                 kind: self.compiler.kind(),
                 cwd: cwd.clone(),
                 env_vars: env_vars.clone(),
+                known_executables: None,
                 driver_args: parsed_args
                     .common_args
                     .iter()
@@ -2457,6 +2460,8 @@ where
                 relocate_native_object,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 source,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                known_executables,
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
@@ -3289,6 +3294,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             parsed_args,
             cwd,
             source,
+            known_executables,
             executable,
             compiler,
             env_vars,
@@ -3316,6 +3322,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             cwd,
             env_vars,
             driver_args,
+            known_executables,
         };
         Ok(NativePackaging::c(
             inputs_packager,
@@ -3472,6 +3479,49 @@ pub(super) struct CToolchainPackager {
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
     driver_args: Vec<OsString>,
+    known_executables: Option<HashSet<PathBuf>>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct CExecutionInventory {
+    executables: Vec<PathBuf>,
+    helpers: Vec<(OsString, PathBuf)>,
+    planned: bool,
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct AdditionalStageCode<'a> {
+    known: Option<&'a HashSet<PathBuf>>,
+    files: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl AdditionalStageCode<'_> {
+    fn observe(&mut self, executable: &Path, libraries: &[PathBuf]) -> Result<()> {
+        let Some(known) = self.known else {
+            return Ok(());
+        };
+        let executable = executable.canonicalize()?;
+        if !known.contains(&executable) {
+            for path in std::iter::once(executable)
+                .chain(super::c_toolchain::compiler_code_paths(libraries, None)?)
+            {
+                if self.seen.insert(path.clone()) {
+                    self.files.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(
@@ -3504,10 +3554,12 @@ fn real_cross_gcc_package_preserves_executable_helper_search_path() -> Result<()
         cwd: temp.path().to_owned(),
         env_vars: Vec::new(),
         driver_args: Vec::new(),
+        known_executables: None,
     };
     let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
     let tree = packager
-        .package_builder(CToolchainScope::Full)?
+        .package_builder(CToolchainScope::Full, None)?
+        .0
         .into_native_toolchain()?
         .mapping
         .prepare()?
@@ -3679,27 +3731,127 @@ impl CToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl CToolchainPackager {
-    pub(super) fn package_builder(
-        self,
-        scope: CToolchainScope,
-    ) -> Result<pkg::ToolchainPackageBuilder> {
-        use crate::server::activity::{IntervalKind, TraceInterval};
-        let inventory = TraceInterval::new(IntervalKind::CToolchainInventory);
-        info!("Generating toolchain {}", self.executable.display());
-        let mut package_builder = pkg::ToolchainPackageBuilder::new();
-        package_builder.add_common()?;
-        let mut executables = vec![self.executable.clone()];
-        let mut helpers = Vec::new();
+    pub(super) fn supports_stage_planning(&self) -> bool {
+        matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+            && !self
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+    }
 
-        let mut add_named_prog = |name: &str| -> Result<()> {
-            if let Some(path) = self.named_tool("prog", name, scope)? {
-                if scope == CToolchainScope::Preprocessed {
-                    helpers.push((OsString::from(name), path.clone()));
-                }
-                executables.push(path);
+    fn planned_helpers(
+        &self,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<Vec<(OsString, PathBuf)>> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let arguments = command
+            .arguments
+            .iter()
+            .cloned()
+            .map(OsString::from_vec)
+            .collect::<Vec<_>>();
+        let environment = self.env_vars.iter().cloned().collect::<BTreeMap<_, _>>();
+        let private = tempfile::Builder::new()
+            .prefix("sccache-c-stage-plan-")
+            .tempdir()?;
+        let (output, _) = super::driver_plan::query_driver(
+            &self.executable,
+            &arguments,
+            &self.cwd,
+            &environment,
+            private.path(),
+        )?;
+        let (link, stages) = super::driver_plan::dry_commands(&output.stderr)?;
+        ensure!(link.is_none(), "C compile plan contains a linker stage");
+        let path = environment
+            .get(OsStr::new("PATH"))
+            .map_or(OsStr::new("/bin:/usr/bin"), OsString::as_os_str);
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for (program, _) in stages {
+            let name = program
+                .file_name()
+                .context("driver stage has no executable name")?
+                .to_owned();
+            let physical = if program.is_absolute() {
+                program
+            } else if program.as_os_str().as_bytes().contains(&b'/') {
+                self.cwd.join(program)
+            } else {
+                which::which_in(&program, Some(path), &self.cwd).with_context(|| {
+                    format!(
+                        "selected C driver helper unavailable: {}",
+                        program.display()
+                    )
+                })?
+            };
+            ensure!(
+                physical.is_file(),
+                "selected C driver helper unavailable: {}",
+                physical.display()
+            );
+            if seen.insert((name.clone(), physical.clone())) {
+                selected.push((name, physical));
             }
-            Ok(())
+        }
+        Ok(selected)
+    }
+
+    fn execution_inventory(
+        &self,
+        scope: CToolchainScope,
+        command: Option<&crate::build_runtime::CommandSpec>,
+    ) -> Result<CExecutionInventory> {
+        let planned = command.is_some();
+        let selected = if let Some(command) = command {
+            self.planned_helpers(command)?
+        } else {
+            // Opaque driver extensions and other compiler families do not
+            // expose a proven non-executing stage graph.
+            let programs: &[&str] = match self.kind {
+                CCompilerKind::Gcc => &[
+                    "as",
+                    "objcopy",
+                    "ld",
+                    "collect2",
+                    "lto-wrapper",
+                    "lto1",
+                    "cc1",
+                    "cc1plus",
+                ],
+                CCompilerKind::Nvhpc => &["as", "objcopy", "llc", "acclnk"],
+                _ => &["as", "objcopy"],
+            };
+            let mut selected = Vec::new();
+            for name in programs {
+                if let Some(path) = self.named_tool("prog", name, scope)? {
+                    selected.push((OsString::from(name), path));
+                }
+            }
+            selected
         };
+        let mut executables = vec![self.executable.clone()];
+        executables.extend(selected.iter().map(|(_, path)| path.clone()));
+        Ok(CExecutionInventory {
+            executables,
+            helpers: selected,
+            planned,
+        })
+    }
+
+    fn add_driver_files(
+        &self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        scope: CToolchainScope,
+        planned: bool,
+    ) -> Result<()> {
+        if Path::new("/etc/ld.so.conf").is_file() {
+            builder.add_file("/etc/ld.so.conf".into())?;
+        }
+        let ld_conf_dir = Path::new("/etc/ld.so.conf.d");
+        if ld_conf_dir.is_dir() {
+            builder.add_dir_contents(ld_conf_dir)?;
+        }
         let add_named_file =
             |builder: &mut pkg::ToolchainPackageBuilder, name: &str| -> Result<()> {
                 if let Some(path) = self.named_tool("file", name, scope)? {
@@ -3707,59 +3859,30 @@ impl CToolchainPackager {
                 }
                 Ok(())
             };
-
-        // Add basic |as| and |objcopy| programs.
-        add_named_prog("as")?;
-        add_named_prog("objcopy")?;
-
-        // Linker configuration.
-        if Path::new("/etc/ld.so.conf").is_file() {
-            package_builder.add_file("/etc/ld.so.conf".into())?;
-        }
-        let ld_conf_dir = Path::new("/etc/ld.so.conf.d");
-        if ld_conf_dir.is_dir() {
-            package_builder.add_dir_contents(ld_conf_dir)?;
-        }
-
-        // Compiler-specific handling
         match self.kind {
             CCompilerKind::Clang => {
-                // Clang uses internal header files, so add them.
                 if let Some(limits_h) = self.named_tool("file", "include/limits.h", scope)? {
-                    info!("limits_h = {}", limits_h.display());
                     let include_dir = limits_h
                         .parent()
                         .context("clang builtin limits.h path has no parent directory")?;
-                    package_builder.add_dir_contents(include_dir)?;
+                    builder.add_dir_contents(include_dir)?;
                 }
             }
-
             CCompilerKind::Gcc => {
-                // Various external programs / files which may be needed by gcc
-                add_named_prog("ld")?;
-                add_named_prog("collect2")?;
-                add_named_prog("lto-wrapper")?;
-                add_named_prog("lto1")?;
-                add_named_prog("cc1")?;
-                add_named_prog("cc1plus")?;
-                add_named_file(&mut package_builder, "specs")?;
-                add_named_file(&mut package_builder, "liblto_plugin.so")?;
+                add_named_file(builder, "specs")?;
+                if !planned {
+                    add_named_file(builder, "liblto_plugin.so")?;
+                }
             }
-
             CCompilerKind::Cicc
             | CCompilerKind::CudaFE
             | CCompilerKind::Ptxas
             | CCompilerKind::Nvcc => {}
-
             CCompilerKind::Nvhpc => {
-                // Various programs called by the nvc nvc++ front end.
-                add_named_file(&mut package_builder, "cpp1")?;
-                add_named_file(&mut package_builder, "cpp2")?;
-                add_named_file(&mut package_builder, "opt")?;
-                add_named_prog("llc")?;
-                add_named_prog("acclnk")?;
+                for name in ["cpp1", "cpp2", "opt"] {
+                    add_named_file(builder, name)?;
+                }
             }
-
             CCompilerKind::Diab | CCompilerKind::Msvc | CCompilerKind::TaskingVX => {
                 bail!(
                     "distributed toolchain packaging is not implemented for {:?}",
@@ -3767,23 +3890,254 @@ impl CToolchainPackager {
                 );
             }
         }
+        Ok(())
+    }
 
-        drop(inventory);
+    pub(super) fn package_builder(
+        &self,
+        scope: CToolchainScope,
+        command: Option<&crate::build_runtime::CommandSpec>,
+    ) -> Result<(pkg::ToolchainPackageBuilder, Vec<PathBuf>)> {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let inventory_span = TraceInterval::new(IntervalKind::CToolchainInventory);
+        info!("Generating toolchain {}", self.executable.display());
+        let inventory = self.execution_inventory(scope, command)?;
+        let mut builder = pkg::ToolchainPackageBuilder::new();
+        builder.add_common()?;
+        self.add_driver_files(&mut builder, scope, inventory.planned)?;
+        drop(inventory_span);
+        // Bind additional actual stages to the very same selected runtime
+        // closure used to construct the immutable toolchain, not another probe.
+        let mut additional = AdditionalStageCode {
+            known: if inventory.planned {
+                self.known_executables.as_ref()
+            } else {
+                None
+            },
+            files: Vec::new(),
+            seen: HashSet::new(),
+        };
         if scope == CToolchainScope::Preprocessed {
             super::c_toolchain::prepare_search(
-                &mut package_builder,
-                &executables,
-                &helpers,
+                &mut builder,
+                &inventory.executables,
+                &inventory.helpers,
                 &self.env_vars,
                 &self.cwd,
+                &mut |executable, libraries| additional.observe(executable, libraries),
             )?;
         } else {
-            for executable in executables {
-                package_builder.add_executable_and_deps(executable, &self.env_vars, &self.cwd)?;
+            let mut seen = HashSet::new();
+            for executable in inventory.executables {
+                if !seen.insert(executable.clone()) {
+                    continue;
+                }
+                let libraries = super::dynamic_dependencies::selected_runtime_files(
+                    &executable,
+                    &self.env_vars,
+                    &self.cwd,
+                )?;
+                additional.observe(&executable, &libraries)?;
+                builder.add_resolved_executable(&executable, &libraries)?;
             }
         }
-        Ok(package_builder)
+        Ok((builder, additional.files))
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed GCC C and C++ frontends"]
+fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
+    use crate::build_runtime::{CommandSpec, TreePath};
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir()?;
+    let executable = which::which("gcc")?;
+    let packager = CToolchainPackager {
+        executable: executable.clone(),
+        kind: CCompilerKind::Gcc,
+        cwd: temp.path().canonicalize()?,
+        env_vars: vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ],
+        driver_args: Vec::new(),
+        known_executables: None,
+    };
+    let command = |language: &str, extra: &[&str]| -> Result<CommandSpec> {
+        let arguments = ["-x", language, "-c", "/dev/null", "-o", "/out/object.o"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        crate::compiler::NativeCommand {
+            executable: executable.to_str().context("non-UTF8 compiler")?.into(),
+            arguments,
+            env_vars: vec![],
+            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
+        }
+        .into_spec()
+    };
+    for (language, extra, expected) in [
+        ("c", &[][..], &["cc1", "as"][..]),
+        (
+            "c++",
+            &["-g", "-gsplit-dwarf"][..],
+            &["cc1plus", "as", "objcopy"][..],
+        ),
+        ("c", &["-flto"][..], &["cc1", "as"][..]),
+        ("c-header", &[][..], &["cc1"][..]),
+        ("assembler", &[][..], &["as"][..]),
+    ] {
+        let selected = packager.planned_helpers(&command(language, extra)?)?;
+        let names = selected
+            .iter()
+            .map(|(name, _)| name.as_os_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected, "{language} {extra:?}");
+    }
+    let ordinary = command("c", &[])?;
+    let split = command("c++", &["-g", "-gsplit-dwarf"])?;
+    let unreachable = packager
+        .named_tool("prog", "collect2", CToolchainScope::Preprocessed)?
+        .context("missing installed collect2")?
+        .canonicalize()?;
+    let known = packager
+        .planned_helpers(&ordinary)?
+        .into_iter()
+        .map(|(_, path)| path.canonicalize())
+        .collect::<std::io::Result<HashSet<_>>>()?;
+    let packager = CToolchainPackager {
+        known_executables: Some(known),
+        ..packager
+    };
+    let (builder, extra) =
+        packager.package_builder(CToolchainScope::Preprocessed, Some(&ordinary))?;
+    assert!(extra.is_empty());
+    let cache = crate::build_runtime::SourceDigestCache::default();
+    let tree = builder
+        .into_native_toolchain()?
+        .mapping
+        .prepare_with_cache(&cache)?;
+    let path = TreePath::new(
+        unreachable
+            .strip_prefix("/")?
+            .as_os_str()
+            .as_bytes()
+            .to_vec(),
+    )?;
+    assert!(!tree.manifest().entries.contains_key(&path));
+    let split_inventory = packager.planned_helpers(&split)?;
+    let objcopy = split_inventory
+        .iter()
+        .find(|(name, _)| name == "objcopy")
+        .context("missing split DWARF postprocessor")?
+        .1
+        .canonicalize()?;
+    let (builder, additional) =
+        packager.package_builder(CToolchainScope::Preprocessed, Some(&split))?;
+    assert!(additional.contains(&objcopy));
+    let tree = builder
+        .into_native_toolchain()?
+        .mapping
+        .prepare_with_cache(&cache)?;
+    for file in additional {
+        let path = TreePath::new(file.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
+        assert!(tree.manifest().entries.contains_key(&path), "{file:?}");
+    }
+
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires installed GCC; compares broad and action-specific capture"]
+fn gcc_reachable_toolchain_capture_benchmark() -> Result<()> {
+    use crate::build_runtime::{SourceDigestCache, TreeEntry};
+    use std::{collections::BTreeSet, time::Instant};
+    let temp = tempfile::tempdir()?;
+    let executable = which::which("gcc")?;
+    let packager = CToolchainPackager {
+        executable: executable.clone(),
+        kind: CCompilerKind::Gcc,
+        cwd: temp.path().canonicalize()?,
+        env_vars: vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ],
+        driver_args: Vec::new(),
+        known_executables: None,
+    };
+    let cache = SourceDigestCache::default();
+    for (language, extra) in [
+        ("c", &[][..]),
+        ("c++", &["-g", "-gsplit-dwarf"][..]),
+        ("assembler", &[][..]),
+    ] {
+        let command = crate::compiler::NativeCommand {
+            executable: executable.to_str().context("non-UTF8 compiler")?.into(),
+            arguments: ["-x", language, "-c", "/dev/null", "-o", "/out/object.o"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+            env_vars: Vec::new(),
+            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
+        }
+        .into_spec()?;
+        let measure = |planned| -> Result<_> {
+            let start = Instant::now();
+            let (builder, _) = packager.package_builder(CToolchainScope::Preprocessed, planned)?;
+            let tree = builder
+                .into_native_toolchain()?
+                .mapping
+                .prepare_with_cache(&cache)?;
+            let elapsed = start.elapsed();
+            let mut blobs = BTreeSet::new();
+            let mut bytes = 0;
+            for entry in tree.manifest().entries.values() {
+                if let TreeEntry::File { blob, .. } = entry
+                    && blobs.insert(blob.id)
+                {
+                    bytes += blob.size;
+                }
+            }
+            Ok((elapsed, blobs.len(), bytes))
+        };
+        // Warm both inventories before alternating the measurements.
+        let _ = measure(None)?;
+        let _ = measure(Some(&command))?;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for index in 0..7 {
+            if index % 2 == 0 {
+                old.push(measure(None)?);
+                new.push(measure(Some(&command))?);
+            } else {
+                new.push(measure(Some(&command))?);
+                old.push(measure(None)?);
+            }
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        println!(
+            "{language} {extra:?}: broad {:?}, reachable {:?}",
+            old[3], new[3]
+        );
+        assert!(new[3].1 < old[3].1);
+        assert!(new[3].2 < old[3].2);
+    }
+    Ok(())
 }
 
 pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
