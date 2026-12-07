@@ -511,12 +511,12 @@ fn run_inner(
                 match complete {
                     Event::Done => {
                         let _interval = TraceInterval::new(IntervalKind::ResultInstall);
-                        let references = destinations.stage(&manifest, delivery_umask)?;
-                        let output = stream.action().install(|| {
-                            let output = staged.install()?;
-                            references.install()?;
-                            Ok(output)
-                        })?;
+                        let output = staged.install_action(
+                            stream.action(),
+                            &destinations,
+                            &manifest,
+                            delivery_umask,
+                        )?;
                         return Ok(NativeBuildResult {
                             source,
                             output,

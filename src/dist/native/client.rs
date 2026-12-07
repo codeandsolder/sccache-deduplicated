@@ -794,16 +794,14 @@ impl NativeCacheClient {
                         }
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
-                    let references = destinations.stage(&manifest, policy.delivery_umask)?;
-                    let output = self
-                        .action
-                        .as_ref()
-                        .context("missing native action lifetime")?
-                        .install(|| {
-                            let output = staged.install()?;
-                            references.install()?;
-                            Ok(output)
-                        })?;
+                    let output = staged.install_action(
+                        self.action
+                            .as_ref()
+                            .context("missing native action lifetime")?,
+                        &destinations,
+                        &manifest,
+                        policy.delivery_umask,
+                    )?;
                     return Ok(NativeBuildResult {
                         source,
                         output,
@@ -1437,6 +1435,21 @@ pub(super) struct StagedResult {
 }
 
 impl StagedResult {
+    pub(super) fn install_action(
+        self,
+        action: &super::action::ActionControl,
+        destinations: &super::intermediate::Destinations,
+        manifest: &ResultManifest,
+        umask: Option<u32>,
+    ) -> Result<Output> {
+        let references = destinations.stage(manifest, umask)?;
+        action.install(|| {
+            let output = self.install()?;
+            references.install()?;
+            Ok(output)
+        })
+    }
+
     pub(super) fn install(self) -> Result<Output> {
         // File-wise atomic publication, not an atomic multi-file rename.
         for (temp, path) in self.files {
