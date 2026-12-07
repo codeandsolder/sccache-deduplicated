@@ -517,7 +517,7 @@ struct ChunkWidths {
 }
 
 /// Maximum canonical container length, before filesystem allocation rounding.
-pub(super) fn physical_bound(size: u64, encoding: BlobEncoding) -> Result<u64> {
+pub fn physical_bound(size: u64, encoding: BlobEncoding) -> Result<u64> {
     match encoding {
         BlobEncoding::Raw => Ok(size),
         BlobEncoding::ZstdChunks => {
@@ -530,7 +530,7 @@ pub(super) fn physical_bound(size: u64, encoding: BlobEncoding) -> Result<u64> {
     }
 }
 
-fn valid_widths(stored: usize, plain: usize, raw: bool) -> bool {
+const fn valid_widths(stored: usize, plain: usize, raw: bool) -> bool {
     plain > 0 && plain <= CHUNK && stored > 0 && if raw { stored == plain } else { stored < plain }
 }
 
