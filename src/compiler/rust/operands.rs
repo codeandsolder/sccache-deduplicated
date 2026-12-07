@@ -15,11 +15,16 @@ pub(super) enum Role {
 
 /// rustc splits from=to at the last equals sign, not the first.
 pub(super) fn remap_prefix(value: &OsStr) -> Option<(&OsStr, &OsStr)> {
-    let split = value.as_encoded_bytes().iter().rposition(|&b| b == b'=')?;
-    Some((
-        value.slice_encoded_bytes(..split),
-        value.slice_encoded_bytes(split + 1..),
-    ))
+    let bytes = value.as_encoded_bytes();
+    let split = bytes.iter().rposition(|&b| b == b'=')?;
+    // SAFETY: both slices originate from this OsStr's encoded bytes, and
+    // ASCII '=' delimits valid boundaries in the platform's encoding.
+    Some(unsafe {
+        (
+            OsStr::from_encoded_bytes_unchecked(&bytes[..split]),
+            OsStr::from_encoded_bytes_unchecked(&bytes[split + 1..]),
+        )
+    })
 }
 
 fn explicit_tool(value: &str) -> bool {
@@ -121,10 +126,13 @@ pub(super) fn map_paths(
             if option_is(&option.opt, "ignore-directory-in-diagnostics-source-blocks") =>
         {
             if let Some(value) = &mut option.value {
-                *value = map(Role::File, Path::new(value))?
-                    .into_os_string()
-                    .into_string()
-                    .ok()?;
+                let path = Path::new(value);
+                if path.is_absolute() {
+                    *value = map(Role::Prefix, path)?
+                        .into_os_string()
+                        .into_string()
+                        .ok()?;
+                }
             }
         }
         _ => {}
@@ -238,4 +246,42 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn remap_scope_must_survive_independent_output_roots() -> anyhow::Result<()> {
+    use crate::compiler::args::ArgDisposition;
+    use anyhow::Context as _;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let target = root.join("target");
+    let source = root.join("src");
+    let rust = root.join("toolchain");
+    for path in [&target, &source, &rust] {
+        std::fs::create_dir_all(path)?;
+    }
+    let env = [
+        ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+        (
+            "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+            root.as_os_str().to_owned(),
+        ),
+        (
+            "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+            target.as_os_str().to_owned(),
+        ),
+    ];
+    let paths =
+        CanonicalRustPaths::from_env(&env, root, &rust).context("canonical paths unavailable")?;
+    let remap = |path: &Path| {
+        Argument::WithValue(
+            "--remap-path-prefix",
+            ArgData::PassThrough(format!("{}=/literal", path.display()).into()),
+            ArgDisposition::Separated,
+        )
+    };
+    assert!(prepare(&mut [remap(&source)], &paths, root).is_some());
+    assert!(prepare(&mut [remap(root)], &paths, root).is_none());
+    Ok(())
 }

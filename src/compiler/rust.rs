@@ -286,7 +286,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"25";
+const CACHE_VERSION: &[u8] = b"26";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -4797,7 +4797,6 @@ where
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
-        m.delimiter(b"rust-typed-operands-v1");
         if let Some(stdin) = &self.stdin {
             m.audit_field("sccache.key.stdin");
             m.delimiter(stdin);
@@ -9528,7 +9527,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     fn hash_key<F>(
         f: &TestFixture,
-        args: &[&'static str],
+        args: &[&str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
     ) -> ContentId
@@ -9540,7 +9539,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     fn hash_key_for_compiler<F>(
         f: &TestFixture,
-        args: &[&'static str],
+        args: &[&str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
         executable: &str,
