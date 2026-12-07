@@ -99,12 +99,12 @@ for _ in {1..500}; do
     [[ $ready != 8 ]] || break
     sleep 0.02
 done
-for i in {1..8}; do [[ $(cat "$root/reply-$i") == "sha256:$key" ]]; done
+for i in {1..8}; do [[ $(cat "$root/reply-$i") == "sha256:$key|$key" ]]; done
 [[ $(wc -l < "$root/authority/builds") == 1 ]]
 [[ $(wc -l < "$root/authority/exports") == 1 ]]
 [[ $(wc -l < "$root/client/imports") == 1 ]]
 touch "$root/offline"
-[[ $(ensure "$root/request") == "sha256:$key" ]]
+[[ $(ensure "$root/request") == "sha256:$key|$key" ]]
 if ensure "$root/other" > "$root/failure" 2>&1; then exit 1; fi
 rg -q 'provisioning failed' "$root/failure"
 other=$("$profile" key "$root/other")
@@ -112,7 +112,7 @@ other=$("$profile" key "$root/other")
 rm "$root/offline"
 # Recovery restores the exact mapping rather than resolving packages again.
 rm "$root/client/images/$key"
-[[ $(ensure "$root/request") == "sha256:$key" ]]
+[[ $(ensure "$root/request") == "sha256:$key|$key" ]]
 [[ $(wc -l < "$root/authority/builds") == 1 ]]
 [[ $(wc -l < "$root/client/imports") == 2 ]]
 # A registered image with wrong ancestry/labels is not silently replaced.
