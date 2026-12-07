@@ -1,0 +1,91 @@
+name: Linux test tier
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: routine or release
+        required: true
+        type: string
+      ref:
+        description: Exact source revision for release qualification
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || 90 }}
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - name: Validate test tier
+        shell: bash
+        env:
+          TIER: ${{ inputs.tier }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          case "$TIER" in
+            routine) [[ -z "$SOURCE_REF" ]] ;;
+            release) [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] ;;
+            *) exit 2 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: ${{ inputs.tier == 'release' && '0' || '1' }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        id: rust
+      - name: Isolate mandatory compiler cache from test daemons
+        shell: bash
+        run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main
+        with:
+          rust-toolchain: ${{ steps.rust.outputs.name }}
+          cache-scope: sccache-native-tests
+      - name: Install pinned Nextest
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Prepare test prerequisites
+        shell: bash
+        env:
+          TEST_TIER: ${{ inputs.tier }}
+          RUST_TOOLCHAIN: ${{ steps.rust.outputs.name }}
+        run: |
+          set -euo pipefail
+          case "$TEST_TIER" in
+            routine)
+              bash scripts/ci-prepare-linux-tests.sh --routine
+              ;;
+            release)
+              rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi
+              bash scripts/ci-prepare-linux-tests.sh
+              bash scripts/ci-check-native-dependencies.sh
+              bash scripts/ci-prepare-dashboard.sh
+              ;;
+            *) exit 2 ;;
+          esac
+      - name: Run selected test tier without coverage collection
+        shell: bash
+        env:
+          TEST_TIER: ${{ inputs.tier }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$TEST_TIER" == release ]]; then
+            test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          fi
+          # The invoking workflow owns the tier policy, even when releasing
+          # an explicitly selected older main revision.
+          git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- "$TEST_TIER"
+      - name: Finalize mandatory sccache
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main

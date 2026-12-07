@@ -38,9 +38,20 @@ jobs:
         run: |
           contrib/codeandsolder/release-promotion gates
 
-  build-publish:
+  release-tests:
+    name: Full release integration tests
     needs: required-gates
     if: needs.required-gates.outputs.ready == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-tests.yml
+    with:
+      tier: release
+      ref: ${{ needs.required-gates.outputs.sha }}
+
+  build-publish:
+    needs: [required-gates, release-tests]
+    if: needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success'
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
