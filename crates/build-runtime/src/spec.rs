@@ -480,6 +480,12 @@ impl ExecutionSpec {
         self.validate()?;
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
+        let incremental_mode = self
+            .rust_incremental_enabled()
+            .then(|| ContentId::of(b"rustc-incremental-v2"));
+        if let Some(mode) = incremental_mode {
+            components.insert("compiler/incremental-mode".into(), mode);
+        }
         if !self.scratch.is_empty() {
             components.insert(
                 "output/private-scratch".into(),
@@ -543,11 +549,8 @@ impl ExecutionSpec {
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
-            if self.rust_incremental_enabled() {
-                result_components.insert(
-                    "compiler/incremental-mode".into(),
-                    ContentId::of(b"rustc-incremental-v1"),
-                );
+            if let Some(mode) = incremental_mode {
+                result_components.insert("compiler/incremental-mode".into(), mode);
             }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);

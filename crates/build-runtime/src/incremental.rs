@@ -12,7 +12,7 @@ pub const RUST_INCREMENTAL_ARGUMENT: &str = "-Cincremental=/tmp/sccache-rust-inc
 /// Retention identity is independent of artifact revision. Rustc's own
 /// stable crate ID and toolchain must still match before restoring a previous session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IncrementalIdentity {
+pub struct IncrementalIdentity {
     pub(crate) family: ContentId,
     pub(crate) disambiguator: ContentId,
 }
@@ -41,7 +41,7 @@ fn versioned_source_root<'a>(
             return None;
         }
         let length = b"/cargo/registry/src/".len() + index.len() + 1 + package.len();
-        let mut stable = dir[..b"/cargo/registry/src/".len() + index.len() + 1].to_vec();
+        let mut stable = dir[..=b"/cargo/registry/src/".len() + index.len()].to_vec();
         stable.extend(name);
         return Some(VersionedSource {
             root: &dir[..length],
@@ -238,6 +238,24 @@ impl ExecutionSpec {
             .arguments
             .first()
             .is_some_and(|arg| arg == RUST_INCREMENTAL_ARGUMENT.as_bytes())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn normalize_incremental_archives(&self) -> bool {
+        self.rust_incremental_enabled()
+            && !self.command.arguments.iter().any(|arg| {
+                let option = arg
+                    .strip_prefix(b"-C")
+                    .or_else(|| arg.strip_prefix(b"--codegen="))
+                    .unwrap_or(arg);
+                option
+                    .strip_prefix(b"split-debuginfo=")
+                    .is_some_and(|mode| mode != b"off")
+                    || option == b"save-temps"
+                    || option
+                        .strip_prefix(b"save-temps=")
+                        .is_some_and(|mode| mode != b"no")
+            })
     }
 
     /// Identify compatible Rust incremental sessions, without identifying

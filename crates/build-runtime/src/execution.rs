@@ -1183,7 +1183,16 @@ impl Capture {
         }
     }
 
-    fn file(&mut self, mut file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
+    fn file(&mut self, file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
+        self.capture_file(file, false, check)
+    }
+
+    fn capture_file(
+        &mut self,
+        mut file: File,
+        normalize: bool,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<BlobRef> {
         check()?;
         let stat = rustix::fs::fstat(&file)?;
         ensure!(
@@ -1193,10 +1202,28 @@ impl Capture {
         let size = u64::try_from(stat.st_size)?;
         ensure!(size <= self.remaining, "native result byte limit exceeded");
         file.seek(SeekFrom::Start(0))?;
+        let reference = if normalize {
+            let mut reader = crate::archive::normalized_reader(&mut file, size)?;
+            self.capture_bytes(&mut reader, size, check)?
+        } else {
+            self.capture_bytes(&mut file, size, check)?
+        };
+        crate::source::unchanged(&stat, &rustix::fs::fstat(&file)?)?;
+        check()?;
+        self.remaining -= size;
+        Ok(reference)
+    }
+
+    fn capture_bytes(
+        &mut self,
+        reader: &mut (impl Read + Seek),
+        size: u64,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<BlobRef> {
         let stage = self
             .budget
             .as_mut()
-            .map(|budget| budget.try_stage_capture(size, CheckedReader::new(&mut file, check)))
+            .map(|budget| budget.try_stage_capture(size, CheckedReader::new(&mut *reader, check)))
             .transpose()?
             .flatten();
         let (reference, physical) = if let Some(stage) = stage {
@@ -1211,7 +1238,7 @@ impl Capture {
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
             let reference = crate::encode_native_blob(
-                CheckedReader::new(&mut file, check),
+                CheckedReader::new(&mut *reader, check),
                 &mut physical,
                 Some(size),
             )?;
@@ -1219,12 +1246,9 @@ impl Capture {
             (reference, Arc::new(physical))
         };
         ensure!(
-            reference.size == size && file.stream_position()? == size,
+            reference.size == size && reader.stream_position()? == size,
             "native output changed during compression and hashing"
         );
-        crate::source::unchanged(&stat, &rustix::fs::fstat(&file)?)?;
-        check()?;
-        self.remaining -= size;
         self.files.entry(reference.id).or_insert(physical);
         Ok(reference)
     }
@@ -1327,7 +1351,9 @@ impl Capture {
             let artifact = match output.kind {
                 OutputKind::File | OutputKind::AppendFile => {
                     let mode = Some(file.metadata()?.mode() & 0o777);
-                    let blob = self.file(file, check)?;
+                    let normalize =
+                        output.kind == OutputKind::File && spec.normalize_incremental_archives();
+                    let blob = self.capture_file(file, normalize, check)?;
                     if output.kind == OutputKind::AppendFile {
                         Artifact::AppendFile { blob, mode }
                     } else {
