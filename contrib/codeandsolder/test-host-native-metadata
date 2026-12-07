@@ -144,16 +144,24 @@ export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=4
 export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
 export SCCACHE_AUTOUPDATE_LIVE="$work/no-client"
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT="$work/native"
-actual="$("$here/sccache-release-update" --check-only)"
+# The fixture must not consult the development host's root-owned release
+# settings, which override the test's explicitly supplied bundle paths.
+check_update() {
+    bwrap --unshare-user --uid 0 --gid 0 --unshare-net --die-with-parent \
+        --ro-bind / / --proc /proc --dev /dev --bind "$work" "$work" \
+        --tmpfs /etc/sccache --tmpfs /etc/sccache-dist \
+        "$here/sccache-release-update" --check-only
+}
+actual="$(check_update)"
 hash="$(sha256sum "$bundle/sccache" | cut -d ' ' -f1)"
 [[ "$actual" == *"candidate_sha256=$hash "* ]]
 echo "selected native bundle"
 mv "$bundle" "$work/missing-bundle"
-actual="$("$here/sccache-release-update" --check-only)"
+actual="$(check_update)"
 [[ "$actual" == *"awaiting host-native bundle"* ]]
 echo "missing native bundle defers update"
 unset SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT
-actual="$("$here/sccache-release-update" --check-only)"
+actual="$(check_update)"
 hash="$(sha256sum "$published/sccache-linux-x86_64-v2" | cut -d ' ' -f1)"
 [[ "$actual" == *"candidate_sha256=$hash "* ]]
 echo "selected portable bundle only when explicitly not in native mode"
