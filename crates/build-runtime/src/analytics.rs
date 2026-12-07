@@ -22,6 +22,33 @@ pub struct DuplicateMisses {
     pub no_artifacts: DuplicateTally,
 }
 
+/// Distinguish payload reuse from trivial empty-output equivalence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateOutputClass {
+    Payload,
+    ZeroByte,
+    NoArtifacts,
+}
+
+/// A matching catalog receipt, not a claim that a worker still owns its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicateReceipt {
+    pub action: crate::ActionKey,
+    pub generation: u64,
+    pub producer: crate::PeerId,
+}
+
+/// Bounded evidence from a committed new-key publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicatePublication {
+    pub action: crate::ActionKey,
+    pub result: crate::ResultId,
+    pub producer: crate::PeerId,
+    pub class: DuplicateOutputClass,
+    pub output_match: Option<DuplicateReceipt>,
+    pub result_match: Option<DuplicateReceipt>,
+}
+
 /// All byte counts refer to distinct content, not references to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheWeight {

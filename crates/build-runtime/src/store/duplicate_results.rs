@@ -10,7 +10,7 @@ use redb::{
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, encoding, history};
 use crate::{
     ActionKey, Artifact, ResultManifest,
-    analytics::{DuplicateMisses, DuplicateTally},
+    analytics::{DuplicateMisses, DuplicateOutputClass, DuplicateTally},
     identity::typed_digest,
 };
 
@@ -31,31 +31,24 @@ const NO_ARTIFACTS: u8 = 10;
 const TALLY_STARTS: [u8; 4] = [TOTAL, PAYLOAD, ZERO_BYTE, NO_ARTIFACTS];
 
 #[derive(Clone, Copy)]
-enum OutputClass {
-    Payload,
-    ZeroByte,
-    NoArtifacts,
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct OutputIdentity {
     digest: [u8; 32],
-    class: OutputClass,
+    class: DuplicateOutputClass,
 }
 
 impl OutputIdentity {
     pub(super) fn new(manifest: &ResultManifest) -> Result<Self> {
         let class = if manifest.outputs.is_empty() {
-            OutputClass::NoArtifacts
+            DuplicateOutputClass::NoArtifacts
         } else if manifest
             .outputs
             .values()
             .flat_map(Artifact::file_blobs)
             .any(|blob| blob.size != 0)
         {
-            OutputClass::Payload
+            DuplicateOutputClass::Payload
         } else {
-            OutputClass::ZeroByte
+            DuplicateOutputClass::ZeroByte
         };
         Ok(Self {
             digest: typed_digest(b"sccache-output-artifacts-v1\0", &manifest.outputs)?,
@@ -65,9 +58,9 @@ impl OutputIdentity {
 
     const fn tally(self) -> u8 {
         match self.class {
-            OutputClass::Payload => PAYLOAD,
-            OutputClass::ZeroByte => ZERO_BYTE,
-            OutputClass::NoArtifacts => NO_ARTIFACTS,
+            DuplicateOutputClass::Payload => PAYLOAD,
+            DuplicateOutputClass::ZeroByte => ZERO_BYTE,
+            DuplicateOutputClass::NoArtifacts => NO_ARTIFACTS,
         }
     }
 }
@@ -200,29 +193,38 @@ fn record_tally(
     Ok(())
 }
 
+pub(super) struct DuplicateKeys {
+    pub(super) class: DuplicateOutputClass,
+    pub(super) output: Option<ActionKey>,
+    pub(super) result: Option<ActionKey>,
+}
+
 pub(super) fn observe(
     write: &WriteTransaction,
     action: ActionKey,
     outputs: OutputIdentity,
     result: &[u8; 32],
     new_reuse_action: bool,
-) -> Result<()> {
+) -> Result<Option<DuplicateKeys>> {
     let new_key = write.open_table(ACTION_DIGESTS)?.get(&action.0)?.is_none();
+    let mut matched = None;
     if new_reuse_action && new_key {
-        let same_outputs = write
+        let output = write
             .open_multimap_table(OUTPUT_ACTIONS)?
             .get(&outputs.digest)?
             .next()
             .transpose()?
-            .is_some();
-        let same_result = write
+            .map(|value| ActionKey(*value.value()));
+        let exact = write
             .open_multimap_table(RESULT_ACTIONS)?
             .get(result)?
             .next()
             .transpose()?
-            .is_some();
+            .map(|value| ActionKey(*value.value()));
+        let same_outputs = output.is_some();
+        let same_result = exact.is_some();
         let mut state = write.open_table(STATE)?;
-        let has_artifacts = !matches!(outputs.class, OutputClass::NoArtifacts);
+        let has_artifacts = !matches!(outputs.class, DuplicateOutputClass::NoArtifacts);
         record_tally(
             &mut state,
             TOTAL,
@@ -237,8 +239,21 @@ pub(super) fn observe(
             same_outputs && has_artifacts,
             same_result,
         )?;
+        let output = if has_artifacts {
+            exact.or(output)
+        } else {
+            None
+        };
+        if output.is_some() || exact.is_some() {
+            matched = Some(DuplicateKeys {
+                class: outputs.class,
+                output,
+                result: exact,
+            });
+        }
     }
-    record(write, action, &outputs.digest, result)
+    record(write, action, &outputs.digest, result)?;
+    Ok(matched)
 }
 
 pub(super) fn counts(db: &redb::Database) -> Result<DuplicateMisses> {

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, PeerId, ResultId, ResultManifest,
-    VerifiedOwnerManifest, analytics::DuplicateMisses,
+    VerifiedOwnerManifest,
+    analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
@@ -427,6 +428,16 @@ impl ResultCatalog {
             .record(action, generation);
     }
 
+    /// Exclusive upper bound on receipt generations already present.
+    pub(crate) fn generation_watermark(&self) -> Result<u64> {
+        let read = self.db.begin_read()?;
+        let state = read.open_table(STATE)?;
+        Ok(state
+            .get(NEXT)?
+            .context("missing catalog sequence")?
+            .value())
+    }
+
     /// Publish metadata after acquiring the worker's exact result lease.
     /// An existing different receipt can only be replaced if the caller
     /// observed that result before obtaining its exclusive compile permit.
@@ -444,7 +455,7 @@ impl ResultCatalog {
         producer: PeerId,
         expected: Option<ResultId>,
         mode: ActionMode,
-    ) -> Result<ResultId> {
+    ) -> Result<(ResultId, Option<DuplicatePublication>)> {
         let action = fingerprint.key()?;
         let result = manifest.id();
         let manifest = manifest.manifest();
@@ -462,19 +473,47 @@ impl ResultCatalog {
                     "conflicting exact result manifest"
                 );
                 if previous.producer == producer {
-                    return Ok(result);
+                    return Ok((result, None));
                 }
             }
         }
         // Counter/index and mapping are in the same transaction. Oversize
         // metadata or a failed commit cannot erase a previous receipt.
-        duplicate_results::observe(
+        let duplicate = duplicate_results::observe(
             &write,
             action,
             outputs,
             &result.0,
             mode == ActionMode::Reuse,
         )?;
+        let duplicate = duplicate
+            .map(|keys| -> Result<_> {
+                let manifests = write.open_table(MANIFESTS)?;
+                let receipt = |action: ActionKey| -> Result<DuplicateReceipt> {
+                    let prior =
+                        lookup_receipt(&manifests, action)?.context("missing duplicate receipt")?;
+                    Ok(DuplicateReceipt {
+                        action,
+                        generation: prior.sequence,
+                        producer: prior.producer.context("missing duplicate producer")?,
+                    })
+                };
+                let output_match = keys.output.map(receipt).transpose()?;
+                let result_match = if keys.result == keys.output {
+                    output_match
+                } else {
+                    keys.result.map(receipt).transpose()?
+                };
+                Ok(DuplicatePublication {
+                    action,
+                    result,
+                    producer,
+                    class: keys.class,
+                    output_match,
+                    result_match,
+                })
+            })
+            .transpose()?;
         ensure!(
             remember(
                 &write,
@@ -487,7 +526,7 @@ impl ResultCatalog {
             "result receipt exceeds metadata catalog capacity"
         );
         write.commit()?;
-        Ok(result)
+        Ok((result, duplicate))
     }
 
     pub(crate) fn update_producer(
@@ -588,13 +627,76 @@ mod tests {
         expected: Option<ResultId>,
         mode: ActionMode,
     ) -> Result<ResultId> {
-        catalog.publish(
-            fingerprint,
-            VerifiedOwnerManifest::new(manifest)?.as_ref(),
-            producer,
-            expected,
-            mode,
-        )
+        catalog
+            .publish(
+                fingerprint,
+                VerifiedOwnerManifest::new(manifest)?.as_ref(),
+                producer,
+                expected,
+                mode,
+            )
+            .map(|(id, _)| id)
+    }
+
+    #[test]
+    fn duplicate_publications_distinguish_exact_results_and_admission_timing() -> Result<()> {
+        use crate::analytics::DuplicateOutputClass;
+        let dir = tempfile::tempdir()?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let first = action("first");
+        let exact = VerifiedOwnerManifest::new(result(b"object"))?;
+        let (_, duplicate) = catalog.publish(&first, &exact, peer(1), None, ActionMode::Reuse)?;
+        assert!(duplicate.is_none());
+        let admission = catalog.generation_watermark()?;
+        let second = action("second");
+        let (_, duplicate) = catalog.publish(&second, &exact, peer(2), None, ActionMode::Reuse)?;
+        let duplicate = duplicate.context("missing exact duplicate evidence")?;
+        assert_eq!(duplicate.action, second.key()?);
+        assert_eq!(duplicate.class, DuplicateOutputClass::Payload);
+        let matched = duplicate.result_match.context("missing exact match")?;
+        assert_eq!(matched.action, first.key()?);
+        assert_eq!(matched.producer, peer(1));
+        assert!(matched.generation < admission);
+        assert_eq!(duplicate.output_match, Some(matched));
+
+        let mut warning = result(b"object");
+        warning.stderr = Some(BlobRef {
+            id: ContentId::of(b"warning"),
+            size: 7,
+        });
+        let warning = VerifiedOwnerManifest::new(warning)?;
+        let (_, duplicate) = catalog.publish(
+            &action("different diagnostics"),
+            &warning,
+            peer(3),
+            None,
+            ActionMode::Reuse,
+        )?;
+        let duplicate = duplicate.context("missing artifact-only evidence")?;
+        assert!(duplicate.output_match.is_some());
+        assert!(duplicate.result_match.is_none());
+
+        // A result first published during compilation is distinguishable
+        // from the result that could already have been found at admission.
+        let novel = VerifiedOwnerManifest::new(result(b"novel"))?;
+        let during = action("during");
+        catalog.publish(&during, &novel, peer(1), None, ActionMode::Reuse)?;
+        let (_, duplicate) =
+            catalog.publish(&action("later"), &novel, peer(2), None, ActionMode::Reuse)?;
+        let matched = duplicate
+            .context("missing concurrent evidence")?
+            .result_match
+            .context("missing concurrent result")?;
+        assert_eq!(matched.action, during.key()?);
+        assert!(matched.generation >= admission);
+        for (fingerprint, mode) in [
+            (&second, ActionMode::Reuse),
+            (&action("refresh"), ActionMode::Refresh),
+        ] {
+            let (_, duplicate) = catalog.publish(fingerprint, &exact, peer(2), None, mode)?;
+            assert!(duplicate.is_none());
+        }
+        Ok(())
     }
 
     #[test]
