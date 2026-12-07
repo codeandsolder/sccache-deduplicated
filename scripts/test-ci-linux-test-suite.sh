@@ -121,8 +121,8 @@ printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
 printf 'peer\n' > "$scratch/peer"
 printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
-printf 'peer\ndashboard\n' > "$scratch/expected-subjects"
+printf 'peer\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
 [[ ! -e "$scratch/compile" ]]
 printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
-printf 'Both final executables receive the focused smoke, without rebuilding or rerunning the full contract.\n'
+printf 'The one final executable receives the focused smoke, without rebuilding or rerunning the full contract.\n'

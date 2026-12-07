@@ -48,6 +48,7 @@ fn telemetry_source(url: &str) -> Result<(url::Url, wreq::Client)> {
 }
 
 mod assets;
+pub use assets::Assets as DashboardAssets;
 mod broadcast;
 mod metrics;
 pub(crate) mod traces;
@@ -176,25 +177,26 @@ pub struct TelemetrySources<'a> {
 /// # Errors
 /// Returns an error for an invalid manifest, corrupt assets or a generation
 /// that does not match the compiled scheduler or optional source checkout.
-pub fn verify_assets(directory: &Path, source: Option<&Path>) -> Result<()> {
+pub fn verify_assets(directory: Option<&Path>, source: Option<&Path>) -> Result<DashboardAssets> {
     if let Some(source) = source {
         ensure!(
             crate::fingerprint::generation(source)? == crate::GENERATION,
             "compiled dashboard does not match the source checkout"
         );
     }
-    assets::Assets::load(directory)?;
-    Ok(())
+    match directory {
+        Some(directory) => DashboardAssets::from_directory(directory),
+        None => DashboardAssets::from_executable(),
+    }
 }
 
-/// Bind only a loopback listener. Assets and the metrics endpoint are explicit
-/// deployment configuration, not inferred from environment variables.
+/// Bind only a loopback listener and serve an already verified immutable generation.
 ///
 /// # Errors
 /// Returns an error on invalid configuration, missing assets or bind failure.
 pub fn spawn(
     address: SocketAddr,
-    assets: &Path,
+    assets: DashboardAssets,
     sources: TelemetrySources<'_>,
     snapshot: impl Fn() -> Result<Snapshot> + Send + 'static,
     telemetry: impl Fn() -> Option<NativeTelemetry> + Send + 'static,
@@ -204,11 +206,6 @@ pub fn spawn(
         address.ip().is_loopback(),
         "dashboard listener must be loopback"
     );
-    ensure!(
-        assets.is_absolute(),
-        "dashboard assets must be an absolute path"
-    );
-    let assets = assets::Assets::load(assets)?;
     let metrics = metrics::MetricsService::new(
         sources.metrics_url,
         sources.metrics_ingress_host,

@@ -115,27 +115,34 @@ jobs:
           run-id: ${{ inputs.artifact_run || github.run_id }}
           path: ${{ runner.temp }}/release-test-inputs
 
-      - name: Download production browser assets
+      - name: Download verified release executable
         if: inputs.tier == 'release-final'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: verified-sccache-${{ inputs.ref }}
           path: ${{ runner.temp }}/release-test-inputs/dist
 
-      - name: Prepare exact published dashboard assets
+      - name: Verify the exact packaged executable and prepare browser fixture resources
         if: inputs.tier == 'release-final'
         shell: bash
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/release-test-inputs/dist"
           (cd "$RUNNER_TEMP/release-test-inputs" && sha256sum --strict -c dist/SHA256SUMS)
-          (cd "$bundle" && sha256sum --strict -c sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256)
-          mkdir -p "$CARGO_TARGET_DIR/scheduler-dashboard"
-          tar -xzf "$bundle/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz" \
-            -C "$CARGO_TARGET_DIR/scheduler-dashboard"
-          for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-            test -s "$CARGO_TARGET_DIR/scheduler-dashboard/pkg/$asset"
-          done
+          chmod 0755 "$bundle/sccache-linux-x86_64-v2"
+          dashboard="$CARGO_TARGET_DIR/scheduler-dashboard"
+          mkdir -p "$dashboard/pkg"
+          install -m 0755 "$bundle/sccache-linux-x86_64-v2" "$dashboard/sccache"
+          "$dashboard/sccache" --peer verify-dashboard --source "$PWD"
+          cp "$bundle/build.txt" "$dashboard/build.txt"
+          # The production scheduler never needs this extraction. Only the
+          # separate populated browser test fixture consumes a directory.
+          objcopy --dump-section ".sccache.dashboard=$dashboard/assets.tar" "$dashboard/sccache" "$dashboard/discard"
+          rm "$dashboard/discard"
+          tar -xf "$dashboard/assets.tar" -C "$dashboard/pkg"
+          rm "$dashboard/assets.tar"
+          "$dashboard/sccache" --peer verify-dashboard --assets "$dashboard/pkg"
+          cmp "$dashboard/sccache" "$bundle/sccache-linux-x86_64-v2"
 
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
@@ -166,13 +173,13 @@ jobs:
               bash scripts/ci-linux-test-suite.sh focused "$TEST_BINARY" "$TEST_FILTER"
               ;;
           esac
-      - name: Smoke-test both final LTO executables using the same harness
+      - name: Smoke-test the final packaged executable using the same harness
         if: inputs.tier == 'release-final'
         shell: bash
         run: |
           set -euo pipefail
           # The exact source owns its final-executable harness and smoke selection.
-          bash scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
+          bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8de5c29b43d0dca1c58ee0753911a234bf6717ca # main

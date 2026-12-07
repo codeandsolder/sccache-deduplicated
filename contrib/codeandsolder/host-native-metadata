@@ -40,82 +40,40 @@ trusted_path() {
     done
 }
 
-# A scheduler generation has the same base release features plus the UI.
-# All assets must be readable by the unprivileged scheduler account.
-dashboard_manifest() (
-    local directory="$1" file mode
-    cd "$directory"
-    for file in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-        [[ -s "pkg/$file" && -f "pkg/$file" ]] || exit 1
-    done
-    [[ -z "$(find pkg ! -type f ! -type d -print -quit)" ]] || exit 1
-    while IFS= read -r -d '' file; do
-        trusted_path "$directory/$file" || exit 1
-        mode="$(stat -c '%a' "$file")"
-        if [[ -d "$file" ]]; then
-            (( (8#$mode & 005) == 005 )) || exit 1
-        else
-            (( (8#$mode & 004) == 004 )) || exit 1
-        fi
-    done < <(find pkg -print0)
-    find pkg -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
-)
-
-# Check the complete set of paths before reading a checksum manifest; never
-# permit a manifest to name an external file or traverse a symlink.
+# The complete portable and host-native generations have one executable.
 bundle_manifest() (
-    local directory="$1" dashboard="$2"
+    local directory="$1"
     cd "$directory"
+    [[ ! -e pkg && ! -L pkg ]] || exit 1
     sha256sum sccache build.txt
-    if (( dashboard )); then
-        dashboard_manifest "$directory"
-    else
-        [[ ! -e pkg && ! -L pkg ]] || exit 1
-    fi
 )
 
-dashboard_check() {
-    local directory="$1" link="$2" manifest="$3" expected
-    [[ -L "$link" && "$(readlink "$link")" == "$directory/pkg" ]] || return 1
-    trusted_path "$directory/SHA256SUMS" || return 1
-    # Read only the generated asset rows, not filenames from an untrusted
-    # manifest. Recompute the canonical list from trusted regular files.
-    expected="$(dashboard_manifest "$directory")" || return 1
-    [[ "$expected" == "$(sed -n '/^[0-9a-f]\{64\}  pkg\//p' "$manifest")" ]]
-}
-
-# Ask the actual executable to validate every asset and return its identity.
-dashboard_generation() {
-    local binary="$1" assets="$2" generation
-    generation="$("$binary" --peer verify-dashboard --assets "$assets")" || return 1
-    [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]] || return 1
-    printf '%s\n' "$generation"
-}
-
-# Readiness is an exact-generation check, not just HTTP reachability. Verify
-# all three entry assets, including JS and CSS, against the installed package.
+# Read the exact verified resource manifest from the installed executable.
 dashboard_ready() {
-    local binary="$1" assets="$2" base="$3" generation html name expected served
-    generation="$(dashboard_generation "$binary" "$assets")" || return 1
+    local binary="$1" base="$2" manifest generation html expected path served
+    manifest="$("$binary" --peer verify-dashboard --manifest)" || return 1
+    generation="$(jq -er '.generation | select(test("^sccache-dashboard-generation-v1:[0-9a-f]{64}$"))' <<<"$manifest")" || return 1
     local -a fetch=(curl --noproxy '*' --fail --silent --show-error --max-time 5)
     html="$("${fetch[@]}" "$base/")" || return 1
     [[ "$html" == *"/pkg/$generation/sccache-dashboard.css"* ]] || return 1
-    for name in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-        expected="$(sha256sum "$assets/$name" | cut -d ' ' -f1)" || return 1
-        served="$("${fetch[@]}" "$base/pkg/$generation/$name" | sha256sum | cut -d ' ' -f1)" || return 1
+    local rows
+    rows="$(jq -er '.assets | to_entries[] | [.value, (.key | split("/") | map(@uri) | join("/"))] | @tsv' <<<"$manifest")" || return 1
+    while IFS=$'\t' read -r expected path; do
+        [[ "$expected" =~ ^[0-9a-f]{64}$ && -n "$path" ]] || return 1
+        served="$("${fetch[@]}" "$base/pkg/$generation/$path" | sha256sum | cut -d ' ' -f1)" || return 1
         [[ "$expected" == "$served" ]] || return 1
-    done
+    done <<<"$rows"
 }
 
 verify() {
-    local directory="$1" published="$2" dashboard="${3:-0}" field native official file expected
+    local directory="$1" published="$2" field native official file expected
     for file in sccache build.txt SHA256SUMS; do
         if ! [[ -f "$directory/$file" ]] || ! trusted_path "$directory/$file"; then
             echo "host-native-metadata: untrusted bundle file $directory/$file" >&2
             return 1
         fi
     done
-    expected="$(bundle_manifest "$directory" "$dashboard")" || return 1
+    expected="$(bundle_manifest "$directory")" || return 1
     [[ "$expected" == "$(cat "$directory/SHA256SUMS")" ]] || {
         echo "host-native-metadata: payload checksum manifest differs" >&2
         return 1
@@ -126,34 +84,16 @@ verify() {
         echo "host-native-metadata: bundle was built for a different machine/CPU" >&2
         return 1
     }
-    for field in source_sha rust_toolchain features dist_protocol rollout_epoch tls_backend capabilities; do
+    for field in source_sha rust_toolchain features dist_protocol rollout_epoch tls_backend capabilities dashboard_generation; do
         native="$(manifest_value "$directory/build.txt" "$field")"
         official="$(manifest_value "$published" "$field")"
-        if [[ "$field" == features && "$dashboard" == 1 ]]; then official+=,scheduler-dashboard; fi
         [[ "$native" == "$official" ]] || {
             echo "host-native-metadata: $field differs from the published source release" >&2
             return 1
         }
     done
     [[ -x "$directory/sccache" ]] || return 1
-    if (( dashboard )); then
-        dashboard_generation "$directory/sccache" "$directory/pkg" >/dev/null || return 1
-    fi
-}
-
-# Atomic generation selection. Call only after verified bundle admission and
-# while the scheduler is stopped. The caller snapshots/restores the link.
-dashboard_select() {
-    local directory="$1" link="$2" parent temporary
-    trusted_path "$directory/pkg" || return 1
-    parent="$(dirname -- "$link")"
-    install -d -m 0755 "$parent"
-    trusted_path "$parent" || return 1
-    [[ ! -e "$link" || -L "$link" ]] || return 1
-    temporary="$(mktemp -d "$parent/.selection.XXXXXX")"
-    ln -s "$directory/pkg" "$temporary/current"
-    mv -Tf "$temporary/current" "$link"
-    rmdir "$temporary"
+    [[ "$("$directory/sccache" --peer verify-dashboard)" == "$(manifest_value "$published" dashboard_generation)" ]]
 }
 
 # Publish the complete accepted release as a single durable record. Readers
@@ -184,16 +124,9 @@ state_publish() (
 
 case "${1:-}" in
     fingerprint) [[ $# == 1 ]]; fingerprint ;;
-    verify)
-        [[ $# == 3 || ( $# == 4 && $4 == --scheduler-dashboard ) ]]
-        dashboard=0
-        if [[ ${4:-} == --scheduler-dashboard ]]; then dashboard=1; fi
-        verify "$2" "$3" "$dashboard"
-        ;;
-    dashboard-select) [[ $# == 3 ]]; dashboard_select "$2" "$3" ;;
-    dashboard-check) [[ $# == 4 ]]; dashboard_check "$2" "$3" "$4" ;;
-    dashboard-ready) [[ $# == 4 ]]; dashboard_ready "$2" "$3" "$4" ;;
+    verify) [[ $# == 3 ]]; verify "$2" "$3" ;;
+    dashboard-ready) [[ $# == 3 ]]; dashboard_ready "$2" "$3" ;;
     state-publish) [[ $# == 6 ]]; state_publish "$2" "$3" "$4" "$5" "$6" ;;
-    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT [--scheduler-dashboard] | dashboard-select BUNDLE_DIRECTORY ASSET_LINK | dashboard-check BUNDLE_DIRECTORY ASSET_LINK MANIFEST | dashboard-ready BINARY ASSETS BASE_URL | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH" >&2; exit 2 ;;
+    *) echo "usage: $0 fingerprint | verify ABSOLUTE_BUNDLE_DIRECTORY PUBLISHED_BUILD_TXT | dashboard-ready BINARY BASE_URL | state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH" >&2; exit 2 ;;
 esac
 

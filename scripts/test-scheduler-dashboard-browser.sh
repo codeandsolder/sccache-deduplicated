@@ -33,7 +33,7 @@ trap cleanup EXIT
 # them synchronously so a not-yet-scheduled child cannot race the first read.
 touch "$root/scheduler.log" "$root/driver.log" "$root/fixture.log"
 if [[ -n "$binary" ]]; then
-jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" --arg index "$root/native-index" '{
+jq -n --arg drain "$root/drain" --arg cluster "$root/cluster" --arg index "$root/native-index" '{
     public_addr: "127.0.0.1:0",
     cluster_directory: $cluster,
     maintenance_drain_file: $drain,
@@ -52,7 +52,7 @@ jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/clus
         max_metadata_bytes: 67108864,
         result_catalog_bytes: 67108864
     },
-    dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
+    dashboard: {bind_address: "127.0.0.2:0"}
 }' > "$root/scheduler.json"
 SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" --peer scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
 scheduler_pid=$!
@@ -72,7 +72,7 @@ for ((i=0;i<100;i++)); do
 done
 test -n "$driver"
 if [[ -n "$binary" ]]; then
-    "$(dirname "$0")/../contrib/codeandsolder/host-native-metadata" dashboard-ready "$binary" "$assets" "$dashboard"
+    "$(dirname "$0")/../contrib/codeandsolder/host-native-metadata" dashboard-ready "$binary" "$dashboard"
 fi
 chrome="$(command -v chromium || command -v google-chrome || command -v google-chrome-stable)"
 caps="$(jq -n --arg chrome "$chrome" --arg profile "$root/chrome" '{

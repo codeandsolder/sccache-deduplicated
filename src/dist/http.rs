@@ -1675,7 +1675,7 @@ mod server {
                 handler.install_dashboard_waker(sender)?;
                 sccache_dashboard::server::spawn(
                     config.bind_address,
-                    &config.assets,
+                    sccache_dashboard::server::DashboardAssets::from_executable()?,
                     sccache_dashboard::server::TelemetrySources {
                         metrics_url: config.metrics_url.as_deref(),
                         metrics_ingress_host: config.metrics_ingress_host.as_deref(),
