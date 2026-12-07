@@ -2631,8 +2631,7 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
     let internal_artifacts = !delivery.1.is_empty();
-    let (requested_mode, key) = identity;
-    let key = *key;
+    let (requested_mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;

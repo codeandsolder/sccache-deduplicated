@@ -42,19 +42,17 @@ pub struct NativeBuildPolicy {
     pub delivery_umask: Option<u32>,
     /// Relocate verified split DWARF companion names before publication.
     pub relocate_split_dwarf: bool,
-    pub(crate) gcov_delivery:
-        Option<std::sync::Arc<crate::compiler::artifact_relocation::gcov::CoverageDelivery>>,
+    /// Relocate GCC coverage coordinates for this caller.
+    pub gcov_delivery: Option<Arc<super::CoverageDelivery>>,
 }
 
 impl NativeBuildPolicy {
     pub(super) fn artifact_delivery(&self) -> result_staging::ArtifactDelivery<'_> {
-        self.gcov_delivery.as_ref().map_or_else(
-            || {
-                if self.relocate_split_dwarf {
-                    result_staging::ArtifactDelivery::SplitDwarf
-                } else {
-                    result_staging::ArtifactDelivery::Exact
-                }
+        self.gcov_delivery.as_ref().map_or(
+            if self.relocate_split_dwarf {
+                result_staging::ArtifactDelivery::SplitDwarf
+            } else {
+                result_staging::ArtifactDelivery::Exact
             },
             |gcov| result_staging::ArtifactDelivery::Gcov(gcov),
         )
@@ -191,17 +189,23 @@ impl NativeProgress {
 
 pub(super) type EarlyGroups = BTreeMap<String, Arc<super::result_session::NativeResultSession>>;
 
+#[derive(PartialEq, Eq)]
+enum ProducerWait {
+    Idle,
+    Waiting(Option<TraceContext>),
+}
+
 fn report_waiting_producer(
     inputs: &mut impl InputProvider,
     trace: Option<TraceContext>,
-    waiting: &mut Option<Option<TraceContext>>,
+    waiting: &mut ProducerWait,
     producer: Option<TraceContext>,
 ) -> Result<()> {
     let producer =
         producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
-    if *waiting != Some(producer) {
+    if *waiting != ProducerWait::Waiting(producer) {
         inputs.progress(NativeProgress::WaitForProducer(producer))?;
-        *waiting = Some(producer);
+        *waiting = ProducerWait::Waiting(producer);
     }
     Ok(())
 }
@@ -939,7 +943,7 @@ impl NativeCacheClient {
         let start = Instant::now();
         let mut declared = BTreeMap::new();
         let trace = inputs.trace_context();
-        let mut waiting = None;
+        let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
 
         loop {
@@ -949,8 +953,8 @@ impl NativeCacheClient {
                 "native admission timed out"
             );
             let admission = reservation.admit(trace, spec, mode, &declared)?;
-            let resumed =
-                !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
+            let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
+                && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
                     let pin = self.admission_pin(
