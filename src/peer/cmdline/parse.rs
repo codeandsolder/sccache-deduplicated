@@ -164,7 +164,7 @@ fn node_commands(
                         .required(true)
                 }))
                 .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"]))
-                .arg(flag_infer_long("delegate-compiler-cgroup").action(clap::ArgAction::SetTrue).help("Configure a delegated compiler resource domain with fleet background weights")),
+                .arg(flag_infer_long("compiler-cgroup").value_parser(["cpu", "cpu-io"]).help("Configure a delegated compiler resource domain with the selected background controllers")),
         )
         .subcommands([
             ("node-storage-plan", "Inventory the dedicated worker ownership roots, excluding other roles"),
@@ -474,7 +474,13 @@ fn parse_node_command(
                 socket: path("socket")?,
                 worker: path("worker")?,
                 trace_source,
-                delegate_compiler_cgroup: matches.get_flag("delegate-compiler-cgroup"),
+                compiler_cgroup: matches.get_one::<String>("compiler-cgroup").map(|mode| {
+                    if mode == "cpu" {
+                        config::server::CompilerCgroupWeights::CPU_BACKGROUND
+                    } else {
+                        config::server::CompilerCgroupWeights::BACKGROUND
+                    }
+                }),
             }
         }
         "node-storage-plan" | "node-reclaim-worker-mounts" => NodeCommand::StoragePlan {

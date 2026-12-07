@@ -26,11 +26,11 @@ use crate::{
 };
 
 use super::{
-    DiagnosticPolicy, NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
+    NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
-        PhysicalDiagnosticsRequired, PreparedResult, StagedResult, failed_output, prepare_result,
-        requires_physical_diagnostics, valid_result_batch, validate_manifest, verify_destinations,
+        PreparedResult, StagedResult, failed_output, prepare_result, valid_result_batch,
+        validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -76,7 +76,6 @@ enum ResultRequest {
         descriptors: Option<u64>,
     },
     Finish,
-    Decline,
 }
 
 fn send<T: Serialize>(stream: &mut impl Write, value: &T, limit: u64) -> Result<()> {
@@ -117,7 +116,6 @@ impl NativeNamespacePolicy {
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
-            diagnostics: DiagnosticPolicy::Unrestricted,
         }
     }
 
@@ -248,15 +246,15 @@ fn serve_inner(
                 if source == NativeBuildSource::Hit {
                     let missing = match receive(inputs.stream, policy.max_metadata_bytes)? {
                         ResultRequest::Compare(missing) => missing,
-                        // The caller can decline a receipt before requesting
-                        // bytes or publishing retention groups.
-                        ResultRequest::Decline => {
+                        // The caller can decline the semantic receipt before
+                        // requesting bytes or publishing retention groups.
+                        ResultRequest::Finish => {
                             drop(renewal);
                             drop(delivery);
                             send(inputs.stream, &Event::Done, policy.max_metadata_bytes)?;
                             return Ok(());
                         }
-                        ResultRequest::Blobs { .. } | ResultRequest::Finish => {
+                        ResultRequest::Blobs { .. } => {
                             bail!("expected native result comparison before delivery")
                         }
                     };
@@ -279,17 +277,14 @@ fn serve_inner(
                 }
                 renewal.finish()?;
                 let stream = &mut *inputs.stream;
-                let accepted =
-                    delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
-                        serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
-                    })?;
+                delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
+                    serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
+                })?;
                 // Closing a connection-owned result lease is independent of local
                 // file installation. Send completion only after all transfers and
                 // their validation have finished.
-                if accepted {
-                    for group in retained {
-                        delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
-                    }
+                for group in retained {
+                    delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
                 }
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
@@ -304,11 +299,10 @@ fn serve_result_bytes(
     limit: u64,
     blobs: &BTreeMap<ContentId, u64>,
     download: &mut BlobDownload<'_>,
-) -> Result<bool> {
+) -> Result<()> {
     loop {
         match receive(stream, limit)? {
-            ResultRequest::Finish => return Ok(true),
-            ResultRequest::Decline => return Ok(false),
+            ResultRequest::Finish => break,
             ResultRequest::Compare(_) => {
                 bail!("unexpected repeated result comparison")
             }
@@ -363,12 +357,12 @@ fn serve_result_bytes(
             }
         }
     }
+    Ok(())
 }
 
 pub struct ActionSubmission {
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
-    pub diagnostics: DiagnosticPolicy,
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -384,16 +378,12 @@ pub async fn run_action(
     let ActionSubmission {
         spec,
         mode,
-        diagnostics,
         inputs,
         destinations,
         retained,
         native_descriptors,
     } = submission;
-    let build_policy = NativeBuildPolicy {
-        diagnostics,
-        ..policy.build_policy(mode)
-    };
+    let build_policy = policy.build_policy(mode);
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -423,9 +413,7 @@ pub async fn run_action(
                 &destinations,
                 retained,
             );
-            let completed = result
-                .as_ref()
-                .map_or_else(anyhow::Error::is::<PhysicalDiagnosticsRequired>, |_| true);
+            let completed = result.is_ok();
             let request = if completed {
                 TransferRequest::NativeEnd
             } else {
@@ -490,14 +478,6 @@ fn run_inner(
         };
         match event {
             Event::Ready { source, manifest } => {
-                if requires_physical_diagnostics(spec, build_policy, source, &manifest) {
-                    send(stream, &ResultRequest::Decline, limit)?;
-                    ensure!(
-                        matches!(receive(stream, limit)?, Event::Done),
-                        "unexpected declined compiler receipt response"
-                    );
-                    return Err(PhysicalDiagnosticsRequired.into());
-                }
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
                 let (prepared, _) = prepare_result(
                     spec,
@@ -824,7 +804,6 @@ mod tests {
                     }
                     Ok(())
                 })
-                .map(|_| ())
             },
         )?;
         let message = exchange.read().await?;
@@ -868,23 +847,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declining_worker_result_does_not_authorize_delivery() -> Result<()> {
-        let limit = 4096;
-        let mut exchange =
-            NativeExchange::start(64, Duration::from_secs(5), None, move |mut stream| {
-                let accepted =
-                    serve_result_bytes(&mut stream, limit, &BTreeMap::new(), &mut |_| {
-                        bail!("declined result must not transfer blobs")
-                    })?;
-                ensure!(!accepted, "declined result must not authorize retention");
-                Ok(())
-            })?;
-        request(&mut exchange, &ResultRequest::Decline, limit).await?;
-        exchange.finish().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn descriptor_delivery_uses_only_metadata_on_the_control_stream() -> Result<()> {
         let (caller, daemon) = UnixDatagram::pair()?;
         let caller = NativeDescriptors::new(caller);
@@ -910,7 +872,6 @@ mod tests {
                     }
                     Ok(())
                 })
-                .map(|_| ())
             },
         )?;
         request(
@@ -964,7 +925,6 @@ mod tests {
                         }
                         Ok(())
                     })
-                    .map(|_| ())
                 },
             )?;
             request(

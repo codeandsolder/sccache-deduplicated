@@ -14,7 +14,10 @@ use axum::{
 };
 use http::StatusCode;
 
-use crate::{build_runtime::NativeSessions, dist::SchedulerMaintenanceStatus};
+use crate::{
+    build_runtime::NativeSessions,
+    dist::{SchedulerIncoming, SchedulerMaintenanceStatus},
+};
 
 #[derive(Default)]
 struct State {
@@ -31,6 +34,20 @@ pub(in crate::dist::http::server) struct MaintenanceGate {
 }
 
 impl MaintenanceGate {
+    pub(super) fn for_scheduler(
+        sessions: Arc<NativeSessions>,
+        scheduler: Arc<dyn SchedulerIncoming>,
+    ) -> Arc<Self> {
+        let marker = scheduler.maintenance_drain_file().map(PathBuf::from);
+        let status_scheduler = Arc::clone(&scheduler);
+        Self::new(
+            sessions,
+            marker,
+            move || Ok(status_scheduler.handle_status()?.in_progress),
+            move |frozen| scheduler.set_maintenance_frozen(frozen),
+        )
+    }
+
     pub(super) fn new(
         sessions: Arc<NativeSessions>,
         marker: Option<PathBuf>,

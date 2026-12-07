@@ -1358,9 +1358,7 @@ mod client;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) use client::PhysicalDiagnosticsRequired;
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub use client::{DiagnosticPolicy, NativeBuildPolicy, NativeBuildResult};
+pub use client::{NativeBuildPolicy, NativeBuildResult};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod test_execution;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

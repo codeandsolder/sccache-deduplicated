@@ -248,6 +248,7 @@ pub(super) fn link_environment(
                 || matches!(
                     name,
                     "PATH"
+                        | "GLIBC_TUNABLES"
                         | "LIBRARY_PATH"
                         | "CPATH"
                         | "C_INCLUDE_PATH"

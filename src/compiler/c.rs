@@ -1731,9 +1731,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             || assembler_information_query(arguments, cwd)
             || requires_exact_driver(arguments, cwd)
             || matches!(&parsed, CompilerArguments::Ok(args) if
-                    args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
-                    || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
-                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
+                    matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
+                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg))))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
@@ -1830,6 +1829,9 @@ where
         let native_identity = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
+        if let Some(version) = self.compiler.version() {
+            crate::server::activity::compiler_details(&version, "", "");
+        }
         let GenerateHashKeyContext {
             intent,
             creator,
@@ -1867,6 +1869,35 @@ where
                 &mut parsed_args,
                 &env_vars,
             );
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && matches!(
+                parsed_args.language,
+                Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+            )
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && !self
+                .original_arguments
+                .iter()
+                .any(|arg| arg == "-Xclang" || arg.as_encoded_bytes().starts_with(b"-Xclang="))
+            && !env_vars.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                ) && !value.is_empty()
+            })
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+        {
+            parsed_args.common_args = super::gcc::canonical_scalar_options(
+                &parsed_args.common_args,
+                self.compiler.kind(),
+            )?;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
@@ -2086,11 +2117,24 @@ where
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
-            let absolute_identity = opaque
-                || opaque_executable
-                || arguments
+            let absolute_identity = opaque || opaque_executable;
+            // The original preprocessing and executable closure have already
+            // been observed. Canonical macro spelling is used in the replay
+            // argv, key, recorded metadata and verbose diagnostics alike.
+            // Actual macro values and ordering remain distinct.
+            if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+                && known_executables.is_some()
+                && !opaque
+                && !opaque_executable
+                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && !environment
                     .iter()
-                    .any(|arg| arg == "-fdiagnostics-absolute-paths");
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+            {
+                parsed_args.preprocessor_args =
+                    super::gcc::canonical_macro_options(&parsed_args.preprocessor_args)?;
+            }
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = CompilerKeyHasher::audited("c-source-preprocessor-v2");
@@ -2442,9 +2486,7 @@ where
             && parsed_args.extra_dist_files.is_empty()
             && !parsed_args.common_args.iter().any(|arg| {
                 let value = arg.as_encoded_bytes();
-                value == b"-v"
-                    || value == b"--verbose"
-                    || value == b"-Xassembler"
+                value == b"-Xassembler"
                     || value.strip_prefix(b"-Wa,").is_some_and(|flags| {
                         flags
                             .split(|byte| *byte == b',')
@@ -2777,6 +2819,19 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
+        // The integrated assembler can checksum its preprocessed input in
+        // DWARF. Normalize the actual stream rather than merely its key.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let preprocessor_output = if native_identity
+            && !native_source
+            && parsed_args.language == Language::AssemblerToPreprocess
+            && !exact_source_coordinates
+            && canonical_native.is_some()
+        {
+            mapped_input.into_owned()
+        } else {
+            preprocessor_output
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source = CSourceInput::new(
             source_replay,
@@ -3706,11 +3761,25 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             },
         })?;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let command = if let Some(projection) = self.source.projection() {
+        let command = {
             let mut command = command;
-            projection.command(&mut command)?;
-            command
-        } else {
+            if let Some(projection) = self.source.projection() {
+                projection.command(&mut command)?;
+            }
+            if self.compiler.kind() == CCompilerKind::Clang
+                && !super::canonical_native::observes_invocation(parsed)
+                && !self
+                    .env_vars
+                    .iter()
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+                && let CSourceInput::Replay { prefix_maps, .. } = &self.source
+            {
+                super::clang::normalize_recorded_command(
+                    &mut command,
+                    prefix_maps.as_deref().unwrap_or_default(),
+                    self.relocate_native_object,
+                )?;
+            }
             command
         };
         Ok(command)
@@ -3806,7 +3875,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn validate_automatic_c_toolchain(
+pub(super) fn validate_automatic_c_toolchain(
     executable: &Path,
     env_vars: &[(OsString, OsString)],
 ) -> Result<()> {
@@ -4113,7 +4182,11 @@ impl CToolchainPackager {
             .installed_file_digests(&selected)?
             .into_iter()
             .map(|blob| blob.id)
-            .collect();
+            .collect::<Vec<_>>();
+        let mut diagnostic_files = vec![self.executable.clone()];
+        diagnostic_files.extend(selected);
+        let mut diagnostic_digests = vec![driver];
+        diagnostic_digests.extend(implementation.iter().copied());
         let assembler = if external_assembler {
             let path = self
                 .named_tool("prog", "as", CToolchainScope::Preprocessed)?
@@ -4130,11 +4203,14 @@ impl CToolchainPackager {
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
             for blob in preparation.installed_file_digests(&selected)? {
                 identity.update(blob.id.as_bytes());
+                diagnostic_digests.push(blob.id);
             }
+            diagnostic_files.extend(selected);
             Some(identity.finish())
         } else {
             None
         };
+        crate::server::activity::compiler_libraries(&diagnostic_files, &diagnostic_digests);
         Ok(CCompilerIdentity {
             executables,
             driver,
@@ -4154,20 +4230,34 @@ impl CToolchainPackager {
                     Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
                 ) && !value.is_empty()
             })
-            && let Some(memo) = super::preparation::probe_memo()
+            && validate_automatic_c_toolchain(&self.executable, &self.env_vars).is_ok()
         {
-            // Revalidate the actual driver lookup, including absent candidates.
-            // Only the query output is retained: PATH resolution and the
-            // selected file's identity still belong to the current request.
-            let arguments = self.driver_args.iter().cloned().chain([argument]).collect();
-            return memo.run_sync(super::probe_memo::Invocation::new(
-                &self.executable,
-                &self.cwd,
-                &self.env_vars,
-                arguments,
-                None,
-            ));
+            let mut arguments = super::gcc::tool_lookup_arguments(&self.driver_args)?;
+            let environment = super::c_driver_environment::link_environment(
+                &arguments,
+                self.env_vars.clone(),
+                false,
+            );
+            arguments.push(argument);
+            // Execute the same reduced lookup with or without a memo. The
+            // witness still validates selected and absent search candidates.
+            if let Some(memo) = super::preparation::probe_memo() {
+                return memo.run_sync(&super::probe_memo::Invocation::new(
+                    &self.executable,
+                    &self.cwd,
+                    &environment,
+                    arguments,
+                    None,
+                ));
+            }
+            return Ok(process::Command::new(&self.executable)
+                .args(arguments)
+                .current_dir(&self.cwd)
+                .env_clear()
+                .envs(environment)
+                .output()?);
         }
+
         Ok(process::Command::new(&self.executable)
             .args(&self.driver_args)
             .arg(argument)
@@ -4556,6 +4646,21 @@ mod reachable_stage_tests {
         packager.driver_args.push(prefix);
         let original = gcc_selected_tool(&packager, "cc1")?;
         let original_specs = packager.named_tool("file", "specs", CToolchainScope::Preprocessed)?;
+        let mut variant = gcc_packager(temp.path())?;
+        variant.executable = packager.executable.clone();
+        variant.driver_args.clone_from(&packager.driver_args);
+        variant.driver_args.extend(
+            [
+                "-O2",
+                "-g",
+                "-Werror",
+                "-fdebug-prefix-map=/different/checkout=/src",
+            ]
+            .map(OsString::from),
+        );
+        variant
+            .env_vars
+            .push(("CARGO_MANIFEST_DIR".into(), "/different/checkout".into()));
         let default_specs = process::Command::new(&packager.executable)
             .arg("-dumpspecs")
             .current_dir(&packager.cwd)
@@ -4585,6 +4690,11 @@ mod reachable_stage_tests {
                     assert_eq!(query()?, original);
                     assert_eq!(query_specs()?, original_specs);
                 }
+                assert_eq!(gcc_selected_tool(&variant, "cc1")?, original);
+                assert_eq!(
+                    variant.named_tool("file", "specs", CToolchainScope::Preprocessed)?,
+                    original_specs
+                );
                 std::os::unix::fs::symlink("/usr/bin/true", &candidate)?;
                 fs::write(&specs, default_specs.stdout)?;
                 assert_eq!(query()?, Path::new("/usr/bin/true").canonicalize()?);
@@ -4593,6 +4703,10 @@ mod reachable_stage_tests {
                         .context("new specs were not selected")?
                         .canonicalize()?,
                     specs.canonicalize()?
+                );
+                assert_eq!(
+                    gcc_selected_tool(&variant, "cc1")?,
+                    Path::new("/usr/bin/true").canonicalize()?
                 );
                 fs::remove_file(candidate)?;
                 fs::remove_file(specs)?;
@@ -4806,7 +4920,7 @@ pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
 /// Modifiers such as `-gcolumn-info`, `-gz`, and `-gstrict-dwarf` do not
 /// enable it by themselves; treating every `-g*` option as an enabler would
 /// unnecessarily partition cache entries for ordinary optimized builds.
-fn enables_debug_information(arg: &[u8]) -> bool {
+pub(super) fn enables_debug_information(arg: &[u8]) -> bool {
     matches!(
         arg,
         b"-g" | b"-ggdb" | b"-gline-tables-only" | b"-gmlt" | b"-gmodules" | b"-gcodeview"

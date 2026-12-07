@@ -3497,11 +3497,11 @@ where
                 })
                 .await??
             };
-            Cow::Owned(
-                native
-                    .hash_compiler_inputs(&files, &self.sysroot, pool)
-                    .await?,
-            )
+            let digests = native
+                .hash_compiler_inputs(&files, &self.sysroot, pool)
+                .await?;
+            crate::server::activity::compiler_libraries(&files, &digests);
+            Cow::Owned(digests)
         } else {
             Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
         };
@@ -3552,6 +3552,7 @@ where
                     _ => None,
                 });
         let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
+        crate::server::activity::compiler_details(&self.version, &self.host, &target);
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
                 matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if opt == "unstable-options")
@@ -4392,10 +4393,8 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let workspace_presence: &[PathBuf] = &[];
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty()
-            && let Some(paths) = canonical_paths.as_mut()
-        {
-            paths.allow_workspace_projection();
+        if native_discovery && let Some(paths) = canonical_paths.as_mut() {
+            paths.allow_literal_inputs();
         }
 
         let archive_requests = self.parsed_args.archive_requests(libraries);
