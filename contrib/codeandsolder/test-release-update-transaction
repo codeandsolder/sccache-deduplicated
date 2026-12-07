@@ -17,7 +17,10 @@ cleanup() {
     return "$rc"
 }
 trap cleanup EXIT
-mkdir -p "$root"/{bin,state,etc/sccache-dist,etc/sccache,services,cache}
+mkdir -p "$root"/{bin,state,etc/sccache-dist,etc/sccache,services,cache,run}
+mkdir "$root/etc/sccache/update-state"
+printf 'ready initial\n' > "$root/etc/sccache/update-state/state"
+chmod 0644 "$root/etc/sccache/update-state/state"
 printf "fixture node\n" > "$root/etc/sccache/node.toml"
 chmod 0600 "$root/etc/sccache/node.toml"
 cp /etc/{passwd,group,nsswitch.conf} "$root/etc/"
@@ -31,7 +34,7 @@ cp -a "$root/etc/sccache-dist/server.conf" "$root/old-worker"
 
 # Preserve distro command symlinks such as /usr/bin/awk -> /etc/alternatives/awk.
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$root/etc/"; fi
-cp "$here"/{sccache-release-update,host-native-metadata} "$root/"
+cp "$here"/{sccache-release-update,host-native-metadata,sccache-resume} "$root/"
 sha=2222222222222222222222222222222222222222
 old=1111111111111111111111111111111111111111
 tag=sccache-ci-$sha
@@ -138,7 +141,26 @@ set -euo pipefail
 root="$(dirname "$(dirname "$0")")"
 case "$1" in
     is-active) [[ -f "$root/services/${!#}" ]] ;;
+    kill)
+        [[ "$2" == --kill-whom=all && "$3" == --signal=KILL ]]
+        [[ -f "$root/services/stopping-$4" ]]
+        touch "$root/services/killed-$4"
+        ;;
     stop|start)
+        [[ $(</etc/sccache/update-state/state) == updating\ * ]]
+        if [[ "$1" == stop && "$2" == --no-block ]]; then
+            if [[ "$3" == sccache-dist-worker.service && -f "$root/fail-stop" ]]; then
+                echo "stop $3" >> "$root/service-log"
+                rm "$root/fail-stop"
+                exit 1
+            fi
+            touch "$root/services/stopping-$3"
+            exit 0
+        fi
+        if [[ "$1" == stop && "$2" != *.socket ]]; then
+            [[ -f "$root/services/stopping-$2" && -f "$root/services/killed-$2" ]]
+            rm -f "$root/services/stopping-$2" "$root/services/killed-$2"
+        fi
         echo "$1 $2" >> "$root/service-log"
         if [[ "$1" == stop && "$2" == sccache-dist-worker.service && -f "$root/fail-stop" ]]; then
             rm "$root/fail-stop"
@@ -212,7 +234,7 @@ MOCK
 chmod +x "$root/bin/"*
 bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent \
     --ro-bind / / --proc /proc --dev /dev --bind "$root" "$root" \
-    --ro-bind "$root/etc" /etc --bind "$root/etc/sccache-dist" /etc/sccache-dist \
+    --ro-bind "$root/etc" /etc --bind "$root/etc/sccache" /etc/sccache --bind "$root/etc/sccache-dist" /etc/sccache-dist --bind "$root/run" /run \
     /bin/bash -s -- "$root" "$tag" "$sha" <<'INNER'
 set -euo pipefail
 root=$1 tag=$2 sha=$3
@@ -230,6 +252,40 @@ trap 'kill "$listener" 2>/dev/null || true' EXIT
 for ((i=0;i<100;i++)); do [[ -S "$root/client.sock" ]] && break; sleep .05; done
 [[ -S "$root/client.sock" ]]
 updater="$root/sccache-release-update"
+# Single-host participant transport fixture. Exercise the real protocol;
+# only the controller's other hosts are absent from this namespace.
+run_update() (
+    local role=origin pid input output reply rc=0
+    [[ ! -e "$root/services/sccache-dist-scheduler.service" ]] || role=scheduler
+    local channel
+    channel=$(mktemp -d "$root/channel.XXXXXXXX")
+    mkfifo "$channel/in" "$channel/out"
+    "$updater" --fleet-participant "$role" <"$channel/in" >"$channel/out" &
+    pid=$!
+    exec {input}>"$channel/in"
+    exec {output}<"$channel/out"
+    if IFS= read -r -t 10 -u "$output" reply && [[ "$reply" == READY* ]]; then
+        printf 'CLOSE\n' >&"$input"
+        if IFS= read -r -t 10 -u "$output" reply && [[ "$reply" == CLOSED ]]; then
+            printf 'ACTIVATE\n' >&"$input"
+            IFS= read -r -t 20 -u "$output" reply || reply=FAILED
+            if [[ "$reply" == ACTIVATED ]]; then
+                printf 'COMMIT\n' >&"$input"
+                IFS= read -r -t 10 -u "$output" reply && [[ "$reply" == COMMITTED ]] || exit 1
+                printf 'OPEN\n' >&"$input"
+                IFS= read -r -t 10 -u "$output" reply && [[ "$reply" == OPENED ]] || exit 1
+            elif [[ "$reply" == ROLLED_BACK ]]; then
+                printf 'OPEN\n' >&"$input"
+                IFS= read -r -t 10 -u "$output" reply && [[ "$reply" == OPENED ]] || exit 1
+            fi
+        fi
+    fi
+    exec {input}>&-
+    exec {output}<&-
+    wait "$pid" || rc=$?
+    rm -rf "$channel"
+    exit "$rc"
+)
 unchanged() {
     cmp "$root/live" "$root/old-live"
     cmp "$root/state/release.json" "$root/old-state"
@@ -239,22 +295,25 @@ unchanged() {
     [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/server.conf) == $(stat -c '%a:%u:%g' "$root/old-worker") ]]
     [[ -f "$root/services/sccache-local.service" && -f "$root/services/sccache-dist-worker.service" && -f "$root/services/sccache-dist-scheduler.service" ]]
 }
+if "$updater" > "$root/independent.log" 2>&1; then exit 1; fi
+unchanged
+[[ ! -e "$root/service-log" ]]
 touch "$root/state/fail-config"
-if "$updater" > "$root/config-failure.log" 2>&1; then exit 1; fi
+if run_update > "$root/config-failure.log" 2>&1; then exit 1; fi
 unchanged
 [[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
 rm "$root/state/fail-config"
 echo 'Invalid candidate config aborts before stopping any service'
 
 touch "$root/state/fail-worker-config"
-if "$updater" > "$root/worker-config-failure.log" 2>&1; then exit 1; fi
+if run_update > "$root/worker-config-failure.log" 2>&1; then exit 1; fi
 unchanged
 [[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
 rm "$root/state/fail-worker-config"
 echo 'Invalid candidate worker configuration aborts before stopping any service'
 
 touch "$root/legacy-logging-worker"
-if "$updater" > "$root/legacy-logging-failure.log" 2>&1; then exit 1; fi
+if run_update > "$root/legacy-logging-failure.log" 2>&1; then exit 1; fi
 unchanged
 [[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
 rg -q 'remove retired --syslog' "$root/legacy-logging-failure.log"
@@ -262,27 +321,33 @@ rm "$root/legacy-logging-worker"
 echo 'Obsolete peer logging arguments abort activation before services stop'
 
 touch "$root/drain"
-if "$updater" > "$root/preexisting-drain.log" 2>&1; then exit 1; fi
+if run_update > "$root/preexisting-drain.log" 2>&1; then exit 1; fi
 unchanged
 [[ -f "$root/drain" && ! -e "$root/service-log" ]]
 rm "$root/drain"
+# A stale generation is an unfinished transaction, not a busy workload.
+printf 'updating unresolved\n' > /etc/sccache/update-state/state
+if run_update > "$root/unresolved-generation.log" 2>&1; then exit 1; fi
+unchanged
+[[ ! -e "$root/service-log" && $(</etc/sccache/update-state/state) == 'updating unresolved' ]]
+printf 'ready initial\n' > /etc/sccache/update-state/state
 client_inode=$(stat -c %i "$root/live")
 touch "$root/fail-stop"
-if "$updater" > "$root/early-failure.log" 2>&1; then exit 1; fi
+if run_update > "$root/early-failure.log" 2>&1; then exit 1; fi
 # Prove the injected fault actually fired; an unrelated early exit is not success.
 [[ ! -e "$root/fail-stop" && -f "$root/service-log" ]]
 rg -Fxq 'stop sccache-dist-worker.service' "$root/service-log"
 unchanged
 [[ $(stat -c %i "$root/live") == "$client_inode" ]]
 ! rg -q 'sccache-local.service' "$root/service-log"
-[[ ! -e "$root/drain" ]]
+[[ ! -e "$root/drain" && $(</etc/sccache/update-state/state) == ready\ * ]]
 echo 'Early worker failure leaves client and executable inode untouched'
 
 touch "$root/fail-state"
-if "$updater" > "$root/late-failure.log" 2>&1; then exit 1; fi
+if run_update > "$root/late-failure.log" 2>&1; then exit 1; fi
 [[ -f "$root/published-before-failure" && -f "$root/scheduler-start-verified" && -f "$root/worker-start-verified" ]]
 unchanged
-[[ ! -e "$root/drain" && ! -e "$root/live.new" ]]
+[[ ! -e "$root/drain" && ! -e "$root/live.new" && $(</etc/sccache/update-state/state) == ready\ * ]]
 [[ -z $(find "$root/state" -maxdepth 1 -name '.release*' -print -quit) ]]
 echo 'Failure after metadata rename rolls back the whole accepted generation'
 
@@ -291,12 +356,12 @@ echo 'Failure after metadata rename rolls back the whole accepted generation'
 if "$updater" --verify-running-metrics 1 > "$root/metrics-unavailable.log" 2>&1; then exit 1; fi
 [[ -f "$root/metrics-checked" ]]
 rm "$root/metrics-checked"
-"$updater" > "$root/success.log" 2>&1
+run_update > "$root/success.log" 2>&1
 [[ ! -e "$root/metrics-checked" && -f "$root/scheduler-start-verified" && -f "$root/worker-start-verified" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
     '.schema == 2 and .source_sha == $sha and .binary_sha256 == $client and (.dist_binary_sha256 == null) and .dist_protocol == "5" and (.checksums | length > 0)' \
     "$root/state/release.json" >/dev/null
-[[ ! -e "$root/drain" ]]
+[[ ! -e "$root/drain" && $(</etc/sccache/update-state/state) == ready\ * ]]
 [[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
 [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/scheduler.conf) == $(stat -c '%a:%u:%g' "$root/old-scheduler") ]]
 [[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
@@ -315,7 +380,7 @@ reset_generation
 rm "$root/services/sccache-dist-scheduler.service"
 touch "$root/legacy-scheduler"
 touch "$root/state/fail-config"
-"$updater" > "$root/legacy-scheduler.log" 2>&1
+run_update > "$root/legacy-scheduler.log" 2>&1
 cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
 [[ ! -e "$root/services/sccache-dist-scheduler.service" ]]
 [[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
@@ -326,7 +391,7 @@ echo 'Inactive standalone scheduler config remains untouched'
 reset_generation
 touch "$root/services/sccache-dist-scheduler.service"
 rm "$root/services/sccache-dist-worker.service"
-"$updater" > "$root/stopped-worker.log" 2>&1
+run_update > "$root/stopped-worker.log" 2>&1
 [[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
 [[ ! -e "$root/services/sccache-dist-worker.service" && ! -e "$root/worker-start-verified" ]]
 [[ -f "$root/scheduler-start-verified" ]]
@@ -336,18 +401,18 @@ echo 'Stopped managed worker is migrated without being started'
 reset_generation
 touch "$root/node-mode" "$root/services/sccache-dist-worker.service"
 rm "$root/services/sccache-dist-scheduler.service"
-if "$updater" > "$root/node-duplicate-worker.log" 2>&1; then exit 1; fi
+if run_update > "$root/node-duplicate-worker.log" 2>&1; then exit 1; fi
 rg -q 'retire the separate worker service' "$root/node-duplicate-worker.log"
 [[ ! -e "$root/service-log" ]]
 rm "$root/services/sccache-dist-worker.service"
-if TEST_INVALID_NODE=1 "$updater" > "$root/node-invalid.log" 2>&1; then exit 1; fi
+if TEST_INVALID_NODE=1 run_update > "$root/node-invalid.log" 2>&1; then exit 1; fi
 [[ ! -e "$root/service-log" ]]
 cmp "$root/live" "$root/old-live"
 cmp "$root/state/release.json" "$root/old-state"
 result=$("$updater" --plan-only)
 [[ "$result" == *'dist_was_active=1'* ]]
 export TEST_NODE_SMOKE="$root/node-smoke"
-SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1 "$updater" > "$root/node-success.log" 2>&1
+SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1 run_update > "$root/node-success.log" 2>&1
 [[ -f "$TEST_NODE_SMOKE" && -f "$root/services/sccache-local.service" && ! -e "$root/drain" ]]
 [[ $(cat "$root/service-log") == $'stop sccache-local.service\nstart sccache-local.service' ]]
 cmp /etc/sccache-dist/server.conf "$root/old-worker"
@@ -381,7 +446,7 @@ wait_tcp() {
     (exec 3<>/dev/tcp/127.0.0.1/"$port")
 }
 wait_tcp 18273
-if "$updater" > "$root/openwrt-unready.log" 2>&1; then
+if run_update > "$root/openwrt-unready.log" 2>&1; then
     echo 'Update accepted an unready OpenWrt endpoint' >&2; exit 1
 fi
 unchanged
@@ -394,13 +459,14 @@ openwrt_listener=$!
 wait_tcp 18274
 # A surviving UDS does not qualify the separately configured TCP client.
 if SCCACHE_AUTOUPDATE_CLIENT_PORT=18275 TEST_EXPECT_CLIENT_PORT=18275 \
-    "$updater" > "$root/tcp-unready.log" 2>&1; then
+    run_update > "$root/tcp-unready.log" 2>&1; then
     echo 'Update accepted an unready TCP client endpoint' >&2; exit 1
 fi
 unchanged
-[[ -f "$root/services/$openwrt_service" && ! -e "$root/drain" ]]
+[[ -f "$root/services/$openwrt_service" && $(</etc/sccache/update-state/state) == updating\ * ]]
+printf 'ready recovered\n' > /etc/sccache/update-state/state
 rm "$root/service-log"
-"$updater" > "$root/tcp-success.log" 2>&1
+run_update > "$root/tcp-success.log" 2>&1
 [[ -f "$root/services/$openwrt_service" && ! -e "$root/drain" ]]
 rg -Fxq "stop $openwrt_service" "$root/service-log"
 rg -Fxq "start $openwrt_service" "$root/service-log"

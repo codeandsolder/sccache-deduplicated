@@ -41,6 +41,7 @@ jobs:
           sudo contrib/codeandsolder/test-host-native-metadata
           shellcheck -x contrib/codeandsolder/fleet/* contrib/codeandsolder/test-native-cache-reuse
           contrib/codeandsolder/fleet/test-native-only-config
+          contrib/codeandsolder/fleet/test-update
           contrib/codeandsolder/test-native-cache-reuse --self-test
           sudo contrib/codeandsolder/fleet/test-activate-host
           sudo contrib/codeandsolder/fleet/test-activate-node

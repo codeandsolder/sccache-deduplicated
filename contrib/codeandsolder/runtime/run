@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Execute one build session in an already resident, immutable runtime image.
 set -euo pipefail
+script=$(realpath -- "$0")
+original_args=("$@")
+attempt_root=
+if [[ ${1:-} == --attempt ]]; then
+    attempt_root=${2:?}
+    shift 2
+fi
 
 usage() {
-    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] -- COMMAND [ARG...]' >&2
+    echo 'Usage: sccache-runtime [--image SHA256_IMAGE_ID] [--project-dir DIR] [--update-state PATH] [--bind DIR]... [--offline] [--leased-intermediates] [--report-actions] [--host-toolchain] -- COMMAND [ARG...]' >&2
     exit 64
 }
 
@@ -74,8 +81,13 @@ report=()
 separator=false
 host_toolchain=false
 project_dir=$cwd
+update_state=/etc/sccache/update-state/state
 while (($#)); do
     case "$1" in
+        --update-state)
+            (($# >= 2)) || usage
+            update_state=$2
+            shift 2 ;;
         --project-dir)
             (($# >= 2)) || usage
             project_dir=$(realpath -e -- "$2")
@@ -113,8 +125,42 @@ if [[ $separator != true ]] || (($# == 0)); then usage; fi
 # host's configured scratch filesystem rather than forcing large builds into RAM.
 scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
 [[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
-session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
-session_label=${session##*/}
+[[ $update_state == /* && $update_state != *,* ]] || usage
+if [[ -z "$attempt_root" ]]; then
+    helper=/usr/local/libexec/sccache-resume
+    source_helper="$(dirname "$(dirname "$script")")/sccache-resume"
+    if [[ -f "$source_helper" ]]; then helper=$source_helper; fi
+    # shellcheck source=contrib/codeandsolder/sccache-resume
+    source "$helper"
+    attempt_root=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
+    # Keep cleanup outside the process group being interrupted. Any
+    # container left by a forcibly stopped launcher is removed before retry.
+    resume_after_attempt() {
+        local attempt label
+        for attempt in "$attempt_root"/attempt.*; do
+            [[ -d "$attempt" ]] || continue
+            label="${attempt_root##*/}-${attempt##*/}"
+            if [[ $(docker container inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.session"}}' "$label" 2>/dev/null || true) == "$label" ]]; then
+                docker container rm -f "$label" >/dev/null || return 1
+            fi
+            rm -rf -- "$attempt"
+        done
+    }
+    # shellcheck disable=SC2329 # Invoked by EXIT trap and resume_main.
+    supervisor_cleanup() {
+        local rc=$?
+        if resume_after_attempt; then rm -rf -- "$attempt_root"; else rc=1; fi
+        exit "$rc"
+    }
+    trap supervisor_cleanup EXIT
+    resume_main interrupt "$update_state" -- "$script" --attempt "$attempt_root" "${original_args[@]}"
+    exit $?
+fi
+[[ -d "$attempt_root" && -O "$attempt_root" ]] || exit 78
+attempt_generation=$(<"$update_state")
+[[ $attempt_generation == ready\ * ]] || exit 75
+session=$(mktemp -d -- "$attempt_root/attempt.XXXXXXXX")
+session_label="${attempt_root##*/}-${session##*/}"
 engine_probe_pid=
 cleanup() {
     local status=$?
@@ -270,7 +316,8 @@ for path in /usr/local/libexec/sccache-bin/sccache \
     [[ -e $path ]] || { printf 'Missing managed component: %s\n' "$path" >&2; exit 69; }
     mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
 done
-mounts+=(--mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
+mounts+=(--mount "type=bind,src=$(dirname "$update_state"),dst=/etc/sccache/update-state,readonly"
+         --mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
@@ -330,7 +377,7 @@ fi
 # namespace for compiler discovery, preprocessing and fallback.
 # The container runs no independent sccache server.
 docker run --rm --init --interactive "${terminal[@]}" --pull never --read-only \
-    --cidfile "$session/container.cid" --label "org.codeandsolder.sccache-runtime.session=$session_label" \
+    --name "$session_label" --cidfile "$session/container.cid" --label "org.codeandsolder.sccache-runtime.session=$session_label" \
     --user "$uid:$gid" --userns host \
     "${groups[@]}" "${network[@]}" "${leased[@]}" "${mounts[@]}" \
     --hostname sccache-build --workdir "$cwd" \
@@ -340,4 +387,4 @@ docker run --rm --init --interactive "${terminal[@]}" --pull never --read-only \
     --env SCCACHE_START_SERVER=0 --env SCCACHE_NO_AUTO_START_SERVER=1 \
     "${report[@]}" \
     --env RUSTC_WRAPPER=/usr/local/libexec/sccache-client \
-    "$image" /bin/bash -c 'umask "$1"; shift; exec "$@"' _ "$(umask)" "$@"
+    "$image" /bin/bash -c '[[ $(</etc/sccache/update-state/state) == "$1" ]] || exit 75; umask "$2"; shift 2; exec "$@"' _ "$attempt_generation" "$(umask)" "$@"
