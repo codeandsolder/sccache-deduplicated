@@ -31,7 +31,12 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 
-fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
+fn publish(
+    path: &Path,
+    records: &RwLock<Records>,
+    updated: Records,
+    revocations: Option<&tokio::sync::watch::Sender<u64>>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -50,6 +55,9 @@ fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<(
         std::mem::replace(&mut *current, updated)
     };
     drop(previous);
+    if let Some(revisions) = revocations {
+        revisions.send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -63,6 +71,7 @@ pub struct Registry {
     // Serialize the entire read-modify-persist transaction without holding
     // the read-side authorization lock over filesystem operations.
     writers: Mutex<()>,
+    revocations: tokio::sync::watch::Sender<u64>,
     _lock: fs::File,
 }
 
@@ -111,7 +120,7 @@ impl Registry {
             }
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());
-                publish(path, &records, Records::new())?;
+                publish(path, &records, Records::new(), None)?;
                 records
             }
             Err(error) => return Err(error.into()),
@@ -120,6 +129,7 @@ impl Registry {
             path: path.to_owned(),
             records,
             writers: Mutex::new(()),
+            revocations: tokio::sync::watch::channel(0).0,
             _lock: lock,
         })
     }
@@ -156,7 +166,7 @@ impl Registry {
                 revoked: false,
             },
         );
-        publish(&self.path, &self.records, updated)
+        publish(&self.path, &self.records, updated, None)
     }
 
     /// Check authorization for a verified TLS principal.
@@ -196,6 +206,21 @@ impl Registry {
             .collect())
     }
 
+    /// Return the current permanent tombstones, or wait for a committed change.
+    /// A reconnect must request an initial snapshot (`None`).
+    /// # Errors
+    /// Registry access or the subscription failed.
+    pub async fn watch_revocations(&self, after: Option<u64>) -> Result<(u64, Vec<PeerId>)> {
+        let mut changes = self.revocations.subscribe();
+        loop {
+            let revision = *changes.borrow_and_update();
+            if after != Some(revision) {
+                return Ok((revision, self.revoked()?));
+            }
+            changes.changed().await?;
+        }
+    }
+
     /// Permanently revoke an enrolled key, including future renewal.
     ///
     /// # Errors
@@ -207,8 +232,11 @@ impl Registry {
             .map_err(|_| anyhow::anyhow!("enrollment registry writer poisoned"))?;
         let mut updated = self.read_records()?.clone();
         let record = updated.get_mut(&id).context("unknown enrollment key")?;
+        if record.revoked {
+            return Ok(());
+        }
         record.revoked = true;
-        publish(&self.path, &self.records, updated)
+        publish(&self.path, &self.records, updated, Some(&self.revocations))
     }
 }
 
@@ -240,6 +268,26 @@ mod tests {
         })?;
         registry.revoke(peer)?;
         assert!(!registry.is_active(peer, Role::Worker)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revocation_watch_delivers_committed_changes_without_polling() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let registry = Registry::initialize(&directory.path().join("registry.bin"))?;
+        let peer = PeerId::from_digest([9; 32]);
+        registry.register(peer, Role::Worker)?;
+        let (revision, revoked) = registry.watch_revocations(None).await?;
+        assert_eq!(revoked, [] as [PeerId; 0]);
+        let waiting = registry.watch_revocations(Some(revision));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        registry.revoke(peer)?;
+        let (next, revoked) = tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+        assert_ne!(next, revision);
+        assert_eq!(revoked, [peer]);
+        assert!(!registry.is_active(peer, Role::Worker)?);
+        assert_eq!(registry.watch_revocations(None).await?, (next, vec![peer]));
         Ok(())
     }
 

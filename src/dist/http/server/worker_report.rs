@@ -1,8 +1,7 @@
 //! Queue revisions travel immediately; slower advisory storage/network/CPU
 //! samples are independent and are not used as a control-plane polling loop.
 use super::{
-    ClusterListener, LoadAwareCapacity, PeerCredentials, SchedulerEnrollment, SchedulerRequester,
-    ServerRequester, cluster_http::Revocations,
+    ClusterListener, LoadAwareCapacity, PeerCredentials, SchedulerRequester, ServerRequester,
 };
 use crate::dist::{
     HeartbeatServerResult, NativePlacement, NativeQueueSnapshot, SchedulerIncoming, ServerId,
@@ -57,7 +56,6 @@ struct Update {
 #[derive(Serialize, Deserialize)]
 struct Reply {
     result: Option<HeartbeatServerResult>,
-    revoked: Option<Vec<ServerId>>,
 }
 
 struct Baseline {
@@ -71,7 +69,6 @@ pub(super) struct Publisher<S> {
     pub requester: Arc<ServerRequester>,
     pub peer: Arc<PeerCredentials>,
     pub tls: Arc<ClusterListener>,
-    pub revocations: Arc<Revocations>,
     pub registered: watch::Sender<bool>,
     pub public_addr: SocketAddr,
     pub bind_address: SocketAddr,
@@ -170,15 +167,12 @@ impl<S: ServerIncoming> Publisher<S> {
             drop(update);
             let reply =
                 tokio::time::timeout(super::HEARTBEAT_TIMEOUT, link.call(REPORT, bytes)).await??;
-            let Reply { result, revoked } = bincode::deserialize(&reply)?;
+            let Reply { result } = bincode::deserialize(&reply)?;
             let Some(result) = result else {
                 baseline = None;
                 samples.reset_immediately();
                 continue;
             };
-            if let Some(revoked) = revoked {
-                self.revocations.update(revoked);
-            }
             self.registered.send_if_modified(|ready| {
                 let changed = !*ready;
                 *ready = true;

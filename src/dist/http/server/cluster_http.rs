@@ -9,7 +9,7 @@ use std::{
     io,
     net::{SocketAddr, TcpListener},
     sync::{Arc, OnceLock, RwLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -738,26 +738,32 @@ fn track_response(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// Until the initial authenticated snapshot arrives, no remote member except
-/// the scheduler may access a worker. Revocations are permanent and monotonic.
+/// Revocation knowledge is owned by a live scheduler subscription. Permanent
+/// tombstones survive reconnects, but authorization fails closed during gaps.
 #[derive(Default)]
-pub(super) struct Revocations(RwLock<Option<(Instant, BTreeSet<PeerId>)>>);
+pub(super) struct Revocations(
+    RwLock<Option<(tokio_util::sync::CancellationToken, BTreeSet<PeerId>)>>,
+);
 
 impl Revocations {
-    pub(super) fn update(&self, revoked: Vec<PeerId>) {
+    pub(super) fn update(
+        &self,
+        lifetime: &tokio_util::sync::CancellationToken,
+        revoked: Vec<PeerId>,
+    ) {
         if let Ok(mut current) = self.0.write() {
-            let (updated, entries) =
-                current.get_or_insert_with(|| (Instant::now(), BTreeSet::new()));
-            *updated = Instant::now();
+            let (active, entries) =
+                current.get_or_insert_with(|| (lifetime.clone(), BTreeSet::new()));
+            *active = lifetime.clone();
             entries.extend(revoked);
         }
     }
 
     pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
-            current.as_ref().is_some_and(|(updated, revoked)| {
-                updated.elapsed() < super::HEARTBEAT_TIMEOUT && !revoked.contains(&peer)
-            })
+            current
+                .as_ref()
+                .is_some_and(|(active, revoked)| !active.is_cancelled() && !revoked.contains(&peer))
         })
     }
 }
@@ -1090,14 +1096,13 @@ mod revocation_tests {
         let a = PeerId::from_digest([1; 32]);
         let b = PeerId::from_digest([2; 32]);
         assert!(!state.permits(a));
-        state.update(vec![b]);
+        let connection = tokio_util::sync::CancellationToken::new();
+        state.update(&connection, vec![b]);
         assert!(state.permits(a));
         assert!(!state.permits(b));
-        if let Some((updated, _)) = state.0.write().unwrap().as_mut() {
-            *updated -= super::super::HEARTBEAT_TIMEOUT;
-        }
+        connection.cancel();
         assert!(!state.permits(a));
-        state.update(Vec::new());
+        state.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
         assert!(state.permits(a));
         assert!(!state.permits(b));
     }

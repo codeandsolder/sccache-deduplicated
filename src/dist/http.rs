@@ -112,6 +112,7 @@ mod server {
     #[cfg(feature = "scheduler-dashboard")]
     mod dashboard;
     mod native;
+    mod revocations;
     mod worker_report;
     pub use native::PackageService;
 
@@ -1373,6 +1374,14 @@ mod server {
                     Role::Scheduler => false,
                 },
             ));
+            let authorization = Arc::clone(&enrollment);
+            tls.mesh().install_authorizer(move |id, role| {
+                authorization
+                    .authority()
+                    .registry()
+                    .is_active(id, role)
+                    .unwrap_or(false)
+            })?;
             let renewal_enrollment = Arc::clone(&enrollment);
             let renewal_tls = Arc::clone(&tls);
             let renewal_native_tls = Arc::clone(&native_tls);
@@ -1583,8 +1592,8 @@ mod server {
                 }
             })?;
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
-            let _worker_reports =
-                worker_report::register(tls.mesh(), &handler, &requester, &enrollment)?;
+            let _worker_reports = worker_report::register(tls.mesh(), &handler, &requester)?;
+            let _revocations = revocations::register(tls.mesh(), Arc::clone(&enrollment))?;
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
                 Arc::clone(&requester.routes),
                 roster.subscribe(),
@@ -2180,6 +2189,15 @@ mod server {
                     )
                 });
             let revocations = Arc::new(cluster_http::Revocations::default());
+            let authorized = Arc::clone(&revocations);
+            tls.mesh().install_authorizer(move |id, role| match role {
+                Role::Scheduler => id == scheduler_id,
+                Role::Worker | Role::Client => authorized.permits(id),
+            })?;
+            let revocation_routes = Arc::clone(&requester.routes);
+            let revocation_peer = Arc::clone(&peer);
+            let revocation_mesh = Arc::clone(tls.mesh());
+            let revocation_state = Arc::clone(&revocations);
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             let local_content = {
                 let worker = Arc::downgrade(&handler);
@@ -2213,7 +2231,6 @@ mod server {
                 requester: Arc::clone(&requester),
                 peer,
                 tls: Arc::clone(&tls),
-                revocations: Arc::clone(&revocations),
                 registered,
                 public_addr,
                 bind_address,
@@ -2248,6 +2265,7 @@ mod server {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
                     result = membership => result,
+                    () = revocations::subscribe(&revocation_routes, &revocation_peer, &revocation_mesh, &revocation_state) => Err(anyhow!("revocation subscriber terminated")),
                 }
             });
             Ok(WorkerService {

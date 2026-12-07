@@ -96,6 +96,13 @@ impl Link {
         self.stop.cancelled().await;
     }
 
+    /// A child token canceled with this exact connection. Canceling the child
+    /// ends the consumer's ownership without closing unrelated RPCs.
+    #[must_use = "the token scopes subscription ownership to this connection"]
+    pub fn subscription_lifetime(&self) -> CancellationToken {
+        self.stop.child_token()
+    }
+
     pub(super) fn close(&self) {
         self.stop.cancel();
     }

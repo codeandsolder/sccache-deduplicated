@@ -77,6 +77,7 @@ impl Default for Policy {
     }
 }
 
+type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
 type Identity = (PeerId, Role, [u8; 32]);
@@ -91,6 +92,7 @@ pub struct Mesh {
     pub(crate) policy: Policy,
     links: Mutex<BTreeMap<LinkKey, Arc<Link>>>,
     handlers: Mutex<HashMap<u16, Arc<Handler>>>,
+    authorization: OnceLock<Box<PeerGate>>,
     changed: watch::Sender<u64>,
 }
 
@@ -123,7 +125,45 @@ impl Mesh {
             policy,
             links: Mutex::default(),
             handlers: Mutex::default(),
+            authorization: OnceLock::new(),
             changed: watch::channel(0).0,
+        }
+    }
+
+    /// Install process-wide authorization for both accepted and dialed links.
+    /// This complements the certificate and socket-specific checks.
+    /// # Errors
+    /// A policy has already been installed for this identity.
+    pub fn install_authorizer(
+        &self,
+        policy: impl Fn(PeerId, Role) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.authorization
+            .set(Box::new(policy))
+            .map_err(|_| anyhow::anyhow!("mesh authorizer already installed"))?;
+        self.recheck_authorization();
+        Ok(())
+    }
+
+    fn authorized(&self, peer: PeerId, role: Role) -> bool {
+        self.authorization
+            .get()
+            .is_none_or(|policy| policy(peer, role))
+    }
+
+    /// Close paths invalidated by an authorization revision immediately.
+    pub fn recheck_authorization(&self) {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut changed = false;
+        for link in links.values() {
+            if !link.closed() && !self.authorized(link.remote.id, link.remote.role) {
+                link.close();
+                changed = true;
+            }
+        }
+        drop(links);
+        if changed {
+            self.changed();
         }
     }
 
@@ -177,7 +217,7 @@ impl Mesh {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|link| !link.closed())
+            .filter(|link| !link.closed() && self.authorized(link.remote.id, link.remote.role))
             .map(|link| link.info())
             .collect()
     }
@@ -196,7 +236,10 @@ impl Mesh {
             .range(start..)
             .take_while(|(key, _)| key.peer == peer)
             .any(|(_, link)| {
-                !link.closed() && link.remote.role == role && link.info().round_trip.is_some()
+                !link.closed()
+                    && self.authorized(peer, role)
+                    && link.remote.role == role
+                    && link.info().round_trip.is_some()
             });
         drop(links);
         visible
@@ -210,7 +253,12 @@ impl Mesh {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|link| !link.closed() && link.remote.id == peer && link.remote.role == role)
+            .filter(|link| {
+                !link.closed()
+                    && self.authorized(peer, role)
+                    && link.remote.id == peer
+                    && link.remote.role == role
+            })
             .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
             .cloned()
     }
@@ -231,6 +279,7 @@ impl Mesh {
             .filter(|link| {
                 let remote = link.remote;
                 !link.closed()
+                    && self.authorized(peer, role)
                     && remote.id == peer
                     && remote.role == role
                     && (remote.local_path.remote == target || remote.remote_path.local == target)
@@ -246,6 +295,10 @@ impl Mesh {
     }
 
     fn install(&self, candidate: Arc<Link>) -> Result<Arc<Link>> {
+        ensure!(
+            self.authorized(candidate.remote.id, candidate.remote.role),
+            "mesh peer is not authorized"
+        );
         let key = candidate.remote.key();
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = links.get(&key) {

@@ -1,7 +1,6 @@
 use super::{
-    Mesh, NativeQueueSnapshot, Payload, REPORT, Reply, Sample, SchedulerEnrollment,
-    SchedulerIncoming, SchedulerRequester, ServerId, ServerNonce, ServiceRegistration, Update,
-    WorkerCapabilities,
+    Mesh, NativeQueueSnapshot, Payload, REPORT, Reply, Sample, SchedulerIncoming,
+    SchedulerRequester, ServerId, ServerNonce, ServiceRegistration, Update, WorkerCapabilities,
 };
 use crate::dist::http::server::JWTJobAuthorizer;
 use anyhow::{Context, Result, ensure};
@@ -30,7 +29,6 @@ type Reports = Mutex<HashMap<ServerId, Arc<Mutex<State>>>>;
 struct Receiver<S> {
     handler: Weak<S>,
     requester: Arc<SchedulerRequester>,
-    registry: Arc<SchedulerEnrollment>,
     reports: Reports,
 }
 
@@ -38,12 +36,10 @@ pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
     mesh: &Arc<Mesh>,
     handler: &Arc<S>,
     requester: &Arc<SchedulerRequester>,
-    registry: &Arc<SchedulerEnrollment>,
 ) -> Result<ServiceRegistration> {
     let receiver = Arc::new(Receiver {
         handler: Arc::downgrade(handler),
         requester: Arc::clone(requester),
-        registry: Arc::clone(registry),
         reports: Mutex::default(),
     });
     mesh.register(REPORT, move |peer, body| {
@@ -95,10 +91,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
             .as_ref()
             .is_some_and(|baseline| baseline.nonce == nonce && revision <= baseline.revision)
         {
-            return Ok(Reply {
-                result: None,
-                revoked: None,
-            });
+            return Ok(Reply { result: None });
         }
         let reply =
             match payload {
@@ -128,17 +121,13 @@ impl<S: SchedulerIncoming> Receiver<S> {
                     });
                     Reply {
                         result: Some(result),
-                        revoked: Some(self.registry.authority().registry().revoked()?),
                     }
                 }
                 Payload::Queue(patch) => {
                     let Some(baseline) = state.baseline.as_mut().filter(|baseline| {
                         baseline.nonce == nonce && baseline.revision == patch.base
                     }) else {
-                        return Ok(Reply {
-                            result: None,
-                            revoked: None,
-                        });
+                        return Ok(Reply { result: None });
                     };
                     let queue = patch.apply(&baseline.queue)?;
                     let result = handler.handle_worker_queue(id, &nonce, queue.clone())?;
@@ -146,10 +135,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
                         baseline.queue = queue;
                         baseline.revision = revision;
                     }
-                    Reply {
-                        result,
-                        revoked: None,
-                    }
+                    Reply { result }
                 }
             };
         drop(state);

@@ -44,7 +44,7 @@ impl Mesh {
             "mesh hello does not match authenticated peer/path"
         );
         ensure!(
-            peer != self.local && authorized(),
+            peer != self.local && authorized() && self.authorized(peer, role),
             "mesh peer is not authorized"
         );
         let local = Hello {
@@ -92,7 +92,8 @@ impl Mesh {
             remote.id != self.local
                 && remote.local_path.valid()
                 && remote.remote_path.valid()
-                && authorized(),
+                && authorized()
+                && self.authorized(remote.id, remote.role),
             "invalid mesh path or credentials"
         );
         let mut nonce = [0; 16];
@@ -388,8 +389,14 @@ where
     let mut ticker = tokio::time::interval(policy.heartbeat);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut incoming = Incoming::new();
+    let permitted = || {
+        authorized()
+            && mesh
+                .upgrade()
+                .is_some_and(|mesh| mesh.authorized(link.remote.id, link.remote.role))
+    };
     loop {
-        ensure!(authorized(), "mesh authorization expired or revoked");
+        ensure!(permitted(), "mesh authorization expired or revoked");
         tokio::select! {
             _ = ticker.tick() => heartbeat.tick(link, policy)?,
             () = link.pending_changed.notified() => incoming.fragments.prune_replies(link),
@@ -397,7 +404,7 @@ where
                 if let Some(done) = done { incoming.calls.remove(&done?); }
             }
             frame = wire::read::<Frame, _, _, _>(&mut reader) => {
-                ensure!(authorized(), "mesh authorization expired or revoked");
+                ensure!(permitted(), "mesh authorization expired or revoked");
                 match frame? {
                     Frame::Ping(id) => link.control.try_send(Frame::Pong(id)).map_err(|_| anyhow::anyhow!("mesh heartbeat queue unavailable"))?,
                     Frame::Pong(id) => {

@@ -100,6 +100,35 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let endpoint = Endpoint::start(&b).await?;
+    let mesh = a.mesh()?;
+    let permitted = Arc::new(AtomicBool::new(true));
+    let policy = Arc::clone(&permitted);
+    mesh.install_authorizer(move |_, _| policy.load(Ordering::Acquire))?;
+    let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let link = client.mesh_link().await?;
+    let remote = await_link(&b.mesh()?, a.id()?).await?;
+    assert_eq!(remote.call(7, vec![4]).await?, [4]);
+    permitted.store(false, Ordering::Release);
+    mesh.recheck_authorization();
+    assert!(link.closed());
+    assert!(mesh.best_link(b.id()?, Role::Worker).is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), remote.call(7, vec![5]))
+            .await?
+            .is_err()
+    );
+    assert!(client.mesh_link().await.is_err());
+    Ok(())
+}
+
 async fn await_link(mesh: &crate::mesh::Mesh, peer: PeerId) -> Result<Arc<crate::mesh::Link>> {
     let mut revision = mesh.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
