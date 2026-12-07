@@ -1101,7 +1101,9 @@ where
                     result.map_err(|error| format!("{error:#}")),
                 )))
             }
-            Request::ObserveCompile(_) | Request::ObservePhase(_) => {
+            Request::ObserveCompile(_)
+            | Request::ObservePhase(_)
+            | Request::ObserveFinished(..) => {
                 bail!("observation RPC requires a dedicated connection")
             }
             Request::CancelCompile(id) => Ok(Message::WithoutBody(
@@ -1324,11 +1326,19 @@ where
             time::timeout(activity::IPC_INACTIVITY_TIMEOUT, requests.recv()).await?
         {
             drop(self.tx.clone().start_send(ServerMessage::Request));
-            let Message::WithoutBody(Request::ObservePhase(sample)) = request else {
-                bail!("unexpected request on compile observation connection");
+            let done = match request {
+                Message::WithoutBody(Request::ObservePhase(sample)) => {
+                    activity.observe(*sample)?;
+                    false
+                }
+                Message::WithoutBody(Request::ObserveFinished(sample, terminal)) => {
+                    activity.observe_finished(*sample, terminal)?;
+                    true
+                }
+                _ => bail!("unexpected request on compile observation connection"),
             };
-            activity.observe(*sample)?;
             if let Some(reason) = activity.snapshot().deadline_error(self.compile_limits) {
+                activity.aborted(&reason);
                 send_ipc_frame(
                     sink,
                     Frame::Message {
@@ -1345,6 +1355,9 @@ where
                 },
             )
             .await?;
+            if done {
+                return Ok(());
+            }
         }
         Ok(())
     }

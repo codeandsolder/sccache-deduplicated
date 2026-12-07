@@ -164,7 +164,7 @@ fn anchor(cwd: &Path, relatives: impl IntoIterator<Item = PathBuf>) -> Option<Pa
 
 /// The backend whose serialized inputs the actual linker can interpret.
 /// Never infer the backend solely from a filename or requested -flto flag.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkCodegen {
     Native,
     Gcc,
@@ -425,10 +425,32 @@ pub(super) fn discover(
                 )
         })
     {
+        debug!(
+            "link relocation rejected: backend={}, opaque driver={}, compilation tools={:?}, generated={:?}, inputs={:?}, opaque closure={}, cwd={:?}, path-observing args={:?}",
+            driver.native_elf_linker,
+            driver.opaque_driver,
+            driver.compilation.tools,
+            driver.compilation.generated,
+            driver.compilation.inputs,
+            closure.paths.opaque,
+            capture.cwd,
+            capture
+                .arguments
+                .iter()
+                .chain(&driver.arguments)
+                .filter(|arg| observes_execution_path(arg))
+                .collect::<Vec<_>>()
+        );
         return None;
     }
     let (relatives, absolute) = observed_path_roles(closure, capture, environment)?;
-    let root = anchor(&capture.cwd, relatives)?;
+    let root = anchor(&capture.cwd, relatives.clone()).or_else(|| {
+        debug!(
+            "link relocation rejected: relative path geometry {:?}",
+            relatives
+        );
+        None
+    })?;
     // Unrewritten absolute operands (including paths in script data) must
     // not point into the relocated tree. Avoid collisions with our logical
     // namespace or a caller-selected toolchain inside the moving tree.
@@ -455,6 +477,10 @@ pub(super) fn discover(
             .any(|path| contains_path(path, &root) && !closure.files.contains(path))
         || closure.outputs.iter().any(|path| !safe_output_parent(path))
     {
+        debug!(
+            "link relocation rejected: path collision under {root:?}; absolute={absolute:?}; opened={:?}; outputs={:?}",
+            driver.discovery.opened_files, closure.outputs
+        );
         return None;
     }
     // A literal path can also occur in a non-path option or environment
@@ -467,6 +493,7 @@ pub(super) fn discover(
         .chain(environment.values())
         .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
     {
+        debug!("link relocation rejected: literal reference to {root:?}");
         return None;
     }
     // The selected backend and its complete input closure must support
@@ -480,8 +507,10 @@ pub(super) fn discover(
                     .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))
         })
     {
+        debug!("link relocation rejected: object or dynamic input observes path under {root:?}");
         return None;
     }
+    debug!("link relocation selected {root:?}");
     Some(root)
 }
 

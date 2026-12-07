@@ -88,7 +88,7 @@ pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
         .arg("--start-server")
         .env(
             "SCCACHE_LOG",
-            "warn,sccache::compiler::rust=debug,sccache::compiler::c=debug",
+            "warn,sccache::compiler::rust=debug,sccache::compiler::c=debug,sccache::compiler::native::link_inputs=debug",
         )
         .env("SCCACHE_ERROR_LOG", cfg_path.with_extension("log"))
         .env("SCCACHE_CONF", cfg_path)

@@ -281,13 +281,22 @@ its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
 by arbitrary extension code, rather than treating every tool-selection or
-forwarding argument as an extension. For ordinary GCC and Clang source actions,
+forwarding argument as an extension. Ordinary GCC and Clang drivers omit
+build-system tool selectors (`AS`, `LD`, `AR`, `NM`, `RANLIB`) from their
+execution environment and cache identity; actual tool search and selection
+remain inputs, as does `MAKE` for GCC LTO. For ordinary GCC and Clang source actions,
 implicit macro values (`-DNAME`) use their canonical explicit spelling
 (`-DNAME=1`) in both the key and the worker command, including compiler-recorded
 command-line metadata and verbose diagnostics. Separated macro operands are
 canonicalized too, including function-like and extended names. Recording does
 not prevent independent object output relocation. Linker diagnostic traces,
 statistics and map displays may report the logical worker namespace.
+
+For standalone and preprocessed assembly, target switches are reduced only
+when the actual compiler driver selects the same assembler executable, full
+stage arguments and diagnostic policy. The original source preprocessing and
+its output remain unchanged, so target-defined macros still affect identity.
+Verified driver queries use the existing probe memo rather than a second cache.
 
 Equivalent optimization/debug options use canonical frontend arguments.
 The default diagnostic option-name display is implicit; repeated explicit

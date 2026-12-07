@@ -611,9 +611,15 @@ impl LinkInputs {
         // If any literal dependency prevents relocation, keep the original
         // command, not the rewritten spelling in a physical execution root.
         let candidate_driver = driver::DriverPlan::discover_direct(self, candidate, None)?;
-        if self.preserve_direct_search(&candidate_driver, candidate)?
-            || !relocation::equivalent_driver_arguments(original, &candidate_driver, &capture.cwd)?
-        {
+        if self.preserve_direct_search(&candidate_driver, candidate)? {
+            debug!("relative link candidate requires physical search environment");
+            return Ok(None);
+        }
+        if !relocation::equivalent_driver_arguments(original, &candidate_driver, &capture.cwd)? {
+            debug!(
+                "relative link candidate driver differs: original={:?}, candidate={:?}",
+                original.arguments, candidate_driver.arguments
+            );
             return Ok(None);
         }
         let original_closure =
@@ -625,6 +631,7 @@ impl LinkInputs {
             &|_| false,
         )?;
         if !original_closure.same_selection(&candidate_closure) {
+            debug!("relative link candidate selected different input closure");
             return Ok(None);
         }
         let plan = self.prepare_mappings(
@@ -947,9 +954,16 @@ impl LinkInputs {
         closure.files.iter().all(|path| {
             closure.paths.scripts.contains(path)
                 || closure.opaque_files.contains(path)
-                || self
-                    .physical(path)
-                    .is_ok_and(|path| relocation::relocatable_input(&path, backend))
+                || self.physical(path).is_ok_and(|path| {
+                    let matched = relocation::relocatable_input(&path, backend);
+                    if !matched {
+                        debug!(
+                            "link relocation backend {backend:?} rejected input {}",
+                            path.display()
+                        );
+                    }
+                    matched
+                })
         })
     }
 

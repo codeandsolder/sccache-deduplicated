@@ -239,8 +239,8 @@ impl CompileObserver {
             result = crate::server::activity::scope(&self.activity, work) => {
                 // Short invocations finish before the first heartbeat. Send
                 // the complete timeline, not just its last observed phase.
-                if result.is_err() {
-                    self.activity.outcome(crate::server::activity::TraceOutcome::Failed);
+                if let Err(error) = &result {
+                    self.activity.failed(&format!("{error:#}"));
                 }
                 let _ = finish.send(());
                 if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), report).await, Ok(Ok(()))) {
@@ -260,9 +260,14 @@ impl CompileObserver {
                 _ = ticker.tick() => false,
                 _ = &mut finished => true,
             };
-            let observation = self.activity.snapshot();
+            let observation = Box::new(self.activity.snapshot());
+            let request = if done {
+                Request::ObserveFinished(observation, self.activity.terminal())
+            } else {
+                Request::ObservePhase(observation)
+            };
             let response = connection_task(Arc::clone(&self.connection), move |connection| {
-                connection.request(Request::ObservePhase(Box::new(observation)))
+                connection.request(request)
             })
             .await?;
             ensure!(
