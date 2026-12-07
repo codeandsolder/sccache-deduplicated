@@ -9317,6 +9317,164 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     Ok(())
 }
 
+// Explicitly reproducible script fixture. This qualifies the existing
+// generic action contract, not arbitrary build.rs purity or automatic
+// relocation of host paths.
+const EXACT_SCRIPT: &str = r#"
+set -eu
+IFS= read -r value < input
+if test -e optional; then exit 7; fi
+printf '%s%s' "$PREFIX" "$value" > out/generated.rs
+/usr/bin/ln out/generated.rs out/alias.rs
+/usr/bin/ln -s generated.rs out/link.rs
+/usr/bin/touch -d @12345 out/generated.rs
+/usr/bin/touch -h -d @12345 out/link.rs
+/usr/bin/touch -d @12345 out
+printf 'cargo::rustc-env=GENERATED=%s/generated.rs\n' "$OUT_DIR"
+printf 'script diagnostic\n' >&2
+"#;
+
+fn exact_script_spec(
+    root: &sccache::build_runtime::PreparedTree,
+    source: &sccache::build_runtime::PreparedTree,
+) -> Result<ExecutionSpec> {
+    let mut spec = assembler_fixture_spec(root, source)?;
+    spec.command = CommandSpec {
+        umask: 0o027,
+        stdin: None,
+        executable: BuildPath::new(b"/usr/bin/sh".to_vec())?,
+        arguments: vec![b"-c".to_vec(), EXACT_SCRIPT.as_bytes().to_vec()],
+        cwd: BuildPath::new(b"/src".to_vec())?,
+        environment: BTreeMap::from([
+            (b"PREFIX".to_vec(), b"generated ".to_vec()),
+            (b"OUT_DIR".to_vec(), b"/src/out".to_vec()),
+            (b"LC_ALL".to_vec(), b"C".to_vec()),
+        ]),
+    };
+    spec.outputs = BTreeMap::from([(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/src/out".to_vec())?,
+            required: true,
+            kind: sccache_build::OutputKind::Tree,
+        },
+    )]);
+    Ok(spec)
+}
+
+fn capture_exact_directory(path: &Path) -> Result<sccache::build_runtime::PreparedTree> {
+    sccache::build_runtime::PreparedTree::capture_directory(
+        &File::open(path)?,
+        &mut || Ok(()),
+        |_, _| Ok(None),
+    )
+}
+
+fn exact_script_oracle(
+    root: &Path,
+) -> Result<(sccache::build_runtime::PreparedTree, std::process::Output)> {
+    use std::os::unix::process::CommandExt as _;
+    fs::create_dir_all(root.join("out"))?;
+    set_fixture_metadata(&root.join("out"), 12345, 0o755)?;
+    fs::write(root.join("input"), b"fixture\n")?;
+    let mut command = Command::new("/usr/bin/sh");
+    command
+        .args(["-c", EXACT_SCRIPT])
+        .current_dir(root)
+        .env_clear()
+        .envs([
+            ("PREFIX", "generated "),
+            ("OUT_DIR", "/src/out"),
+            ("LC_ALL", "C"),
+        ]);
+    // SAFETY: set the independent reference process's mask before exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "local script fixture failed: {:?}",
+        output
+    );
+    Ok((capture_exact_directory(&root.join("out"))?, output))
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
+fn native_exact_script_replays_verified_tree_and_diagnostics() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let mut discovery = ToolchainPackageBuilder::new();
+    for executable in ["/usr/bin/sh", "/usr/bin/ln", "/usr/bin/touch"] {
+        discovery.add_executable_and_deps(executable.into(), &[], Path::new("/"))?;
+    }
+    let toolchain = discovery.into_native_mapping()?.prepare()?;
+    let source = root.join("script-source");
+    fs::create_dir_all(source.join("out"))?;
+    set_fixture_metadata(&source.join("out"), 12345, 0o755)?;
+    fs::write(source.join("input"), b"fixture\n")?;
+    let input = capture_exact_directory(&source)?;
+    let spec = exact_script_spec(&toolchain, &input)?;
+    let (reference, expected) = exact_script_oracle(&root.join("oracle"))?;
+    let destination = root.join("script-generated");
+    let destinations = BTreeMap::from([("generated".into(), destination.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let inputs = [toolchain, input];
+    let cold = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(cold.source, NativeBuildSource::Worker(fleet.worker_id));
+    let manifest = cold.manifest.context("missing script result")?;
+    let Artifact::Tree(generated) = &manifest.outputs["generated"] else {
+        anyhow::bail!("missing exact generated tree");
+    };
+    assert_eq!(generated, reference.manifest());
+    assert_eq!(cold.output.stdout, expected.stdout);
+    assert_eq!(cold.output.stderr, expected.stderr);
+    assert_eq!(capture_exact_directory(&destination)?.id(), reference.id());
+    fs::remove_dir_all(&destination)?;
+    let replay = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(replay.source, NativeBuildSource::Hit);
+    assert_eq!(replay.manifest.as_ref(), Some(&manifest));
+    assert_eq!(replay.output.stdout, expected.stdout);
+    assert_eq!(replay.output.stderr, expected.stderr);
+    assert_eq!(capture_exact_directory(&destination)?.id(), reference.id());
+
+    // A changed environment is a different action; it must not replay old
+    // generated files, even though all filesystem inputs are identical.
+    fs::remove_dir_all(&destination)?;
+    let mut changed = spec;
+    changed
+        .command
+        .environment
+        .insert(b"PREFIX".to_vec(), b"changed ".to_vec());
+    let result = client.run_action(&changed, &inputs, &destinations, &policy)?;
+    assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
+    assert_eq!(
+        fs::read(destination.join("generated.rs"))?,
+        b"changed fixture"
+    );
+    // A newly present negative dependency is part of the exact source tree.
+    fs::remove_dir_all(&destination)?;
+    fs::write(source.join("optional"), b"present")?;
+    let next = capture_exact_directory(&source)?;
+    let failed = exact_script_spec(&inputs[0], &next)?;
+    let failure = client.run_action(&failed, &[inputs[0].clone(), next], &destinations, &policy)?;
+    assert_eq!(failure.output.status.code(), Some(7));
+    assert!(failure.manifest.is_none());
+    assert!(!destination.exists());
+    Ok(())
+}
+
 fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtime::PreparedTree; 2])>
 {
     let mut discovery = ToolchainPackageBuilder::new();

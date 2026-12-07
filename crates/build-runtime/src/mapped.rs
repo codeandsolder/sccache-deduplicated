@@ -5,12 +5,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::File,
     io::{Cursor, Read},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
+use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, openat, openat2};
 
 use crate::source::{metadata, unchanged};
 
@@ -408,7 +409,12 @@ fn prepare_cached_files(
             Ok((
                 destination,
                 policy,
-                PreparedFile { path, stat, mature },
+                PreparedFile {
+                    path,
+                    root: None,
+                    stat,
+                    mature,
+                },
                 file,
             ))
         })
@@ -461,7 +467,16 @@ fn prepare_file(
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
-        add_file_source(sources, blob, PreparedFile { path, stat, mature });
+        add_file_source(
+            sources,
+            blob,
+            PreparedFile {
+                path,
+                root: None,
+                stat,
+                mature,
+            },
+        );
     }
     Ok(TreeEntry::File { blob, metadata })
 }
@@ -483,7 +498,7 @@ fn add_file_source(
                 primary,
                 alternatives,
             } = entry.get_mut()
-                && primary.path != file.path
+                && !primary.same_location(&file)
             {
                 alternatives.push(file);
             }
@@ -591,14 +606,7 @@ impl PinnedInput {
     /// # Errors
     /// Returns an error for inaccessible data or a changed inode.
     pub fn open_data(&self) -> Result<File> {
-        let file = File::from(openat(
-            CWD,
-            crate::source::descriptor_path(&self.file),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?);
-        unchanged(&self.version, &regular_source_stat(&file)?)?;
-        Ok(file)
+        crate::source::open_pinned_data(&self.file, &self.version)
     }
 }
 
@@ -614,8 +622,12 @@ fn open_source(path: &Path) -> Result<(File, Stat)> {
 }
 
 fn hash_open_source(file: &File, stat: &Stat) -> Result<BlobRef> {
+    hash_source(file, stat, file)
+}
+
+fn hash_source(file: &File, stat: &Stat, reader: impl Read) -> Result<BlobRef> {
     let size = u64::try_from(stat.st_size)?;
-    let mut reader = file.take(size.checked_add(1).context("mapped file length overflow")?);
+    let mut reader = reader.take(size.checked_add(1).context("mapped file length overflow")?);
     let mut hash = blake3::Hasher::new();
     hash.update_reader(&mut reader)?;
     ensure!(reader.limit() == 1, "file size changed during capture");
@@ -629,12 +641,33 @@ fn hash_open_source(file: &File, stat: &Stat) -> Result<BlobRef> {
 #[derive(Clone)]
 struct PreparedFile {
     path: PathBuf,
+    // One shared root descriptor, not one held descriptor per file.
+    root: Option<Arc<File>>,
     stat: Stat,
     mature: bool,
 }
 
 impl PreparedFile {
+    fn same_location(&self, other: &Self) -> bool {
+        self.path == other.path
+            && match (&self.root, &other.root) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     fn open(&self) -> Result<File> {
+        if let Some(root) = &self.root {
+            let pinned = File::from(openat2(
+                root.as_ref(),
+                &self.path,
+                OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            )?);
+            return crate::source::open_pinned_data(&pinned, &self.stat);
+        }
         let (file, current) = open_source(&self.path)?;
         unchanged(&self.stat, &current)?;
         Ok(file)
@@ -678,6 +711,65 @@ pub struct PreparedTree {
 }
 
 impl PreparedTree {
+    /// Capture the exact topology and metadata of a quiescent directory.
+    /// The original directory remains pinned; only missing content is reopened
+    /// beneath it for transfer. The resolver may supply independently
+    /// authorized retained content without opening its data.
+    ///
+    /// The caller must keep the captured source quiescent (or use a real
+    /// snapshot), and authenticate all returned references before admission.
+    /// The resolver receives a path relative to the pinned directory.
+    /// # Errors
+    /// Unsupported entries, changed sources, cancellation, invalid metadata,
+    /// or inconsistent retained content are rejected.
+    pub fn capture_directory(
+        directory: &File,
+        check: &mut crate::Checkpoint<'_>,
+        mut resolve: impl FnMut(
+            &PinnedInput,
+            &TreePath,
+        ) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
+    ) -> Result<Self> {
+        let root = Arc::new(directory.try_clone()?);
+        let mut sources = BTreeMap::new();
+        let mut references = BTreeMap::new();
+        let manifest =
+            crate::source::capture_tree(root.as_ref(), check, |path, file, stat, check| {
+                let input = PinnedInput::from_observation(file, *stat);
+                if let Some((blob, provider)) = resolve(&input, path)? {
+                    ensure!(blob.size == input.size()?, "referenced file length changed");
+                    input.verify()?;
+                    add_reference(&mut references, blob, provider)?;
+                    Ok(blob)
+                } else {
+                    let data = input.open_data()?;
+                    let blob = hash_source(
+                        &data,
+                        stat,
+                        crate::checkpoint::CheckedReader::new(&data, check),
+                    )?;
+                    add_file_source(
+                        &mut sources,
+                        blob,
+                        PreparedFile {
+                            path: PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
+                            root: Some(Arc::clone(&root)),
+                            stat: *stat,
+                            mature: input.mature,
+                        },
+                    );
+                    Ok(blob)
+                }
+            })?;
+        let id = manifest.id()?;
+        Ok(Self {
+            id,
+            manifest: Arc::new(manifest),
+            sources: Arc::new(sources),
+            references: Arc::new(references),
+        })
+    }
+
     /// Prepare an existing manifest using only an explicitly leased source.
     /// # Errors
     /// Returns an error for invalid topology or inconsistent content.
@@ -896,6 +988,114 @@ mod tests {
         io::Read,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn exact_directory_capture_preserves_tree_and_pins_source_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("input");
+        fs::create_dir_all(root.join("nested"))?;
+        fs::write(root.join("nested/file"), b"original")?;
+        fs::hard_link(root.join("nested/file"), root.join("nested/link"))?;
+        symlink("missing", root.join("dangling"))?;
+        fs::set_permissions(root.join("nested"), fs::Permissions::from_mode(0o750))?;
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345);
+        File::open(root.join("nested/file"))?
+            .set_times(fs::FileTimes::new().set_modified(stamp))?;
+        let pinned = File::open(&root)?;
+        let prepared = PreparedTree::capture_directory(&pinned, &mut || Ok(()), |_, _| Ok(None))?;
+        let manifest = prepared.manifest();
+        let file = TreePath::new(b"nested/file".to_vec())?;
+        let link = TreePath::new(b"nested/link".to_vec())?;
+        assert_eq!(manifest.entries[&link], TreeEntry::Hardlink(file.clone()));
+        let TreeEntry::File { blob, metadata } = manifest.entries[&file] else {
+            anyhow::bail!("missing regular file");
+        };
+        assert_eq!(metadata.modified.seconds, 12345);
+        assert!(
+            matches!(manifest.entries[b"dangling".as_slice()], TreeEntry::Symlink { ref target, .. } if target == b"missing")
+        );
+        assert!(
+            matches!(manifest.entries[b"nested".as_slice()], TreeEntry::Directory(metadata) if metadata.mode == 0o750)
+        );
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let captured = store.capture_tree(&root)?;
+        assert_eq!(prepared.id(), captured.id());
+        let moved = temp.path().join("moved");
+        fs::rename(&root, &moved)?;
+        fs::create_dir_all(root.join("nested"))?;
+        fs::write(root.join("nested/file"), b"replacement")?;
+        let mut bytes = Vec::new();
+        prepared.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"original");
+        fs::rename(moved.join("nested"), moved.join("other"))?;
+        symlink("other", moved.join("nested"))?;
+        assert!(prepared.open_blob(blob.id).is_err());
+        fs::remove_file(moved.join("nested"))?;
+        fs::rename(moved.join("other"), moved.join("nested"))?;
+        fs::write(moved.join("nested/file"), b"modified length")?;
+        assert!(prepared.open_blob(blob.id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_capture_resolves_references_without_opening_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("retained"), b"data")?;
+        let pinned = File::open(temp.path())?;
+        let blob = BlobRef {
+            id: ContentId::of(b"data"),
+            size: 4,
+        };
+        let provider = ReferenceBlobProvider::retained(crate::wire::Ticket([3; 32]), |_| {
+            Ok(Box::new(Cursor::new(b"data")))
+        });
+        let prepared = PreparedTree::capture_directory(&pinned, &mut || Ok(()), |input, path| {
+            assert_eq!(path.as_bytes(), b"retained");
+            assert!(rustix::fs::fcntl_getfl(input.file())?.contains(OFlags::PATH));
+            Ok(Some((blob, provider.clone())))
+        })?;
+        assert!(prepared.open_local_source(blob.id).is_err());
+        assert_eq!(
+            prepared.retained_sessions(blob).collect::<Vec<_>>(),
+            vec![crate::wire::Ticket([3; 32])]
+        );
+        let mut bytes = Vec::new();
+        prepared.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"data");
+        assert!(
+            PreparedTree::capture_directory(&pinned, &mut || Ok(()), |_, _| Ok(Some((
+                BlobRef { size: 5, ..blob },
+                provider.clone()
+            ))))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_capture_cancels_during_content_hashing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("large"), vec![7; 2 * 1024 * 1024])?;
+        let pinned = File::open(temp.path())?;
+        let hashing = std::cell::Cell::new(false);
+        let calls = std::cell::Cell::new(0);
+        let result = PreparedTree::capture_directory(
+            &pinned,
+            &mut || {
+                if hashing.get() {
+                    calls.set(calls.get() + 1);
+                    ensure!(calls.get() < 3, "cancel content hash");
+                }
+                Ok(())
+            },
+            |_, _| {
+                hashing.set(true);
+                Ok(None)
+            },
+        );
+        assert!(result.is_err_and(|error| error.to_string().contains("cancel content hash")));
+        Ok(())
+    }
 
     #[test]
     fn input_descriptor_keeps_identity_after_path_replacement() -> Result<()> {

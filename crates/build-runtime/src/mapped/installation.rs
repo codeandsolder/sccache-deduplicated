@@ -262,7 +262,7 @@ impl InstallationCatalog {
                 continue;
             };
             for captured in std::iter::once(primary).chain(alternatives) {
-                if !captured.mature {
+                if !captured.mature || captured.root.is_some() {
                     continue;
                 }
                 let resolved = captured.path.canonicalize()?;

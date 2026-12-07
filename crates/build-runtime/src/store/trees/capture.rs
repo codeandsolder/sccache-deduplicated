@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fs::File, path::Path};
 
 use anyhow::{Result, ensure};
-use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
+use rustix::fs::{CWD, Mode, OFlags, Stat, fstat, openat};
 
 use crate::source::unchanged;
 use crate::{NativeStore, StagedBlob, TreeLease};
@@ -38,17 +38,14 @@ impl NativeStore {
 }
 
 pub(super) fn capture_regular(store: &NativeStore, file: &File, stat: &Stat) -> Result<StagedBlob> {
-    ensure!(
-        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
-        "capture source is not a regular file"
-    );
+    let file = crate::source::open_pinned_data(file, stat)?;
     let size = u64::try_from(stat.st_size)?;
     let blob = store.stage_compressed_inner(
-        file,
+        &file,
         Some(size),
         crate::store::space::StageBudget::new(store),
     )?;
-    unchanged(stat, &fstat(file)?)?;
+    unchanged(stat, &fstat(&file)?)?;
     ensure!(
         blob.reference().size == size,
         "file size changed during capture"
