@@ -63,6 +63,7 @@ platform_contract = "$platform"
 request_timeout_secs = 120
 build_timeout_secs = 1800
 renewal_interval_secs = 15
+scheduler_recovery_state = "/run/sccache-shared/scheduler-state"
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 EOF
