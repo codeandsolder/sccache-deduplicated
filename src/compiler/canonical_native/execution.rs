@@ -39,6 +39,9 @@ impl ExecutionProjection {
         if path.is_absolute() {
             for map in self.maps.iter().rev() {
                 if let Ok(suffix) = path.strip_prefix(&map.physical) {
+                    if suffix.as_os_str().is_empty() {
+                        return Some(map.canonical.clone());
+                    }
                     return Path::new(&map.canonical)
                         .join(suffix)
                         .to_str()
@@ -60,10 +63,15 @@ impl ExecutionProjection {
                 .strip_prefix(option)
                 .and_then(|value| value.split_once('='))
             {
-                let mut mapped = self.path(Path::new(source))?;
-                if source.ends_with('/') && !mapped.ends_with('/') {
-                    mapped.push('/');
-                }
+                // GCC/Clang prefix operands are lexical strings. In
+                // particular ROOT and ROOT/ have different replacement
+                // semantics; a Path::join of an empty suffix can add '/'.
+                let mapped = self.maps.iter().rev().find_map(|map| {
+                    source
+                        .strip_prefix(&map.physical)
+                        .map(|suffix| format!("{}{suffix}", map.canonical))
+                });
+                let mapped = mapped.as_deref().unwrap_or(source);
                 return Some(format!("{option}{mapped}={destination}"));
             }
         }
@@ -385,4 +393,47 @@ pub(in crate::compiler) fn expected_preprocessing(
     PreprocessedAnalysis::new(bytes, Some(paths), true)
         .key_bytes
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_prefix_map_preserves_exact_source_spelling() -> Result<()> {
+        let paths = NativeSourcePaths {
+            debug_only: true,
+            explicit_prefix_maps: true,
+            maps: vec![PrefixMap {
+                physical: "/physical/project".into(),
+                canonical: "/canonical/worker".into(),
+            }],
+        };
+        let projection = ExecutionProjection::new(&paths);
+        let original = [
+            "-ffile-prefix-map=/physical/project=/source",
+            "-fdebug-prefix-map=/physical/project/=/debug/",
+            "-fmacro-prefix-map=/physical/project/file.c=unit.c",
+        ]
+        .map(OsString::from);
+        let projected = projection.arguments(
+            &original
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )?;
+        assert_eq!(
+            projected,
+            [
+                "-ffile-prefix-map=/canonical/worker=/source",
+                "-fdebug-prefix-map=/canonical/worker/=/debug/",
+                "-fmacro-prefix-map=/canonical/worker/file.c=unit.c",
+            ]
+        );
+        assert_eq!(
+            projection.path(Path::new("/physical/project")).as_deref(),
+            Some("/canonical/worker")
+        );
+        Ok(())
+    }
 }
