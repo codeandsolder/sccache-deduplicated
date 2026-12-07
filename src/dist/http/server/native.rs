@@ -473,7 +473,22 @@ where
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
-    let maintenance_gate = Arc::downgrade(&gate);
+    spawn_maintenance(maintenance, &gate)?;
+    thread::Builder::new()
+        .name("native-cache-http".into())
+        .spawn(move || {
+            if let Err(error) = server.run() {
+                error!("native cache HTTPS listener terminated: {error:#}");
+            }
+        })?;
+    Ok((bound, retained_sessions, gate))
+}
+
+fn spawn_maintenance(
+    maintenance: std::sync::Weak<NativeSessions>,
+    gate: &Arc<MaintenanceGate>,
+) -> Result<()> {
+    let maintenance_gate = Arc::downgrade(gate);
     thread::Builder::new()
         .name("native-cache-maintenance".into())
         .spawn(move || {
@@ -493,14 +508,7 @@ where
                 thread::sleep(Duration::from_secs(1));
             }
         })?;
-    thread::Builder::new()
-        .name("native-cache-http".into())
-        .spawn(move || {
-            if let Err(error) = server.run() {
-                error!("native cache HTTPS listener terminated: {error:#}");
-            }
-        })?;
-    Ok((bound, retained_sessions, gate))
+    Ok(())
 }
 
 /// Unknown operations stay in the bulk lane; only the enumerated protocol

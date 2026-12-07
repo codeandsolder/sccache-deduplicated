@@ -548,6 +548,20 @@ fn fixture_worker_state(
     ))
 }
 
+fn fixture_enrollment(
+    authority: EnrollmentAuthority,
+    worker: ServerId,
+) -> Arc<SchedulerEnrollment> {
+    Arc::new(SchedulerEnrollment::new(
+        authority,
+        move |role, id, _, token| match role {
+            Role::Client => token == "client-token",
+            Role::Worker => id == worker && token == "worker-token",
+            Role::Scheduler => false,
+        },
+    ))
+}
+
 fn with_native_service(
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
@@ -563,14 +577,7 @@ fn with_native_service(
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
-    let enrollment = Arc::new(SchedulerEnrollment::new(
-        authority,
-        move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => id == worker && token == "worker-token",
-            Role::Scheduler => false,
-        },
-    ));
+    let enrollment = fixture_enrollment(authority, worker);
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
     let sources = Arc::new(Mutex::new(BTreeMap::<ContentId, Vec<BlobSource>>::new()));
@@ -640,16 +647,18 @@ fn with_native_service(
             reject_schedule: worker_state.reject_schedule,
             pause_schedule: worker_state.pause_schedule,
             pause_owner: worker_state.pause_owner,
-            maintenance,
+            maintenance: Arc::clone(&maintenance),
             maintenance_marker,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
+        drop(endpoint);
         let _ = stop_peer.send(());
         peer_handle
             .join()
             .map_err(|_| anyhow::anyhow!("worker peer test listener panicked"))??;
         outcome
     })();
+    drop(maintenance);
     let _ = stop.send(());
     handle
         .join()
