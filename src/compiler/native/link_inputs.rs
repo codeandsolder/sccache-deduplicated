@@ -226,12 +226,47 @@ pub(super) struct LinkInputs {
 fn combined_driver_outputs(
     mut auxiliary: auxiliary::AuxiliaryOutputs,
     link_outputs: BTreeSet<PathBuf>,
+    information_exit: bool,
     compile_outputs: BTreeSet<PathBuf>,
 ) -> auxiliary::AuxiliaryOutputs {
-    for path in link_outputs.into_iter().chain(compile_outputs) {
+    // Information-exit linker invocations can succeed without creating a
+    // linked artifact. Still capture any actual side effects (LLD can
+    // produce --reproduce archives), and never weaken compiler-stage
+    // output requirements for compound driver actions.
+    for path in link_outputs {
+        auxiliary.file(path, !information_exit);
+    }
+    for path in compile_outputs {
         auxiliary.file(path, true);
     }
     auxiliary
+}
+
+#[test]
+fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
+    let path = PathBuf::from;
+    let outputs = || {
+        [path("program"), path("map"), path("overlap")]
+            .into_iter()
+            .collect()
+    };
+    let result = combined_driver_outputs(
+        auxiliary::AuxiliaryOutputs::default(),
+        outputs(),
+        true,
+        [path("overlap"), path("object.o")].into_iter().collect(),
+    );
+    assert!(!result.files[&path("program")].required);
+    assert!(!result.files[&path("map")].required);
+    assert!(result.files[&path("overlap")].required);
+    assert!(result.files[&path("object.o")].required);
+    let result = combined_driver_outputs(
+        auxiliary::AuxiliaryOutputs::default(),
+        outputs(),
+        false,
+        BTreeSet::new(),
+    );
+    assert!(result.files.values().all(|file| file.required));
 }
 
 /// The same normalized assignments drive relocation and actual execution.
@@ -854,6 +889,7 @@ impl LinkInputs {
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
                 closure.outputs,
+                closure.information_exit,
                 driver.compilation.outputs,
             ),
             links: driver.links,

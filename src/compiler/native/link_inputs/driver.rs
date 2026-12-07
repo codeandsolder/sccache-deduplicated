@@ -540,6 +540,16 @@ impl DriverPlan {
             Vec::new()
         };
         let coff = coff_linker(flavor, &linker, &arguments);
+        let information = if coff {
+            closure::InformationOptions::Unknown
+        } else {
+            match plugin_loader {
+                PluginLoader::Bfd => closure::InformationOptions::Bfd,
+                PluginLoader::Gold => closure::InformationOptions::Gold,
+                PluginLoader::Ignored => closure::InformationOptions::Lld,
+                PluginLoader::Deferred => closure::InformationOptions::Unknown,
+            }
+        };
         Ok(Self {
             arguments,
             links: true,
@@ -551,6 +561,7 @@ impl DriverPlan {
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,
+                information,
                 coff,
                 coff_library_path: coff_library_path(capture),
                 native,

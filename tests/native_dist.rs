@@ -6038,6 +6038,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     let verbose_link = run(cc, &["-v", "main.c", "value.c", "-o", "verbose-link"], None)?;
     assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
     assert!(Command::new(cwd.join("verbose-link")).status()?.success());
+    verify_linker_information(fixture, cc)?;
     verify_guarded_assembly(fixture, cc)?;
     verify_compound_driver(fixture, cc)?;
     verify_rust_stream_delivery(fixture)?;
@@ -6048,6 +6049,48 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         stats.dist_compiles.values().sum::<usize>() >= 10,
         "{stats:?}"
     );
+    Ok(())
+}
+
+// Meson probes the linker using the actual compiler driver, including
+// forwarded options, not by executing the linker directly. These are native
+// actions whose successful result may contain streams but no linked file.
+fn verify_linker_information(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("query-libs"))?;
+    let args = ["-Wl,--version", "-Lquery-libs"];
+    let first = fixture.run(cc, &args, None)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    assert!(!first.stdout.is_empty());
+    assert!(!cwd.join("a.out").exists());
+    let hit = fixture.run(cc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(first.stdout, hit.stdout);
+    assert!(!cwd.join("a.out").exists());
+
+    // Absence of an optional artifact must not replace a caller-owned file.
+    fs::write(cwd.join("existing-query"), b"keep original bytes")?;
+    let args = ["-Xlinker", "--version", "-o", "existing-query"];
+    let result = fixture.run(cc, &args, None)?;
+    action_report(&result)?;
+    assert_eq!(
+        fs::read(cwd.join("existing-query"))?,
+        b"keep original bytes"
+    );
+    let help = fixture.run(cc, &["-Wl,--help", "-o", "help-output"], None)?;
+    action_report(&help)?;
+    assert!(!help.stdout.is_empty());
+    assert!(!cwd.join("help-output").exists());
+
+    // A non-terminating linker version flag must still capture a real link.
+    let link = fixture.run(
+        cc,
+        &["-Wl,-v", "main.c", "value.c", "-o", "linker-verbose"],
+        None,
+    )?;
+    action_report(&link)?;
+    assert!(Command::new(cwd.join("linker-verbose")).status()?.success());
     Ok(())
 }
 
