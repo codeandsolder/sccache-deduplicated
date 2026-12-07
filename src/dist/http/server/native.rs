@@ -443,24 +443,12 @@ where
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
-    let marker = scheduler
-        .maintenance_drain_file()
-        .map(std::path::Path::to_path_buf);
-    let status_scheduler = Arc::clone(&scheduler);
-    let name_scheduler = Arc::clone(&scheduler);
-    let gate = MaintenanceGate::new(
-        Arc::clone(&sessions),
-        marker,
-        move || Ok(status_scheduler.handle_status()?.in_progress),
-        move |frozen| scheduler.set_maintenance_frozen(frozen),
-    );
+    let gate = MaintenanceGate::for_scheduler(Arc::clone(&sessions), Arc::clone(&scheduler));
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
-        worker_name: Arc::new(move |peer| {
-            name_scheduler.handle_get_worker_name(peer).ok().flatten()
-        }),
+        worker_name: Arc::new(move |peer| scheduler.handle_get_worker_name(peer).ok().flatten()),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
         replicate,
