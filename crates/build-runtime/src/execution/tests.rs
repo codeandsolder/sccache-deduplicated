@@ -37,6 +37,10 @@ fn add_parents(entries: &mut BTreeMap<TreePath, TreeEntry>, path: &[u8]) -> Resu
 }
 
 fn shell_root(store: &NativeStore) -> Result<crate::TreeId> {
+    shell_root_with_tools(store, &["/bin/sh"])
+}
+
+fn shell_root_with_tools(store: &NativeStore, tools: &[&str]) -> Result<crate::TreeId> {
     let mut entries = BTreeMap::new();
     for path in [
         b"bin".as_slice(),
@@ -53,19 +57,25 @@ fn shell_root(store: &NativeStore) -> Result<crate::TreeId> {
             TreeEntry::Directory(metadata(0o755)),
         );
     }
-    let mut paths = BTreeMap::from([(PathBuf::from("/bin/sh"), PathBuf::from("bin/sh"))]);
-    let dependencies = Command::new("ldd").arg("/bin/sh").output()?;
-    ensure!(
-        dependencies.status.success(),
-        "cannot determine shell dependencies"
-    );
-    let dependencies = std::str::from_utf8(&dependencies.stdout)?;
-    for line in dependencies.lines() {
-        if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
-            paths.insert(
-                PathBuf::from(path),
-                PathBuf::from(path.strip_prefix('/').context("library path")?),
-            );
+    let mut paths = BTreeMap::new();
+    for tool in tools {
+        paths.insert(
+            PathBuf::from(tool),
+            PathBuf::from(tool.strip_prefix('/').context("tool path")?),
+        );
+        let dependencies = Command::new("ldd").arg(tool).output()?;
+        ensure!(
+            dependencies.status.success(),
+            "cannot determine tool dependencies"
+        );
+        let dependencies = std::str::from_utf8(&dependencies.stdout)?;
+        for line in dependencies.lines() {
+            if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
+                paths.insert(
+                    PathBuf::from(path),
+                    PathBuf::from(path.strip_prefix('/').context("library path")?),
+                );
+            }
         }
     }
     let mut staged = BTreeMap::new();
@@ -1360,5 +1370,112 @@ fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> 
         .expect_err("expired capture");
     assert!(error.to_string().contains("native execution timed out"));
     assert!(capture.files.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(
+        &store,
+        &[
+            "/bin/sh",
+            "/usr/bin/mkdir",
+            "/usr/bin/mkfifo",
+            "/usr/bin/cat",
+        ],
+    )?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"live-link"),
+        br#"set -eu
+printf 'codegen\n' > /tmp/generated
+/usr/bin/mkdir /other/invocation-0
+cd /other/invocation-0
+printf '2\0/tmp/generated\0/out/nested/object\0' > argv
+printf '/src\n' > cwd
+: > environment
+printf '/tmp/generated\0' > existing-paths
+printf '/tmp/generated\0' > resolved-paths
+/usr/bin/mkfifo reply
+exec 3<>reply
+: > complete
+printf '0\n' > /other/requests
+IFS=' ' read -r kind status <&3
+exec 3>&-
+/usr/bin/cat stdout
+/usr/bin/cat stderr >&2
+test "$kind" = exit
+test "$status" = 0
+printf 'post-link\n' >> /out/nested/object
+"#,
+    )?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let mut count = 0;
+    let mut resolve = |request: &LinkRequest, plan: &SandboxPlan, check: &mut Checkpoint<'_>| {
+        count += 1;
+        assert_eq!(
+            request.arguments,
+            [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
+        );
+        let invocation = SandboxInvocation::from_spec(&CommandSpec {
+            executable: BuildPath::new(b"/bin/sh".to_vec())?,
+            arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
+            cwd: request.cwd.clone(),
+            environment: request.environment.clone(),
+            stdin: None,
+            umask: 0o022,
+        })?;
+        let mut result = run_child(
+            plan,
+            Stdio::null(),
+            &invocation,
+            &policy,
+            Instant::now() + Duration::from_secs(10),
+            check,
+        )?;
+        result.stdout.rewind()?;
+        result.stderr.rewind()?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        result.stdout.read_to_end(&mut stdout)?;
+        result.stderr.read_to_end(&mut stderr)?;
+        Ok(LinkReply {
+            status: LinkExit::Code(u8::try_from(
+                result.status.code().context("linker signal")?,
+            )?),
+            stdout,
+            stderr,
+        })
+    };
+    let execution = execute_with_linker(
+        &spec,
+        &store,
+        &policy,
+        &inputs,
+        None,
+        || Ok(()),
+        |_| {},
+        &mut LiveLinker {
+            control,
+            metadata_limit: 4096,
+            max_requests: 1,
+            resolve: &mut resolve,
+        },
+    )?;
+    assert_eq!(count, 1);
+    let result = execution
+        .successful_result()
+        .context("live compiler failed")?;
+    let mut bytes = Vec::new();
+    execution
+        .open_blob(result.outputs["object"].test_file_blob().id)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"codegen\npost-link\n");
     Ok(())
 }

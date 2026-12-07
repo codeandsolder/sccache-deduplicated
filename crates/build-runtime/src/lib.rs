@@ -178,8 +178,8 @@ mod execution;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
-    CapturedExecution, CompilerCgroup, ExecutionPhase, ExecutionPolicy, ExecutionTimings,
-    acquire_execution_inputs, execute,
+    CapturedExecution, CompilerCgroup, ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExit,
+    LinkReply, LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]

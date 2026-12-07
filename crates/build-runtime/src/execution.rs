@@ -37,7 +37,9 @@ use crate::{
 };
 
 mod cgroup;
+mod link_relay;
 pub use cgroup::CompilerCgroup;
+pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 
 /// Worker-local policy, not part of the client-controlled action.
 ///
@@ -785,9 +787,20 @@ impl RunningChild {
         deadline: Instant,
         mut progress: impl FnMut() -> Result<()>,
     ) -> Result<ExitStatus> {
-        // The unreaped child PID cannot be recycled. pidfd readiness wakes
-        // immediately on exit instead of occupying a compiler slot for the
-        // remainder of a 50 ms polling interval.
+        self.wait_with(deadline, &mut progress, None, &mut |_, _| {
+            anyhow::bail!("unexpected linker continuation")
+        })
+    }
+
+    fn wait_with(
+        &mut self,
+        deadline: Instant,
+        progress: &mut Checkpoint<'_>,
+        mut relay: Option<&mut link_relay::LinkRelay>,
+        resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
+    ) -> Result<ExitStatus> {
+        // The unreaped child PID cannot be recycled. Wake on child exit or
+        // linker demand; do not spin or wait a polling interval for a handoff.
         let pidfd = pidfd_open(Pid::from_child(&self.0), PidfdFlags::empty())?;
         loop {
             if let Some(status) = self.0.try_wait()? {
@@ -795,11 +808,29 @@ impl RunningChild {
             }
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
+            if let Some(relay) = relay.as_deref_mut() {
+                while let Some(pending) = relay.next()? {
+                    progress()?;
+                    let reply = resolve(&pending.request, progress)?;
+                    progress()?;
+                    pending.reply(&reply)?;
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
-            let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-            match poll(&mut fds, Some(&interval)) {
+            let result = if let Some(relay) = relay.as_ref() {
+                let notifications = relay.notifications();
+                let mut fds = [
+                    PollFd::new(&pidfd, PollFlags::IN),
+                    PollFd::new(&notifications, PollFlags::IN),
+                ];
+                poll(&mut fds, Some(&interval))
+            } else {
+                let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                poll(&mut fds, Some(&interval))
+            };
+            match result {
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -885,6 +916,65 @@ struct ProcessResult {
     stderr: File,
 }
 
+struct ChildExecution {
+    child: RunningChild,
+    stdout: File,
+    stderr: File,
+    sandbox_status: File,
+}
+
+impl ChildExecution {
+    fn start(
+        plan: &SandboxPlan,
+        stdin: Stdio,
+        invocation: &SandboxInvocation,
+        policy: &ExecutionPolicy,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Self> {
+        let stdout = tempfile::tempfile_in(&policy.scratch)?;
+        let stderr = tempfile::tempfile_in(&policy.scratch)?;
+        let sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
+        check()?;
+        let mut command =
+            plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
+        command
+            .stdin(stdin)
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
+        if let Some(cgroup) = &policy.compiler_cgroup {
+            cgroup.attach(&mut command)?;
+        }
+        let child = RunningChild(command.spawn()?);
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+            sandbox_status,
+        })
+    }
+
+    fn finish(mut self, status: ExitStatus, check: &mut Checkpoint<'_>) -> Result<ProcessResult> {
+        self.sandbox_status.rewind()?;
+        if let Err(error) = crate::sandbox::verify_status(self.sandbox_status, status) {
+            self.stderr.rewind()?;
+            let mut diagnostic = Vec::new();
+            (&mut self.stderr)
+                .take(16 * 1024)
+                .read_to_end(&mut diagnostic)?;
+            return Err(error.context(format!(
+                "Bubblewrap did not complete compiler execution ({status}): {}",
+                String::from_utf8_lossy(&diagnostic)
+            )));
+        }
+        check()?;
+        Ok(ProcessResult {
+            status,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        })
+    }
+}
+
 fn run_child(
     plan: &SandboxPlan,
     stdin: Stdio,
@@ -893,36 +983,48 @@ fn run_child(
     deadline: Instant,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
-    let stdout = tempfile::tempfile_in(&policy.scratch)?;
-    let mut stderr = tempfile::tempfile_in(&policy.scratch)?;
-    let mut sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
-    check()?;
-    let mut command = plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
-    command
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
-    if let Some(cgroup) = &policy.compiler_cgroup {
-        cgroup.attach(&mut command)?;
-    }
-    let mut child = RunningChild(command.spawn()?);
-    let status = child.wait(deadline, &mut *check)?;
-    sandbox_status.rewind()?;
-    if let Err(error) = crate::sandbox::verify_status(sandbox_status, status) {
-        stderr.rewind()?;
-        let mut diagnostic = Vec::new();
-        (&mut stderr).take(16 * 1024).read_to_end(&mut diagnostic)?;
-        return Err(error.context(format!(
-            "Bubblewrap did not complete compiler execution ({status}): {}",
-            String::from_utf8_lossy(&diagnostic)
-        )));
-    }
-    check()?;
-    Ok(ProcessResult {
-        status,
-        stdout,
-        stderr,
-    })
+    let mut execution = ChildExecution::start(plan, stdin, invocation, policy, check)?;
+    let status = execution.child.wait(deadline, &mut *check)?;
+    execution.finish(status, check)
+}
+
+type LinkResolver<'a> =
+    dyn FnMut(&LinkRequest, &SandboxPlan, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
+
+/// A live compiler/linker handoff. The resolver may execute the captured
+/// command against the compiler's existing writable mounts and a separately
+/// verified immutable linker closure. It must not publish the parent action
+/// before that closure has been incorporated into its result identity.
+pub struct LiveLinker<'a> {
+    pub control: BuildPath,
+    pub metadata_limit: u64,
+    pub max_requests: usize,
+    pub resolve: &'a mut LinkResolver<'a>,
+}
+
+fn run_live_child(
+    build: &PreparedBuild,
+    stdin: Stdio,
+    invocation: &SandboxInvocation,
+    policy: &ExecutionPolicy,
+    deadline: Instant,
+    check: &mut Checkpoint<'_>,
+    linker: &mut LiveLinker<'_>,
+) -> Result<ProcessResult> {
+    // The control directory must be an explicitly writable private mount.
+    // The compiler never receives an executor-owned host path.
+    let (point, view) = backing(&build._views, &linker.control)?;
+    let directory = view.writable_path(relative(&linker.control, point)?)?;
+    let mut relay =
+        link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
+    let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
+    let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
+        (linker.resolve)(request, &build.plan, check)
+    };
+    let status = execution
+        .child
+        .wait_with(deadline, check, Some(&mut relay), &mut resolve)?;
+    execution.finish(status, check)
 }
 
 /// Execute one immutable declared build on a worker.
@@ -945,6 +1047,69 @@ pub fn execute(
     budget: Option<StageBudget>,
     mut progress: impl FnMut() -> Result<()>,
     mut phase: impl FnMut(ExecutionPhase),
+) -> Result<CapturedExecution> {
+    execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        &mut phase,
+        None,
+    )
+}
+
+/// Run one live compiler with an explicit linker continuation resolver.
+/// The caller owns the final verified dependency identity and lease; this
+/// execution primitive does not register a cache receipt itself.
+///
+/// # Errors
+/// Invalid declarations, capture/response failures, cancellation, or
+/// compiler sandbox failures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit continuation configuration"
+)]
+pub fn execute_with_linker(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    budget: Option<StageBudget>,
+    mut progress: impl FnMut() -> Result<()>,
+    mut phase: impl FnMut(ExecutionPhase),
+    linker: &mut LiveLinker<'_>,
+) -> Result<CapturedExecution> {
+    ensure!(
+        spec.scratch.contains(&linker.control),
+        "linker control directory is not declared scratch"
+    );
+    execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        &mut phase,
+        Some(linker),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live linker control is independent of normal execution policy"
+)]
+fn execute_inner(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    budget: Option<StageBudget>,
+    progress: &mut dyn FnMut() -> Result<()>,
+    phase: &mut dyn FnMut(ExecutionPhase),
+    linker: Option<&mut LiveLinker<'_>>,
 ) -> Result<CapturedExecution> {
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
@@ -970,28 +1135,40 @@ pub fn execute(
         store,
         deadline,
         last_space: None,
-        progress: &mut progress,
+        progress,
     };
     let mut check = || control.check();
     check()?;
-    let build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
+    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
     let invocation = SandboxInvocation::from_spec(&spec.command)?;
     check()?;
     let preparation = started.elapsed();
     let running = Instant::now();
     phase(ExecutionPhase::Process);
+    let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
     let ProcessResult {
         status,
         stdout,
         stderr,
-    } = run_child(
-        &build.plan,
-        build.stdin,
-        &invocation,
-        policy,
-        deadline,
-        &mut check,
-    )?;
+    } = match linker {
+        Some(linker) => run_live_child(
+            &build,
+            stdin,
+            &invocation,
+            policy,
+            deadline,
+            &mut check,
+            linker,
+        )?,
+        None => run_child(
+            &build.plan,
+            stdin,
+            &invocation,
+            policy,
+            deadline,
+            &mut check,
+        )?,
+    };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
     check()?;
