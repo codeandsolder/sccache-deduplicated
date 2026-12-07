@@ -13,12 +13,41 @@ args=(--locked --workspace --target x86_64-unknown-linux-gnu
 tier="${1:?expected routine or release}"
 case "$tier" in
   routine)
-    # Real external toolchain, large payload, and storage stress tests belong
-    # to the release suite even when implemented as library tests.
+    # Expensive external-toolchain, large-payload and storage stress tests
+    # remain release-only even when implemented as library tests.
     filter='not test(/native_rust_archive_projection_preserves_real_link_outputs|worker_owned_publication_and_verified_client_hit_over_http|async_control_rejects_oversized_response_without_content_length_claim|executable_discovery_is_distinct_from_file_capture|staging_many_blobs_does_not_hold_file_descriptors|mature_compiler_probe_contracts|_benchmark$|(^|::)benchmark_/)'
     # These contracts passed release qualification using prerequisites already
     # installed on the routine runner. Keep other ignored tests release-only.
-    smoke_filter='test(=compiler::c::direct_native_target_preserves_caller_macros) | test(=compiler::c_toolchain::tests::custom_shared_library_selection_survives_search_reconstruction) | test(=discovery::cancelled_discovery_does_not_launch_a_process) | test(=discovery::capture_only_preserves_eof_output_and_status_without_observations) | test(=discovery::cancellation_stops_detached_descendants_after_pipes_close) | test(=discovery::discovery_deadline_and_combined_capture_budget) | test(=discovery::discovery_drains_both_pipes_and_preserves_exit_status) | test(=discovery::normalization_only_preserves_writable_and_excluded_metadata) | test(=discovery::successful_exec_observations_retain_aliases_and_actual_images) | test(=sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces) | test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)'
+    smoke_cases=(
+      compiler::c::direct_native_target_preserves_caller_macros
+      compiler::c::reachable_stage_tests::gcc_execution_inventory_follows_actual_compilation_stages
+      compiler::c_toolchain::tests::custom_shared_library_selection_survives_search_reconstruction
+      compiler::c_toolchain::tests::loader_search_respects_independent_consumer_path_observations
+      compiler::discovery::tests::linker_trace_preserves_executed_alias
+      compiler::discovery::tests::physical_observations_preserve_read_write_aliases_and_exclude_transients
+      compiler::discovery::tests::trace_observes_metadata_only_files_and_actual_caller_environment
+      compiler::dynamic_dependencies::tests::loader_uses_embedded_interpreter_and_relative_needed_path
+      compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
+      compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
+      compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
+      compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
+      discovery::cancellation_stops_detached_descendants_after_pipes_close
+      discovery::cancelled_discovery_does_not_launch_a_process
+      discovery::capture_only_preserves_eof_output_and_status_without_observations
+      discovery::discovery_deadline_and_combined_capture_budget
+      discovery::discovery_drains_both_pipes_and_preserves_exit_status
+      discovery::normalization_only_preserves_writable_and_excluded_metadata
+      discovery::successful_exec_observations_retain_aliases_and_actual_images
+      dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result
+      dist::native::intermediate::tests::generated_result_staging_preserves_lazy_references_and_restrictive_modes
+      intermediate_fs::tests::leased_registry_projection_is_atomic_lazy_and_private
+      intermediate_fs::tests::mounted_reference_can_execute_with_publication_descriptor_still_open
+      intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close
+      sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces
+      sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs
+    )
+    printf -v smoke_filter 'test(=%s) | ' "${smoke_cases[@]}"
+    smoke_filter=${smoke_filter% | }
     ignored=default
     ;;
   archive)

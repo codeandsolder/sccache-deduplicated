@@ -2,8 +2,8 @@
 
 Ordinary main commits and pull requests run strict lint, host/Windows checks,
 duplicate-code checks and the uninstrumented routine Linux test gate. A small
-allowlist of real compiler, process-discovery and sandbox contracts also runs
-from the same routine test binaries. Full distributed compiler, browser and
+allowlist of real compiler, process-discovery, sandbox, FUSE and authenticated
+worker-execution contracts also runs from the same routine test binaries. Full distributed compiler, browser and
 expensive integration tests run during explicit release qualification. Neither
 gate collects coverage.
 Publish an exact CI-verified main revision using the repository's workflow:
