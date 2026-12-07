@@ -856,36 +856,45 @@ impl LinkInputs {
             && self.relocatable_plugin_selection(driver, closure, capture)
     }
 
-    fn prepare_mappings(
+    fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
+        closure.files.iter().all(|path| {
+            closure.paths.scripts.contains(path)
+                || closure.opaque_files.contains(path)
+                || self
+                    .physical(path)
+                    .is_ok_and(|path| relocation::ordinary_input(&path))
+        })
+    }
+
+    fn projected_archive_sources(
         &self,
-        mut driver: driver::DriverPlan,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        generated: &dyn Fn(&Path) -> bool,
+        enabled: bool,
+    ) -> Result<Option<BTreeSet<PathBuf>>> {
+        if enabled
+            && driver.native_elf_linker
+            && closure.paths.archive_projection
+            && driver.compilation.auxiliary.files.is_empty()
+            && driver.compilation.auxiliary.generated_dirs.is_empty()
+            && !driver.compilation.auxiliary.fresh
+        {
+            self.exclusive_archives(driver, closure, generated)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn extend_deferred_lto(
+        &self,
+        driver: &mut driver::DriverPlan,
+        closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
-        generated_paths: &BTreeSet<PathBuf>,
-        preserve_search: bool,
-        relocate_relative: bool,
-        projection: ProjectionRequest,
-    ) -> Result<DirectDriverPlan> {
-        // Captured generated paths are created by rustc itself in the final
-        // action. All other paths have to be resolved in the caller's view.
-        let generated = |path: &Path| {
-            generated_paths.contains(path) || driver.compilation.generated.contains(path)
-        };
-        let closure =
-            self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
-        // Share the section-header proof with link relocation; a large
-        // archive need not be inspected twice just to classify the inputs.
-        let ordinary = std::cell::OnceCell::new();
-        let ordinary_inputs = || {
-            *ordinary.get_or_init(|| {
-                closure.files.iter().all(|path| {
-                    closure.paths.scripts.contains(path)
-                        || closure.opaque_files.contains(path)
-                        || self
-                            .physical(path)
-                            .is_ok_and(|path| relocation::ordinary_input(&path))
-                })
-            })
-        };
+        generated_inputs: bool,
+        ordinary_inputs: &impl Fn() -> bool,
+    ) -> Result<()> {
         // A plugin can claim LTO from an archive, including a thin archive
         // whose members are already part of the closure. Generated or
         // otherwise unclassified inputs cannot prove the plugin inactive.
@@ -894,7 +903,7 @@ impl LinkInputs {
             && let Some(lto) = &driver.gcc_lto
             && (driver.opaque_driver
                 || closure.paths.opaque
-                || !generated_paths.is_empty()
+                || generated_inputs
                 || !driver.compilation.generated.is_empty()
                 || driver
                     .arguments
@@ -920,6 +929,39 @@ impl LinkInputs {
                 .interpreter_files
                 .extend(discovered.interpreter_files);
         }
+        Ok(())
+    }
+
+    fn prepare_mappings(
+        &self,
+        mut driver: driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        generated_paths: &BTreeSet<PathBuf>,
+        preserve_search: bool,
+        relocate_relative: bool,
+        projection: ProjectionRequest,
+    ) -> Result<DirectDriverPlan> {
+        // Captured generated paths are created by rustc itself in the final
+        // action. All other paths have to be resolved in the caller's view.
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
+        let closure =
+            self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        // Share the section-header proof with link relocation; a large
+        // archive need not be inspected twice just to classify the inputs.
+        let ordinary = std::cell::OnceCell::new();
+        let ordinary_inputs = || *ordinary.get_or_init(|| self.ordinary_link_inputs(&closure));
+        self.extend_deferred_lto(
+            &mut driver,
+            &closure,
+            capture,
+            !generated_paths.is_empty(),
+            &ordinary_inputs,
+        )?;
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
         let compatible = (projection.metadata || projection.archives)
             && self.metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
@@ -941,18 +983,12 @@ impl LinkInputs {
         if let Some(root) = &relative_root {
             inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
-        let archive_sources = if projection.archives
-            && compatible
-            && driver.native_elf_linker
-            && closure.paths.archive_projection
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh
-        {
-            Some(self.exclusive_archives(&driver, &closure, &generated)?)
-        } else {
-            None
-        };
+        let archive_sources = self.projected_archive_sources(
+            &driver,
+            &closure,
+            &generated,
+            projection.archives && compatible,
+        )?;
         let mut normalized =
             self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
         for directory in closure

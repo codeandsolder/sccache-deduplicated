@@ -330,7 +330,7 @@ impl GccLtoPlan {
         let make = make
             .as_ref()
             .and_then(|words| words.first())
-            .map_or(OsStr::new("make"), OsString::as_os_str);
+            .map_or_else(|| OsStr::new("make"), OsString::as_os_str);
         if let Ok(make) = locate(make, cwd, &environment, input)
             && make.is_file()
         {
