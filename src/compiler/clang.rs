@@ -257,6 +257,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
         TooHard
     ),
     flag!("-fmodules-reduced-bmi", PassThroughFlag),
+    flag!("-fmodules-validate-system-headers", PassThroughFlag),
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
     take_arg!(
         "-fms-secure-hotpatch-functions-file",
@@ -288,6 +289,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
         PassThrough
     ),
     take_arg!("-fpass-plugin", PathBuf, Concatenated(b'='), ExtraHashFile),
+    flag!("-fpch-validate-input-files-content", PassThroughFlag),
     take_arg!("-fplugin", PathBuf, CanBeConcatenated(b'='), ExtraHashFile),
     flag!("-fprebuilt-implicit-modules", TooHardFlag),
     take_arg!("-fprebuilt-module-path", OsString, Concatenated, TooHard),
@@ -345,6 +347,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     take_arg!("-fthin-link-bitcode", OsString, Concatenated(b'='), TooHard),
     take_arg!("-ftime-trace", OsString, Concatenated(b'='), TooHard),
     flag!("-fuse-ctor-homing", PassThroughFlag),
+    flag!("-fvalidate-ast-input-files-content", PassThroughFlag),
     take_arg!(
         "-fxray-always-instrument",
         PathBuf,

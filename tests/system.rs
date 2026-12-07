@@ -1620,6 +1620,10 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "serialized compiler source coordinates",
             verify_native_serialized_coordinates,
         ),
+        (
+            "content-validated Clang PCH",
+            verify_clang_pch_content_validation,
+        ),
     ])
 }
 
@@ -2505,5 +2509,116 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
             assert_eq!(4, info.stats.cache_misses.all());
         });
     }
+    Ok(())
+}
+
+fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("clang")?;
+    fs::create_dir(cwd.join("system"))?;
+    fs::write(
+        cwd.join("pch.h"),
+        "#include <system.h>\n#include \"user.h\"\n",
+    )?;
+    fs::write(
+        cwd.join("consumer.c"),
+        "int main(void) { return system_value() + user_value(); }\n",
+    )?;
+    let system = cwd.join("system/system.h");
+    let user = cwd.join("user.h");
+    let fixed = SystemTime::UNIX_EPOCH + Duration::from_secs(12345678);
+    let write = |path: &Path, contents: &str| -> anyhow::Result<()> {
+        fs::write(path, contents)?;
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_modified(fixed))?;
+        Ok(())
+    };
+    write(
+        &system,
+        "static inline int system_value(void) { return 20; }\n",
+    )?;
+    write(&user, "static inline int user_value(void) { return 22; }\n")?;
+    let produce = |refresh| -> anyhow::Result<Vec<u8>> {
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(cwd).args([
+            "-Werror", "-O2", "-isystem", "system", "-x", "c-header", "-c", "pch.h", "-o",
+            "pch.pch",
+        ]);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok(fs::read(cwd.join("pch.pch"))?)
+    };
+    let consumer = || {
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(cwd).args([
+            "-Werror",
+            "-O2",
+            "-isystem",
+            "system",
+            "-include-pch",
+            "pch.pch",
+            "-c",
+            "consumer.c",
+            "-o",
+            "consumer.o",
+        ]);
+        command
+    };
+    let run_consumer = |expected| -> anyhow::Result<()> {
+        consumer().assert().success();
+        Command::new(&compiler)
+            .current_dir(cwd)
+            .args(["consumer.o", "-o", "consumer"])
+            .assert()
+            .success();
+        Command::new(cwd.join("consumer"))
+            .current_dir(cwd)
+            .assert()
+            .code(expected);
+        Ok(())
+    };
+
+    let first = produce(false)?;
+    run_consumer(42)?;
+    zero_stats();
+    for path in [&system, &user] {
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_modified(fixed + Duration::from_secs(1)))?;
+    }
+    assert_eq!(first, produce(false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.cache_misses.all());
+    });
+    assert_eq!(first, produce(true)?);
+    run_consumer(42)?;
+
+    // Change the serialized inline body but retain the input length and
+    // mtime. The PCH is intentionally stale, including in the cache case.
+    write(
+        &system,
+        "static inline int system_value(void) { return 21; }\n",
+    )?;
+    consumer()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("content changed"));
+    assert_ne!(first, produce(false)?);
+    run_consumer(43)?;
+
+    write(&user, "static inline int user_value(void) { return 23; }\n")?;
+    consumer()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("content changed"));
+    produce(false)?;
+    run_consumer(44)?;
     Ok(())
 }
