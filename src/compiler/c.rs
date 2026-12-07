@@ -4106,6 +4106,16 @@ mod reachable_stage_tests {
         packager.driver_args.push(prefix);
         let original = gcc_selected_tool(&packager, "cc1")?;
         let original_specs = packager.named_tool("file", "specs", CToolchainScope::Preprocessed)?;
+        let default_specs = process::Command::new(&packager.executable)
+            .arg("-dumpspecs")
+            .current_dir(&packager.cwd)
+            .env_clear()
+            .envs(packager.env_vars.iter().cloned())
+            .output()?;
+        ensure!(
+            default_specs.status.success(),
+            "GCC could not report its default specs"
+        );
         let store = Arc::new(crate::server::shared::probe_store::ProbeStore::default());
         let (transport, broker) = crate::server::shared::digests::test_transport(
             ContentId::of(b"GCC tool lookup fixture"),
@@ -4126,7 +4136,7 @@ mod reachable_stage_tests {
                     assert_eq!(query_specs()?, original_specs);
                 }
                 std::os::unix::fs::symlink("/usr/bin/true", &candidate)?;
-                fs::write(&specs, b"*cpp:\n\n")?;
+                fs::write(&specs, default_specs.stdout)?;
                 assert_eq!(query()?, Path::new("/usr/bin/true").canonicalize()?);
                 assert_eq!(
                     query_specs()?
