@@ -1820,6 +1820,17 @@ profile in production.
 
 For traced new-key publications that match an existing catalog receipt, the scheduler emits a `native_duplicate_publication` span. It records the new action and result, output class (payload, zero-byte artifacts or no artifacts), producer, and representative prior action/producer for matching output and exact-result identities. The prior receipt's generation is compared against the admission watermark. A match published before admission is a candidate for investigating avoidable recompilation, not proof of reusable inputs or current worker residency. A representative published later does not rule out an earlier matching receipt. Refreshes and same-key repetitions do not generate new-key duplicate evidence. Evidence is derived in the publication transaction, exported only after commit, and can be joined to the original request's execution stages by trace ID.
 
+### Effective C target selection
+
+Redundant direct target selectors are removed from both the semantic key and
+worker arguments when the compiler selects the same effective stages. GCC
+assembly compares the selected assembler command; Clang source compilation
+compares the complete driver-selected compilation and caller preprocessing
+commands, including diagnostics. Driver-generated command-recording metadata
+is regenerated from the reduced invocation. Reuse the witnessed driver query
+memo; never assume a host's default ISA or equate different feature tests just
+because an empty translation unit produced the same artifact.
+
 ## Explicit reproducible command actions
 
 On a Linux client connected to the managed native daemon, run

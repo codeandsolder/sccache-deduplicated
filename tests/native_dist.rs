@@ -4475,6 +4475,10 @@ fn native_staged_source_provenance() -> Result<()> {
             "Build-system tool selectors",
             native_c_driver_ignores_build_tool_selectors,
         ),
+        (
+            "Clang effective source targets",
+            native_clang_effective_source_targets,
+        ),
     ])
 }
 
@@ -6858,6 +6862,57 @@ fn native_c_driver_ignores_build_tool_selectors(fixture: &DirectCompilerFixture<
             );
             assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
         }
+    }
+    Ok(())
+}
+
+/// Target defaults are compiler configuration, not host assumptions. Use
+/// an explicit triple and compare a redundant width with a meaningful ISA
+/// feature, including the actual preprocessed value and recorded command.
+fn native_clang_effective_source_targets(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cc = Path::new("/usr/bin/clang");
+    fs::write(
+        fixture.cwd.join("effective-target.c"),
+        "#ifdef __AVX2__\n#define ISA 100\n#else\n#define ISA 0\n#endif\nint target_selection(void) { return sizeof(void*) + ISA; }\n",
+    )?;
+    for recording in [false, true] {
+        let run = |target: &[&str], refresh| {
+            let mut args = vec![
+                "--target=x86_64-unknown-linux-gnu",
+                "-march=x86-64",
+                "-c",
+                "effective-target.c",
+                "-o",
+                "effective-target.o",
+            ];
+            if recording {
+                args.extend(["-g", "-frecord-command-line", "-grecord-command-line"]);
+            }
+            args.extend_from_slice(target);
+            fixture.run_configured(cc, &args, None, |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })
+        };
+        let first = action_report(&run(&["-mno-avx2"], false)?)?;
+        assert_eq!(first.1, "worker");
+        let original = fs::read(fixture.cwd.join("effective-target.o"))?;
+        let equivalent = ["-m64", "-mno-avx2"];
+        assert_eq!(
+            action_report(&run(&equivalent, false)?)?,
+            (first.0.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(fixture.cwd.join("effective-target.o"))?, original);
+        assert_eq!(
+            action_report(&run(&equivalent, true)?)?,
+            (first.0.clone(), "worker".into())
+        );
+        assert_eq!(fs::read(fixture.cwd.join("effective-target.o"))?, original);
+        let changed = action_report(&run(&["-mavx2"], false)?)?;
+        assert_ne!(changed.0, first.0);
+        assert_eq!(changed.1, "worker");
+        assert_ne!(fs::read(fixture.cwd.join("effective-target.o"))?, original);
     }
     Ok(())
 }
