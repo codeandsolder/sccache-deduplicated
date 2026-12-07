@@ -310,10 +310,11 @@ fn required_unselected_externs(externs: &[PathBuf], hashes: &[String], opaque: b
         .collect()
 }
 
-/// A verified metadata dependency is compiler-only unless an independent
-/// native operand names that same file (including a different path spelling).
+/// A verified Rust dependency is exclusive to its compiler role unless an
+/// independent native operand names the same inode (including symlinks and
+/// hardlinks). The captured final linker closure must also confirm the role.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn link_metadata_only(
+pub(super) fn exclusive_compiler_paths(
     mut metadata: BTreeSet<PathBuf>,
     explicit_externs: &[PathBuf],
     independent: &BTreeSet<PathBuf>,
@@ -321,14 +322,21 @@ pub(super) fn link_metadata_only(
     if metadata.is_empty() {
         return metadata;
     }
+    use std::os::unix::fs::MetadataExt;
+    let inode = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
     let physical = independent
         .iter()
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|path| inode(path))
         .collect::<BTreeSet<_>>();
     let mut selected = BTreeSet::new();
     metadata.retain(|path| {
         !independent.contains(path)
-            && path.canonicalize().is_ok_and(|resolved| {
+            && inode(path).is_some_and(|resolved| {
                 if physical.contains(&resolved) {
                     false
                 } else {
@@ -338,15 +346,13 @@ pub(super) fn link_metadata_only(
             })
     });
     // The dependency probe may report a resolved filename while an explicit
-    // extern names a symlink. Both roles must agree at the packager's path.
+    // extern names an alias. Both roles must agree at the packager's path.
     metadata.extend(
         explicit_externs
             .iter()
             .filter(|path| {
                 !independent.contains(*path)
-                    && path
-                        .canonicalize()
-                        .is_ok_and(|resolved| selected.contains(&resolved))
+                    && inode(path).is_some_and(|resolved| selected.contains(&resolved))
             })
             .cloned(),
     );
@@ -371,12 +377,34 @@ mod tests {
         std::os::unix::fs::symlink(&shared, &alias)?;
         std::os::unix::fs::symlink(&exclusive, &extern_alias)?;
         assert_eq!(
-            link_metadata_only(
+            exclusive_compiler_paths(
                 BTreeSet::from([shared, exclusive.clone()]),
                 std::slice::from_ref(&extern_alias),
                 &BTreeSet::from([alias])
             ),
             BTreeSet::from([exclusive, extern_alias])
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_hardlink_alias_blocks_archive_role_but_equal_independent_bytes_do_not() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let original = temp.path().join("archive.rlib");
+        let equal = temp.path().join("equal.rlib");
+        let alias = temp.path().join("raw-input");
+        std::fs::write(&original, b"fixture")?;
+        std::fs::write(&equal, b"fixture")?;
+        std::fs::hard_link(&original, &alias)?;
+        assert_eq!(
+            exclusive_compiler_paths(
+                BTreeSet::from([original, equal.clone()]),
+                &[],
+                &BTreeSet::from([alias]),
+            ),
+            BTreeSet::from([equal])
         );
         Ok(())
     }

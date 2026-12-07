@@ -62,6 +62,7 @@ struct CommandInputs {
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
     information_exit: bool,
+    observes_archive_layout: bool,
     state: LibraryState,
 }
 
@@ -277,6 +278,10 @@ impl CommandInputs {
     fn link_paths(&self, cwd: &Path) -> LinkPaths {
         let mut paths = LinkPaths {
             opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
+            archive_projection: !self.information_exit && self.output != LinkOutput::Relocatable
+                && !self.explicit_input_format
+                && !self.observes_archive_layout
+                && self.side_outputs.is_empty(),
             ..LinkPaths::default()
         };
         for path in std::iter::once(
@@ -308,6 +313,37 @@ impl CommandInputs {
             // dlopen uses the host loader, not target -L/sysroot search.
             self.operands.push(Operand::Plugin(plugin));
             return Ok(());
+        }
+        let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
+        // Reports and explicit output formats may expose original archive
+        // offsets, sizes, headers or excluded sections. Preserve exact bytes.
+        if matches!(
+            flag,
+            b"-M"
+                | b"--print-map"
+                | b"-t"
+                | b"--trace"
+                | b"--stats"
+                | b"--verbose"
+                | b"--print-memory-usage"
+                | b"--print-gc-sections"
+                | b"--cref"
+                | b"--oformat"
+                | b"--trace-symbol"
+                | b"-y"
+                | b"--print-archive-stats"
+                | b"--print-symbol-order"
+                | b"--print-map-discarded"
+                | b"--print-map-locals"
+                | b"-tt"
+        ) {
+            self.observes_archive_layout = true;
+        }
+        if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
+            self.observes_archive_layout = true;
+            if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
+                return Ok(());
+            }
         }
         let mut consumed = false;
         for option in [
@@ -365,7 +401,6 @@ impl CommandInputs {
             (b"--auxiliary", None),
             (b"--trace-symbol", None),
             (b"--undefined", Some(b"-u")),
-            (b"--emulation", Some(b"-m")),
             (b"--oformat", None),
             (b"--defsym", None),
             (b"--dynamic-linker", Some(b"-I")),
@@ -464,6 +499,8 @@ impl CommandInputs {
                 // A user-selected format can interpret archive bytes as a
                 // raw input rather than as an archive (e.g. -b binary).
                 result.explicit_input_format = true;
+            } else if let Some(emulation) = value(arg, b"--emulation", Some(b"-m"), &mut pending)? {
+                result.observes_archive_layout |= !emulation.as_bytes().starts_with(b"elf");
             } else if let Some(path) = value(arg, b"--library-path", Some(b"-L"), &mut pending)? {
                 result.search.push(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
@@ -665,6 +702,7 @@ pub(super) struct LinkPaths {
     pub relative: BTreeSet<PathBuf>,
     pub scripts: BTreeSet<PathBuf>,
     pub opaque: bool,
+    pub archive_projection: bool,
 }
 
 impl LinkPaths {
@@ -857,6 +895,7 @@ impl LinkClosure {
             allow_shlib_undefined,
             explicit_input_format,
             information_exit,
+            observes_archive_layout: _,
             state,
         } = command;
         let primary_output = primary_output.unwrap_or_else(|| PathBuf::from("a.out"));
@@ -916,6 +955,8 @@ impl LinkClosure {
                 Operand::SymbolsOrDirectory(path) => {
                     if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
                         resolver.file(&path, None, LibraryMode::Dynamic, false)?;
+                        let path = resolver.find(&path, None)?;
+                        resolver.record_opaque(&path)?;
                     }
                 }
                 Operand::Library(name, mode) => resolver.library(&name, mode)?,
@@ -1633,6 +1674,40 @@ mod tests {
             !CommandInputs::parse(words(&["--version"]), InformationOptions::Unknown)?
                 .information_exit
         );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_projection_requires_ordinary_elf_final_link() -> Result<()> {
+        for args in [
+            &["-o", "program", "lib.rlib"][..],
+            &["-m", "elf_x86_64", "-o", "program", "lib.rlib"],
+            &["-shared", "-o", "lib.so", "lib.rlib"],
+        ] {
+            assert!(
+                CommandInputs::parse(words(args), InformationOptions::Bfd)?
+                    .link_paths(Path::new("/"))
+                    .archive_projection
+            );
+        }
+        for args in [
+            &["-r", "lib.rlib"][..],
+            &["-Map", "report", "lib.rlib"],
+            &["--print-map", "lib.rlib"],
+            &["-tt", "lib.rlib"],
+            &["--trace-symbol", "sym", "lib.rlib"],
+            &["--oformat", "binary", "lib.rlib"],
+            &["-b", "binary", "lib.rlib"],
+            &["-m", "i386pe", "lib.rlib"],
+            &["--reproduce=report.tar", "lib.rlib"],
+        ] {
+            assert!(
+                !CommandInputs::parse(words(args), InformationOptions::Bfd)?
+                    .link_paths(Path::new("/"))
+                    .archive_projection,
+                "{args:?}"
+            );
+        }
         Ok(())
     }
 
