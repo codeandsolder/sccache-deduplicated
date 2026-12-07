@@ -170,9 +170,15 @@ pub struct RustupProxy {
     proxy_executable: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalMode {
+    Disabled,
+    WorkerPrivate,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedArguments {
-    incremental: bool,
+    incremental: IncrementalMode,
     /// The full commandline, with all parsed arguments
     arguments: Vec<Argument<ArgData>>,
     /// The location of compiler outputs.
@@ -2854,7 +2860,7 @@ fn parse_arguments(
     let mut color_mode = ColorMode::Auto;
     let mut has_json = false;
     let mut gcno = false;
-    let mut incremental = false;
+    let mut incremental = IncrementalMode::Disabled;
     let mut target_json = None;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
@@ -2947,7 +2953,7 @@ fn parse_arguments(
                     {
                         // Discovery must never create caller-owned incremental
                         // state. The worker selects its own private session.
-                        incremental = true;
+                        incremental = IncrementalMode::WorkerPrivate;
                         continue;
                     }
                     ("incremental", _) => cannot_cache!("unsupported incremental invocation"),
@@ -4823,7 +4829,7 @@ where
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
-        if self.parsed_args.incremental {
+        if self.parsed_args.incremental == IncrementalMode::WorkerPrivate {
             m.delimiter(b"rustc-incremental-v1");
         }
         if let Some(stdin) = &self.stdin {
@@ -5334,7 +5340,7 @@ where
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                incremental: self.parsed_args.incremental,
+                incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -7780,7 +7786,7 @@ LLVM version: 15.0.2
             let CompilerArguments::Ok(incremental) = parsed else {
                 panic!("worker incremental compilation was rejected");
             };
-            assert!(incremental.incremental);
+            assert_eq!(incremental.incremental, IncrementalMode::WorkerPrivate);
             assert!(incremental.arguments.iter().all(|arg| !matches!(
                 arg.get_data(),
                 Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental"
@@ -9244,7 +9250,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
-                incremental: false,
+                incremental: IncrementalMode::Disabled,
                 exact_outputs: false,
                 arguments: vec![],
                 output_dir: "out".into(),
@@ -9399,7 +9405,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
-                incremental: false,
+                incremental: IncrementalMode::Disabled,
                 exact_outputs: false,
                 arguments: vec![
                     Argument::Raw("a".into()),
