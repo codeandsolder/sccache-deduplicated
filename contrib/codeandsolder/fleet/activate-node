@@ -6,7 +6,7 @@ set -Eeuo pipefail
 umask 077
 fail() { printf 'activate-node: %s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || fail 'run as root'
-usage() { fail 'usage: activate-node plan RELEASE_SHA [submission|worker] | prepare SNAPSHOT RELEASE_SHA [submission|worker] | retire|install|rollback|restore-watchdog SNAPSHOT TRANSACTION | verify SNAPSHOT TRANSACTION target|original | smoke SNAPSHOT TRANSACTION USER'; }
+usage() { fail 'usage: activate-node plan RELEASE_SHA [submission|worker] [cpu|cpu-io] | prepare SNAPSHOT RELEASE_SHA [submission|worker] [cpu|cpu-io] | retire|install|rollback|restore-watchdog SNAPSHOT TRANSACTION | verify SNAPSHOT TRANSACTION target|original | smoke SNAPSHOT TRANSACTION USER'; }
 (( $# >= 2 )) || usage
 mode=$1
 shift
@@ -67,18 +67,20 @@ stage_valid() {
         $(stat -c '%u:%a' -- "$stage") == 0:700 ]] || fail 'snapshot must be a canonical root-owned mode-0700 directory'
 }
 prepare() {
-    local trace_source=$1 sha=$2
+    local trace_source=$1 sha=$2 profile=$3 controllers=cpu
     stage_valid
     [[ -z "$(find "$stage" -mindepth 1 -print -quit)" ]] || fail 'snapshot is not empty'
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'expected exact qualified release source SHA'
     [[ -z "$trace_source" || "$trace_source" == submission || "$trace_source" == worker ]] || fail 'invalid trace source'
+    [[ "$profile" == cpu || "$profile" == cpu-io ]] || fail 'invalid compiler cgroup profile'
+    if [[ "$profile" == cpu-io ]]; then controllers='cpu io'; fi
     [[ -f "$receipt" && -x "$live" ]] || fail 'managed installation missing'
     hash=$(sha256sum "$live" | cut -d ' ' -f1)
     jq -e --arg sha "$sha" --arg hash "$hash" '.schema == 2 and .source_sha == $sha and .binary_sha256 == $hash' "$receipt" >/dev/null ||
         fail 'installed release does not match approved SHA'
     local capabilities capability unit
     capabilities=$("$live" --capabilities)
-    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1; do
+    for capability in node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1; do
         rg -Fxq "$capability" <<< "$capabilities" || fail "missing capability $capability"
     done
     for unit in "$client" "$worker"; do
@@ -147,7 +149,7 @@ prepare() {
         printf 'Worker ownership migration: %s -> 0:0\n' "$worker_owner"
         printf '  %s\n' "${worker_roots[@]}"
     fi
-    compose=("$live" --peer compose-node-config --submission "$submission_config" --worker "$worker_config" --socket "$sock" --delegate-compiler-cgroup)
+    compose=("$live" --peer compose-node-config --submission "$submission_config" --worker "$worker_config" --socket "$sock" --compiler-cgroup "$profile")
     [[ -z "$trace_source" ]] || compose+=(--traces-from "$trace_source")
     "${compose[@]}" > "$stage/node.toml"
     [[ $("$live" --peer validate-node-config --config "$stage/node.toml") == 'submission=true worker=true' ]] || fail 'composition did not enable both capabilities'
@@ -159,7 +161,7 @@ NotifyAccess=main
 TimeoutStartSec=300
 TimeoutStopSec=90
 KillMode=mixed
-Delegate=cpu io
+Delegate=$controllers
 DelegateSubgroup=sccache-daemon
 Slice=system.slice
 Nice=0
@@ -391,20 +393,20 @@ smoke_topology() (
 
 case "$mode" in
     plan)
-        [[ $# == 1 || $# == 2 ]] || usage
+        [[ $# -ge 1 && $# -le 3 ]] || usage
         exec 9>/run/lock/sccache-autoupdate.lock
         flock -n 9 || fail 'another release transaction owns the update lock'
         stage_root=/var/lib/sccache-managed-rollout
         [[ -d "$stage_root" ]] || install -d -m 0700 "$stage_root"
         stage=$(mktemp -d "$stage_root/node-plan.XXXXXX")
         trap 'rm -rf -- "$stage"' EXIT
-        prepare "${2:-}" "$1"
+        prepare "${2:-}" "$1" "${3:-cpu-io}"
         echo "Plan verified: $1; split services; two capabilities; delegated compiler cgroup; no service changes"
         ;;
     prepare)
-        [[ $# == 2 || $# == 3 ]] || usage
+        [[ $# -ge 2 && $# -le 4 ]] || usage
         stage=$1
-        prepare "${3:-}" "$2"
+        prepare "${3:-}" "$2" "${4:-cpu-io}"
         ;;
     smoke)
         [[ $# == 3 ]] || usage

@@ -24,11 +24,12 @@ pub(super) enum RustToolchainScope {
 }
 
 /// The C frontend owns source replay and normalized-driver decisions.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CPackagingPolicy {
     Full,
     Preprocessed,
     SourceReplay,
+    ExactSourceReplay,
+    ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,7 @@ impl NativePackaging {
                     link_metadata: std::collections::BTreeSet::new(),
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
+                    verified_tree: None,
                 },
                 DeferredToolchain::DirectDriver(toolchain),
             ),
@@ -129,7 +131,14 @@ impl DeferredToolchain {
     pub(super) const fn preserves_environment(&self) -> bool {
         matches!(
             self,
-            Self::Rust(..) | Self::DirectDriver(_) | Self::C(_, CPackagingPolicy::SourceReplay)
+            Self::Rust(..)
+                | Self::DirectDriver(_)
+                | Self::C(
+                    _,
+                    CPackagingPolicy::SourceReplay
+                        | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::ProjectedSourceReplay(_)
+                )
         )
     }
 
@@ -140,7 +149,12 @@ impl DeferredToolchain {
     pub(super) fn compiler_result(&self, key: &ContentId) -> Option<CompilerResultIdentity> {
         matches!(
             self,
-            Self::C(..) | Self::Rust(_, RustResultPolicy::Semantic)
+            Self::C(
+                _,
+                CPackagingPolicy::Full
+                    | CPackagingPolicy::Preprocessed
+                    | CPackagingPolicy::SourceReplay
+            ) | Self::Rust(_, RustResultPolicy::Semantic)
         )
         .then(|| CompilerResultIdentity { semantic: *key })
     }
@@ -152,14 +166,23 @@ impl DeferredToolchain {
     ) -> Result<SelectedToolchain> {
         let (package, preprocessed_c, additional_code) = match self {
             Self::C(toolchain, policy) => {
-                let preprocessed = policy == CPackagingPolicy::SourceReplay
-                    || (policy == CPackagingPolicy::Preprocessed && !opaque);
+                let preprocessed = matches!(
+                    policy,
+                    CPackagingPolicy::SourceReplay
+                        | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::ProjectedSourceReplay(_)
+                ) || (matches!(policy, CPackagingPolicy::Preprocessed)
+                    && !opaque);
                 let scope = if preprocessed {
                     CToolchainScope::Preprocessed
                 } else {
                     CToolchainScope::Full
                 };
-                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(command);
+                let physical = match &policy {
+                    CPackagingPolicy::ProjectedSourceReplay(physical) => physical.as_ref(),
+                    _ => command,
+                };
+                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
                 let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
                 let package = builder.into_native_toolchain()?;
                 anyhow::ensure!(

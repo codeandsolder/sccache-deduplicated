@@ -27,6 +27,8 @@ pub mod errors;
 
 pub use sccache_build as build_runtime;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod action_cli;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_plan;
 #[cfg(target_os = "linux")]
 mod cargo_launcher;
@@ -68,6 +70,8 @@ pub mod util;
 pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(feature = "dist-server")]
     "peer",
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    "native-command-action-v1",
     #[cfg(feature = "dist-server")]
     "scheduler-config-v3",
     #[cfg(feature = "dist-server")]
@@ -77,7 +81,7 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-config-v1",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-    "node-compiler-cgroup-v1",
+    "node-compiler-cgroup-v2",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-ready-notify-v1",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
@@ -141,11 +145,33 @@ pub unsafe fn main() {
     init_logging();
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(result) = action_cli::run_if_requested() {
+        std::process::exit(match result {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("sccache native action: {error:#}");
+                2
+            }
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
     if let Some(result) = rust_build::run_if_requested() {
         std::process::exit(match result {
             Ok(status) => status,
             Err(error) => {
                 eprintln!("sccache native Rust frontend: {error:#}");
+                2
+            }
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(result) = dist::native::run_nextest_observation() {
+        std::process::exit(match result {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("sccache native Nextest observation: {error:#}");
                 2
             }
         });

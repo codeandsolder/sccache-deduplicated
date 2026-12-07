@@ -1098,17 +1098,20 @@ impl ParsedArguments {
 struct SourceReplay {
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
-    prefix_maps: pkg::SourcePrefixMaps,
+    prefix_maps: Option<pkg::SourcePrefixMaps>,
+    projection: Option<super::canonical_native::ExecutionProjection>,
 }
 
 /// Retain only the payload the selected execution path actually consumes.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone)]
 enum CSourceInput {
     Replay {
         files: std::collections::BTreeSet<PathBuf>,
         directories: std::collections::BTreeSet<PathBuf>,
         stdin: Option<Arc<[u8]>>,
-        prefix_maps: pkg::SourcePrefixMaps,
+        prefix_maps: Option<pkg::SourcePrefixMaps>,
+        projection: Option<super::canonical_native::ExecutionProjection>,
     },
     File {
         path: PathBuf,
@@ -1133,6 +1136,7 @@ impl CSourceInput {
                 directories: replay.paths.directories,
                 stdin: replay.stdin,
                 prefix_maps: replay.prefix_maps,
+                projection: replay.projection,
             },
             (None, Some(assembly)) => Self::CanonicalAssembly(assembly),
             (None, None) if input == Path::new("-") => Self::Stdin(preprocessed.into()),
@@ -1140,6 +1144,13 @@ impl CSourceInput {
                 path: cwd.join(input),
                 bytes: preprocessed,
             },
+        }
+    }
+
+    const fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
+        match self {
+            Self::Replay { projection, .. } => projection.as_ref(),
+            _ => None,
         }
     }
 
@@ -1153,6 +1164,7 @@ impl CSourceInput {
 }
 
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
+#[derive(Clone)]
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
     eligibility: NativeEligibility,
@@ -1719,9 +1731,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             || assembler_information_query(arguments, cwd)
             || requires_exact_driver(arguments, cwd)
             || matches!(&parsed, CompilerArguments::Ok(args) if
-                    args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
-                    || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
-                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
+                    matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
+                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg))))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
@@ -1818,6 +1829,9 @@ where
         let native_identity = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
+        if let Some(version) = self.compiler.version() {
+            crate::server::activity::compiler_details(&version, "", "");
+        }
         let GenerateHashKeyContext {
             intent,
             creator,
@@ -1855,6 +1869,35 @@ where
                 &mut parsed_args,
                 &env_vars,
             );
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && matches!(
+                parsed_args.language,
+                Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+            )
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && !self
+                .original_arguments
+                .iter()
+                .any(|arg| arg == "-Xclang" || arg.as_encoded_bytes().starts_with(b"-Xclang="))
+            && !env_vars.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                ) && !value.is_empty()
+            })
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+        {
+            parsed_args.common_args = super::gcc::canonical_scalar_options(
+                &parsed_args.common_args,
+                self.compiler.kind(),
+            )?;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
@@ -1925,7 +1968,7 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(preparation) = native
+        let native_toolchain = if let Some(preparation) = native.clone()
             && matches!(
                 self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
@@ -2074,11 +2117,24 @@ where
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
-            let absolute_identity = opaque
-                || opaque_executable
-                || arguments
+            let absolute_identity = opaque || opaque_executable;
+            // The original preprocessing and executable closure have already
+            // been observed. Canonical macro spelling is used in the replay
+            // argv, key, recorded metadata and verbose diagnostics alike.
+            // Actual macro values and ordering remain distinct.
+            if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+                && known_executables.is_some()
+                && !opaque
+                && !opaque_executable
+                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && !environment
                     .iter()
-                    .any(|arg| arg == "-fdiagnostics-absolute-paths");
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+            {
+                parsed_args.preprocessor_args =
+                    super::gcc::canonical_macro_options(&parsed_args.preprocessor_args)?;
+            }
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = CompilerKeyHasher::audited("c-source-preprocessor-v2");
@@ -2409,6 +2465,52 @@ where
             }
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let key_args = {
+            let mut key_args = key_args;
+            if native_identity
+                && !native_source
+                && matches!(
+                    key_args.language,
+                    Language::Assembler | Language::AssemblerToPreprocess
+                )
+                && key_args
+                    .common_args
+                    .iter()
+                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-m"))
+                && native_resolution.is_none()
+                && matches!(
+                    self.compiler.kind(),
+                    CCompilerKind::Gcc | CCompilerKind::Clang
+                )
+                && known_executables.as_ref().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .all(|tool| validate_automatic_c_toolchain(tool, &env_vars).is_ok())
+                })
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && let Some(lowered) = super::c_reproducibility::normalize_assembler_target(
+                    creator,
+                    &self.executable,
+                    self.compiler.kind(),
+                    &key_args,
+                    &cwd,
+                    &env_vars,
+                    pool,
+                )
+                .await
+            {
+                // The worker has the same common arguments plus injected
+                // coordinate maps. Keep those maps and the original source
+                // preprocessing, but execute the reduced assembler command.
+                parsed_args
+                    .common_args
+                    .splice(..key_args.common_args.len(), lowered.iter().cloned());
+                key_args.common_args = lowered;
+            }
+            key_args
+        };
+
         // Hash the same remapped filename identity that the compiler uses for
         // debug information. Do not strip arbitrary source literals or flags.
         let relocate_native_object = native_identity
@@ -2430,9 +2532,7 @@ where
             && parsed_args.extra_dist_files.is_empty()
             && !parsed_args.common_args.iter().any(|arg| {
                 let value = arg.as_encoded_bytes();
-                value == b"-v"
-                    || value == b"--verbose"
-                    || value == b"-Xassembler"
+                value == b"-Xassembler"
                     || value.strip_prefix(b"-Wa,").is_some_and(|flags| {
                         flags
                             .split(|byte| *byte == b',')
@@ -2502,12 +2602,110 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let projection = if relocate_native_object
+            && super::canonical_native::serialized_ir(&parsed_args)
+            && self.stdin.is_none()
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::canonical_native::assembly_observes_coordinates(
+                parsed_args.language,
+                &preprocessor_output,
+            )
+            && let Some(paths) = &canonical_native
+            && let Some(preparation) = &native
+            && let Some((_, observed, false)) = &source_observation
+        {
+            let projection = super::canonical_native::ExecutionProjection::new(paths);
+            let mut transformer = dist::PathTransformer::new();
+            projection.configure(&mut transformer);
+            let candidate = self
+                .compiler
+                .generate_native_command(CCompileContext {
+                    path_transformer: &mut transformer,
+                    executable: &self.executable,
+                    parsed_args: &parsed_args,
+                    cwd: &cwd,
+                    env_vars: &env_vars,
+                    native_resolution: native_resolution.as_ref(),
+                    native_source: true,
+                })
+                .and_then(|mut command| {
+                    projection.command(&mut command)?;
+                    anyhow::ensure!(
+                        command.executable == self.executable.to_string_lossy(),
+                        "source projection overlaps compiler executable"
+                    );
+                    let original = parsed_args
+                        .preprocessor_args
+                        .iter()
+                        .chain(&parsed_args.common_args)
+                        .chain(&parsed_args.arch_args)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(
+                        projection.filename_contracts_match(
+                            &preprocessor_output,
+                            &original,
+                            &command.arguments,
+                            &cwd,
+                        ),
+                        "projected explicit filename contract differs"
+                    );
+                    Ok(command)
+                });
+            match candidate {
+                Ok(command) => {
+                    let observed = observed.clone();
+                    let directory = cwd.clone();
+                    let preparation = preparation.clone();
+                    let additional = parsed_args
+                        .extra_hash_files
+                        .iter()
+                        .chain(&parsed_args.extra_dist_files)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let expected = super::canonical_native::expected_preprocessing(
+                        &preprocessor_output,
+                        paths,
+                    );
+                    match super::preparation::blocking(pool, move || {
+                        projection.verify(
+                            &observed,
+                            &additional,
+                            &directory,
+                            &command,
+                            &expected,
+                            &preparation,
+                        )
+                    })
+                    .await?
+                    {
+                        Ok(projection) => Some(projection),
+                        Err(error) => {
+                            debug!("Canonical IR projection rejected: {error:#}");
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    debug!("Canonical IR command rejected: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let projected = projection.is_some();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let projected = false;
+
         // Preserve the actual filesystem and option identity when the
         // compiler can serialize paths that are not ordinary debug markers.
         // We still realize the requested/default debug maps, and still use
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
-            && (super::canonical_native::serialized_compiler_paths(&parsed_args)
+            && ((super::canonical_native::serialized_compiler_paths(&parsed_args) && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
                         parsed_args.language,
@@ -2564,7 +2762,8 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps,
+                prefix_maps: projection.is_none().then_some(prefix_maps),
+                projection,
             }
         });
         if let Some(identity) = canonical_native.as_ref().and_then(|paths| {
@@ -2667,6 +2866,19 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
+        // The integrated assembler can checksum its preprocessed input in
+        // DWARF. Normalize the actual stream rather than merely its key.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let preprocessor_output = if native_identity
+            && !native_source
+            && parsed_args.language == Language::AssemblerToPreprocess
+            && !exact_source_coordinates
+            && canonical_native.is_some()
+        {
+            mapped_input.into_owned()
+        } else {
+            preprocessor_output
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source = CSourceInput::new(
             source_replay,
@@ -3529,6 +3741,22 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
 impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+        self.source.projection()?;
+        let mut replay = self.clone();
+        if let CSourceInput::Replay {
+            projection,
+            prefix_maps,
+            ..
+        } = &mut replay.source
+        {
+            *projection = None;
+            *prefix_maps = None;
+        }
+        Some(Box::new(replay))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.source.stdin()
     }
@@ -3557,7 +3785,11 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let parsed = &self.parsed_args;
         self.eligibility.require_ready()?;
-        self.compiler.generate_native_command(CCompileContext {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(projection) = self.source.projection() {
+            projection.configure(path_transformer);
+        }
+        let command = self.compiler.generate_native_command(CCompileContext {
             path_transformer,
             executable: &self.executable,
             parsed_args: parsed,
@@ -3574,7 +3806,30 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                     false
                 }
             },
-        })
+        })?;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let command = {
+            let mut command = command;
+            if let Some(projection) = self.source.projection() {
+                projection.command(&mut command)?;
+            }
+            if self.compiler.kind() == CCompilerKind::Clang
+                && !super::canonical_native::observes_invocation(parsed)
+                && !self
+                    .env_vars
+                    .iter()
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+                && let CSourceInput::Replay { prefix_maps, .. } = &self.source
+            {
+                super::clang::normalize_recorded_command(
+                    &mut command,
+                    prefix_maps.as_deref().unwrap_or_default(),
+                    self.relocate_native_object,
+                )?;
+            }
+            command
+        };
+        Ok(command)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3584,8 +3839,23 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     ) -> Result<NativePackaging> {
         use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
-        let policy = if matches!(self.source, CSourceInput::Replay { .. }) {
-            CPackagingPolicy::SourceReplay
+        let policy = if self.source.projection().is_some() {
+            let physical = self.compiler.generate_native_command(CCompileContext {
+                path_transformer: &mut dist::PathTransformer::new(),
+                executable: &self.executable,
+                parsed_args: &self.parsed_args,
+                cwd: &self.cwd,
+                env_vars: &self.env_vars,
+                native_resolution: self.native_resolution.as_ref(),
+                native_source: true,
+            })?;
+            CPackagingPolicy::ProjectedSourceReplay(Box::new(physical.into_spec()?))
+        } else if let CSourceInput::Replay { prefix_maps, .. } = &self.source {
+            if prefix_maps.is_some() {
+                CPackagingPolicy::SourceReplay
+            } else {
+                CPackagingPolicy::ExactSourceReplay
+            }
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -3652,7 +3922,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn validate_automatic_c_toolchain(
+pub(super) fn validate_automatic_c_toolchain(
     executable: &Path,
     env_vars: &[(OsString, OsString)],
 ) -> Result<()> {
@@ -3720,6 +3990,7 @@ impl CInputsPackager {
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
         let mut canonical = None;
         let mut source_prefix_maps = None;
+        let mut verified_tree = None;
         match source {
             CSourceInput::File { path, bytes } => {
                 if super::discovery::sandbox_null_input(&path)? {
@@ -3735,6 +4006,7 @@ impl CInputsPackager {
                 files,
                 directories,
                 prefix_maps,
+                projection,
                 ..
             } => {
                 for directory in directories {
@@ -3743,7 +4015,14 @@ impl CInputsPackager {
                 for file in files {
                     inputs.file(&file, None)?;
                 }
-                source_prefix_maps = Some(prefix_maps);
+                source_prefix_maps = prefix_maps;
+                if let Some(projection) = projection {
+                    verified_tree = Some(
+                        projection
+                            .verified_tree()
+                            .context("missing source projection proof")?,
+                    );
+                }
             }
             CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
             CSourceInput::Stdin(_) => {}
@@ -3753,6 +4032,7 @@ impl CInputsPackager {
         }
         let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
+        plan.verified_tree = verified_tree;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(
@@ -3949,7 +4229,11 @@ impl CToolchainPackager {
             .installed_file_digests(&selected)?
             .into_iter()
             .map(|blob| blob.id)
-            .collect();
+            .collect::<Vec<_>>();
+        let mut diagnostic_files = vec![self.executable.clone()];
+        diagnostic_files.extend(selected);
+        let mut diagnostic_digests = vec![driver];
+        diagnostic_digests.extend(implementation.iter().copied());
         let assembler = if external_assembler {
             let path = self
                 .named_tool("prog", "as", CToolchainScope::Preprocessed)?
@@ -3966,11 +4250,14 @@ impl CToolchainPackager {
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
             for blob in preparation.installed_file_digests(&selected)? {
                 identity.update(blob.id.as_bytes());
+                diagnostic_digests.push(blob.id);
             }
+            diagnostic_files.extend(selected);
             Some(identity.finish())
         } else {
             None
         };
+        crate::server::activity::compiler_libraries(&diagnostic_files, &diagnostic_digests);
         Ok(CCompilerIdentity {
             executables,
             driver,
@@ -3990,20 +4277,34 @@ impl CToolchainPackager {
                     Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
                 ) && !value.is_empty()
             })
-            && let Some(memo) = super::preparation::probe_memo()
+            && validate_automatic_c_toolchain(&self.executable, &self.env_vars).is_ok()
         {
-            // Revalidate the actual driver lookup, including absent candidates.
-            // Only the query output is retained: PATH resolution and the
-            // selected file's identity still belong to the current request.
-            let arguments = self.driver_args.iter().cloned().chain([argument]).collect();
-            return memo.run_sync(super::probe_memo::Invocation::new(
-                &self.executable,
-                &self.cwd,
-                &self.env_vars,
-                arguments,
-                None,
-            ));
+            let mut arguments = super::gcc::tool_lookup_arguments(&self.driver_args)?;
+            let environment = super::c_driver_environment::link_environment(
+                &arguments,
+                self.env_vars.clone(),
+                false,
+            );
+            arguments.push(argument);
+            // Execute the same reduced lookup with or without a memo. The
+            // witness still validates selected and absent search candidates.
+            if let Some(memo) = super::preparation::probe_memo() {
+                return memo.run_sync(&super::probe_memo::Invocation::new(
+                    &self.executable,
+                    &self.cwd,
+                    &environment,
+                    arguments,
+                    None,
+                ));
+            }
+            return Ok(process::Command::new(&self.executable)
+                .args(arguments)
+                .current_dir(&self.cwd)
+                .env_clear()
+                .envs(environment)
+                .output()?);
         }
+
         Ok(process::Command::new(&self.executable)
             .args(&self.driver_args)
             .arg(argument)
@@ -4392,6 +4693,21 @@ mod reachable_stage_tests {
         packager.driver_args.push(prefix);
         let original = gcc_selected_tool(&packager, "cc1")?;
         let original_specs = packager.named_tool("file", "specs", CToolchainScope::Preprocessed)?;
+        let mut variant = gcc_packager(temp.path())?;
+        variant.executable = packager.executable.clone();
+        variant.driver_args.clone_from(&packager.driver_args);
+        variant.driver_args.extend(
+            [
+                "-O2",
+                "-g",
+                "-Werror",
+                "-fdebug-prefix-map=/different/checkout=/src",
+            ]
+            .map(OsString::from),
+        );
+        variant
+            .env_vars
+            .push(("CARGO_MANIFEST_DIR".into(), "/different/checkout".into()));
         let default_specs = process::Command::new(&packager.executable)
             .arg("-dumpspecs")
             .current_dir(&packager.cwd)
@@ -4421,6 +4737,11 @@ mod reachable_stage_tests {
                     assert_eq!(query()?, original);
                     assert_eq!(query_specs()?, original_specs);
                 }
+                assert_eq!(gcc_selected_tool(&variant, "cc1")?, original);
+                assert_eq!(
+                    variant.named_tool("file", "specs", CToolchainScope::Preprocessed)?,
+                    original_specs
+                );
                 std::os::unix::fs::symlink("/usr/bin/true", &candidate)?;
                 fs::write(&specs, default_specs.stdout)?;
                 assert_eq!(query()?, Path::new("/usr/bin/true").canonicalize()?);
@@ -4429,6 +4750,10 @@ mod reachable_stage_tests {
                         .context("new specs were not selected")?
                         .canonicalize()?,
                     specs.canonicalize()?
+                );
+                assert_eq!(
+                    gcc_selected_tool(&variant, "cc1")?,
+                    Path::new("/usr/bin/true").canonicalize()?
                 );
                 fs::remove_file(candidate)?;
                 fs::remove_file(specs)?;
@@ -4642,7 +4967,7 @@ pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
 /// Modifiers such as `-gcolumn-info`, `-gz`, and `-gstrict-dwarf` do not
 /// enable it by themselves; treating every `-g*` option as an enabler would
 /// unnecessarily partition cache entries for ordinary optimized builds.
-fn enables_debug_information(arg: &[u8]) -> bool {
+pub(super) fn enables_debug_information(arg: &[u8]) -> bool {
     matches!(
         arg,
         b"-g" | b"-ggdb" | b"-gline-tables-only" | b"-gmlt" | b"-gmodules" | b"-gcodeview"
@@ -5261,7 +5586,8 @@ mod test {
             files: std::collections::BTreeSet::from([file]),
             directories: std::collections::BTreeSet::from([root.clone()]),
             stdin: Some(Arc::clone(&stdin)),
-            prefix_maps: prefix_maps.clone(),
+            prefix_maps: Some(prefix_maps.clone()),
+            projection: None,
         };
         assert_eq!(
             source.stdin().context("missing replay stdin")?.as_ref(),

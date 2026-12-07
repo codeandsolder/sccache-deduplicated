@@ -193,7 +193,7 @@ pub struct CanonicalRustPaths {
     pub(crate) cargo_home: Option<PathBuf>,
     pub(crate) rust_root: PathBuf,
     clippy_config_dir: Option<PathBuf>,
-    physical_workspace: bool,
+    literal_inputs: bool,
 }
 
 pub(super) fn env_value(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
@@ -545,7 +545,7 @@ impl CanonicalRustPaths {
             cargo_home,
             rust_root: rust_root.to_owned(),
             clippy_config_dir,
-            physical_workspace: false,
+            literal_inputs: false,
         })
     }
 
@@ -557,11 +557,12 @@ impl CanonicalRustPaths {
         self.roots.register_alias(Path::new("/rust"), alias);
     }
 
-    /// The metadata projection may contain external literal paths alongside
-    /// canonical roots. Validate both namespaces with the normal input planner.
+    /// Native input capture supports independent physical dependencies beside
+    /// relocated roots. The original path and resolved target must be outside
+    /// reserved logical namespaces; their topology is captured normally.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) const fn allow_workspace_projection(&mut self) {
-        self.physical_workspace = true;
+    pub(super) const fn allow_literal_inputs(&mut self) {
+        self.literal_inputs = true;
     }
 
     /// Cargo metadata observes the physical workspace, external manifests,
@@ -615,10 +616,10 @@ impl CanonicalRustPaths {
                 self.roots.preserve_literal(path);
             }
         }
-        self.physical_workspace = true;
+        self.literal_inputs = true;
         metadata_paths
             .iter()
-            .all(|(path, resolved)| self.physical_workspace_paths_visible(path, resolved))
+            .all(|(path, resolved)| self.literal_paths_visible(path, resolved))
     }
 
     /// Keep source-observed read-only namespaces literal without discarding
@@ -679,7 +680,7 @@ impl CanonicalRustPaths {
                     self.roots.preserve_literal(coordinate);
                 }
             }
-            if !self.physical_workspace_paths_visible(path, &resolved) {
+            if !self.literal_paths_visible(path, &resolved) {
                 return false;
             }
         }
@@ -695,20 +696,20 @@ impl CanonicalRustPaths {
             RustEnvironmentPath::Ordinary
                 | RustEnvironmentPath::ClippyConfig
                 | RustEnvironmentPath::Other
-        ) && self.physical_workspace_input(Path::new(value))
+        ) && self.literal_input_is_visible(Path::new(value))
     }
 
-    /// Literal workspace inputs are packaged by the native physical input
+    /// Literal inputs are packaged by the native physical input
     /// planner, with their symlinks and traversal topology intact. They
     /// cannot occupy the independently constructed virtual namespaces.
-    pub(super) fn physical_workspace_input(&self, path: &Path) -> bool {
-        self.physical_workspace
+    pub(super) fn literal_input_is_visible(&self, path: &Path) -> bool {
+        self.literal_inputs
             && path
                 .canonicalize()
-                .is_ok_and(|resolved| self.physical_workspace_paths_visible(path, &resolved))
+                .is_ok_and(|resolved| self.literal_paths_visible(path, &resolved))
     }
 
-    fn physical_workspace_paths_visible(&self, path: &Path, resolved: &Path) -> bool {
+    fn literal_paths_visible(&self, path: &Path, resolved: &Path) -> bool {
         let visible = |candidate: &Path| {
             candidate.is_absolute()
                 && self.to_canonical(candidate) == candidate
@@ -827,7 +828,7 @@ impl CanonicalRustPaths {
         self.observed_root_is_known(
             path,
             resolved.as_deref(),
-            self.physical_workspace && self.to_canonical(path) == path,
+            self.literal_inputs && self.to_canonical(path) == path,
         )
     }
 
@@ -841,8 +842,7 @@ impl CanonicalRustPaths {
         literal_workspace_candidate: bool,
     ) -> bool {
         if literal_workspace_candidate {
-            return resolved
-                .is_some_and(|resolved| self.physical_workspace_paths_visible(path, resolved));
+            return resolved.is_some_and(|resolved| self.literal_paths_visible(path, resolved));
         }
         let candidate = resolved.unwrap_or(path);
         self.roots.iter().any(|root| {
@@ -880,11 +880,8 @@ impl CanonicalRustPaths {
         if unchanged && resolved.is_some() && !resolved_unchanged {
             return false;
         }
-        if self.observed_root_is_known(
-            path,
-            resolved.as_deref(),
-            self.physical_workspace && unchanged,
-        ) {
+        if self.observed_root_is_known(path, resolved.as_deref(), self.literal_inputs && unchanged)
+        {
             return true;
         }
         let system_path = |candidate: &Path| {

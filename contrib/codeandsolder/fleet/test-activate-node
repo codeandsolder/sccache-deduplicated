@@ -19,9 +19,9 @@ cat > "$tmp/usr-local/libexec/sccache-bin/sccache" <<'MOCK'
 set -eu
 state=/var/lib/mock-systemd
 case "$*" in
-    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1 ;;
+    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1 ;;
     '--peer compose-node-config '*)
-        [[ "$*" == *' --delegate-compiler-cgroup'* ]]
+        [[ "$*" == *' --compiler-cgroup cpu'* ]]
         printf 'fixture node config\n' ;;
     '--peer node-storage-plan '*|'--peer node-reclaim-worker-mounts '*)
         if [[ "$*" == '--peer node-reclaim-worker-mounts '* ]]; then
@@ -310,6 +310,21 @@ restore_split
 phase rollback
 phase verify original
 
+# CPU-only hosts still use a delegated child domain without requiring I/O
+# weights. The exact requested profile must survive preparation and install.
+reset_fixture
+"$script" prepare "$stage" "$sha" submission cpu
+close_generation
+phase retire
+stop_split
+phase install
+rg -Fxq 'Delegate=cpu' "$local_override"
+if rg -Fxq 'Delegate=cpu io' "$local_override"; then exit 1; fi
+systemctl start "$client"
+phase verify target
+systemctl stop "$client"
+restore_split
+
 # Successful conversion leaves the decision to the coordinator. No second
 # worker, no watchdog, no release replacement and no generation reopening.
 reset_fixture
@@ -328,6 +343,7 @@ phase verify target
 [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 0:0 ]]
 [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
 [[ -f "$node" && -f "$local_override" && -f "$worker_override" ]]
+rg -Fxq 'Delegate=cpu io' "$local_override"
 [[ $(stat -c %a "$node") == 600 && $(stat -c %a /etc/sccache) == 750 ]]
 [[ -f "$state/active-$client" && ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
 [[ ! -f "$state/active-$watchdog" && ! -f "$state/enabled-$watchdog" ]]

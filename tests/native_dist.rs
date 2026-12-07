@@ -101,6 +101,9 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
+        if role == "server" {
+            command.env("SCCACHE_DIST_WORKER_NAME", fixture_worker_name(root)?);
+        }
         seed::listener_args(&mut command, listeners);
         seed::inherit_listeners(&mut command, listeners);
         let child = command.spawn()?;
@@ -116,6 +119,14 @@ impl Process {
         }
         Ok(())
     }
+}
+
+fn fixture_worker_name(root: &Path) -> Result<String> {
+    let name = root
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("invalid fixture directory")?;
+    Ok(format!("fixture-{name}"))
 }
 
 impl Drop for Process {
@@ -1406,7 +1417,6 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
-        exact_diagnostics: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1501,7 +1511,6 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
-        exact_diagnostics: false,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -1938,37 +1947,116 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
             && spans.iter().any(|span| span.name == "worker_job")
             && spans.iter().any(|span| span.name == "allocate_worker")
     })?;
-    verify_trace_pair(&spans)?;
+    let worker_name = fixture_worker_name(root)?;
+    verify_trace_pair(&spans, &worker_name, fleet.worker_id)?;
+    assert_eq!(
+        service.stats()?.dist_compiles,
+        std::collections::HashMap::from([(worker_name, 1)])
+    );
+    for (source, marker) in [
+        (
+            "#error trace_preprocessing_failed",
+            "trace_preprocessing_failed",
+        ),
+        (
+            "int broken(void) { return trace_missing_identifier; }",
+            "trace_missing_identifier",
+        ),
+    ] {
+        fs::write(root.join("bad.c"), source)?;
+        let output = service
+            .command(executable::sccache())
+            .args(["/usr/bin/gcc", "-c", "bad.c", "-o", "bad.o"])
+            .current_dir(root)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(marker));
+        let code = output
+            .status
+            .code()
+            .context("missing GCC exit status")?
+            .to_string();
+        let matches_failure = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            let has = |key: &str, check: &dyn Fn(&str) -> bool| {
+                span.attributes.iter().any(|attr| {
+                    attr.key == key
+                        && matches!(attr.value.as_ref().and_then(|v| v.value.as_ref()),
+                            Some(Value::StringValue(value)) if check(value))
+                })
+            };
+            span.name == "compile"
+                && span.parent_span_id.is_empty()
+                && has("sccache.outcome", &|value| value == "failed")
+                && has("sccache.exit_code", &|value| value == code)
+                && has("sccache.diagnostic", &|value| value.contains(marker))
+        };
+        collector.collect(|spans| spans.iter().any(matches_failure))?;
+    }
     service.stop()?;
     fleet.finish()?;
     Ok(())
 }
 
-fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> Result<()> {
-    use opentelemetry_proto::tonic::{common::v1::any_value::Value, trace::v1::Span};
-    let attr = |span: &Span, key: &str| -> Option<String> {
-        span.attributes
-            .iter()
-            .find(|attr| attr.key == key)
-            .and_then(|attr| attr.value.as_ref())
-            .and_then(|value| match &value.value {
-                Some(Value::StringValue(value)) => Some(value.clone()),
-                _ => None,
-            })
-    };
+fn trace_attribute(
+    span: &opentelemetry_proto::tonic::trace::v1::Span,
+    key: &str,
+) -> Option<String> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    span.attributes
+        .iter()
+        .find(|attr| attr.key == key)
+        .and_then(|attr| attr.value.as_ref())
+        .and_then(|value| match &value.value {
+            Some(Value::StringValue(value)) => Some(value.clone()),
+            _ => None,
+        })
+}
+
+fn verify_trace_pair(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
     let root_for = |outcome: &str| {
         spans.iter().find(|span| {
             span.name == "compile"
                 && span.parent_span_id.is_empty()
-                && attr(span, "sccache.outcome").as_deref() == Some(outcome)
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
         })
     };
     let miss = root_for("worker").context("missing worker trace root")?;
     let hit = root_for("hit").context("missing hit trace root")?;
     assert_ne!(miss.trace_id, hit.trace_id);
-    let action = attr(miss, "sccache.action_key").context("missing native action identity")?;
+    for success in [miss, hit] {
+        assert!(trace_attribute(success, "sccache.diagnostic").is_none());
+        assert!(trace_attribute(success, "sccache.abort_reason").is_none());
+    }
     assert_eq!(
-        attr(hit, "sccache.action_key").as_deref(),
+        trace_attribute(miss, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(miss, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
+    assert!(trace_attribute(miss, "sccache.compiler.version").is_some());
+    let stage = spans
+        .iter()
+        .find(|span| span.name == "native_stage" && span.trace_id == miss.trace_id)
+        .context("missing native stage")?;
+    assert_eq!(
+        trace_attribute(stage, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(stage, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
+    let action =
+        trace_attribute(miss, "sccache.action_key").context("missing native action identity")?;
+    assert_eq!(
+        trace_attribute(hit, "sccache.action_key").as_deref(),
         Some(action.as_str())
     );
     for name in [
@@ -4341,6 +4429,10 @@ fn native_assembler_dependency_contracts() -> Result<()> {
             "inline assembler dependencies",
             native_inline_assembler_literal_file_dependencies,
         ),
+        (
+            "effective assembler target selection",
+            native_effective_assembler_targets,
+        ),
     ])
 }
 
@@ -4372,8 +4464,16 @@ fn native_staged_source_provenance() -> Result<()> {
             native_gcc_relative_source_replay_identity,
         ),
         (
+            "GCC and Clang implicit macro value equivalence",
+            native_implicit_macro_value_equivalence,
+        ),
+        (
             "GCC fallthrough diagnostics",
             native_gcc_fallthrough_source_contract,
+        ),
+        (
+            "Build-system tool selectors",
+            native_c_driver_ignores_build_tool_selectors,
         ),
     ])
 }
@@ -4498,6 +4598,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
         (
             "opaque Rust lease relocation",
             native_rust_opaque_lease_relocation_contract,
+        ),
+        (
+            "external literal Rust dependency across independent leases",
+            native_rust_external_literal_dependency_contract,
         ),
         (
             "literal generated Rust input roots",
@@ -5483,6 +5587,74 @@ fn native_null_source_and_assembly_output_contract(
     Ok(())
 }
 
+/// The same resolved assembler invocation shares across explicit target
+/// defaults, while a changed assembler mode or preprocessor macro does not.
+fn native_effective_assembler_targets(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(());
+    }
+    fs::write(fixture.cwd.join("target.s"), ".text\n.byte 0x11\n")?;
+    fs::write(
+        fixture.cwd.join("target.S"),
+        ".text\n#ifdef __AVX2__\n.byte 0x22\n#else\n.byte 0x11\n#endif\n",
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let compiler = Path::new(compiler);
+        for source in ["target.s", "target.S"] {
+            let run = |flags: &[&str], refresh| {
+                let mut args = vec!["-c", source, "-o", "target.o"];
+                args.extend_from_slice(flags);
+                fixture.run_configured(compiler, &args, None, |command| {
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })
+            };
+            let first = action_report(&run(&[], false)?)?;
+            assert_eq!(first.1, "worker");
+            let original = fs::read(fixture.cwd.join("target.o"))?;
+            // An explicit width is equivalent on this host. The baseline ISA
+            // itself may be x86-64-v3, not x86-64: do not change the
+            // preprocessor's target macros in the equivalence case.
+            let explicit: &[&str] = if source == "target.s" && compiler.ends_with("gcc") {
+                &["-march=x86-64", "-m64"]
+            } else {
+                &["-m64"]
+            };
+            assert_eq!(
+                action_report(&run(explicit, false)?)?,
+                (first.0.clone(), "hit".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
+            assert_eq!(
+                action_report(&run(explicit, true)?)?,
+                (first.0.clone(), "worker".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
+            let changed = action_report(&run(&["-m32"], false)?)?;
+            assert_ne!(changed.0, first.0);
+            assert_eq!(changed.1, "worker");
+            assert_ne!(fs::read(fixture.cwd.join("target.o"))?, original);
+            if compiler.ends_with("gcc") {
+                let other = fs::read(fixture.cwd.join("target.o"))?;
+                assert_eq!(
+                    action_report(&run(&["-m32", "-mtune=generic"], false)?)?,
+                    (changed.0, "hit".into())
+                );
+                assert_eq!(fs::read(fixture.cwd.join("target.o"))?, other);
+            }
+            if source == "target.S" {
+                let disabled = action_report(&run(&["-mno-avx2"], false)?)?;
+                let without_avx2 = fs::read(fixture.cwd.join("target.o"))?;
+                let enabled = action_report(&run(&["-mavx2"], false)?)?;
+                assert_ne!(enabled.0, disabled.0);
+                assert_ne!(fs::read(fixture.cwd.join("target.o"))?, without_avx2);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compound driver discovery must include literal assembler inputs with
 /// the actual assembler's include order, including preprocessed assembly.
 fn native_compound_assembler_dependencies(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -5779,6 +5951,80 @@ fn compile_opaque_lease_consumer(
         action_report(&result)?,
         fs::read(directory.join("libconsumer.rmeta"))?,
     ))
+}
+
+/// Absolute external data and its physical symlink are ordinary immutable
+/// inputs, not a reason to pin the rest of the crate to its caller's lease.
+fn native_rust_external_literal_dependency_contract(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let external = fixture.root.join("external-data");
+    fs::create_dir(&external)?;
+    let data = external.join("data.txt");
+    let alias = external.join("alias.txt");
+    fs::write(&data, b"external-first")?;
+    symlink("data.txt", &alias)?;
+    let source = format!(
+        "pub fn value() -> &'static str {{ include_str!({:?}) }}",
+        alias.to_str().context("external path")?
+    );
+    let compile = |name: &str, refresh: bool| -> Result<_> {
+        let workspace = fixture.cwd.join(name);
+        let lease = fixture.root.join(format!("external-lease-{name}"));
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        fs::write(workspace.join("lib.rs"), &source)?;
+        let result = fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--edition=2024",
+                "--crate-name=external_data",
+                "--crate-type=rlib",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                output.to_str().context("output path")?,
+                "lib.rs",
+            ],
+            None,
+            |command| {
+                command
+                    .current_dir(&workspace)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                    .env("CARGO_TARGET_DIR", &lease)
+                    .env_remove("CARGO_BUILD_BUILD_DIR");
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )?;
+        Ok((
+            action_report(&result)?,
+            fs::read(output.join("libexternal_data.rmeta"))?,
+            fs::read_to_string(output.join("external_data.d"))?,
+        ))
+    };
+    let ((key, origin), bytes, deps) = compile("first", false)?;
+    assert_eq!(origin, "worker");
+    assert!(deps.contains(alias.to_str().context("external alias")?));
+    for (name, refresh) in [("second", false), ("third", true)] {
+        let (report, restored, deps) = compile(name, refresh)?;
+        assert_eq!(
+            report,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(bytes, restored);
+        assert!(deps.contains(alias.to_str().context("external alias")?));
+    }
+    fs::write(&data, b"external-changed")?;
+    let ((changed, origin), changed_bytes, _) = compile("fourth", false)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(bytes, changed_bytes);
+    Ok(())
 }
 
 /// A literal generated input must not make unrelated checkout and build
@@ -6134,30 +6380,38 @@ fn native_script_driver_retains_interpreter_and_wrapper_environment(
     let driver = cwd.join("script-gcc");
     fs::write(
         &driver,
-        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"-DASSEMBLER_SELECTED=$AS\" \"$@\"\n",
     )?;
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
-    fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
-    let compile = |value: &str| {
+    fs::write(
+        cwd.join("script.c"),
+        b"int value = WRAPPER_SELECTED + ASSEMBLER_SELECTED;\n",
+    )?;
+    let compile = |value: &str, assembler: &str| {
         fixture.run_configured(
             &driver,
             &["-c", "script.c", "-o", "script.o"],
             None,
             |command| {
-                command.env("WRAPPER_VALUE", value);
+                command.env("WRAPPER_VALUE", value).env("AS", assembler);
             },
         )
     };
-    let (first, _) = action_report(&compile("17")?)?;
+    let (first, _) = action_report(&compile("17", "3")?)?;
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
     assert_eq!(
-        action_report(&compile("17")?)?,
+        action_report(&compile("17", "3")?)?,
         (first.clone(), "hit".into())
     );
-    let (changed, _) = action_report(&compile("29")?)?;
+    let (changed, _) = action_report(&compile("29", "3")?)?;
     assert_ne!(changed, first);
     assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
+    let previous = fs::read(cwd.join("script.o"))?;
+    let (other, origin) = action_report(&compile("29", "5")?)?;
+    assert_ne!(other, changed);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(cwd.join("script.o"))?, previous);
     Ok(())
 }
 
@@ -6507,6 +6761,9 @@ fn native_clang_source_provenance_contract(fixture: &DirectCompilerFixture<'_>) 
 /// across independent checkouts, even when their absolute depths differ.
 fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cc = Path::new("/usr/bin/gcc");
+    // The parent repository is unrelated to these independent compilation
+    // roots. Reproduce this even when the test executable runs outside Git.
+    fs::create_dir(fixture.cwd.join(".git"))?;
     let roots = [fixture.cwd.join("first"), fixture.cwd.join("second/deep")];
     for root in &roots {
         for directory in ["pkg/build", "pkg/src", "include"] {
@@ -6520,6 +6777,7 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     }
     let args = [
         "-O2",
+        "-g",
         "-MMD",
         "-MF",
         "probe.d",
@@ -6557,6 +6815,165 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    Ok(())
+}
+
+/// Build-system selectors do not alter the actual compiler-selected tools.
+/// Qualify both cache reuse and an independently executed result.
+fn native_c_driver_ignores_build_tool_selectors(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    fs::write(
+        fixture.cwd.join("tool-env.c"),
+        "int main(void) { return 0; }\n",
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let cc = Path::new(compiler);
+        for (flags, output) in [(&["-c"][..], "tool-env.o"), (&[][..], "tool-env")] {
+            let run = |poisoned: bool, refresh: bool| {
+                let mut args = vec!["tool-env.c", "-o", output];
+                args.extend_from_slice(flags);
+                fixture.run_configured(cc, &args, None, |command| {
+                    for name in ["AS", "LD", "AR", "NM", "RANLIB"] {
+                        if poisoned {
+                            command.env(name, format!("/nonexistent/{name}"));
+                        } else {
+                            command.env_remove(name);
+                        }
+                    }
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })
+            };
+            let first = action_report(&run(false, false)?)?;
+            assert_eq!(first.1, "worker");
+            let bytes = fs::read(fixture.cwd.join(output))?;
+            assert_eq!(
+                action_report(&run(true, false)?)?,
+                (first.0.clone(), "hit".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+            assert_eq!(
+                action_report(&run(true, true)?)?,
+                (first.0, "worker".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join(output))?, bytes);
+        }
+    }
+    Ok(())
+}
+
+fn native_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let cc = Path::new(compiler);
+        for flags in [
+            &[][..],
+            &["-frecord-gcc-switches"],
+            &["-v", "-frecord-gcc-switches"],
+        ] {
+            check_implicit_macro_value_equivalence(fixture, cc, flags)?;
+        }
+        // A genuine multi-stage driver invocation follows a different native
+        // planner. Its equivalent macro spelling must also share a result.
+        let run = |definition: &str| {
+            fixture.run(
+                cc,
+                &[
+                    "-v", definition, "-DFN(x)", "-Dcafé", "-S", "macro.c", "-o", "macro.s",
+                ],
+                None,
+            )
+        };
+        let (key, origin) = action_report(&run("-DFEATURE")?)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(action_report(&run("-DFEATURE=1")?)?, (key, "hit".into()));
+    }
+    Ok(())
+}
+
+fn check_implicit_macro_value_equivalence(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    flags: &[&str],
+) -> Result<()> {
+    use object::{Object as _, ObjectSection as _};
+    fs::write(
+        fixture.cwd.join("macro.c"),
+        "#ifndef FEATURE\n#error missing FEATURE\n#endif\nint probe(void) { return FEATURE + FN(0) + café; }\n",
+    )?;
+    let run = |definition: &str, aliases: bool, output: &str, refresh: bool| {
+        let mut args = vec![
+            "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", output,
+        ];
+        if aliases {
+            args.extend(["-D", "FN(x)=1", "-D", "café=1", "-U", "UNUSED"]);
+        } else {
+            args.extend(["-DFN(x)", "-Dcafé", "-UUNUSED"]);
+        }
+        args.extend_from_slice(flags);
+        fixture.run_configured(cc, &args, None, |command| {
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let first = run("-DFEATURE", false, "macro.o", false)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    if flags.contains(&"-v") {
+        assert!(String::from_utf8_lossy(&first.stderr).contains("FEATURE=1"));
+    }
+    let object = fs::read(fixture.cwd.join("macro.o"))?;
+    if flags.contains(&"-frecord-gcc-switches") && cc.ends_with("clang") {
+        let file = object::File::parse(object.as_slice())?;
+        let section = file
+            .section_by_name(".GCC.command.line")
+            .context("missing recorded command line")?;
+        let command = std::str::from_utf8(section.data()?)?;
+        assert!(
+            command.contains("FEATURE=1") && command.contains("/out/object.o"),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        action_report(&run("-DFEATURE=1", true, "different.o", false)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("different.o"))?, object);
+    assert_eq!(
+        action_report(&run("-DFEATURE", false, "macro.o", true)?)?,
+        (key.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    assert_eq!(
+        action_report(&run("-DFEATURE=1", true, "different.o", true)?)?,
+        (key.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("different.o"))?, object);
+    let (changed, origin) = action_report(&run("-DFEATURE=2", false, "macro.o", false)?)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    if !flags.is_empty() {
+        return Ok(());
+    }
+    let failure = fixture.run_raw(
+        cc,
+        &[
+            "-Werror",
+            "-DFEATURE=0",
+            "-DFEATURE=1",
+            "-DFN(x)",
+            "-Dcafé",
+            "-c",
+            "macro.c",
+            "-o",
+            "macro.o",
+        ],
+        None,
+        |_| {},
+    )?;
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("redefined"));
     Ok(())
 }
 
@@ -6855,6 +7272,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
     assert!(Command::new(cwd.join("verbose-link")).status()?.success());
     verify_linker_information(fixture, cc)?;
+    verify_linker_report_relocation(fixture, cc)?;
     verify_guarded_assembly(fixture, cc)?;
     verify_compound_driver(fixture, cc)?;
     verify_rust_stream_delivery(fixture)?;
@@ -6865,6 +7283,141 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         stats.dist_compiles.values().sum::<usize>() >= 10,
         "{stats:?}"
     );
+    Ok(())
+}
+
+/// Diagnostic traces and maps describe the actual normalized link, not the
+/// incidental physical checkout. A report must still be delivered on a hit.
+fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    fixture.run(cc, &["-c", "main.c", "-o", "report-main.o"], None)?;
+    fixture.run(cc, &["-c", "value.c", "-o", "report-value.o"], None)?;
+    let roots = [
+        fixture.cwd.join("report-first"),
+        fixture.cwd.join("report-second"),
+    ];
+    for root in &roots {
+        fs::create_dir(root)?;
+        for file in ["report-main.o", "report-value.o"] {
+            fs::copy(fixture.cwd.join(file), root.join(file))?;
+        }
+    }
+    for forwarded in [false, true] {
+        verify_linker_path_spelling(fixture, cc, &roots, forwarded)?;
+    }
+    verify_linker_literal_runtime_path(fixture, cc, &roots)?;
+    Ok(())
+}
+
+fn verify_linker_path_spelling(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    roots: &[PathBuf; 2],
+    forwarded: bool,
+) -> Result<()> {
+    // Use a real local archive selected through -L/-l, not just an unused
+    // path argument. Forwarded map destinations exercise both token forms.
+    for root in roots {
+        assert!(
+            Command::new("/usr/bin/ar")
+                .current_dir(root)
+                .args(["rcs", "libreport.a", "report-value.o"])
+                .status()?
+                .success()
+        );
+    }
+    let link = |root: &Path, absolute: bool, refresh: bool| {
+        let path = |name: &str| {
+            if absolute {
+                root.join(name).display().to_string()
+            } else {
+                name.to_owned()
+            }
+        };
+        let map = path("report.map");
+        let mut args = if forwarded {
+            vec![
+                "-Xlinker".to_owned(),
+                "-t".into(),
+                "-Xlinker".into(),
+                "-Map".into(),
+                "-Xlinker".into(),
+                map,
+            ]
+        } else {
+            vec![format!("-Wl,-t,-Map,{map}")]
+        };
+        args.extend([
+            path("report-main.o"),
+            format!("-L{}", path(".")),
+            "-lreport".into(),
+            "-o".into(),
+            path("program"),
+        ]);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        fixture.run_configured(cc, &args, None, |command| {
+            command.current_dir(root);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let first = link(&roots[0], true, false)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("report-main.o"));
+    let report = fs::read(roots[0].join("report.map"))?;
+    let program = fs::read(roots[0].join("program"))?;
+    assert!(String::from_utf8_lossy(&report).contains("libreport.a"));
+    for (absolute, refresh) in [(true, false), (false, false), (true, true)] {
+        let result = link(&roots[1], absolute, refresh)?;
+        assert_eq!(
+            action_report(&result)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(result.stdout, first.stdout);
+        assert_eq!(fs::read(roots[1].join("report.map"))?, report);
+        assert_eq!(fs::read(roots[1].join("program"))?, program);
+        assert!(Command::new(roots[1].join("program")).status()?.success());
+    }
+    Ok(())
+}
+
+fn verify_linker_literal_runtime_path(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    roots: &[PathBuf; 2],
+) -> Result<()> {
+    let mut keys = Vec::new();
+    for root in roots {
+        let rpath = format!("-Wl,-rpath,{}", root.display());
+        let input = root.join("report-main.o");
+        let input = input.to_str().context("UTF-8 input")?;
+        let value = root.join("report-value.o");
+        let value = value.to_str().context("UTF-8 input")?;
+        let result = fixture.run_configured(
+            cc,
+            &[&rpath, input, value, "-o", "runtime-program"],
+            None,
+            |command| {
+                command.current_dir(root);
+            },
+        )?;
+        let (key, origin) = action_report(&result)?;
+        assert_eq!(origin, "worker");
+        keys.push(key);
+        let program = fs::read(root.join("runtime-program"))?;
+        assert!(
+            program
+                .windows(root.as_os_str().as_encoded_bytes().len())
+                .any(|bytes| bytes == root.as_os_str().as_encoded_bytes())
+        );
+        assert!(
+            Command::new(root.join("runtime-program"))
+                .status()?
+                .success()
+        );
+    }
+    assert_ne!(keys[0], keys[1]);
     Ok(())
 }
 
@@ -10011,7 +10564,14 @@ fn native_action_result_contracts() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let start = Instant::now();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        120,
+    )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
         std::sync::Arc::clone(&fleet.peer),
@@ -10019,6 +10579,18 @@ fn native_action_result_contracts() -> Result<()> {
         1024 * 1024,
     )?;
     eprintln!("native action fleet setup: {:.2?}", start.elapsed());
+    let stage_root = tempfile::tempdir_in(root)?;
+    let start = Instant::now();
+    native_declared_command_cli(
+        stage_root.path(),
+        &fleet,
+        &collector,
+        &fixture_worker_name(root)?,
+    )?;
+    eprintln!(
+        "native action declared command CLI: {:.2?}",
+        start.elapsed()
+    );
     let stages: [Stage; 3] = [
         (
             "test baseline and scope",
@@ -10041,6 +10613,432 @@ fn native_action_result_contracts() -> Result<()> {
     }
     drop(client);
     fleet.finish()?;
+    Ok(())
+}
+
+fn declared_command_toolchain(root: &Path) -> Result<BTreeMap<String, serde_json::Value>> {
+    // Capture only the actual interpreter, tool and their dynamic dependencies.
+    // Each first-level directory is a separate immutable mount.
+    let toolchain = root.join("toolchain");
+    let mut files = std::collections::BTreeSet::new();
+    for executable in [
+        "/usr/bin/sh",
+        "/usr/bin/touch",
+        "/usr/bin/stat",
+        "/usr/bin/sleep",
+    ] {
+        files.insert(PathBuf::from(executable));
+        let ldd = Command::new("ldd").arg(executable).output()?;
+        ensure!(ldd.status.success(), "fixture toolchain discovery failed");
+        for token in std::str::from_utf8(&ldd.stdout)?.split_whitespace() {
+            if token.starts_with('/') {
+                files.insert(PathBuf::from(token));
+            }
+        }
+    }
+    let mut mounts = BTreeMap::new();
+    for file in files {
+        let relative = file.strip_prefix("/")?;
+        let top = relative
+            .components()
+            .next()
+            .context("missing toolchain root")?
+            .as_os_str();
+        let destination = toolchain.join(relative);
+        fs::create_dir_all(destination.parent().context("missing tool parent")?)?;
+        fs::copy(&file, destination)?;
+        mounts.insert(
+            format!("/{}", top.to_string_lossy()),
+            serde_json::json!({"source":toolchain.join(top)}),
+        );
+    }
+    Ok(mounts)
+}
+
+fn declared_command_manifest(root: &Path) -> Result<(PathBuf, serde_json::Value)> {
+    let mut mounts = declared_command_toolchain(root)?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("input"), b"fixture\n")?;
+    fs::write(root.join("stdin"), b"declared stdin\n")?;
+    mounts.insert("/src".into(), serde_json::json!({"source":source}));
+    let manifest = serde_json::json!({
+        "reproducible": true,
+        "platform_contract": PLATFORM,
+        "executable": "/usr/bin/sh",
+        "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/stat -c %Y input > /out/timestamp; if test -x input; then printf executable > /out/mode; else printf ordinary > /out/mode; fi; /usr/bin/touch -d @12345 /out/generated /out/timestamp /out/mode /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
+        "cwd": "/src",
+        "environment": {"LC_ALL":"C", "PREFIX":"generated"},
+        "umask": 23,
+        "mounts": mounts,
+        "directories": ["/out"],
+        "scratch": [],
+        "stdin": "stdin",
+        "outputs": {"tree": {"path":"/out", "destination":"first", "kind":"Tree", "required":true}},
+        "receipt": "first.json"
+    });
+    Ok((source, manifest))
+}
+
+fn native_declared_command_cli(
+    root: &Path,
+    fleet: &Fleet,
+    collector: &TraceCollector,
+    worker_name: &str,
+) -> Result<()> {
+    let (source, mut manifest) = declared_command_manifest(root)?;
+    let mut service = LocalService::start_configured(
+        root,
+        fleet,
+        Some(trace_config(
+            root,
+            &collector.endpoint,
+            "declared-command-client",
+        )),
+        CompilerAliases::default(),
+        None,
+        ConnectionLimits::default(),
+    )?;
+    let path = root.join("action.json");
+    let run = |declaration: &serde_json::Value| -> Result<std::process::Output> {
+        fs::write(&path, serde_json::to_vec(declaration)?)?;
+        Ok(service
+            .command(executable::sccache())
+            .env("SCCACHE_LOG", "error")
+            .arg("--native-action")
+            .arg(&path)
+            .output()?)
+    };
+    let cold = run(&manifest)?;
+    ensure!(
+        cold.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(cold.stdout, b"stdout\n");
+    assert_eq!(cold.stderr, b"stderr\n");
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(root.join("first.json"))?)?;
+    assert_eq!(first["cache_hit"], false);
+    assert_eq!(
+        fs::read(root.join("first/generated"))?,
+        b"generated:fixture:declared stdin"
+    );
+    let relocated = root.join("relocated");
+    fs::create_dir(&relocated)?;
+    fs::copy(source.join("input"), relocated.join("input"))?;
+    // Independent checkouts need not have the same source or directory mtime.
+    let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+    fs::File::open(relocated.join("input"))?.set_times(times)?;
+    fs::File::open(&relocated)?.set_times(times)?;
+    manifest["mounts"]["/src"]["source"] = serde_json::to_value(&relocated)?;
+    manifest["outputs"]["tree"]["destination"] = "second".into();
+    manifest["receipt"] = "second.json".into();
+    let hit = run(&manifest)?;
+    ensure!(
+        hit.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+    assert_eq!(hit.stdout, cold.stdout);
+    assert_eq!(hit.stderr, cold.stderr);
+    let second: serde_json::Value = serde_json::from_slice(&fs::read(root.join("second.json"))?)?;
+    assert_eq!(second["cache_hit"], true);
+    assert_eq!(second["action"], first["action"]);
+    assert_eq!(second["result"], first["result"]);
+    assert_eq!(
+        capture_exact_directory(&root.join("first"))?.id(),
+        capture_exact_directory(&root.join("second"))?.id()
+    );
+    verify_declared_command_traces(
+        collector,
+        first["action"].as_str().context("missing action receipt")?,
+        worker_name,
+        fleet.worker_id,
+    )?;
+    verify_declared_command_input_changes(root, &relocated, &mut manifest, &first, &cold, run)?;
+    verify_failed_command_trace(collector)?;
+    verify_interrupted_declared_command(root, fleet, &service, &path, &mut manifest, run)?;
+    service.stop()?;
+    Ok(())
+}
+
+fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
+    collector.collect(|spans| {
+        spans.iter().any(|span| {
+            span.name == "compile"
+                && span.parent_span_id.is_empty()
+                && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+                && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
+                && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
+                && trace_attribute(span, "sccache.abort_reason").is_none()
+        })
+    })?;
+    Ok(())
+}
+
+fn verify_declared_command_traces(
+    collector: &TraceCollector,
+    action: &str,
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
+    let spans = collector.collect(|spans| {
+        ["worker", "hit"].iter().all(|outcome| {
+            spans.iter().any(|span| {
+                span.name == "native_stage"
+                    && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                    && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
+                    && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
+                    && spans.iter().any(|root| {
+                        root.name == "compile"
+                            && root.parent_span_id.is_empty()
+                            && root.trace_id == span.trace_id
+                    })
+                    && (*outcome == "hit"
+                        || spans
+                            .iter()
+                            .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
+            })
+        })
+    })?;
+    let stage_for = |outcome| {
+        spans.iter().find(|span| {
+            span.name == "native_stage"
+                && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
+        })
+    };
+    let worker = stage_for("worker").context("missing declared command worker span")?;
+    let hit = stage_for("hit").context("missing declared command cache hit span")?;
+    assert_ne!(worker.trace_id, hit.trace_id);
+    assert_eq!(
+        trace_attribute(worker, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(worker, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
+    for (stage, outcome) in [(worker, "worker"), (hit, "hit")] {
+        let root = spans
+            .iter()
+            .find(|span| {
+                span.name == "compile"
+                    && span.trace_id == stage.trace_id
+                    && span.parent_span_id.is_empty()
+            })
+            .context("missing command request root")?;
+        assert_eq!(
+            trace_attribute(root, "sccache.action_key").as_deref(),
+            Some(action)
+        );
+        assert_eq!(
+            trace_attribute(root, "sccache.outcome").as_deref(),
+            Some(outcome)
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .any(|span| span.name == "worker_job" && span.trace_id == root.trace_id),
+            outcome == "worker"
+        );
+    }
+    Ok(())
+}
+
+fn verify_interrupted_declared_command(
+    root: &Path,
+    fleet: &Fleet,
+    service: &LocalService,
+    path: &Path,
+    manifest: &mut serde_json::Value,
+    run: impl Fn(&serde_json::Value) -> Result<std::process::Output>,
+) -> Result<()> {
+    manifest["arguments"] = serde_json::json!([
+        "-c",
+        "set -eu; printf partial > /out/generated; /usr/bin/sleep 5; printf complete > /out/generated; /usr/bin/touch -d @12345 /out/generated /out"
+    ]);
+    manifest["stdin"] = serde_json::Value::Null;
+    manifest["outputs"]["tree"]["destination"] = "interrupted".into();
+    manifest["receipt"] = "interrupted.json".into();
+    wait_for(|| Ok((fleet.status()?.in_progress == 0).then_some(())))?;
+    fs::write(path, serde_json::to_vec(manifest)?)?;
+    let mut child = service
+        .command(executable::sccache())
+        .env("SCCACHE_LOG", "error")
+        .arg("--native-action")
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Observe actual scheduler admission before disconnecting the CLI.
+    let admitted = wait_for(|| Ok((fleet.status()?.in_progress > 0).then_some(())));
+    let killed = child.kill();
+    let status = child.wait();
+    admitted?;
+    killed?;
+    assert!(!status?.success());
+    wait_for(|| Ok((fleet.status()?.in_progress == 0).then_some(())))?;
+    assert!(!root.join("interrupted").exists());
+    assert!(!root.join("interrupted.json").exists());
+    // Exactly the same action must execute, then become reusable only after
+    // its complete output has been verified and published.
+    let retry = run(manifest)?;
+    ensure!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("interrupted.json"))?)?;
+    assert_eq!(receipt["cache_hit"], false);
+    assert_eq!(fs::read(root.join("interrupted/generated"))?, b"complete");
+    manifest["outputs"]["tree"]["destination"] = "recovered".into();
+    manifest["receipt"] = "recovered.json".into();
+    let hit = run(manifest)?;
+    ensure!(
+        hit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("recovered.json"))?)?;
+    assert_eq!(recovered["cache_hit"], true);
+    assert_eq!(recovered["result"], receipt["result"]);
+    assert_eq!(fs::read(root.join("recovered/generated"))?, b"complete");
+    Ok(())
+}
+
+fn verify_declared_command_input_changes(
+    root: &Path,
+    relocated: &Path,
+    manifest: &mut serde_json::Value,
+    first: &serde_json::Value,
+    cold: &std::process::Output,
+    run: impl Fn(&serde_json::Value) -> Result<std::process::Output>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+    let execute = |manifest: &mut serde_json::Value,
+                   name: &str,
+                   expected: &[u8],
+                   mode: &[u8],
+                   timestamp: i64|
+     -> Result<()> {
+        manifest["outputs"]["tree"]["destination"] = name.into();
+        manifest["receipt"] = format!("{name}.json").into();
+        let output = run(manifest)?;
+        ensure!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, cold.stdout);
+        assert_eq!(output.stderr, cold.stderr);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
+        assert_eq!(receipt["cache_hit"], false);
+        assert_ne!(receipt["action"], first["action"]);
+        assert_eq!(fs::read(root.join(name).join("generated"))?, expected);
+        assert_eq!(fs::read(root.join(name).join("mode"))?, mode);
+        assert_eq!(
+            fs::read_to_string(root.join(name).join("timestamp"))?,
+            format!("{timestamp}\n")
+        );
+        Ok(())
+    };
+    // Change one semantic input at a time; each real execution must observe
+    // it and retain the normalized timestamp even on a separate cold worker.
+    let stable = sccache::build_runtime::TreeTimestamp::COMPILER.seconds;
+    manifest["environment"]["PREFIX"] = "changed".into();
+    execute(
+        manifest,
+        "environment",
+        b"changed:fixture:declared stdin",
+        b"ordinary",
+        stable,
+    )?;
+    fs::set_permissions(relocated.join("input"), fs::Permissions::from_mode(0o755))?;
+    execute(
+        manifest,
+        "permissions",
+        b"changed:fixture:declared stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::write(relocated.join("input"), b"new data\n")?;
+    execute(
+        manifest,
+        "data",
+        b"changed:new data:declared stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::write(root.join("stdin"), b"new stdin\n")?;
+    execute(
+        manifest,
+        "stdin-change",
+        b"changed:new data:new stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::File::open(relocated.join("input"))?.set_times(times)?;
+    manifest["mounts"]["/src"]["timestamps"] = "preserve".into();
+    execute(
+        manifest,
+        "exact-time",
+        b"changed:new data:new stdin",
+        b"executable",
+        0,
+    )?;
+    verify_declared_toolchain_changes(root, manifest, execute)?;
+    fs::write(relocated.join("optional"), b"present")?;
+    manifest["outputs"]["tree"]["destination"] = "failed".into();
+    manifest["receipt"] = "failed.json".into();
+    let failure = run(manifest)?;
+    assert_eq!(failure.status.code(), Some(7));
+    assert_eq!(failure.stderr, b"failed\n");
+    assert!(!root.join("failed").exists());
+    assert!(!root.join("failed.json").exists());
+    Ok(())
+}
+
+fn verify_declared_toolchain_changes(
+    root: &Path,
+    manifest: &mut serde_json::Value,
+    execute: impl Fn(&mut serde_json::Value, &str, &[u8], &[u8], i64) -> Result<()>,
+) -> Result<()> {
+    // Replace a tool at the same logical path, without changing its invocation.
+    let bin = root.join("toolchain/usr/bin");
+    let stat = bin.join("stat");
+    fs::write(&stat, b"#!/usr/bin/sh\nprintf '42\\n'\n")?;
+    execute(
+        manifest,
+        "tool-change",
+        b"changed:new data:new stdin",
+        b"executable",
+        42,
+    )?;
+    fs::copy("/usr/bin/stat", &stat)?;
+
+    // Replace the declared interpreter itself. Its new implementation changes
+    // the environment delivered to the same script, not just the input digest.
+    let shell = bin.join("sh");
+    let real_shell = bin.join("sh-real");
+    fs::copy(&shell, &real_shell)?;
+    fs::write(
+        &shell,
+        b"#!/usr/bin/sh-real\nexport PREFIX=interpreter\nexec /usr/bin/sh-real \"$@\"\n",
+    )?;
+    execute(
+        manifest,
+        "interpreter-change",
+        b"interpreter:new data:new stdin",
+        b"executable",
+        0,
+    )?;
+    fs::rename(&real_shell, &shell)?;
     Ok(())
 }
 
@@ -10317,7 +11315,6 @@ const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
         delivery_umask: None,
-        exact_diagnostics: false,
     }
 }
 

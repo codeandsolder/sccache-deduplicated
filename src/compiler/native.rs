@@ -104,7 +104,7 @@ impl NativePreparation {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
     }
 
-    fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         self.client.prepare_mapping(mapping, &self.observed)
     }
 }
@@ -895,35 +895,6 @@ impl NativeCompilerClient {
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
     ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
-        // The compiler maps debug coordinates, not arbitrary diagnostic
-        // text. A reusable result with messages may contain a producer's
-        // physical checkout path, even when its artifact bytes are exact.
-        // Fall back to the physical action rather than rewriting user text.
-        let physical = plan.relocated_diagnostics
-            && plan.spec.compiler_result.is_some()
-            && mode == ActionMode::Reuse;
-        if !physical {
-            return self.execute_once(plan, mode, retained, pool).await;
-        }
-        match Arc::clone(&self)
-            .execute_once(plan.clone(), mode, retained.clone(), pool)
-            .await
-        {
-            Err(error) if error.is::<crate::dist::native::PhysicalDiagnosticsRequired>() => {}
-            result => return result,
-        }
-        let mut exact = plan;
-        exact.spec.compiler_result = None;
-        self.execute_once(exact, mode, retained, pool).await
-    }
-
-    async fn execute_once(
-        self: Arc<Self>,
-        plan: CompilerPlan,
-        mode: ActionMode,
-        retained: BTreeSet<crate::build_runtime::wire::Ticket>,
-        pool: &tokio::runtime::Handle,
-    ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
         let frontend = self.provenance_directory.as_ref().map(|_| {
             if plan.rust_argument_offset.is_some() {
                 crate::compiler::rust::provenance_roles(&plan.spec)
@@ -975,7 +946,6 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
-                        policy.exact_diagnostics = plan.relocated_diagnostics;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -1003,7 +973,6 @@ impl NativeCompilerClient {
                     broker::ActionSubmission {
                         spec: plan.spec,
                         mode,
-                        exact_diagnostics: plan.relocated_diagnostics,
                         inputs: plan.inputs,
                         destinations: plan.destinations,
                         retained,
@@ -1334,7 +1303,6 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
-    relocated_diagnostics: bool,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1625,8 +1593,7 @@ impl CompilerPlan {
     ) -> Result<()> {
         let mut required = BTreeSet::new();
         let mut project_metadata = !self.link_metadata.is_empty();
-        let mut archives =
-            link_projection::ArchiveRoles::new(native.is_some() && !self.link_archives.is_empty());
+        let mut archives = link_projection::ArchiveRoles::new(!self.link_archives.is_empty());
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
             let prepared = inputs.prepare_captured(
@@ -1651,29 +1618,41 @@ impl CompilerPlan {
                 .any(|part| part == b"codegen-backend")
         }) {
             self.project_link_sources(&required, project_metadata)?;
-            if let Some(native) = native {
-                let paths = archives.selected(&self.link_archives, &self.inputs);
-                let replacements = link_projection::derive(
-                    &self.inputs[1],
-                    &paths,
-                    |session, originals| native.client.project_archive_batch(session, originals),
-                    |reference| native.client.reference_provider(reference),
-                )?;
-                if !replacements.is_empty() {
-                    self.archive_projections.extend(replacements.iter().map(
-                        |(path, replacement)| {
-                            (
-                                path.clone(),
-                                crate::build_runtime::provenance::ArchiveInputProjection {
-                                    original: replacement.original,
-                                    projected: replacement.projected,
-                                },
-                            )
+            let paths = archives.selected(&self.link_archives, &self.inputs);
+            let replacements = link_projection::derive(
+                &self.inputs[1],
+                &paths,
+                |session, originals| {
+                    native.map_or_else(
+                        || {
+                            Ok(vec![
+                                crate::build_runtime::OwnerProjection::Unavailable;
+                                originals.len()
+                            ])
                         },
-                    ));
-                    let projected = self.inputs[1].replace_file_references(replacements)?;
-                    self.replace_link_source(projected)?;
-                }
+                        |native| native.client.project_archive_batch(session, originals),
+                    )
+                },
+                |reference| {
+                    native
+                        .context("missing native archive owner transport")?
+                        .client
+                        .reference_provider(reference)
+                },
+            )?;
+            if !replacements.is_empty() {
+                self.archive_projections
+                    .extend(replacements.iter().map(|(path, replacement)| {
+                        (
+                            path.clone(),
+                            crate::build_runtime::provenance::ArchiveInputProjection {
+                                original: replacement.original,
+                                projected: replacement.projected,
+                            },
+                        )
+                    }));
+                let projected = self.inputs[1].replace_file_references(replacements)?;
+                self.replace_link_source(projected)?;
             }
         }
         Ok(())
@@ -1827,12 +1806,19 @@ impl CompilerPlan {
             link_metadata,
             link_archives,
             source_prefix_maps,
+            verified_tree,
         } = inputs;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(mapped)?
         } else {
             mapped.prepare()?
         };
+        if let Some(verified) = verified_tree {
+            ensure!(
+                inputs.id() == verified,
+                "projected source inputs changed after compiler verification"
+            );
+        }
         let (toolchain, additional_identity) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
@@ -1848,10 +1834,6 @@ impl CompilerPlan {
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
-        let relocated_diagnostics = source_prefix_maps.as_ref().is_some_and(|maps| {
-            maps.iter()
-                .any(|(_, destination)| destination.starts_with(b"/__sccache/"))
-        });
         let compiler_result = match source_prefix_maps {
             Some(maps) => {
                 let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
@@ -1883,7 +1865,6 @@ impl CompilerPlan {
             coordinates,
             rust_argument_offset,
             codegen_provenance: false,
-            relocated_diagnostics,
         })
     }
 }
@@ -2412,6 +2393,7 @@ pub(super) async fn compile(
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
+    let physical_replay = compilation.native_physical_replay();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2437,11 +2419,12 @@ pub(super) async fn compile(
     let direct_link = packagers.is_direct_link();
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
+    let directory = cwd.clone();
     let (plan, split, stdout_artifact) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
-                &cwd,
+                &directory,
                 (outputs, scratch_directories),
                 layout,
                 packagers,
@@ -2461,11 +2444,25 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, key) = Arc::clone(client)
+        let (result, executed_key) = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await?;
+        if let Some(replay) = physical_replay
+            && !result.output.status.success()
+        {
+            let admission = client.acquire_preparation().await?;
+            return Box::pin(compile(
+                invocation,
+                admission,
+                cwd,
+                replay,
+                (mode, &key),
+                pool,
+            ))
+            .await;
+        }
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key,
+            key: executed_key,
             mode,
             source: result.source,
             stage: if direct_link {
@@ -2942,6 +2939,20 @@ mod tests {
                 !link_plan.inputs[1].manifest().entries.contains_key(path),
                 "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
             );
+        }
+        if cwd.join("deps/libfixture_dep.rlib").is_file() {
+            let path = TreePath::new(
+                cwd.join("deps/libfixture_dep.rlib")
+                    .strip_prefix("/")?
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            )?;
+            let projection = link_plan
+                .archive_projections
+                .get(&path)
+                .context("local Rust archive was not projected for the actual link")?;
+            assert_ne!(projection.original, projection.projected);
         }
         let linked = execute_fixture_plan(&link_plan, store, cwd)?;
         publish_fixture_trees(&link_plan, &linked)?;

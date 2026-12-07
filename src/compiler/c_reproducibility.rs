@@ -323,12 +323,243 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod target {
-    use super::{OsStr, OsString, ParsedArguments, Path};
+    use super::{OsString, ParsedArguments, Path};
     use crate::mock_command::{CommandCreatorSync, RunCommand};
     use crate::util::run_input_output;
 
-    fn tuning(argument: &OsStr) -> bool {
-        argument.as_encoded_bytes().starts_with(b"-mtune=")
+    async fn run_query<T: CommandCreatorSync>(
+        creator: &T,
+        executable: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        arguments: Vec<OsString>,
+        pool: &tokio::runtime::Handle,
+    ) -> anyhow::Result<std::process::Output> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(memo) = super::super::preparation::probe_memo() {
+            return memo
+                .run(
+                    super::super::probe_memo::Invocation::new(
+                        executable,
+                        cwd,
+                        environment,
+                        arguments,
+                        None,
+                    ),
+                    pool,
+                )
+                .await;
+        }
+        let _ = pool;
+        let mut command = creator.clone().new_command_sync(executable);
+        command
+            .args(&arguments)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment.to_vec());
+        run_input_output(command, None).await
+    }
+
+    /// A target switch is not an assembler input merely because it was a
+    /// driver input. Compare the entire selected assembler stage and driver
+    /// diagnostics. GCC's printed copy of the original argv is provenance.
+    fn assembler_plan(output: &std::process::Output) -> Option<Vec<&[u8]>> {
+        if !output.status.success() {
+            return None;
+        }
+        let (link, stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()?;
+        let [(program, arguments)] = stages.as_slice() else {
+            return None;
+        };
+        let assembler = program.file_name()?.to_str()?;
+        if link.is_some()
+            || !(assembler == "as"
+                || assembler.ends_with("-as")
+                || arguments.first().is_some_and(|arg| arg == "-cc1as"))
+        {
+            return None;
+        }
+        Some(
+            output
+                .stderr
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.starts_with(b"COLLECT_GCC_OPTIONS="))
+                .collect(),
+        )
+    }
+
+    /// Identify direct target selectors rather than their forwarded operands.
+    /// Keep a whole option family together, including its negative spelling.
+    struct TargetArgument {
+        tokens: Vec<OsString>,
+        family: Option<Vec<u8>>,
+    }
+
+    fn target_groups(arguments: &[OsString]) -> Option<Vec<TargetArgument>> {
+        use super::super::args::{ArgsIter, Argument};
+        use super::super::{clang, gcc};
+        let mut groups = Vec::new();
+        for arg in
+            ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
+        {
+            let arg = arg.ok()?;
+            let group = match &arg {
+                Argument::UnknownFlag(flag) => {
+                    let bytes = flag.as_encoded_bytes();
+                    bytes
+                        .strip_prefix(b"-m")
+                        .filter(|tail| !tail.is_empty())
+                        .map(|tail| {
+                            let name = tail.split(|byte| *byte == b'=').next().unwrap_or(tail);
+                            name.strip_prefix(b"no-").unwrap_or(name).to_vec()
+                        })
+                }
+                _ => None,
+            };
+            groups.push(TargetArgument {
+                tokens: arg.iter_os_strings().collect(),
+                family: group,
+            });
+        }
+        groups
+            .iter()
+            .flat_map(|argument| &argument.tokens)
+            .eq(arguments)
+            .then_some(groups)
+    }
+
+    #[test]
+    fn target_selection_does_not_remove_forwarded_assembler_operands() -> anyhow::Result<()> {
+        let arguments = [
+            "-Xassembler",
+            "-march=armv8-a",
+            "-march=x86-64",
+            "-mno-avx",
+            "-mavx",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let groups = target_groups(&arguments)
+            .ok_or_else(|| anyhow::anyhow!("could not parse driver options"))?;
+        let remaining = groups
+            .into_iter()
+            .filter(|argument| argument.family.is_none())
+            .flat_map(|argument| argument.tokens)
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, arguments[..2]);
+        Ok(())
+    }
+
+    /// The original preprocessing has already succeeded. Reduce only the
+    /// worker's post-preprocessing driver command, using its actual selected
+    /// assembler plan. Try the entire group first (common for GNU as), then
+    /// individual option families if any selector genuinely changes the stage.
+    pub(in crate::compiler) async fn normalize_assembler_target<T: CommandCreatorSync>(
+        creator: &T,
+        executable: &Path,
+        kind: super::CCompilerKind,
+        args: &ParsedArguments,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        pool: &tokio::runtime::Handle,
+    ) -> Option<Vec<OsString>> {
+        use std::collections::BTreeSet;
+        if !matches!(
+            args.language,
+            super::Language::Assembler | super::Language::AssemblerToPreprocess
+        ) || args.compilation_flag != "-c"
+            || super::super::canonical_native::observes_invocation(args)
+            || args
+                .common_args
+                .iter()
+                .any(|arg| super::super::c::is_native_codegen_arg(arg))
+            || environment
+                .iter()
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        {
+            return None;
+        }
+        let groups = target_groups(&args.common_args)?;
+        let families = groups
+            .iter()
+            .filter_map(|argument| argument.family.clone())
+            .collect::<BTreeSet<_>>();
+        if families.is_empty() {
+            return None;
+        }
+        let without = |removed: &BTreeSet<Vec<u8>>| {
+            groups
+                .iter()
+                .filter(|argument| {
+                    argument
+                        .family
+                        .as_ref()
+                        .is_none_or(|family| !removed.contains(family))
+                })
+                .flat_map(|argument| argument.tokens.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let query = |common: Vec<OsString>| async move {
+            // Use the ordinary worker command builder, with inert fixed
+            // input/output operands so the witness can be reused by other
+            // translation units. No compiler or assembler stage is run.
+            let mut probe = args.clone();
+            probe.common_args = common;
+            probe.input = "/dev/null".into();
+            probe
+                .outputs
+                .get_mut("obj")
+                .ok_or_else(|| anyhow::anyhow!("missing assembler output"))?
+                .path = "/out/object.o".into();
+            let command = super::super::gcc::generate_native_command(
+                super::super::c::CCompileContext {
+                    path_transformer: &mut crate::dist::PathTransformer::new(),
+                    executable,
+                    parsed_args: &probe,
+                    cwd,
+                    env_vars: environment,
+                    native_resolution: None,
+                    native_source: false,
+                },
+                kind,
+                super::Language::to_gcc_arg,
+            )?;
+            let arguments = std::iter::once(OsString::from("-###"))
+                .chain(command.arguments.into_iter().map(OsString::from))
+                .collect();
+            run_query(creator, executable, cwd, environment, arguments, pool).await
+        };
+        let original = query(args.common_args.clone()).await.ok()?;
+        let plan = assembler_plan(&original)?;
+        let matches = |output: &std::process::Output| {
+            output.stdout == original.stdout
+                && assembler_plan(output).is_some_and(|candidate| candidate == plan)
+        };
+        let reduced = without(&families);
+        if query(reduced.clone())
+            .await
+            .is_ok_and(|output| matches(&output))
+        {
+            return Some(reduced);
+        }
+        if families.len() == 1 {
+            return None;
+        }
+        let mut removed = BTreeSet::new();
+        for family in families {
+            removed.insert(family.clone());
+            if !query(without(&removed))
+                .await
+                .is_ok_and(|output| matches(&output))
+            {
+                removed.remove(&family);
+            }
+        }
+        (!removed.is_empty()).then(|| without(&removed))
     }
 
     /// The compiler's own effective target/parameter table is the authority
@@ -354,16 +585,29 @@ mod target {
                     Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
                 ) && !value.is_empty()
             })
-            || !args.common_args.iter().any(|arg| tuning(arg))
+            || !args
+                .common_args
+                .iter()
+                .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
             || args.language.is_c_like_header()
+            || matches!(
+                args.language,
+                super::Language::Assembler | super::Language::AssemblerToPreprocess
+            )
         {
             return;
         }
-        #[cfg(not(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        let _ = pool;
+        let Some(groups) = target_groups(&args.common_args) else {
+            return;
+        };
+        let without = groups
+            .into_iter()
+            .filter(|argument| argument.family.as_deref() != Some(b"tune"))
+            .flat_map(|argument| argument.tokens)
+            .collect::<Vec<_>>();
+        if without == args.common_args {
+            return;
+        }
         let language = args.language;
         let arch_args = &args.arch_args;
         let query = |common: &[OsString]| {
@@ -387,39 +631,8 @@ mod target {
                     .map(OsString::from),
                 )
                 .collect::<Vec<_>>();
-            async move {
-                #[cfg(all(
-                    target_env = "gnu",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
-                if let Some(memo) = super::super::preparation::probe_memo() {
-                    let invocation = super::super::probe_memo::Invocation::new(
-                        executable,
-                        cwd,
-                        environment,
-                        arguments,
-                        None,
-                    );
-                    return super::super::preparation::blocking(pool, move || {
-                        memo.run_sync(invocation)
-                    })
-                    .await?;
-                }
-                let mut command = creator.clone().new_command_sync(executable);
-                command
-                    .args(&arguments)
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(environment.to_vec());
-                run_input_output(command, None).await
-            }
+            run_query(creator, executable, cwd, environment, arguments, pool)
         };
-        let without = args
-            .common_args
-            .iter()
-            .filter(|arg| !tuning(arg))
-            .cloned()
-            .collect::<Vec<_>>();
         let Ok(original) = query(&args.common_args).await else {
             return;
         };
@@ -441,4 +654,4 @@ mod target {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) use target::normalize_tuning;
+pub(super) use target::{normalize_assembler_target, normalize_tuning};

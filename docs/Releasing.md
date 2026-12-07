@@ -70,13 +70,15 @@ production assets and use the release workflow.
 
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
-rollout-epoch checks, and rollback policy.
+rollout-epoch checks, and rollback policy. For incompatible wire-only releases, use the
+[explicit coordinated protocol transition](../contrib/codeandsolder/README.md#coordinated-wire-protocol-transition)
+before same-release topology conversion.
 
 
 ## Combined node activation
 
 First publish and install a qualified release containing
-`node-config-v1`, `node-compiler-cgroup-v1`, `node-ready-notify-v1`,
+`node-config-v1`, `node-compiler-cgroup-v2`, `node-ready-notify-v1`,
 `node-storage-plan-v1` and `node-reclaim-worker-mounts-v1` under the split
 units on all fleet participants. Install the matching generation-aware
 updater, coordinator and topology helpers as described in the
@@ -89,12 +91,15 @@ not replace the binary, restart the scheduler, change the wire protocol
 or change the cache epoch. Review each dual-role host's plan as root:
 
 ```sh
-/usr/local/libexec/fleet/activate-node plan RELEASE_SHA submission
+/usr/local/libexec/fleet/activate-node plan RELEASE_SHA submission cpu-io
 ```
 
 Replace `RELEASE_SHA` with the exact installed source SHA. Choose
 `submission` or `worker` explicitly to select the shared trace settings.
-Set `NODE_TRACE_SOURCE=submission` (or `worker`) in the root-owned
+Select `cpu` instead of `cpu-io` on hosts without an effective I/O weight
+interface (such as WSL kernels using unweighted virtual disks). Set
+`NODE_COMPILER_CGROUP=cpu` for that profile. Set
+`NODE_TRACE_SOURCE=submission` (or `worker`) in the root-owned
 `/etc/sccache/release-update.conf` only on the dual-role hosts to convert.
 With the complete fleet inventory configured, execute on the coordinator:
 

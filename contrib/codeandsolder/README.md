@@ -18,7 +18,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - The root-owned file `/etc/sccache/update-state/state` contains `ready GENERATION` or `updating GENERATION`. Every cutover publishes a fresh generation atomically on every build origin. Managed runtime and direct Cargo/native-build supervisors terminate their old attempt, remove its container if applicable, and wait for the ready generation. Standalone compiler wrappers retry failed invocations only when the generation changed. Unrelated failures are propagated normally.
 - Restart reuses materialized target outputs and persistent worker CAS results. Build-scoped ephemeral intermediates and unpublished actions are reconstructed. An arbitrary command executed within a managed build runtime can be replayed; do not use that runtime for non-repeatable interactive operations. Processes started before the supervisor was installed, or outside managed entrypoints, cannot be transparently replayed.
 - The updater validates release capabilities, toolchain, ABI and checksums, requires the accepted rollout epoch, queues systemd stop before forcibly interrupting affected service cgroups, and replaces the binary and prepared configurations. It reopens admission immediately after readiness and durable receipt publication. Telemetry, dashboard HTTP verification and forced compilation smoke are post-commit diagnostics and cannot roll back a generation once unrelated work has resumed.
-- Distributed replacement is a coordinated fleet transaction. Every origin prepares the same release before any interruption, even if its own binary is already current. All generation markers close before service replacement; activation proceeds concurrently and all participants commit before origins reopen concurrently. An unfinished transaction or incompatible protocol is an explicit recovery/migration condition, never a reason to drain active builds.
+- Distributed replacement is a coordinated fleet transaction. Every origin prepares the same release before any interruption, even if its own binary is already current. All generation markers close before service replacement; activation proceeds concurrently and all participants commit before origins reopen concurrently. An unfinished transaction is recovered from its durable decision, never by draining active builds. Incompatible wire protocols require an explicit fleet transition (below).
 - The scheduler's optional quiescence endpoint is diagnostic/manual maintenance infrastructure, not an update prerequisite. The updater never waits for it.
 - The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v3` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
 - Peer logging uses the existing stderr/journal logger, with an explicit optional `--log-filter FILTER` argument. The ineffective `--syslog` flag is removed. Before installing a candidate advertising `peer-log-filter-v1`, remove `--syslog info` from managed peer ExecStart arguments and reload the unit definitions. This can be done without restarting the old process; it never successfully installed a second logger. The updater refuses obsolete arguments before stopping services.
@@ -113,7 +113,9 @@ overrides existing service environment defaults and is read identically by
 the local and remote participant. On selected dual-role hosts,
 `NODE_TRACE_SOURCE=submission` or `NODE_TRACE_SOURCE=worker` requests
 same-release topology conversion on the next coordinated transaction after
-the qualified binary is installed everywhere. Omit it on submission-only
+the qualified binary is installed everywhere. `NODE_COMPILER_CGROUP=cpu-io`
+(default) uses both delegated controllers; set `cpu` for hosts without an
+effective I/O weight policy. Omit NODE_TRACE_SOURCE on submission-only
 hosts. See [combined node activation](../../docs/Releasing.md#combined-node-activation).
 
 On the designated controller only, install a root-owned inventory
@@ -227,6 +229,46 @@ The scheduler uses loopback port 10604, with the fleet metrics source
 from its executing ELF. The generation manifest is validated before service
 interruption and HTTP readiness checks compare all served resource digests.
 Rollback restores the executable and configuration as one generation.
+
+## Coordinated wire protocol transition
+
+For an incompatible wire-only release, provision the matching updater,
+coordinator and forced SSH command on every origin first. The exact qualified
+release must advance the rollout epoch but retain the cache epoch. Set
+`EXPECTED_ROLLOUT_EPOCH` in each root-owned host configuration to the approved
+candidate epoch. Do not change the installed release receipt. Verify the
+inventory contains the scheduler and every managed origin, and that no
+independent updater is active. From the controller, use an explicit tag and
+the installed and candidate wire versions, for example:
+
+```sh
+/usr/local/libexec/sccache-fleet-update /etc/sccache/fleet-update.conf \
+    --tag sccache-ci-RELEASE_SHA --protocol-transition 17:18
+```
+
+All participants must match the specified installed wire version and the same
+candidate. The coordinator closes every origin before requesting STOP. Each
+participant persists a transaction-specific systemd condition fence, stops
+all managed compiler/peer services and activation sockets, and acknowledges
+STOPPED. No new-generation service is started until every participant has
+acknowledged. The scheduler host activates first; remaining hosts activate
+only after its readiness acknowledgement. The fence survives reboot while
+that host remains stopped. Each host removes its fence marker only after
+installing the accepted executable and configuration. Commit and gate opening
+remain separate durable rounds.
+
+For an interrupted/failed transition, the coordinator decides abort durably,
+requests a reverse stop barrier across all participants, and only then
+restores the original scheduler followed by the other original peers. A
+failed reverse barrier leaves admission closed. Rerun the same coordinator
+against its journal to recover; do not independently remove fences, rewrite
+receipts, or restart incompatible peers. The coordinator cleans up its own
+systemd condition overrides before reopening. The expected epoch remains the
+operator-approved target, so retry the same transition or explicitly restore
+the previous expected epoch if the migration is abandoned. Cache-epoch changes
+are intentionally refused and require a separately qualified storage migration.
+Once the new release is committed everywhere, run a normal same-release
+combined-node activation without `--protocol-transition`.
 
 ## Historical protocol migration
 

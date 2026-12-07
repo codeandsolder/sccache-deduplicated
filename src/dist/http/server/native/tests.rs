@@ -720,6 +720,7 @@ fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
         }
     } else {
         ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: Some("fixture-worker".into()),
             peer: worker,
             routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse().unwrap(), []),
             job: 42,
@@ -762,6 +763,7 @@ fn fixture_native_router(
     let source_plan = fixture_source_plan(sources, worker_state);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
+        worker_name: Arc::new(move |peer| (peer == worker).then(|| "fixture-worker".into())),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
         replicate: None,
@@ -1592,7 +1594,6 @@ fn cancelled_action(
         renewal_interval: Duration::from_secs(2),
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
-        exact_diagnostics: false,
     };
     thread::scope(|scope| {
         let (done, completion) = std::sync::mpsc::channel();
@@ -2011,7 +2012,6 @@ fn verify_overlapping_result(
         renewal_interval: Duration::from_secs(2),
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
-        exact_diagnostics: false,
     };
     let output = client.run_action(
         spec,
@@ -2619,7 +2619,6 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
                 renewal_interval: Duration::from_secs(1),
                 max_result_bytes: limits().max_result_bytes,
                 delivery_umask: None,
-                exact_diagnostics: false,
             },
         );
         let Err(error) = result else {

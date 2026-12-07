@@ -1,5 +1,5 @@
 //! Combine compiler-selected binary dependency roles with the exact captured
-//! final-link graph. Derive only for retained originals, never frontend inputs.
+//! final-link graph. Derive from exact prepared originals, never frontend inputs.
 use super::{
     BlobRef, ContentId, IntermediateReference, PreparedTree, Ticket, TreeEntry, TreePath,
     link_inputs::CapturedInputs,
@@ -71,7 +71,7 @@ impl ArchiveRoles {
             })
             .cloned()
             .collect::<BTreeSet<_>>();
-        // A retained regular-file class may also have an independent hardlink.
+        // A regular-file class may also have an independent hardlink.
         // Leave the entire class exact unless every alias has both proofs.
         let mut blocked = BTreeSet::new();
         for (path, entry) in &source.manifest().entries {
@@ -95,10 +95,8 @@ struct Pending {
     paths: Vec<TreePath>,
 }
 
-type PendingGroups = BTreeMap<Ticket, BTreeMap<ContentId, Pending>>;
-
-fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> PendingGroups {
-    let mut groups = PendingGroups::new();
+fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> BTreeMap<ContentId, Pending> {
+    let mut groups = BTreeMap::<ContentId, Pending>::new();
     for path in paths {
         let entry = match source.manifest().entries.get(path) {
             Some(TreeEntry::Hardlink(target)) => source.manifest().entries.get(target),
@@ -107,14 +105,7 @@ fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> PendingGroups {
         let Some(TreeEntry::File { blob, .. }) = entry else {
             continue;
         };
-        let Some(session) = source.retained_sessions(*blob).min() else {
-            // Local input remains exact. Never load a full archive just to
-            // attempt an optional remote projection.
-            continue;
-        };
         groups
-            .entry(session)
-            .or_default()
             .entry(blob.id)
             .or_insert_with(|| Pending {
                 original: *blob,
@@ -126,6 +117,34 @@ fn pending(source: &PreparedTree, paths: &BTreeSet<TreePath>) -> PendingGroups {
     groups
 }
 
+fn add_replacements(
+    pending: &Pending,
+    replacement: &ReferenceReplacement,
+    replacements: &mut BTreeMap<TreePath, ReferenceReplacement>,
+) {
+    for path in &pending.paths {
+        replacements.insert(
+            path.clone(),
+            ReferenceReplacement {
+                original: replacement.original,
+                projected: replacement.projected,
+                provider: replacement.provider.clone(),
+            },
+        );
+    }
+}
+
+fn derive_local(
+    source: &PreparedTree,
+    pending: &Pending,
+    replacements: &mut BTreeMap<TreePath, ReferenceReplacement>,
+) -> Result<()> {
+    if let Some(replacement) = source.project_local_archive(pending.original)? {
+        add_replacements(pending, &replacement, replacements);
+    }
+    Ok(())
+}
+
 pub(super) fn derive(
     source: &PreparedTree,
     paths: &BTreeSet<TreePath>,
@@ -133,9 +152,16 @@ pub(super) fn derive(
     mut provider: impl FnMut(IntermediateReference) -> Result<ReferenceBlobProvider>,
 ) -> Result<BTreeMap<TreePath, ReferenceReplacement>> {
     let mut replacements = BTreeMap::new();
-    for (session, group) in pending(source, paths) {
-        let originals = group.into_values().collect::<Vec<_>>();
-        for batch in originals.chunks(MAX_SOURCE_BATCH) {
+    let mut groups = BTreeMap::<Ticket, Vec<Pending>>::new();
+    for pending in pending(source, paths).into_values() {
+        if let Some(session) = source.retained_sessions(pending.original).min() {
+            groups.entry(session).or_default().push(pending);
+        } else {
+            derive_local(source, &pending, &mut replacements)?;
+        }
+    }
+    for (session, group) in groups {
+        for batch in group.chunks(MAX_SOURCE_BATCH) {
             let references = batch
                 .iter()
                 .map(|pending| pending.original)
@@ -148,9 +174,14 @@ pub(super) fn derive(
             for (pending, outcome) in batch.iter().zip(outcomes) {
                 let projected = match outcome {
                     OwnerProjection::Projected(blob) => blob,
-                    OwnerProjection::Unchanged
-                    | OwnerProjection::Capacity
-                    | OwnerProjection::Unavailable => continue,
+                    OwnerProjection::Unchanged => continue,
+                    OwnerProjection::Capacity | OwnerProjection::Unavailable => {
+                        // Only an already-local exact source may replace an
+                        // unavailable owner derivation. Never hydrate an input
+                        // merely to discover an optional optimization.
+                        derive_local(source, pending, &mut replacements)?;
+                        continue;
+                    }
                     OwnerProjection::Expired => anyhow::bail!("retained archive session expired"),
                 };
                 ensure!(
@@ -161,16 +192,15 @@ pub(super) fn derive(
                     session,
                     blob: projected,
                 })?;
-                for path in &pending.paths {
-                    replacements.insert(
-                        path.clone(),
-                        ReferenceReplacement {
-                            original: pending.original,
-                            projected,
-                            provider: provider.clone(),
-                        },
-                    );
-                }
+                add_replacements(
+                    pending,
+                    &ReferenceReplacement {
+                        original: pending.original,
+                        projected,
+                        provider,
+                    },
+                    &mut replacements,
+                );
             }
         }
     }

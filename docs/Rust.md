@@ -26,6 +26,15 @@ For path patches reached through immutable packages, preflight validates
 required and declared edges without guessing the immutable parents' feature
 requests; the active graph resolves those requests after source acquisition.
 
+## Compiler identity in telemetry
+
+Rust compile and key-component traces report the compiler version, release,
+commit, LLVM version, compiler host and effective target as readable
+attributes. Key-component spans additionally describe the selected compiler
+executable and library basenames with their exact content digests. These
+attributes do not enter the cache key; content-based fingerprints still
+distinguish different compiler implementations and dependencies.
+
 ## Inputs and result identity
 
 - The compiler's dependency information declares selected source and binary
@@ -176,6 +185,33 @@ admitted as the link action's working layer. Compile-time executables,
 implicit or unclassified output roles, and conflicting candidates stay
 content-sensitive. Missing evidence must never authorize test exclusion. The journal is an observation input for the native test-impact
 runner, not a separate compiler cache or a complete-run attestation.
+
+## Authoritative Nextest observation
+
+The native observer understands the structured `libtest-json-plus` 0.1
+stream from the pinned Nextest 0.9.152 release. It does not interpret
+Nextest's filter DSL, reschedule tests or execute a second test pass.
+
+A diagnostic invocation is:
+
+```sh
+cargo nextest list --message-format json [shared build and filter arguments] > listing.json
+sccache --native-nextest-observe listing.json report.json 67108864 -- [same build and filter arguments]
+```
+
+Use a fresh report path. Supply the actual profile, features, target and
+filter arguments to both commands. Managed Cargo may place test binaries in
+leases outside its nominal target directory; their reported absolute paths
+are delivery coordinates, not native execution authority. The second command invokes Nextest once
+with its structured reporter, forwarding stdout/stderr and returning its
+actual exit code. The optional JSON observation retains exact admitted
+test IDs, terminal status, retry count, final-attempt duration and missing
+outcomes; a parser error is reported separately. Reporter aliases and retry
+suffixes that cannot be uniquely attributed are rejected. The CLI report
+is not bound to a native action inventory and is diagnostic only; the Rust
+API can bind an exact inventory before launch for shadow comparison.
+It does not synthesize native successful execution receipts, publish a
+baseline or change the authoritative execution policy.
 
 ## Native test baseline persistence
 

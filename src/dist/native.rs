@@ -1466,8 +1466,6 @@ mod client;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) use client::PhysicalDiagnosticsRequired;
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod test_execution;
@@ -1475,6 +1473,10 @@ mod test_execution;
 pub use test_execution::coverage::{AggregateProfiles, CollectedProfile, CoverageTools};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use test_execution::impact::prepare_source_delta;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) use test_execution::nextest::run_if_requested as run_nextest_observation;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::nextest::{NextestRun, observe_nextest};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use test_execution::{NativeTestAction, NativeTestResult};
 

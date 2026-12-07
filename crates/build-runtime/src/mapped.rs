@@ -675,6 +675,20 @@ impl PreparedFile {
     }
 }
 
+fn open_prepared_file(primary: &PreparedFile, alternatives: &[PreparedFile]) -> Result<File> {
+    match primary.open() {
+        Ok(file) => Ok(file),
+        Err(primary_error) => {
+            for source in alternatives {
+                if let Ok(file) = source.open() {
+                    return Ok(file);
+                }
+            }
+            Err(primary_error.context("all prepared locators for this content are unavailable"))
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PreparedSource {
     File {
@@ -762,6 +776,30 @@ impl PreparedTree {
             manifest: Arc::new(manifest),
             content,
         })
+    }
+
+    /// Rebind every inode's modification time to the same explicit value.
+    /// Preserve permissions, hardlinks, symlinks, and verified content sources.
+    /// The new manifest controls actual worker materialization, not just identity.
+    /// # Errors
+    /// Returns an error if the requested timestamp is invalid.
+    pub fn with_timestamp(mut self, modified: TreeTimestamp) -> Result<Self> {
+        let manifest = Arc::make_mut(&mut self.manifest);
+        manifest.root.modified = modified;
+        for entry in manifest.entries.values_mut() {
+            match entry {
+                TreeEntry::Directory(metadata) | TreeEntry::File { metadata, .. } => {
+                    metadata.modified = modified;
+                }
+                TreeEntry::Symlink {
+                    modified: timestamp,
+                    ..
+                } => *timestamp = modified,
+                TreeEntry::Hardlink(_) => {}
+            }
+        }
+        self.id = manifest.id()?;
+        Ok(self)
     }
 
     /// Prepare an existing manifest using only an explicitly leased source.
@@ -1027,18 +1065,7 @@ impl PreparedContent {
             PreparedSource::File {
                 primary,
                 alternatives,
-            } => match primary.open() {
-                Ok(file) => Ok(OpenedBlob::File(file)),
-                Err(primary_error) => {
-                    for source in alternatives {
-                        if let Ok(file) = source.open() {
-                            return Ok(OpenedBlob::File(file));
-                        }
-                    }
-                    Err(primary_error
-                        .context("all prepared locators for this content are unavailable"))
-                }
-            },
+            } => open_prepared_file(primary, alternatives).map(OpenedBlob::File),
             PreparedSource::Bytes(bytes) => {
                 Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
             }

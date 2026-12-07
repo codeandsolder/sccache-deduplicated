@@ -551,6 +551,13 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
+    /// Replan a projected source action in the caller's original namespace
+    /// when its diagnostics cannot be delivered from the canonical action.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+        None
+    }
+
     /// Immutable stdin bytes, to be declared in an independent native input tree.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {

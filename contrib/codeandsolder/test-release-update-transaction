@@ -51,7 +51,7 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) printf 'peer\nscheduler-config-v3\nworker-config-v2\ndashboard-embedded-v1\nnode-config-v1\nnode-compiler-cgroup-v1\nnode-ready-notify-v1\nnode-storage-plan-v1\nnode-reclaim-worker-mounts-v1\npeer-log-filter-v1\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\nscheduler-config-v3\nworker-config-v2\ndashboard-embedded-v1\nnode-config-v1\nnode-compiler-cgroup-v2\nnode-ready-notify-v1\nnode-storage-plan-v1\nnode-reclaim-worker-mounts-v1\npeer-log-filter-v1\ndirect-metrics\n' ;;
     --show-stats)
         if [[ -n "${TEST_EXPECT_CLIENT_PORT:-}" ]]; then
             [[ ${SCCACHE_SERVER_PORT:-} == "$TEST_EXPECT_CLIENT_PORT" && ! -v SCCACHE_SERVER_UDS && ${SCCACHE_START_SERVER:-} == 0 ]]
@@ -122,8 +122,9 @@ features=dist-client,dist-server,direct-metrics,scheduler-dashboard
 dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=5
 rollout_epoch=6
+cache_epoch=17
 tls_backend=boringssl-static
-capabilities=peer,scheduler-config-v3,worker-config-v2,dashboard-embedded-v1,node-config-v1,node-compiler-cgroup-v1,node-ready-notify-v1,node-storage-plan-v1,node-reclaim-worker-mounts-v1,peer-log-filter-v1,direct-metrics
+capabilities=peer,scheduler-config-v3,worker-config-v2,dashboard-embedded-v1,node-config-v1,node-compiler-cgroup-v2,node-ready-notify-v1,node-storage-plan-v1,node-reclaim-worker-mounts-v1,peer-log-filter-v1,direct-metrics
 EOF
 (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.
@@ -182,6 +183,7 @@ case "$1" in
             exit 1
         fi
         if [[ "$1" == start ]]; then
+            [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
             if [[ "$2" == sccache-dist-scheduler.service ]]; then
                 if cmp -s "$root/live" "$root/old-live"; then
                     cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
@@ -486,6 +488,109 @@ rm "$root/node-mode"
 touch "$root/services/sccache-dist-scheduler.service"
 echo 'Unified node validates before restart and qualifies distributed smoke without a separate worker restart'
 
+# An explicit wire transition closes and fences the entire local generation.
+# No candidate may start before STOPPED, and failed/uncertain activation is
+# restored only after the coordinator's reverse stop acknowledgement.
+wire_disconnect() (
+    local decision=$1 last_phase=$2 transaction pid input output reply channel
+    transaction=$(cat /proc/sys/kernel/random/uuid)
+    channel=$(mktemp -d "$root/channel.XXXXXXXX")
+    mkfifo "$channel/in" "$channel/out"
+    "$updater" --fleet-participant scheduler "$transaction" "$tag" 5:6 <"$channel/in" >"$channel/out" &
+    pid=$!
+    exec {input}>"$channel/in"
+    exec {output}<"$channel/out"
+    IFS= read -r -t 20 -u "$output" reply
+    [[ "$reply" == "READY $sha 1" ]]
+    printf 'CLOSE\n' >&"$input"
+    IFS= read -r -t 20 -u "$output" reply
+    [[ "$reply" == CLOSED ]]
+    [[ -e "$root/services/sccache-dist-scheduler.service" && -e "$root/services/sccache-local.service" ]]
+    printf 'STOP\n' >&"$input"
+    IFS= read -r -t 20 -u "$output" reply
+    [[ "$reply" == STOPPED ]]
+    [[ $(</etc/sccache/update-state/protocol-stopped) == "$transaction" ]]
+    for unit in sccache-dist-scheduler.service sccache-dist-worker.service sccache-local.service sccache-dist-worker-watchdog.timer; do
+        [[ ! -e "$root/services/$unit" ]]
+        rg -Fxq 'ConditionPathExists=!/etc/sccache/update-state/protocol-stopped' "/etc/systemd/system/$unit.d/zz-sccache-wire-fence.conf"
+    done
+    cmp "$root/live" "$root/old-live"
+    if [[ "$last_phase" != stopped ]]; then
+        printf 'ACTIVATE\n' >&"$input"
+        IFS= read -r -t 30 -u "$output" reply
+        [[ "$reply" == ACTIVATED ]]
+        [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
+        [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]
+        if [[ "$decision" == commit ]]; then
+            printf 'COMMIT\n' >&"$input"
+            IFS= read -r -t 20 -u "$output" reply
+            [[ "$reply" == COMMITTED ]]
+        fi
+    fi
+    exec {input}>&-
+    exec {output}<&-
+    if wait "$pid"; then exit 1; fi
+    [[ $(</etc/sccache/update-state/state) == "updating $transaction" ]]
+    if [[ "$decision" == abort ]]; then
+        if "$updater" --fleet-recover "$transaction" abort; then exit 1; fi
+        "$updater" --fleet-quiesce "$transaction" abort
+        [[ $(</etc/sccache/update-state/protocol-stopped) == "$transaction" ]]
+    fi
+    "$updater" --fleet-recover "$transaction" "$decision"
+    [[ $(</etc/sccache/update-state/state) == "updating $transaction" ]]
+    [[ -e "$root/services/sccache-dist-worker-watchdog.timer" ]]
+    "$updater" --fleet-open "$transaction" "$decision"
+    [[ $(</etc/sccache/update-state/state) == "ready $transaction" ]]
+    [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
+    [[ -z $(find /etc/systemd/system -name zz-sccache-wire-fence.conf -print -quit) ]]
+    if [[ "$decision" == abort ]]; then unchanged; else [[ $(jq -er .dist_protocol "$root/state/release.json") == 6 ]]; fi
+    rm -rf "$channel"
+)
+wire_build="$root/cache/$tag/build.txt"
+cp "$wire_build" "$root/same-wire-build"
+sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^rollout_epoch=6$/rollout_epoch=7/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+printf 'EXPECTED_ROLLOUT_EPOCH=7\n' > /etc/sccache/release-update.conf
+# An operator must name the actual installed and candidate wire versions;
+# cache-format transitions require a different explicit migration.
+reset_generation
+touch "$root/services/sccache-dist-worker.service"
+for transition in 4:6 5:7; do
+    if "$updater" --fleet-participant scheduler "$(cat /proc/sys/kernel/random/uuid)" "$tag" "$transition" > "$root/wire-refusal.log" 2>&1; then exit 1; fi
+    rg -q 'protocol transition requires exact old/new wire versions' "$root/wire-refusal.log"
+    unchanged
+    [[ ! -e "$root/service-log" ]]
+done
+sed -i 's/^cache_epoch=17$/cache_epoch=18/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+if "$updater" --fleet-participant scheduler "$(cat /proc/sys/kernel/random/uuid)" "$tag" 5:6 > "$root/cache-refusal.log" 2>&1; then exit 1; fi
+rg -q 'unchanged cache epoch' "$root/cache-refusal.log"
+unchanged
+[[ ! -e "$root/service-log" && ! -e /etc/sccache/update-state/protocol-stopped ]]
+sed -i 's/^cache_epoch=18$/cache_epoch=17/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+# The deployed legacy scheduler uses a separate dashboard asset link.
+# Preserve it untouched across both decisions, even as the migrated
+# configuration no longer references it.
+cp -a "$root/old-scheduler" "$root/old-scheduler-no-dashboard"
+mkdir -p /var/lib/sccache-dashboard/legacy
+ln -s legacy /var/lib/sccache-dashboard/current
+printf 'legacy dashboard bytes\n' > /var/lib/sccache-dashboard/legacy/index.html
+printf '\n[dashboard]\nassets = "/var/lib/sccache-dashboard/current"\n' >> "$root/old-scheduler"
+for case in 'abort stopped' 'abort activated' 'commit activated'; do
+    reset_generation
+    touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
+    read -r decision last_phase <<< "$case"
+    wire_disconnect "$decision" "$last_phase" > "$root/wire-$decision-$last_phase.log" 2>&1 || { cat "$root/wire-$decision-$last_phase.log" >&2; exit 1; }
+    [[ $(readlink /var/lib/sccache-dashboard/current) == legacy ]]
+    [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]
+    echo "Wire transition $decision after $last_phase verified"
+done
+mv "$root/old-scheduler-no-dashboard" "$root/old-scheduler"
+mv "$root/same-wire-build" "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > /etc/sccache/release-update.conf
+
 # Same-release conversion runs through the actual durable participant and
 # real topology helper. Controller disconnect after activation must allow
 # abort or commit recovery without restarting the scheduler or replacing ELF.
@@ -508,6 +613,7 @@ STATE_DIR=/var/lib/sccache-autoupdate
 LIVE=/usr/local/libexec/sccache-bin/sccache
 CLIENT_UDS=/run/sccache-shared/sccache.sock
 NODE_TRACE_SOURCE=submission
+NODE_COMPILER_CGROUP=cpu
 SETTINGS
     chmod 0600 /etc/sccache/release-update.conf
     rm -f "$root/service-log"
@@ -555,6 +661,7 @@ for decision in abort commit; do
     if [[ "$decision" == commit ]]; then
         [[ -f /etc/sccache/node.toml && ! -f "$root/services/sccache-dist-worker.service" && ! -f "$root/services/enabled-sccache-dist-worker.service" ]]
         [[ ! -f "$root/services/sccache-dist-worker-watchdog.timer" ]]
+        rg -Fxq 'Delegate=cpu' /etc/systemd/system/sccache-local.service.d/zz-node-daemon.conf
     else
         [[ ! -e /etc/sccache/node.toml && -f "$root/services/sccache-dist-worker.service" && -f "$root/services/enabled-sccache-dist-worker.service" ]]
         [[ -f "$root/services/sccache-dist-worker-watchdog.timer" ]]

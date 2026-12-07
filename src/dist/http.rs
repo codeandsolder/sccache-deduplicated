@@ -1591,7 +1591,7 @@ mod server {
                         let requester = Arc::clone(&requester);
                         let allocation_routes = Arc::clone(&allocation_routes);
                         async move {
-                            match handler
+                            match Arc::clone(&handler)
                                 .handle_alloc_native_job(
                                     &*requester,
                                     assignment,
@@ -1603,6 +1603,10 @@ mod server {
                                 AllocJobResult::Success { job_alloc } => {
                                     Ok(ScheduleReply::Assigned(WorkerAllocation {
                                         peer: job_alloc.server_id,
+                                        worker_name: handler
+                                            .handle_get_worker_name(job_alloc.server_id)
+                                            .ok()
+                                            .flatten(),
                                         routes: allocation_routes.addresses(job_alloc.server_id)?,
                                         job: job_alloc.job_id.0,
                                         auth: job_alloc.auth,

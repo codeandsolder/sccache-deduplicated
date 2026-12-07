@@ -306,6 +306,12 @@ fn mounted_reference_can_execute_with_publication_descriptor_still_open() -> Res
     attach_intermediate(&publication, reference)?;
     publication.set_permissions(fs::Permissions::from_mode(0o700))?;
     fs::rename(&staging, &destination)?;
+    for _ in 0..2 {
+        assert_eq!(
+            rustix::termios::tcgetattr(&publication).unwrap_err(),
+            rustix::io::Errno::NOTTY
+        );
+    }
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     // Keep the publication descriptor alive across exec. A write-open
     // descriptor on the same logical inode would produce ETXTBSY.

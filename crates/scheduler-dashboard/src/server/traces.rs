@@ -7,7 +7,8 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 use crate::traces::{
-    PhaseAggregate, SpanKind, TraceDetail, TraceOverview, TraceSearch, TraceSpan, TraceSummary,
+    PhaseAggregate, SpanKind, TraceDetail, TraceFailure, TraceOverview, TraceSearch, TraceSpan,
+    TraceSummary,
 };
 
 const LIMIT: usize = 100;
@@ -58,8 +59,8 @@ impl Window {
 
 // Retry delivery preserves all of these fields byte-for-byte. Deduplicate
 // before limits, sorting or aggregates so transport retries cannot bias p99.
-const ROOT_FIELDS: &str = r#"trace_id,span_id,duration,start_time_unix_nano,"resource_attr:host.name","resource_attr:service.version","span_attr:sccache.compiler","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.action_key""#;
-const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.action_key""#;
+const ROOT_FIELDS: &str = r#"trace_id,span_id,duration,start_time_unix_nano,"resource_attr:host.name","resource_attr:service.version","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key""#;
+const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key","span_attr:sccache.exit_code","span_attr:sccache.signal","span_attr:sccache.diagnostic","span_attr:sccache.abort_reason""#;
 const AGGREGATE_FIELDS: &str = r#"trace_id,span_id,name,duration,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version""#;
 
 #[derive(Clone)]
@@ -134,6 +135,7 @@ impl TraceService {
                 && row.get("parent_span_id").is_none_or(String::is_empty)
         });
         let request = root.cloned().map(summary).transpose()?;
+        let failure = root.map(trace_failure).transpose()?.flatten();
         let omitted_intervals = root
             .and_then(|row| row.get("span_attr:sccache.omitted_intervals"))
             .filter(|value| !value.is_empty())
@@ -145,6 +147,7 @@ impl TraceService {
         Ok(TraceDetail {
             id,
             request,
+            failure,
             omitted_intervals,
             spans,
             truncated,
@@ -300,6 +303,12 @@ fn search_filter(search: &TraceSearch) -> Result<String> {
         ("resource_attr:host.name", &search.host),
         ("resource_attr:service.version", &search.revision),
         ("span_attr:sccache.compiler", &search.compiler),
+        (
+            "span_attr:sccache.compiler.version",
+            &search.compiler_version,
+        ),
+        ("span_attr:sccache.compiler.target", &search.compiler_target),
+        ("span_attr:sccache.worker", &search.worker),
         ("span_attr:sccache.output", &search.output),
         ("span_attr:sccache.outcome", &search.outcome),
     ] {
@@ -332,6 +341,25 @@ fn number(row: &mut Row, key: &str) -> Result<f64> {
     Ok(value)
 }
 
+fn trace_failure(row: &Row) -> Result<Option<TraceFailure>> {
+    let field = |key| row.get(key).filter(|value| !value.is_empty());
+    let failure = TraceFailure {
+        exit_code: field("span_attr:sccache.exit_code")
+            .map(|value| value.parse())
+            .transpose()?,
+        signal: field("span_attr:sccache.signal")
+            .map(|value| value.parse())
+            .transpose()?,
+        diagnostic: field("span_attr:sccache.diagnostic")
+            .cloned()
+            .unwrap_or_default(),
+        abort_reason: field("span_attr:sccache.abort_reason")
+            .cloned()
+            .unwrap_or_default(),
+    };
+    Ok((failure != TraceFailure::default()).then_some(failure))
+}
+
 fn summary(mut row: Row) -> Result<TraceSummary> {
     let id = take(&mut row, "trace_id");
     ensure!(valid_id(&id, 32), "invalid stored trace ID");
@@ -342,9 +370,13 @@ fn summary(mut row: Row) -> Result<TraceSummary> {
         host: take(&mut row, "resource_attr:host.name"),
         revision: take(&mut row, "resource_attr:service.version"),
         compiler: take(&mut row, "span_attr:sccache.compiler"),
+        compiler_version: take(&mut row, "span_attr:sccache.compiler.version"),
+        compiler_host: take(&mut row, "span_attr:sccache.compiler.host"),
+        compiler_target: take(&mut row, "span_attr:sccache.compiler.target"),
         output: take(&mut row, "span_attr:sccache.output"),
         outcome: take(&mut row, "span_attr:sccache.outcome"),
         worker: take(&mut row, "span_attr:sccache.worker"),
+        worker_id: take(&mut row, "span_attr:sccache.worker_id"),
         action: take(&mut row, "span_attr:sccache.action_key"),
     })
 }
@@ -396,6 +428,20 @@ mod tests {
         search.lookback_secs = 1;
         assert!(search_filter(&search).is_err());
         assert!(!valid_id("../metrics", 32));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_diagnostics_preserve_status_and_reason() -> Result<()> {
+        assert_eq!(trace_failure(&Row::new())?, None);
+        let row: Row = serde_json::from_str(
+            r#"{"span_attr:sccache.exit_code":"-2","span_attr:sccache.diagnostic":"native preparation failed","span_attr:sccache.abort_reason":"client disconnected"}"#,
+        )?;
+        let failure = trace_failure(&row)?.context("missing failure")?;
+        assert_eq!(failure.exit_code, Some(-2));
+        assert_eq!(failure.signal, None);
+        assert_eq!(failure.diagnostic, "native preparation failed");
+        assert_eq!(failure.abort_reason, "client disconnected");
         Ok(())
     }
 
