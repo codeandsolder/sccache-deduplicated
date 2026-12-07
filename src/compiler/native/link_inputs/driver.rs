@@ -48,6 +48,7 @@ pub(super) struct DriverPlan {
     pub native_elf_linker: bool,
     pub opaque_driver: bool,
     pub tools: BTreeSet<PathBuf>,
+    pub gcc_lto: Option<GccLtoPlan>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
     pub compilation: CompileGraph,
@@ -77,6 +78,8 @@ fn translate_argument(
         b"-L",
         b"--sysroot=",
         b"--gcc-toolchain=",
+        b"-specs=",
+        b"--specs=",
         b"-plugin=",
         b"--plugin=",
         b"-plugin-opt=",
@@ -105,7 +108,14 @@ pub(super) fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
             pending = false;
         } else if matches!(
             bytes,
-            b"-B" | b"--sysroot" | b"-isysroot" | b"--gcc-toolchain" | b"--target" | b"-target"
+            b"-B"
+                | b"--sysroot"
+                | b"-isysroot"
+                | b"--gcc-toolchain"
+                | b"--target"
+                | b"-target"
+                | b"-specs"
+                | b"--specs"
         ) {
             result.push(arg.clone());
             pending = true;
@@ -114,6 +124,8 @@ pub(super) fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
             b"--sysroot=",
             b"-isysroot",
             b"--gcc-toolchain=",
+            b"-specs=",
+            b"--specs=",
             b"--target=",
             b"-fuse-ld=",
             b"-m",
@@ -217,8 +229,119 @@ struct ResolvedDriver {
     linker: Option<PathBuf>,
     arguments: Vec<OsString>,
     tools: BTreeSet<PathBuf>,
+    gcc_lto: Option<GccLtoPlan>,
     compilation: CompileGraph,
     discovery: DiscoveryPaths,
+}
+
+/// A collect2 dry run identifies the wrapper, but not the compiler and
+/// assembler it will launch after the linker plugin claims an IR object.
+pub(super) struct GccLtoPlan {
+    driver: OsString,
+    wrapper: OsString,
+    search_arguments: Vec<OsString>,
+    collect_environment: BTreeMap<OsString, OsString>,
+}
+
+fn dry_assignment<'a>(dry_run: &'a [u8], name: &[u8]) -> Option<&'a OsStr> {
+    dry_run
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(b"="))
+        .filter(|value| !value.is_empty())
+        .map(OsStr::from_bytes)
+}
+
+fn collect_environment(dry_run: &[u8]) -> BTreeMap<OsString, OsString> {
+    [
+        "COMPILER_PATH",
+        "COLLECT_GCC",
+        "COLLECT_LTO_WRAPPER",
+        "LIBRARY_PATH",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        dry_assignment(dry_run, name.as_bytes()).map(|value| (name.into(), value.to_owned()))
+    })
+    .collect()
+}
+
+impl GccLtoPlan {
+    fn discover(
+        command: &[OsString],
+        dry_run: &[u8],
+        driver_arguments: &[OsString],
+    ) -> Option<Self> {
+        // With the ordinary GCC plugin the wrapper may run even when the
+        // link command has no -flto: the inputs themselves carry the IR.
+        if !command.iter().any(|arg| {
+            arg == "-plugin"
+                || arg.as_bytes().starts_with(b"-plugin=")
+                || arg.as_bytes().starts_with(b"-flto")
+        }) {
+            return None;
+        }
+        Some(Self {
+            driver: dry_assignment(dry_run, b"COLLECT_GCC")?.to_owned(),
+            wrapper: dry_assignment(dry_run, b"COLLECT_LTO_WRAPPER")?.to_owned(),
+            search_arguments: driver_search_arguments(driver_arguments),
+            collect_environment: collect_environment(dry_run),
+        })
+    }
+
+    pub(super) fn extend_tools(
+        &self,
+        input: &LinkInputs,
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        tools: &mut BTreeSet<PathBuf>,
+    ) -> Result<DiscoveryPaths> {
+        // Query the actual driver's LTRANS stages, not distribution-specific
+        // sibling paths or the host's default assembler. No IR is compiled.
+        let private = tempfile::Builder::new()
+            .prefix("sccache-gcc-lto-plan-")
+            .tempdir()?;
+        let mut arguments = self.search_arguments.clone();
+        arguments.extend(["-x", "lto", "-c", "-fltrans", "/dev/null", "-o"].map(OsString::from));
+        arguments.push(private.path().join("ltrans.o").into_os_string());
+        let mut environment = environment.clone();
+        environment.extend(self.collect_environment.clone());
+        environment.remove(OsStr::new("COLLECT_GCC_OPTIONS"));
+        let driver = locate(&self.driver, cwd, &environment, input)?;
+        let wrapper = locate(&self.wrapper, cwd, &environment, input)?;
+        let (output, discovery) =
+            query_driver(&driver, &arguments, cwd, &environment, private.path())?;
+        let (link, stages) = dry_commands(&output.stderr)?;
+        ensure!(link.is_none(), "GCC LTRANS plan contains a linker stage");
+        tools.extend([driver, wrapper]);
+        for (program, _) in stages {
+            tools.insert(locate(program.as_os_str(), cwd, &environment, input)?);
+        }
+
+        // Parallel LTRANS (including -flto=auto and object-supplied LTO
+        // options) invokes make. Older GCC releases also use touch and mv
+        // in generated recipes. Preserve the host's optional availability.
+        let make = environment
+            .get(OsStr::new("MAKE"))
+            .map(|value| super::super::super::response_files::gnu_response_words(value.as_bytes()))
+            .transpose()?;
+        let make = make
+            .as_ref()
+            .and_then(|words| words.first())
+            .map_or(OsStr::new("make"), OsString::as_os_str);
+        if let Ok(make) = locate(make, cwd, &environment, input)
+            && make.is_file()
+        {
+            tools.insert(make);
+            for name in ["/bin/sh", "touch", "mv"] {
+                if let Ok(path) = locate(OsStr::new(name), cwd, &environment, input)
+                    && path.is_file()
+                {
+                    tools.insert(path);
+                }
+            }
+        }
+        Ok(discovery)
+    }
 }
 
 /// GCC's driver and collect2 have different executable search algorithms.
@@ -238,21 +361,7 @@ fn collect2_linker(
     // into the probe. Selection is controlled by COMPILER_PATH, PATH and
     // the collect2 arguments, not the driver's output name.
     query_env.remove(OsStr::new("COLLECT_GCC_OPTIONS"));
-    for line in dry_run.split(|byte| *byte == b'\n') {
-        for name in [
-            "COMPILER_PATH",
-            "COLLECT_GCC",
-            "COLLECT_LTO_WRAPPER",
-            "LIBRARY_PATH",
-        ] {
-            if let Some(value) = line
-                .strip_prefix(name.as_bytes())
-                .and_then(|line| line.strip_prefix(b"="))
-            {
-                query_env.insert(name.into(), OsString::from_vec(value.to_vec()));
-            }
-        }
-    }
+    query_env.extend(collect_environment(dry_run));
     let mut selection = Vec::new();
     let mut args = command.iter();
     while let Some(arg) = args.next() {
@@ -292,6 +401,7 @@ fn resolve_driver(
     let mut tools = BTreeSet::new();
     let mut compilation = CompileGraph::default();
     let mut discovery = DiscoveryPaths::default();
+    let mut gcc_lto = None;
     let (linker, arguments) = if flavor.ends_with("-cc") {
         let driver = locate(linker_name, cwd, environment, input)?;
         tools.insert(driver.clone());
@@ -340,6 +450,7 @@ fn resolve_driver(
                 linker: None,
                 arguments: Vec::new(),
                 tools,
+                gcc_lto,
                 compilation,
                 discovery,
             });
@@ -347,6 +458,7 @@ fn resolve_driver(
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+            gcc_lto = GccLtoPlan::discover(&command, &output.stderr, &arguments);
             collect2_linker(
                 &program,
                 &command,
@@ -382,6 +494,7 @@ fn resolve_driver(
         linker: Some(linker),
         arguments,
         tools,
+        gcc_lto,
         compilation,
         discovery,
     })
@@ -490,6 +603,7 @@ impl DriverPlan {
             linker,
             arguments,
             tools,
+            gcc_lto,
             compilation,
             discovery,
         } = resolve_driver(
@@ -510,6 +624,7 @@ impl DriverPlan {
                 native_elf_linker: false,
                 opaque_driver,
                 tools,
+                gcc_lto,
                 search: closure::LinkerSearch::default(),
                 response_files,
                 compilation,
@@ -558,6 +673,7 @@ impl DriverPlan {
             native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
             opaque_driver,
             tools,
+            gcc_lto,
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,

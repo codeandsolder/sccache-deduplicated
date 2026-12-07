@@ -271,6 +271,7 @@ pub(super) fn link_environment(
                         | "AR"
                         | "NM"
                         | "RANLIB"
+                        | "MAKE"
                         | "COMPILER_RT_PATH"
                         | "STAGING_DIR"
                 )
