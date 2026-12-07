@@ -741,18 +741,14 @@ mod tests {
     #[test]
     fn mature_source_digest_contracts() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let scope_version_capacity =
-            prepare_scope_version_capacity(root.path().join("scope_version_capacity"))?;
-        let batch_isolation = prepare_batch_isolation(root.path().join("batch_isolation"))?;
-        let provider_mutation = prepare_provider_mutation(root.path().join("provider_mutation"))?;
-        let invocation_observations =
-            prepare_invocation_observations(root.path().join("invocation_observations"))?;
-        let ordered_batches = prepare_ordered_batches(root.path().join("ordered_batches"))?;
-        let shared_observations =
-            prepare_shared_observations(root.path().join("shared_observations"))?;
-        let private_namespace = prepare_private_namespace(root.path().join("private_namespace"))?;
-        let version_invalidation =
-            prepare_version_invalidation(root.path().join("version_invalidation"))?;
+        let scope_version_capacity = prepare_scope_version_capacity(root.path())?;
+        let batch_isolation = prepare_batch_isolation(root.path())?;
+        let provider_mutation = prepare_provider_mutation(root.path())?;
+        let invocation_observations = prepare_invocation_observations(root.path())?;
+        let ordered_batches = prepare_ordered_batches(root.path())?;
+        let shared_observations = prepare_shared_observations(root.path())?;
+        let private_namespace = prepare_private_namespace(root.path())?;
+        let version_invalidation = prepare_version_invalidation(root.path())?;
         std::thread::sleep(std::time::Duration::from_secs(3));
         scope_version_capacity().context("scope version capacity")?;
         batch_isolation().context("batch isolation")?;
@@ -765,7 +761,8 @@ mod tests {
         Ok(())
     }
 
-    fn prepare_scope_version_capacity(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_scope_version_capacity(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("scope_version_capacity");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         let other = dir.join("other");
@@ -800,7 +797,8 @@ mod tests {
         })
     }
 
-    fn prepare_batch_isolation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_batch_isolation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("batch_isolation");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         fs::write(&path, b"installed")?;
@@ -841,7 +839,8 @@ mod tests {
         })
     }
 
-    fn prepare_provider_mutation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_provider_mutation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("provider_mutation");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         fs::write(&path, b"before")?;
@@ -860,8 +859,9 @@ mod tests {
         })
     }
 
-    fn prepare_invocation_observations(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_invocation_observations(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = root.join("invocation_observations");
         fs::create_dir(&dir)?;
         let path = dir.join("source.rs");
         fs::write(&path, b"before")?;
@@ -920,8 +920,9 @@ mod tests {
         })
     }
 
-    fn prepare_ordered_batches(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_ordered_batches(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp};
+        let dir = root.join("ordered_batches");
         fs::create_dir(&dir)?;
         let paths = (0_u8..70)
             .map(|index| {
@@ -1015,8 +1016,9 @@ mod tests {
         })
     }
 
-    fn prepare_shared_observations(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_shared_observations(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = root.join("shared_observations");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         let alias = dir.join("alias");
@@ -1072,10 +1074,11 @@ mod tests {
         })
     }
 
-    fn prepare_private_namespace(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_private_namespace(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
         use crate::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
         };
+        let dir = root.join("private_namespace");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         fs::write(&path, b"original")?;
@@ -1134,7 +1137,8 @@ mod tests {
         })
     }
 
-    fn prepare_version_invalidation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+    fn prepare_version_invalidation(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let dir = root.join("version_invalidation");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         fs::write(&path, b"version1")?;
