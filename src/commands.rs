@@ -77,7 +77,7 @@ fn root_managed_sccache_service_cgroup(cgroups: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn require_server_start_authority() -> Result<()> {
+pub(crate) fn require_server_start_authority() -> Result<()> {
     match fs::metadata(REQUIRE_ROOT_MANAGED_SERVER_START) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -105,7 +105,7 @@ fn require_server_start_authority() -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn require_server_start_authority() -> Result<()> {
+pub(crate) fn require_server_start_authority() -> Result<()> {
     Ok(())
 }
 

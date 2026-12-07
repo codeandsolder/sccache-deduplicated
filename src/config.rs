@@ -43,6 +43,9 @@ const TEN_GIGS: u64 = 10 * 1024 * 1024 * 1024;
 
 pub const INSECURE_DIST_CLIENT_TOKEN: &str = "dangerously_insecure_client";
 
+#[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+pub mod node;
+
 #[must_use = "check the result to distinguish a valid byte count from invalid input"]
 pub fn parse_size(val: &str) -> Option<u64> {
     let multiplier = match val.chars().last().map(|v| v.to_ascii_uppercase()) {

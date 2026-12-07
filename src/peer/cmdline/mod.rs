@@ -52,6 +52,8 @@ pub enum Command {
     },
     Scheduler(Box<config::scheduler::Config>, Vec<i32>),
     Server(Box<config::server::Config>, Vec<i32>),
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    Node(Box<config::node::NodeConfig>, Vec<i32>),
     NativeAudit {
         index: std::path::PathBuf,
         schema: Option<String>,

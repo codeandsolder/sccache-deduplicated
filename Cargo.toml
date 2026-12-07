@@ -92,6 +92,7 @@ tokio = { version = "1", features = [
   "time",
   "net",
   "process",
+  "signal",
   "macros",
 ] }
 tokio-serde = "0.9"

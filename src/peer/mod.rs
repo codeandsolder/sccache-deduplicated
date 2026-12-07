@@ -28,6 +28,8 @@ use placement::{Exploration, NativeTransferPlan, choose_worker, native_estimate}
 mod native;
 #[cfg(target_os = "linux")]
 mod native_dispatch;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod node;
 #[cfg(target_os = "linux")]
 mod rustup;
 #[cfg(target_os = "linux")]
@@ -399,6 +401,9 @@ unsafe fn run(command: Command) -> Result<i32> {
         Command::Server(config, fds) => unsafe {
             start_activated_worker(*config, inherited_listeners(&fds)?)
         },
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        // SAFETY: fresh executable startup transfers the inherited descriptors.
+        Command::Node(config, fds) => unsafe { node::start(*config, inherited_listeners(&fds)?) },
     }
 }
 
@@ -895,6 +900,13 @@ fn start_worker(
     config: server_config::Config,
     socket: Option<std::net::TcpListener>,
 ) -> Result<i32> {
+    sccache::config::configure_cas_codec(config.cas_codec.as_deref())?;
+    sccache::latency_trace::configure(config.traces.as_ref())?;
+    match worker_server(config)?.start(socket)? {}
+}
+
+#[cfg(target_os = "linux")]
+fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
         cluster,
         public_addr,
@@ -903,11 +915,9 @@ fn start_worker(
         scheduler_url,
         scheduler_auth,
         native_worker,
-        cas_codec,
-        traces,
+        cas_codec: _,
+        traces: _,
     } = config;
-    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
-    sccache::latency_trace::configure(traces.as_ref())?;
 
     let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
 
@@ -924,7 +934,7 @@ fn start_worker(
     ));
     let server = NativeDispatcher::new(worker, queue)?;
     let worker_name = dist_worker_name()?;
-    let http_server = dist::http::Server::new(
+    dist::http::Server::new(
         public_addr,
         bind_address,
         advertised_routes.as_deref(),
@@ -932,9 +942,7 @@ fn start_worker(
         Some(worker_name),
         server,
     )
-    .context("Failed to create sccache HTTP server instance")?;
-    // A running server never exits successfully (Result<Infallible>).
-    match http_server.start(socket)? {}
+    .context("Failed to create sccache HTTP server instance")
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -120,6 +120,15 @@ fn get_clap_command() -> ClapCommand {
             )
             .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf))),
     );
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    let command = command.subcommand(
+        ClapCommand::new("node")
+            .about("Run local submission and worker capabilities in one foreground daemon")
+            .args(&[
+                config_with_help_message("Use the node config file at PATH").required(true),
+                listener_fd(),
+            ]),
+    );
     native_package_commands(command)
         .subcommand(
             ClapCommand::new("scheduler")
@@ -373,6 +382,14 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
         Some(("native-audit", matches)) => parse_installation("native-audit", matches)?,
         Some(("scheduler", matches)) => Command::Scheduler(
             Box::new(load_service_config(matches, config::scheduler::from_path)?),
+            listener_fds(matches),
+        ),
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        Some(("node", matches)) => Command::Node(
+            Box::new(load_service_config(
+                matches,
+                config::node::NodeConfig::from_path,
+            )?),
             listener_fds(matches),
         ),
         Some(("server", matches)) => Command::Server(
