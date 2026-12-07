@@ -33,9 +33,14 @@ MOCK
 cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 #!/usr/bin/env bash
 case "$1" in
-    --capabilities) printf 'peer\ndirect-metrics\n';;
+    --capabilities) printf 'peer\ndashboard-embedded-v1\ndirect-metrics\n';;
     --version) echo sccache-test;;
-    --peer) [[ "$2" == --version ]] && echo sccache-test;;
+    --peer)
+        case "$2" in
+            --version) echo sccache-test ;;
+            verify-dashboard) printf 'sccache-dashboard-generation-v1:%064d\n' 0 ;;
+            *) exit 1 ;;
+        esac ;;
     *) exit 1;;
 esac
 MOCK
@@ -48,10 +53,11 @@ cat > "$release/build.txt" <<EOF
 source_sha=$new_sha
 rust_toolchain=nightly-2026-11-20
 rustflags=-C target-cpu=x86-64-v2
-features=dist-client,dist-server,direct-metrics
+features=dist-client,dist-server,direct-metrics,scheduler-dashboard
+dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=3
 rollout_epoch=4
-capabilities=peer,direct-metrics
+capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
 checksum() {
     (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)

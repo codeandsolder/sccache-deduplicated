@@ -293,16 +293,40 @@ fn package_report(
 }
 
 #[cfg(feature = "scheduler-dashboard")]
-fn verify_dashboard(assets: &Path, source: Option<&Path>) -> Result<i32> {
-    sccache_dashboard::server::verify_assets(assets, source)?;
-    println!("{}", sccache_dashboard::GENERATION);
+fn verify_dashboard(assets: Option<&Path>, source: Option<&Path>, manifest: bool) -> Result<i32> {
+    let assets = sccache_dashboard::server::verify_assets(assets, source)?;
+    if manifest {
+        println!(
+            "{}",
+            serde_json::json!({"generation": sccache_dashboard::GENERATION, "assets": assets.checksums()})
+        );
+    } else {
+        println!("{}", sccache_dashboard::GENERATION);
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_system_packages(
+    client_config: &Path,
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    jobs: std::num::NonZeroUsize,
+) -> Result<i32> {
+    let client = package_client(client_config)?;
+    let report = system_packages::sync_packages(&client, paths, cache_dir, jobs)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }
 
 unsafe fn run(command: Command) -> Result<i32> {
     match command {
         #[cfg(feature = "scheduler-dashboard")]
-        Command::VerifyDashboard { assets, source } => verify_dashboard(&assets, source.as_deref()),
+        Command::VerifyDashboard {
+            assets,
+            source,
+            manifest,
+        } => verify_dashboard(assets.as_deref(), source.as_deref(), manifest),
         Command::NativeDecodePackage {
             compression,
             max_tar_bytes,
@@ -353,12 +377,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             paths,
             cache_dir,
             jobs,
-        } => {
-            let client = package_client(&client_config)?;
-            let report = system_packages::sync_packages(&client, &paths, &cache_dir, jobs)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(0)
-        }
+        } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
         Command::NativeSyncRust {
             root,
             client_config,

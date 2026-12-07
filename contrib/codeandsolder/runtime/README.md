@@ -302,7 +302,7 @@ Registration verifies actual image ancestry and both labels, atomically
 creates a new catalog record, and refuses to replace an existing record with
 a different image. Repeated registration of the same image is idempotent.
 Catalog directories are administrator-managed and readable by build users.
-`fleet/prepare-host` and `fleet/activate-host` stage, install and roll back
+The coordinated release transaction stages, installs and rolls back
 the runner, profile helper, broker and Dockerfile together. This needs neither a daemon restart
 nor another compiler cache. Site-specific tools unavailable in the distribution may be supplied as a
 reviewed Debian package with its exact digest and HTTPS download URL:

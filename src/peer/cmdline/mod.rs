@@ -29,7 +29,8 @@ pub enum PeerConfigRole {
 pub enum Command {
     #[cfg(feature = "scheduler-dashboard")]
     VerifyDashboard {
-        assets: std::path::PathBuf,
+        assets: Option<std::path::PathBuf>,
+        manifest: bool,
         source: Option<std::path::PathBuf>,
     },
     Auth(AuthSubcommand),
