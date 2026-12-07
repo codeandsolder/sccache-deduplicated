@@ -549,24 +549,6 @@ fn fixture_worker_state(
     ))
 }
 
-fn fixture_enrollment(
-    authority: EnrollmentAuthority,
-    worker: ServerId,
-    replica_id: ServerId,
-) -> Arc<SchedulerEnrollment> {
-    Arc::new(SchedulerEnrollment::new(
-        authority,
-        move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
-                    || (id == replica_id && token == "replica-token")
-            }
-            Role::Scheduler => false,
-        },
-    ))
-}
-
 fn fixture_worker_listener(
     worker: &PeerCredentials,
     scheduler: ServerId,
