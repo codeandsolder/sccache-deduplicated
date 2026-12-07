@@ -741,10 +741,17 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("digest broker panicked"))??;
         }
         assert_eq!(attestations.catalog_hits(), (2, 16));
+        modified_descriptor_requires_fresh_digest(&path, attestations, memo)
+    }
 
+    fn modified_descriptor_requires_fresh_digest(
+        path: &Path,
+        attestations: Arc<SourceDigestCache>,
+        memo: Arc<DescriptorMemo>,
+    ) -> Result<()> {
         // A same-size edit invalidates the trusted record. The current
         // descriptor is hashed normally even in a new namespace.
-        fs::write(&path, b"modified")?;
+        fs::write(path, b"modified")?;
         let (client, server) = UnixStream::pair()?;
         let catalog = Arc::clone(&attestations);
         let worker = std::thread::spawn(move || {
@@ -758,10 +765,10 @@ mod tests {
             )
         });
         let provider = MemoTransport::new(client).digest_provider();
-        let modified = File::open(&path)?;
+        let modified = File::open(path)?;
         let mut reads = 0;
         assert_eq!(
-            provider(&[(&path, &modified)], &mut |_| {
+            provider(&[(path, &modified)], &mut |_| {
                 reads += 1;
                 hash_descriptor(&modified)
             })?[0]
