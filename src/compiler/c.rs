@@ -3765,7 +3765,7 @@ impl CToolchainPackager {
         ensure!(link.is_none(), "C compile plan contains a linker stage");
         let path = environment
             .get(OsStr::new("PATH"))
-            .map_or(OsStr::new("/bin:/usr/bin"), OsString::as_os_str);
+            .map_or_else(|| OsStr::new("/bin:/usr/bin"), OsString::as_os_str);
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
         for (program, _) in stages {
@@ -4069,7 +4069,7 @@ mod reachable_stage_tests {
         select_known(&mut packager, &ordinary)?;
         let cache = SourceDigestCache::default();
         let (tree, extra) = capture(&packager, &cache, Some(&ordinary))?;
-        assert!(extra.is_empty());
+        assert_eq!(extra, [] as [PathBuf; 0]);
         assert!(
             !tree
                 .manifest()
