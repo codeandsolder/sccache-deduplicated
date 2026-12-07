@@ -3192,8 +3192,10 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
     use std::num::NonZeroU64;
 
     with_native_service(|endpoint, _, network, _| {
-        let disk_before = endpoint.catalog_file_bytes()?;
-        let traffic_before = scheduler_body_bytes(network);
+        let baseline = (
+            endpoint.catalog_file_bytes()?,
+            scheduler_body_bytes(network),
+        );
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("replica");
         let store = NativeStore::open(&path)?;
@@ -3293,24 +3295,31 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         drop(receiver);
         drop(store);
         drop(runtime);
-        let reopened = NativeStore::open(&path)?;
-        assert!(reopened.lookup_tree(root)?.is_some());
-        assert_eq!(reopened.stats()?.blobs, 2);
-        for (reference, expected) in payloads {
-            let mut actual = Vec::new();
-            reopened
-                .open_available_blob(reference)?
-                .context("replica content missing after reopen")?
-                .read_to_end(&mut actual)?;
-            assert_eq!(actual, expected);
-        }
-        assert_eq!(reopened.stats()?.actions, 0);
-        assert!(
-            endpoint.catalog_file_bytes()?.saturating_sub(disk_before) < payloads[1].0.size / 4
-        );
-        assert!(
-            scheduler_body_bytes(network).saturating_sub(traffic_before) < payloads[1].0.size / 4
-        );
-        Ok(())
+        verify_reopened_replica(endpoint, network, &path, root, &payloads, baseline)
     })
+}
+
+fn verify_reopened_replica(
+    endpoint: &TestEndpoint,
+    network: &NetworkMeter,
+    path: &std::path::Path,
+    root: crate::build_runtime::TreeId,
+    payloads: &[(BlobRef, &[u8]); 2],
+    baseline: (u64, u64),
+) -> Result<()> {
+    let reopened = NativeStore::open(path)?;
+    assert!(reopened.lookup_tree(root)?.is_some());
+    assert_eq!(reopened.stats()?.blobs, 2);
+    for &(reference, expected) in payloads {
+        let mut actual = Vec::new();
+        reopened
+            .open_available_blob(reference)?
+            .context("replica content missing after reopen")?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(reopened.stats()?.actions, 0);
+    assert!(endpoint.catalog_file_bytes()?.saturating_sub(baseline.0) < payloads[1].0.size / 4);
+    assert!(scheduler_body_bytes(network).saturating_sub(baseline.1) < payloads[1].0.size / 4);
+    Ok(())
 }

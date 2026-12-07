@@ -418,7 +418,7 @@ impl PlacementObservation {
             peer_download_rates: self.peer_download_rates,
             interfaces: self.interfaces,
             queue,
-            replication: Default::default(),
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         }
     }
 }
