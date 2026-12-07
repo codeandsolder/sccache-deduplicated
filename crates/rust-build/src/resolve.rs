@@ -1051,12 +1051,13 @@ mod tests {
         let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
         let (trees, lock) = parallel_source_fixture(root.path())?;
         let signal = (Mutex::new(false), Condvar::new());
-        let project = |pkg: &crate::LockedPackage,
-                       _: &crate::Registry,
-                       _: &str,
-                       _: &str|
-         -> Result<PathBuf> {
-            if pkg.name == "a" {
+        let project = |request: &crate::RegistryRequest| -> Result<PathBuf> {
+            let name = request
+                .archive()
+                .stem()
+                .strip_suffix("-1.0.0")
+                .context("wrong fixture archive root")?;
+            if name == "a" {
                 let (ready, _) = signal
                     .1
                     .wait_timeout_while(
@@ -1069,14 +1070,14 @@ mod tests {
                     )
                     .map_err(|_| anyhow::anyhow!("test signal poisoned"))?;
                 ensure!(*ready, "acquisition of c was blocked behind unrelated a");
-            } else if pkg.name == "c" {
+            } else if name == "c" {
                 *signal
                     .0
                     .lock()
                     .map_err(|_| anyhow::anyhow!("test signal poisoned"))? = true;
                 signal.1.notify_all();
             }
-            Ok(trees[&pkg.name].clone())
+            Ok(trees[name].clone())
         };
         let mut sources = Sources::new(&ws, lock, None, root.path().join("scratch"));
         sources.package_tree = Some(&project);

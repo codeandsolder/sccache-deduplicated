@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-const MAGIC: &[u8; 8] = b"SRPLAN01";
+const MAGIC: &[u8; 8] = b"SRPLAN02";
 const MAX_PAYLOAD: u64 = 128 * 1024 * 1024;
 
 fn codec() -> impl bincode::Options {
@@ -68,7 +68,7 @@ impl ResolutionIdentity {
         // Lockfile serde uses omitted optional fields; its self-describing
         // representation is the exact semantic version/dependency snapshot.
         let lock = blake3::hash(&serde_json::to_vec(sources.lock())?);
-        let registries = blake3::hash(&codec().serialize(&sources.registries)?);
+        let registries = blake3::hash(&codec().serialize(sources.registries())?);
         Ok(Self {
             workspace: sources.workspace.root.as_path().into(),
             selected: options
@@ -97,7 +97,7 @@ enum Origin {
     },
     Registry {
         source: String,
-        checksum: String,
+        identity: sccache_build::PackageIdentity,
     },
     Git {
         source: String,
@@ -213,17 +213,14 @@ impl PackageLocator {
                 }
             }
             Some(source) => {
-                let checksum = locked
-                    .checksum
-                    .as_ref()
-                    .context("missing registry checksum")?;
+                let identity = sources.registry_request(locked)?.archive().identity();
                 ensure!(
                     sources.registry(locked)?.canonicalize()? == manifest.root,
                     "registry package differs from its verified projection"
                 );
                 Origin::Registry {
                     source: source.to_owned(),
-                    checksum: checksum.clone(),
+                    identity,
                 }
             }
         };
@@ -254,9 +251,9 @@ impl PackageLocator {
                 );
                 (manifest, root)
             }
-            Origin::Registry { checksum, .. } => {
+            Origin::Registry { identity, .. } => {
                 ensure!(
-                    locked.checksum.as_ref() == Some(checksum),
+                    sources.registry_request(locked)?.archive().identity() == *identity,
                     "registry package checksum changed"
                 );
                 let root = sources.registry(locked)?.canonicalize()?;
