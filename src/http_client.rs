@@ -22,10 +22,9 @@ pub(crate) fn new_http_client_builder() -> wreq::ClientBuilder {
 
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
 enum IoRuntime {
-    // Standalone processes own their reactor; combined nodes borrow theirs
-    // from the supervisor, which remains responsible for shutdown.
+    // The node supervisor owns the shared reactor; other callers initialize
+    // the process-wide network reactor lazily.
     Owned(tokio::runtime::Runtime),
-    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     Shared(tokio::runtime::Handle),
 }
 
@@ -41,7 +40,6 @@ static IO_RUNTIME: std::sync::OnceLock<std::io::Result<IoRuntime>> = std::sync::
 pub(crate) fn io_runtime_metrics() -> Option<tokio::runtime::RuntimeMetrics> {
     match IO_RUNTIME.get()?.as_ref().ok()? {
         IoRuntime::Owned(runtime) => Some(runtime.metrics()),
-        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         IoRuntime::Shared(_) => None,
     }
 }
@@ -64,7 +62,6 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
         .as_ref()
         .map(|runtime| match runtime {
             IoRuntime::Owned(runtime) => runtime.handle(),
-            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             IoRuntime::Shared(handle) => handle,
         })
         .map_err(|error| anyhow!("initialize HTTP runtime: {error}"))
@@ -78,17 +75,14 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
 /// # Errors
 /// Returns an error if another reactor has already been initialized or the
 /// configured node runtime cannot be constructed.
-#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-pub fn initialize_node_runtime(
-    worker_threads: usize,
-    blocking_threads: usize,
-) -> Result<tokio::runtime::Runtime> {
+#[cfg(any(feature = "dist-server", feature = "dist-client"))]
+pub fn initialize_node_runtime(blocking_threads: usize) -> Result<tokio::runtime::Runtime> {
     anyhow::ensure!(
         IO_RUNTIME.get().is_none(),
         "node runtime must be initialized before any capability"
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
+        .worker_threads(std::cmp::max(20, 2 * crate::util::num_cpus()))
         .max_blocking_threads(blocking_threads)
         .thread_name("sccache-node-io")
         .enable_all()

@@ -1,9 +1,14 @@
 //! Foreground node supervision. The central scheduler is still a separate service.
 use anyhow::{Context, Result};
+#[cfg(feature = "dist-client")]
 use sccache::{
     config::node::{NodeConfig, Submission},
+    server::SocketAddr,
+};
+use sccache::{
+    config::{Config, server},
     dist::http::{WorkerService, activation::ListenerActivation},
-    server::{SocketAddr, SubmissionService},
+    server::SubmissionService,
 };
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +19,7 @@ mod notify;
 
 type Worker = WorkerService<NativeDispatcher>;
 
+#[cfg(feature = "dist-client")]
 pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     use super::cmdline::NodeCommand;
     match command {
@@ -51,6 +57,7 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     }
 }
 
+#[cfg(feature = "dist-client")]
 fn storage_plan(
     submission: &Path,
     worker: &Path,
@@ -82,6 +89,7 @@ fn storage_plan(
     Ok(0)
 }
 
+#[cfg(feature = "dist-client")]
 fn compose_config(
     submission: &Path,
     socket: PathBuf,
@@ -116,20 +124,56 @@ fn compose_config(
     Ok(0)
 }
 
-fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
+#[cfg(feature = "dist-client")]
+fn start(config: NodeConfig, activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
         submission,
         worker,
         cas_codec,
         traces,
     } = config;
-    let submission = submission.map(Submission::into_config).transpose()?;
+    start_services(
+        submission.map(Submission::into_config).transpose()?,
+        worker,
+        activation,
+        cas_codec.as_deref(),
+        traces.as_ref(),
+    )
+}
+
+pub(super) fn start_worker(
+    mut worker: server::Config,
+    activation: ListenerActivation,
+) -> Result<i32> {
+    let cas_codec = worker.cas_codec.take();
+    let traces = worker.traces.take();
+    start_services(
+        None,
+        Some(worker),
+        activation,
+        cas_codec.as_deref(),
+        traces.as_ref(),
+    )
+}
+
+fn start_services(
+    submission: Option<(PathBuf, Config)>,
+    worker: Option<server::Config>,
+    mut activation: ListenerActivation,
+    cas_codec: Option<&Path>,
+    traces: Option<&sccache::latency_trace::TraceConfig>,
+) -> Result<i32> {
+    #[cfg(not(feature = "dist-client"))]
+    anyhow::ensure!(
+        submission.is_none(),
+        "submission capability requires dist-client"
+    );
     let worker_socket = worker
         .as_ref()
         .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
     activation.finish()?;
-    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
-    sccache::latency_trace::configure(traces.as_ref())?;
+    sccache::config::configure_cas_codec(cas_codec)?;
+    sccache::latency_trace::configure(traces)?;
     // The existing network runtime also drives the node listeners, worker
     // dispatch stages and submission brokers. Reserve the former separate
     // network and listener blocking budgets, without a second async reactor.
@@ -137,7 +181,6 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads()
     });
     let runtime = sccache::http_client::initialize_node_runtime(
-        std::cmp::max(20, 2 * sccache::util::num_cpus()),
         blocking.saturating_add(if submission.is_some() { 1024 } else { 512 }),
     )?;
     let stop = CancellationToken::new();
@@ -160,6 +203,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
     } else {
         None
     };
+    #[cfg(feature = "dist-client")]
     let submission = submission
         .map(|(socket, config)| {
             sccache::server::prepare_managed_submission(
@@ -170,6 +214,8 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
             )
         })
         .transpose()?;
+    #[cfg(not(feature = "dist-client"))]
+    let submission: Option<SubmissionService> = None;
     if let Some(submission) = &submission {
         info!("Node submission listening on {}", submission.bound_addr());
     }
@@ -178,6 +224,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
     // synchronous destructor drains staging, compilers and publication.
     // The listener has joined admitted HTTP operations; also revoke local
     // content admission before dropping the final dispatcher owner.
+    #[cfg(feature = "dist-client")]
     if let Some(worker) = &worker {
         worker.close_local_content();
     }

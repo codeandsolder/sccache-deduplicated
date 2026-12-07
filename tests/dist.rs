@@ -100,7 +100,7 @@ fn test_dist_basic() {
         assert_eq!(1, info.stats.cache_misses.all());
     });
     assert!(stop_local_daemon());
-    system.wait_node_exit(&node);
+    system.wait_service_exit(&node);
 }
 
 /// Managed C builds canonicalize ordinary DWARF checkout coordinates.
@@ -649,7 +649,23 @@ fn test_dist_restartedserver() {
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
-    let server_handle = system.add_server(&[]);
+    let notify_path = tmpdir.join("worker-ready.sock");
+    let notification = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    notification
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let wait_ready = || {
+        let mut message = [0; 128];
+        let count = notification.recv(&mut message).unwrap();
+        assert!(
+            std::str::from_utf8(&message[..count])
+                .unwrap()
+                .lines()
+                .any(|line| line == "READY=1")
+        );
+    };
+    let server_handle = system.add_server(&[("NOTIFY_SOCKET", notify_path.to_str().unwrap())]);
+    wait_ready();
 
     let sccache_cfg = dist_test_sccache_client_cfg(&system);
     let sccache_cfg_path = tmpdir.join("sccache-cfg.json");
@@ -663,6 +679,7 @@ fn test_dist_restartedserver() {
         .success();
 
     system.restart_server(&server_handle);
+    wait_ready();
     basic_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
         .assert()
         .success();
@@ -675,6 +692,7 @@ fn test_dist_restartedserver() {
         assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
     });
+    system.terminate_worker(&server_handle);
 }
 
 #[test]
@@ -830,6 +848,9 @@ fn failing_server_process() -> Result<()> {
             uploads_per_tree: 4,
         },
     )?);
+    let runtime = sccache::http_client::initialize_node_runtime(
+        sccache::dist::http::Server::<FailingServer>::required_blocking_threads() + 512,
+    )?;
     let server = sccache::dist::http::Server::new(
         server_addr,
         Some(server_addr),
@@ -845,10 +866,10 @@ fn failing_server_process() -> Result<()> {
     )
     .context("custom failing server should initialize")?;
     env_logger::try_init().ok();
-    server
-        .start(socket)
+    let mut service = server.prepare(socket, tokio_util::sync::CancellationToken::new())?;
+    runtime
+        .block_on(service.run())
         .context("custom failing server should run")
-        .map(|never| match never {})
 }
 
 #[test]
