@@ -16,7 +16,7 @@ case "${1:?expected routine or release}" in
     ;;
   release)
     cargo nextest run "${args[@]}" --tests --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-      -E 'not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)'
+      -E 'not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process)'
     ;;
   *) exit 2 ;;
 esac

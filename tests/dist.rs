@@ -1694,15 +1694,17 @@ fn rust_cargo_split_root_proc_macro(fixture: &RustDistFixture) -> Result<()> {
     Ok(())
 }
 
-// Keep compatible cases together within a shard, retaining the extracted
-// toolchain, but run independent groups on different CI VMs. Each group owns
-// its worker and client cache; the legacy daemon is serial within each VM.
+// Keep compatible cases together, retaining the extracted toolchain. Each
+// stage has a fresh client daemon and cache; each group owns its worker.
+// Independent groups remain available for parallel nextest execution.
 #[cfg(unix)]
 type WarmRegression = (&'static str, fn(&RustDistFixture) -> Result<()>);
 
 #[cfg(unix)]
 fn run_warm_regressions(cases: &[WarmRegression]) -> Result<()> {
+    let start = std::time::Instant::now();
     let fixture = RustDistFixture::new(&[])?;
+    eprintln!("distributed fixture setup: {:.2?}", start.elapsed());
     for (name, case) in cases {
         let start = std::time::Instant::now();
         let result = case(&fixture).with_context(|| format!("distributed regression: {name}"));
@@ -1713,26 +1715,23 @@ fn run_warm_regressions(cases: &[WarmRegression]) -> Result<()> {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_cargo() -> Result<()> {
-    run_warm_regressions(&[(
-        "cargo split-root proc macro",
-        rust_cargo_split_root_proc_macro,
-    )])
+fn test_dist_rust_warm_frontends() -> Result<()> {
+    run_warm_regressions(&[
+        #[cfg(target_os = "linux")]
+        (
+            "cargo split-root proc macro",
+            rust_cargo_split_root_proc_macro,
+        ),
+        ("Clippy observed paths", rust_clippy_observed_paths),
+    ])
 }
 
 #[test]
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_clippy() -> Result<()> {
-    run_warm_regressions(&[("Clippy observed paths", rust_clippy_observed_paths)])
-}
-
-#[test]
-#[cfg(unix)]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_dependencies() -> Result<()> {
+fn test_dist_rust_warm_artifacts() -> Result<()> {
     run_warm_regressions(&[
         ("dependency chain absolute", |fixture| {
             dist_rust_dependency_chain(fixture, None)
@@ -1743,14 +1742,6 @@ fn test_dist_rust_warm_dependencies() -> Result<()> {
         ("dependency chain relative sibling", |fixture| {
             dist_rust_dependency_chain(fixture, Some("../target"))
         }),
-    ])
-}
-
-#[test]
-#[cfg(unix)]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_rust_warm_metadata() -> Result<()> {
-    run_warm_regressions(&[
         ("metadata outputs", rust_metadata_outputs),
         #[cfg(target_os = "linux")]
         ("Windows GNU dlltool", rust_windows_gnu_dlltool),
