@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Shared host validation policy. Run from the source checkout, which may
+# differ from the policy checkout during exact-source release qualification.
+set -euo pipefail
+
+case "${1:?expected dependencies, prepare, managed or runtime}" in
+    dependencies)
+        scripts/ci-check-native-dependencies.sh --lockfile-only
+        scripts/test-native-dependency-identities
+        ;;
+    prepare)
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd
+        ;;
+    managed)
+        bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
+        shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
+        contrib/codeandsolder/test-release-update-plan
+        scripts/test-repository-rust-toolchain
+        shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
+        contrib/codeandsolder/test-release-native-abi
+        sudo contrib/codeandsolder/test-release-update-transaction
+        shellcheck -x contrib/codeandsolder/sccache-client contrib/codeandsolder/sccache-cmake-launcher contrib/codeandsolder/test-sccache-router contrib/codeandsolder/sccache-resume contrib/codeandsolder/test-sccache-resume
+        contrib/codeandsolder/test-wrappers
+        contrib/codeandsolder/test-sccache-router
+        contrib/codeandsolder/test-sccache-resume
+        sudo contrib/codeandsolder/test-host-native-metadata
+        shellcheck -x contrib/codeandsolder/fleet/* contrib/codeandsolder/test-native-cache-reuse
+        contrib/codeandsolder/fleet/test-native-only-config
+        contrib/codeandsolder/fleet/test-update
+        contrib/codeandsolder/fleet/test-ssh-origin-command
+        contrib/codeandsolder/test-native-cache-reuse --self-test
+        sudo contrib/codeandsolder/fleet/test-activate-node
+        sudo contrib/codeandsolder/fleet/test-node-storage-ownership
+        shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
+        shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
+        shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
+        scripts/test-native-performance.sh
+        contrib/codeandsolder/runtime/test-run
+        contrib/codeandsolder/runtime/test-profile
+        contrib/codeandsolder/runtime/test-profile-service
+        ;;
+    runtime)
+        runtime=contrib/codeandsolder/runtime
+        docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
+        "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
+        ;;
+    *) printf 'Unknown host validation mode: %s\n' "$1" >&2; exit 2 ;;
+esac

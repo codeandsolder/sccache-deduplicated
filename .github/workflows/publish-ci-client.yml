@@ -77,9 +77,9 @@ jobs:
     name: Full release host and Windows validation
     needs: required-gates
     if: needs.required-gates.outputs.ready == 'true'
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/release-platform-validation.yml
     with:
-      release_ref: ${{ needs.required-gates.outputs.sha }}
+      ref: ${{ needs.required-gates.outputs.sha }}
 
   release-tests:
     name: Full release integration tests

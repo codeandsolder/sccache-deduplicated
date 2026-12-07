@@ -31,6 +31,11 @@ assert_scope "$runtime" contrib/codeandsolder/runtime/Dockerfile.base
 assert_scope "$all" .github/workflows/ci.yml
 assert_scope "$all" .github/workflows/publish-ci-client.yml
 assert_scope "$all" scripts/ci-validation-scope.sh
+assert_scope "$all" .github/workflows/release-platform-validation.yml
+assert_scope "$all" scripts/ci-host-validation.sh
+assert_scope "$none" crates/scheduler-dashboard/src/lib.rs src/peer/native_dispatch.rs
+assert_scope "$windows" crates/build-runtime/src/archive.rs
+assert_scope $'dependency=false\nhost=true\nruntime=false\nwindows=true' scripts/ci-windows-regression.sh
 assert_scope "$all" Cargo.lock contrib/codeandsolder/runtime/verify-image
 assert_scope "$none" $'docs/file with spaces\nand newline.md'
 assert_scope "$windows" $'src/compiler/new file\nwith newline.rs'

@@ -4,15 +4,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      release_ref:
-        description: Exact main source SHA for full release validation
-        required: true
-        type: string
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ inputs.release_ref != '' && github.run_id || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -21,7 +15,7 @@ permissions:
 
 jobs:
   validation-scope:
-    if: github.event_name == 'pull_request' && inputs.release_ref == ''
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       dependency: ${{ steps.scope.outputs.dependency }}
@@ -54,7 +48,7 @@ jobs:
     # Preserve the required check name. If selection fails, run everything
     # rather than silently skipping validation on a changed PR.
     if: >-
-      ${{ !cancelled() && (inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request' && (needs.validation-scope.result != 'success'
       || needs.validation-scope.outputs.dependency == 'true' || needs.validation-scope.outputs.host == 'true'
       || needs.validation-scope.outputs.runtime == 'true'))) }}
@@ -63,17 +57,8 @@ jobs:
       - name: Clone repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.release_ref || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify exact release source
-        if: inputs.release_ref != ''
-        shell: bash
-        env:
-          RELEASE_SHA: ${{ inputs.release_ref }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
 
       - name: Verify PR selection policy
         if: github.event_name == 'pull_request'
@@ -83,63 +68,29 @@ jobs:
 
       - name: Validate locked native dependency identities
         if: >-
-          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          ${{ github.event_name == 'workflow_dispatch'
           || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.dependency == 'true' }}
-        run: |
-          scripts/ci-check-native-dependencies.sh --lockfile-only
-          scripts/test-native-dependency-identities
+        run: scripts/ci-host-validation.sh dependencies
 
       - name: Install host validation dependencies
         if: >-
-          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          ${{ github.event_name == 'workflow_dispatch'
           || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.host == 'true' }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd
+        run: scripts/ci-host-validation.sh prepare
 
       - name: Validate managed host scripts
         if: >-
-          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          ${{ github.event_name == 'workflow_dispatch'
           || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.host == 'true' }}
-        run: |
-          bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
-          shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
-          contrib/codeandsolder/test-release-update-plan
-          scripts/test-repository-rust-toolchain
-          shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
-          contrib/codeandsolder/test-release-native-abi
-          sudo contrib/codeandsolder/test-release-update-transaction
-          shellcheck -x contrib/codeandsolder/sccache-client contrib/codeandsolder/sccache-cmake-launcher contrib/codeandsolder/test-sccache-router contrib/codeandsolder/sccache-resume contrib/codeandsolder/test-sccache-resume
-          contrib/codeandsolder/test-wrappers
-          contrib/codeandsolder/test-sccache-router
-          contrib/codeandsolder/test-sccache-resume
-          sudo contrib/codeandsolder/test-host-native-metadata
-          shellcheck -x contrib/codeandsolder/fleet/* contrib/codeandsolder/test-native-cache-reuse
-          contrib/codeandsolder/fleet/test-native-only-config
-          contrib/codeandsolder/fleet/test-update
-          contrib/codeandsolder/fleet/test-ssh-origin-command
-          contrib/codeandsolder/test-native-cache-reuse --self-test
-          sudo contrib/codeandsolder/fleet/test-activate-node
-          sudo contrib/codeandsolder/fleet/test-node-storage-ownership
-          shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
-          shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
-          shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
-          scripts/test-native-performance.sh
-          contrib/codeandsolder/runtime/test-run
-          contrib/codeandsolder/runtime/test-profile
-          contrib/codeandsolder/runtime/test-profile-service
+        run: scripts/ci-host-validation.sh managed
 
       - name: Validate immutable runtime dependency discovery
         if: >-
-          ${{ inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+          ${{ github.event_name == 'workflow_dispatch'
           || needs.validation-scope.result != 'success' || needs.validation-scope.outputs.runtime == 'true' }}
-        run: |
-          runtime=contrib/codeandsolder/runtime
-          docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
-          "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
+        run: scripts/ci-host-validation.sh runtime
 
   linux-tests:
-    if: inputs.release_ref == ''
     name: Linux tests
     permissions:
       contents: read
@@ -151,7 +102,7 @@ jobs:
   windows-rust-response-files:
     needs: validation-scope
     if: >-
-      ${{ !cancelled() && (inputs.release_ref != '' || github.event_name == 'workflow_dispatch'
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request' && (needs.validation-scope.result != 'success'
       || needs.validation-scope.outputs.windows == 'true'))) }}
     name: Windows Rust response-file regression
@@ -164,17 +115,8 @@ jobs:
       - name: Clone repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.release_ref || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify exact release source
-        if: inputs.release_ref != ''
-        shell: bash
-        env:
-          RELEASE_SHA: ${{ inputs.release_ref }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
       - name: Install pinned Rust
         uses: ./.github/actions/rust-toolchain
         id: rust
@@ -183,7 +125,8 @@ jobs:
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
-        run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
+        shell: bash
+        run: scripts/ci-windows-regression.sh "${{ steps.rust.outputs.name }}"
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@90570c900dd82063f22459ae01eaf7a6c05e22a7 # ci-release

@@ -1,0 +1,85 @@
+name: Release platform validation
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact main source SHA resolved by the release gate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  host_tools:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Verify exact release source
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+      - name: Checkout release validation policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .release-policy
+          persist-credentials: false
+      - name: Validate locked native dependency identities
+        run: .release-policy/scripts/ci-host-validation.sh dependencies
+      - name: Install host validation dependencies
+        run: .release-policy/scripts/ci-host-validation.sh prepare
+      - name: Validate managed host scripts
+        run: .release-policy/scripts/ci-host-validation.sh managed
+      - name: Validate immutable runtime dependency discovery
+        run: .release-policy/scripts/ci-host-validation.sh runtime
+
+  windows-rust-response-files:
+    name: Windows Rust response-file regression
+    runs-on: windows-2025
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_WINDOWS_TIMEOUT_MINUTES || '20') }}
+    env:
+      SCCACHE_SERVER_PORT: "44226"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout exact release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Verify exact release source
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+      - name: Checkout release validation policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .release-policy
+          persist-credentials: false
+      - name: Install pinned Rust
+        uses: ./.github/actions/rust-toolchain
+        id: rust
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@90570c900dd82063f22459ae01eaf7a6c05e22a7 # ci-release
+        with:
+          rust-toolchain: ${{ steps.rust.outputs.name }}
+      - name: Verify Windows response-file and canonical path contracts
+        shell: bash
+        run: .release-policy/scripts/ci-windows-regression.sh "${{ steps.rust.outputs.name }}"
+      - name: Finalize mandatory sccache
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@90570c900dd82063f22459ae01eaf7a6c05e22a7 # ci-release
