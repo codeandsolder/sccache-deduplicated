@@ -4680,6 +4680,28 @@ fn native_linker_plugin_transitive_runtime_closure(
 
 /// GCC's linker plugin must discover its late compiler subprocesses even
 /// when only the archive contents (not the link flags) request LTO.
+fn gcc_lto_link_and_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    executable: &str,
+) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let path = cwd.join(executable);
+    let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
+    assert_eq!(origin, "worker");
+    assert!(Command::new(&path).status()?.success());
+    let bytes = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(fs::read(&path)?, bytes);
+    assert!(Command::new(&path).status()?.success());
+    Ok(())
+}
+
 fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let gcc = Path::new("/usr/bin/gcc");
     let cwd = fixture.cwd;
@@ -4703,22 +4725,8 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
             None,
         )?;
     }
-    let link_and_replay = |args: &[&str], executable: &str| -> Result<()> {
-        let path = cwd.join(executable);
-        let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
-        assert_eq!(origin, "worker");
-        assert!(Command::new(&path).status()?.success());
-        let bytes = fs::read(&path)?;
-        fs::remove_file(&path)?;
-        assert_eq!(
-            action_report(&fixture.run(gcc, args, None)?)?,
-            (key, "hit".into())
-        );
-        assert_eq!(fs::read(&path)?, bytes);
-        assert!(Command::new(&path).status()?.success());
-        Ok(())
-    };
-    link_and_replay(
+    gcc_lto_link_and_replay(
+        fixture,
         &[
             "-fuse-ld=bfd",
             "-flto=auto",
@@ -4744,7 +4752,8 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
                 .success(),
             "create GCC LTO archive"
         );
-        link_and_replay(
+        gcc_lto_link_and_replay(
+            fixture,
             &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
             executable,
         )?;
@@ -4763,7 +4772,7 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
         "-o",
         "selected-assembler",
     ];
-    link_and_replay(&args, "selected-assembler")?;
+    gcc_lto_link_and_replay(fixture, &args, "selected-assembler")?;
     fs::remove_file(cwd.join("selected-assembler"))?;
     fs::remove_file(cwd.join("helpers/as"))?;
     std::os::unix::fs::symlink("/usr/bin/false", cwd.join("helpers/as"))?;
@@ -4775,7 +4784,8 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
     assert!(!cwd.join("selected-assembler").exists());
 
     // Source-to-executable jobs generate the IR inside the action.
-    link_and_replay(
+    gcc_lto_link_and_replay(
+        fixture,
         &[
             "-fuse-ld=bfd",
             "-O2",
