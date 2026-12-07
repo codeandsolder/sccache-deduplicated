@@ -1263,6 +1263,16 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments>;
+    /// Clang-CL's include-report prefix, when native source replay is supported.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn clang_cl_includes_prefix(&self) -> Option<&str> {
+        None
+    }
+    /// Native executable packaging follows the implementation, not driver syntax.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_toolchain_kind(&self) -> CCompilerKind {
+        self.kind()
+    }
     /// Run the C preprocessor with the specified set of arguments.
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
     where
@@ -1596,6 +1606,7 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
         gcc::{self, ArgData},
     };
     let mut inputs = 0;
+    let mut architecture = None;
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
         (gcc::ARGS, clang::ARGS),
@@ -1604,6 +1615,15 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     {
         let Ok(arg) = arg else { return false };
         match &arg {
+            Argument::WithValue(_, ArgData::Arch(arch), _) => {
+                if architecture
+                    .as_ref()
+                    .is_some_and(|previous| previous != arch)
+                {
+                    return true;
+                }
+                architecture = Some(arch.clone());
+            }
             Argument::Raw(path) if path != "--" => inputs += 1,
             Argument::Flag(_, ArgData::StdinInput) => inputs += 1,
             Argument::WithValue(_, ArgData::Output(path), _) if path == Path::new("-") => {
@@ -1660,6 +1680,7 @@ fn exact_driver_routes_phase_and_stream_operands() {
         &["-x", "none", "-c", "probe.c"],
         &["-c", "probe.c", "-x", "c++"],
         &["-x", "cpp-output", "-c", "probe.i"],
+        &["-arch", "arm64", "-arch", "x86_64", "-c", "probe.c"],
     ] {
         assert!(exact(args), "{args:?}");
     }
@@ -1800,11 +1821,16 @@ where
             intent,
             creator,
             cwd,
-            env_vars,
+            mut env_vars,
             pool,
             session,
             ..
         } = context;
+        // CL options are already present in the parsed action. They must not
+        // change toolchain probes or be reapplied by the worker.
+        if self.compiler.kind() == CCompilerKind::Msvc {
+            env_vars.retain(|(name, _)| !super::msvc::cl_environment_name(name));
+        }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let original_environment = native_identity.then(|| env_vars.clone());
         let env_vars = if native_identity {
@@ -1929,12 +1955,12 @@ where
         ))]
         let native_toolchain = if let Some(preparation) = native
             && matches!(
-                self.compiler.kind(),
+                self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             ) {
             let packager = CToolchainPackager {
                 executable: self.executable.clone(),
-                kind: self.compiler.kind(),
+                kind: self.compiler.native_toolchain_kind(),
                 cwd: cwd.clone(),
                 env_vars: env_vars.clone(),
                 known_executables: None,
@@ -2180,6 +2206,46 @@ where
                 Some((opaque_executable, paths, absolute_identity)),
                 environment,
             )
+        } else if let Some(prefix) = self
+            .compiler
+            .clang_cl_includes_prefix()
+            .filter(|_| native_identity)
+        {
+            // Clang-CL's BMI reader validates source identities. Preserve the
+            // original source closure, not a flattened preprocessed surrogate.
+            let executable = self.executable.clone();
+            let args = parsed_args.clone();
+            let directory = cwd.clone();
+            let environment = env_vars.clone();
+            let prefix = prefix.to_owned();
+            let (output, paths) = super::preparation::blocking(pool, move || {
+                super::msvc::trace_source_preprocessing(
+                    &executable,
+                    &args,
+                    &directory,
+                    &environment,
+                    &prefix,
+                )
+            })
+            .await??;
+            let mut digest = CompilerKeyHasher::audited("clang-cl-source-replay-v1");
+            hash_arguments(&mut digest, &parsed_args.preprocessor_args, &[]);
+            for (name, value) in &env_vars {
+                hash_length_prefixed(&mut digest, name.as_os_str().as_encoded_bytes());
+                hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
+            }
+            extra_hashes.push(digest.finish());
+            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
+                paths.executed_files.iter().any(|path| {
+                    path.canonicalize()
+                        .map_or(true, |path| !known.contains(&path))
+                })
+            });
+            (
+                Some(output),
+                Some((opaque_executable, paths, true)),
+                env_vars,
+            )
         } else if native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language.needs_c_preprocessing()
@@ -2204,6 +2270,8 @@ where
         } else {
             (None, None, env_vars)
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let native_source = native_source || source_observation.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let source_result: Option<process::Output> = None;
 
@@ -3628,7 +3696,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             .collect();
         let toolchain_packager = CToolchainPackager {
             executable,
-            kind: compiler.kind(),
+            kind: compiler.native_toolchain_kind(),
             cwd,
             env_vars,
             driver_args,
@@ -4487,6 +4555,62 @@ mod reachable_stage_tests {
     }
 
     #[test]
+    #[ignore = "requires installed Clang-CL and Linux ptrace"]
+    fn clang_cl_packages_selected_llvm_driver_and_builtin_headers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let compiler = super::super::msvc::Msvc {
+            includes_prefix: "Note: including file:".into(),
+            is_clang: true,
+            version: None,
+        };
+        let mut packager = CToolchainPackager {
+            executable: which::which("clang-cl")?,
+            kind: compiler.native_toolchain_kind(),
+            cwd: temp.path().canonicalize()?,
+            env_vars: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LC_ALL".into(), "C".into()),
+            ],
+            driver_args: Vec::new(),
+            known_executables: None,
+        };
+        fs::write(
+            packager.cwd.join("unit.c"),
+            b"#include <limits.h>\nint answer = CHAR_BIT;\n",
+        )?;
+        let command = crate::compiler::NativeCommand {
+            executable: packager
+                .executable
+                .to_str()
+                .context("non-UTF8 compiler")?
+                .into(),
+            arguments: ["/c", "/nologo", "unit.c", "/Founit.obj"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            env_vars: Vec::new(),
+            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
+        }
+        .into_spec()?;
+        select_known(&mut packager, &command)?;
+        let header = packager
+            .named_tool("file", "include/limits.h", CToolchainScope::Preprocessed)?
+            .context("missing Clang-CL builtin limits.h")?;
+        let (tree, _) = capture(&packager, &SourceDigestCache::default(), Some(&command))?;
+        for path in [
+            &packager.executable,
+            &packager.executable.canonicalize()?,
+            &header,
+        ] {
+            assert!(
+                tree.manifest().entries.contains_key(&tree_path(path)?),
+                "{path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires installed GCC C and C++ frontends"]
     fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -4744,9 +4868,17 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 pub fn hash_arguments(m: &mut CompilerKeyHasher, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     m.delimiter(b"c-argv-v1");
     m.update(&(arguments.len() as u128).to_le_bytes());
+    let mut literal_operand = false;
     for arg in arguments {
-        let normalized = strip_basedirs_from_arg(arg.as_encoded_bytes(), basedirs);
-        hash_length_prefixed(m, &normalized);
+        let bytes = arg.as_encoded_bytes();
+        if literal_operand {
+            hash_length_prefixed(m, bytes);
+            literal_operand = false;
+        } else {
+            let normalized = strip_basedirs_from_arg(bytes, basedirs);
+            hash_length_prefixed(m, &normalized);
+            literal_operand = matches!(bytes, b"-D" | b"/D" | b"-U" | b"/U");
+        }
     }
 }
 

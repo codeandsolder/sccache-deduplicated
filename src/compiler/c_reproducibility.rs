@@ -56,6 +56,12 @@ pub(super) fn normalize_metadata_options(
             | Language::ObjectiveCPreprocessed
             | Language::ObjectiveCxxPreprocessed
     );
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    if kind == CCompilerKind::Clang
+        && (source || args.language.is_c_like_header() || args.language == Language::CxxModule)
+    {
+        normalize_clang_ast_metadata(args);
+    }
     let integrated_object = kind == CCompilerKind::Clang
         && !args.uses_external_assembler
         && args.compilation_flag == "-c"
@@ -95,6 +101,61 @@ pub(super) fn normalize_metadata_options(
             "-mno-incremental-linker-compatible".into()
         });
     }
+}
+
+/// Clang's AST reader only checks stored content hashes unconditionally
+/// when the serialized timestamp is zero. Write those hashes, omit the
+/// timestamp on PCH production, and request validation on every managed
+/// consumer (including implicit PCH lookup via -include). Forward the system
+/// header control to cc1: the driver drops it outside module mode.
+/// Explicit module artifacts have a different validation contract.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
+    use super::args::{ArgsIter, Argument};
+    use super::{clang, gcc};
+
+    if super::c_driver_environment::opaque_driver_extension(&args.common_args)
+        || super::c_driver_environment::opaque_driver_extension(&args.preprocessor_args)
+    {
+        return;
+    }
+    let producer = args.language.is_c_like_header()
+        || args
+            .common_args
+            .windows(2)
+            .any(|pair| pair[0] == "-Xclang" && pair[1] == "-emit-pch");
+    let mut lowered = Vec::with_capacity(args.common_args.len() + 5);
+    for argument in ArgsIter::new(args.common_args.iter().cloned(), (gcc::ARGS, clang::ARGS)) {
+        let Ok(argument) = argument else {
+            return;
+        };
+        let tokens = argument.iter_os_strings().collect::<Vec<_>>();
+        let flag = argument.flag_or_raw().as_encoded_bytes();
+        let direct = matches!(argument, Argument::Flag(..) | Argument::UnknownFlag(_))
+            && matches!(
+                flag,
+                b"-fpch-validate-input-files-content" | b"-fmodules-validate-system-headers"
+            );
+        let forwarded = tokens.len() == 2 && tokens[0] == "-Xclang";
+        let frontend = forwarded
+            && matches!(
+                tokens[1].as_encoded_bytes(),
+                b"-fvalidate-ast-input-files-content" | b"-fmodules-validate-system-headers"
+            );
+        let timestamp = forwarded && producer && tokens[1] == "-fno-pch-timestamp";
+        if !(direct || frontend || timestamp) {
+            lowered.extend(tokens);
+        }
+    }
+    lowered.extend([
+        "-fpch-validate-input-files-content".into(),
+        "-Xclang".into(),
+        "-fmodules-validate-system-headers".into(),
+    ]);
+    if producer {
+        lowered.extend(["-Xclang".into(), "-fno-pch-timestamp".into()]);
+    }
+    args.common_args = lowered;
 }
 
 fn lower_metadata_flags(
