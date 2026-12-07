@@ -697,7 +697,7 @@ pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, network, open, false)
 }
@@ -705,7 +705,7 @@ pub(super) fn serve_peer_blob(
 pub(super) fn serve_peer_archive(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
 ) -> Result<Response> {
     serve_peer_content(request, authorizer, None, open, true)
 }
@@ -714,7 +714,7 @@ fn serve_peer_content(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
     network: Option<&NetworkMeter>,
-    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
     original: bool,
 ) -> Result<Response> {
     use sccache_cluster_identity::Role;
@@ -731,8 +731,9 @@ fn serve_peer_content(
     if !permitted {
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
+    use crate::dist::WorkerBlobSource;
     match open(blob)? {
-        Some((file, encoding)) if original => {
+        Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
             let file = if encoding == BlobEncoding::Raw {
                 file
@@ -756,14 +757,46 @@ fn serve_peer_content(
             );
             Ok(response)
         }
-        Some((file, encoding)) => physical_blob_response(
+        Some(WorkerBlobSource::Physical(file, encoding)) => physical_blob_response(
             request,
             file,
             encoding,
             network.map(|meter| (meter, recipient, blob)),
         ),
-        None => Ok(StatusCode::NOT_FOUND.into_response()),
+        Some(WorkerBlobSource::Logical(reader)) if !original => {
+            let meter =
+                network.map(|network| blob_transfer_meter(request, network, recipient, blob, None));
+            let mut response = request.compressed_logical_body(reader, blob.size, meter)?;
+            set_wire_encoding(&mut response);
+            Ok(response)
+        }
+        Some(WorkerBlobSource::Logical(_)) | None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
+}
+
+fn blob_transfer_meter(
+    request: &Request,
+    network: &NetworkMeter,
+    recipient: BlobRecipient,
+    blob: BlobRef,
+    exact: Option<u64>,
+) -> crate::build_runtime::TransferMeter {
+    let peer = match recipient {
+        BlobRecipient::Client(id) => Peer::Client(id),
+        BlobRecipient::Worker(id) => Peer::Worker(id),
+        BlobRecipient::Scheduler => Peer::Other,
+    }
+    .on_path(request.path());
+    network
+        .transfer(Direction::Send, peer, blob.size, exact)
+        .with_blob(blob.id)
+}
+
+fn set_wire_encoding(response: &mut Response) {
+    response.headers_mut().insert(
+        "x-sccache-cas-encoding",
+        http::HeaderValue::from_static(BlobEncoding::ZstdChunks.http_value()),
+    );
 }
 
 pub(super) fn physical_blob_response(
@@ -774,16 +807,8 @@ pub(super) fn physical_blob_response(
 ) -> Result<Response> {
     let length = file.metadata()?.len();
     let meter = trace.map(|(network, recipient, blob)| {
-        let peer = match recipient {
-            BlobRecipient::Client(id) => Peer::Client(id),
-            BlobRecipient::Worker(id) => Peer::Worker(id),
-            BlobRecipient::Scheduler => Peer::Other,
-        }
-        .on_path(request.path());
         let exact = (encoding != BlobEncoding::Raw).then_some(length);
-        network
-            .transfer(Direction::Send, peer, blob.size, exact)
-            .with_blob(blob.id)
+        blob_transfer_meter(request, network, recipient, blob, exact)
     });
     let mut response = if encoding == BlobEncoding::Raw {
         // A raw indexed blob is compressed on demand for the wire, without
@@ -792,11 +817,7 @@ pub(super) fn physical_blob_response(
     } else {
         request.file_body(file, length, meter)
     };
-    let encoding = BlobEncoding::ZstdChunks;
-    response.headers_mut().insert(
-        "x-sccache-cas-encoding",
-        http::HeaderValue::from_static(encoding.http_value()),
-    );
+    set_wire_encoding(&mut response);
     Ok(response)
 }
 

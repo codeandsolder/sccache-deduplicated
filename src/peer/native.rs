@@ -242,8 +242,15 @@ impl NativeWorker {
     pub(super) fn open_blob(
         &self,
         blob: sccache::build_runtime::BlobRef,
-    ) -> Result<Option<(std::fs::File, sccache::build_runtime::BlobEncoding)>> {
-        self.store.open_available_physical(blob)
+    ) -> Result<Option<sccache::dist::WorkerBlobSource>> {
+        use sccache::dist::WorkerBlobSource;
+        if let Some((file, encoding)) = self.store.open_available_physical(blob)? {
+            return Ok(Some(WorkerBlobSource::Physical(file, encoding)));
+        }
+        Ok(self
+            .owner_leases
+            .open_projected(blob)?
+            .map(|reader| WorkerBlobSource::Logical(Box::new(reader))))
     }
 
     /// The heartbeat must never perform store scans, checkpoint writes or

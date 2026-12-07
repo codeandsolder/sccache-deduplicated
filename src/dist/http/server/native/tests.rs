@@ -386,7 +386,11 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     |()| Some(40),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
-                            worker_store.open_available_physical(blob)
+                            Ok(worker_store.open_available_physical(blob)?.map(
+                                |(file, encoding)| {
+                                    crate::dist::WorkerBlobSource::Physical(file, encoding)
+                                },
+                            ))
                         })
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                     },
@@ -918,8 +922,12 @@ fn with_peer_sources(
                 AdmissionClass::Bulk,
                 |()| Some(40),
                 move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, None, &open)
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    serve_peer_blob(request, &*authorizer, None, |blob| {
+                        Ok(open(blob)?.map(|(file, encoding)| {
+                            crate::dist::WorkerBlobSource::Physical(file, encoding)
+                        }))
+                    })
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 },
             ),
         ),

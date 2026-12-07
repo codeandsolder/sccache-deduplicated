@@ -297,7 +297,7 @@ async fn send_file(
     let length = BodyLength::new(estimate, framed_deadline.is_some());
     let (header, encoder) = if let Some(deadline) = framed_deadline {
         let (encoder, wire_header) =
-            super::ingress::FileFrames::new(size, Some(deadline.std_deadline()))?;
+            super::ingress::WireFrames::new(size, Some(deadline.std_deadline()))?;
         let mut combined = Vec::with_capacity(header.len() + wire_header.len());
         combined.extend_from_slice(&header);
         combined.extend_from_slice(&wire_header);

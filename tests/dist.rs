@@ -846,7 +846,7 @@ impl ServerIncoming for FailingServer {
     fn handle_native_blob(
         &self,
         _blob: sccache::build_runtime::BlobRef,
-    ) -> Result<Option<(std::fs::File, sccache::build_runtime::BlobEncoding)>> {
+    ) -> Result<Option<sccache::dist::WorkerBlobSource>> {
         Ok(None)
     }
 

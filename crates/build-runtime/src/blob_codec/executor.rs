@@ -358,6 +358,59 @@ impl CasCodec {
         retained: T,
         deadline: Option<Instant>,
     ) -> Result<EncodedWindow> {
+        let WindowPlan {
+            lengths,
+            remaining,
+            credit,
+        } = self.plan_window(wire).await?;
+        let (frames, (credit, retained)) =
+            crate::disk::read_file_window(file, offset, lengths.clone(), (credit, retained))
+                .await?;
+        self.submit_window(
+            wire,
+            frames,
+            WindowPlan {
+                lengths,
+                remaining,
+                credit,
+            },
+            retained,
+            deadline,
+        )
+    }
+
+    /// Submit a bounded window from an owned logical reader, such as a
+    /// projected immutable archive. Use the same admission and codec workers
+    /// as raw files; the reader advances exactly once per acquired window.
+    /// No complete intermediate file is required.
+    ///
+    /// # Errors
+    /// Returns I/O, admission, or invalid frame geometry errors.
+    pub async fn read_reader_window<R: Read + Send + 'static, T: Send + 'static>(
+        &self,
+        wire: &mut BlobWireEncoder,
+        mut reader: R,
+        retained: T,
+        deadline: Option<Instant>,
+    ) -> Result<(EncodedWindow, R)> {
+        let plan = self.plan_window(wire).await?;
+        // Credits and the caller's admission guard remain owned by the
+        // blocking read if the network consumer cancels its join.
+        let (reader, plan, frames, retained) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut frames = Vec::with_capacity(plan.lengths.len());
+            for &length in &plan.lengths {
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes)?;
+                frames.push(bytes);
+            }
+            Ok((reader, plan, frames, retained))
+        })
+        .await??;
+        let window = self.submit_window(wire, frames, plan, retained, deadline)?;
+        Ok((window, reader))
+    }
+
+    async fn plan_window(&self, wire: &BlobWireEncoder) -> Result<WindowPlan> {
         let desired = self
             .read_ahead
             .min(usize::try_from(wire.remaining.div_ceil(CHUNK as u64)).unwrap_or(usize::MAX));
@@ -381,9 +434,35 @@ impl CasCodec {
             lengths.push(size);
             remaining -= size as u64;
         }
-        let (frames, (mut credit, retained)) =
-            crate::disk::read_file_window(file, offset, lengths.clone(), (credit, retained))
-                .await?;
+        Ok(WindowPlan {
+            lengths,
+            remaining,
+            credit,
+        })
+    }
+
+    fn submit_window<T: Send + 'static>(
+        &self,
+        wire: &mut BlobWireEncoder,
+        frames: Vec<Vec<u8>>,
+        plan: WindowPlan,
+        retained: T,
+        deadline: Option<Instant>,
+    ) -> Result<EncodedWindow> {
+        let WindowPlan {
+            lengths,
+            remaining,
+            mut credit,
+        } = plan;
+        let count = lengths.len();
+        ensure!(
+            frames.len() == count
+                && frames
+                    .iter()
+                    .zip(&lengths)
+                    .all(|(bytes, &length)| bytes.len() == length),
+            "CAS window frame length mismatch"
+        );
         let permits = (0..count)
             .map(|_| credit.split(1).context("CAS codec credit mismatch"))
             .collect::<Result<Vec<_>>>()?;
@@ -414,6 +493,12 @@ impl CasCodec {
             remaining: count,
         })
     }
+}
+
+struct WindowPlan {
+    lengths: Vec<usize>,
+    remaining: u64,
+    credit: OwnedSemaphorePermit,
 }
 
 struct PendingFrame {

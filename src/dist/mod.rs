@@ -1017,6 +1017,14 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     }
 }
 
+/// An exact worker blob, either resident physical CAS encoding or an
+/// owner-authorized logical view reconstructed on demand.
+#[cfg(feature = "dist-server")]
+pub enum WorkerBlobSource {
+    Physical(std::fs::File, crate::build_runtime::BlobEncoding),
+    Logical(Box<dyn std::io::Read + Send>),
+}
+
 #[cfg(feature = "dist-server")]
 pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
@@ -1030,7 +1038,7 @@ pub trait ServerIncoming: Send + Sync {
     fn handle_native_blob(
         &self,
         blob: crate::build_runtime::BlobRef,
-    ) -> ExtResult<Option<(std::fs::File, crate::build_runtime::BlobEncoding)>, Error>;
+    ) -> ExtResult<Option<WorkerBlobSource>, Error>;
     /// Handle an authenticated scheduler request for worker-owned result pins.
     /// # Errors
     /// The request is invalid or worker storage is unavailable.
