@@ -892,7 +892,21 @@ impl PreparedBuild {
             require_directory(&root, host_path(&path[1..]))?;
         }
         let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
-        let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
+        // The relay is a worker-side implementation detail. Derive the
+        // incremental family from the original logical command, then lower
+        // the actual relay argv using the same response-file machinery.
+        let mut physical_spec;
+        let invocation_spec = if let Some(link) = &spec.late_link {
+            physical_spec = spec.clone();
+            physical_spec
+                .command
+                .arguments
+                .clone_from(&link.relay_arguments);
+            &physical_spec
+        } else {
+            spec
+        };
+        let (physical_root, invocation) = response::lower(invocation_spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents

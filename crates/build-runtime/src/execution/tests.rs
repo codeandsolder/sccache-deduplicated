@@ -1964,6 +1964,10 @@ async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and ldd"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the complete live compiler and linker lifecycle in one isolated execution"
+)]
 fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;

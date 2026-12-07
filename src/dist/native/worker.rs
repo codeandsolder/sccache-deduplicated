@@ -994,16 +994,15 @@ fn compile(
     let started = Instant::now();
     let (captured, link) = if let Some(config) = &context.spec.late_link {
         let (client, delivery) = continuation;
-        let mut spec = context.spec.clone();
+        let spec = context.spec;
         let mut requests = Vec::new();
         let mut leases = inputs.to_vec();
         let deadline = started
             .checked_add(context.policy.timeout)
             .context("link deadline overflow")?;
         let mut root = spec.root.clone();
-        spec.command.arguments = config.relay_arguments.clone();
         let captured = crate::build_runtime::execute_with_linker(
-            &spec,
+            spec,
             context.store,
             context.policy,
             inputs,
