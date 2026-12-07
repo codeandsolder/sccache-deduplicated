@@ -152,12 +152,12 @@ impl Children {
         loop {
             match waitpid(None, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
                 Ok(WaitStatus::Exited(pid, code)) if pid == root && self.root_status.is_none() => {
-                    self.root_status = Some(code)
+                    self.root_status = Some(code);
                 }
                 Ok(WaitStatus::Signaled(pid, signal, _))
                     if pid == root && self.root_status.is_none() =>
                 {
-                    self.root_status = Some(128 + signal as i32)
+                    self.root_status = Some(128 + signal as i32);
                 }
                 Ok(WaitStatus::StillAlive) => return Ok(false),
                 Err(Errno::ECHILD) => return Ok(true),
@@ -297,4 +297,42 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
     // The supervisor's waitpid loop owns every child event, including root.
     drop(child);
     wait_for_tree(root, &events, deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sccache_build::{BuildPath, CommandSpec};
+
+    #[test]
+    fn producer_seals_exact_command_without_helper_environment() -> Result<()> {
+        let spec = CommandSpec {
+            umask: 0o027,
+            executable: BuildPath::new(b"/bin/sh".to_vec())?,
+            stdin: None,
+            arguments: vec![vec![0xff]],
+            cwd: BuildPath::new(b"/tmp".to_vec())?,
+            environment: std::collections::BTreeMap::from([
+                (b"LD_PRELOAD".to_vec(), b"fixture.so".to_vec()),
+                (b"VALUE".to_vec(), vec![b'x', 0xff]),
+            ]),
+        };
+        let helper = command(&spec, 10)?;
+        assert_eq!(helper.get_program(), "/proc/self/exe");
+        assert_eq!(helper.get_envs().count(), 0);
+        let fd: i32 = helper
+            .get_args()
+            .nth(3)
+            .context("missing payload fd")?
+            .to_str()
+            .context("invalid payload fd")?
+            .parse()?;
+        // SAFETY: the live helper Command owns this descriptor; duplicate it
+        // for independent ownership by the real receiver. The fixture never
+        // spawns the helper after consuming the shared read position.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        ensure!(copy >= 0, "duplicate command payload");
+        assert_eq!(read_command(copy)?, spec);
+        Ok(())
+    }
 }

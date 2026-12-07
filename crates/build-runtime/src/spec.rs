@@ -56,7 +56,7 @@ pub struct CommandSpec {
 }
 
 /// Common exact operand contract for in-process plans and native worker commands.
-pub(crate) fn validate_command_operands(
+pub fn validate_command_operands(
     executable: &BuildPath,
     cwd: &BuildPath,
     arguments: &[Vec<u8>],

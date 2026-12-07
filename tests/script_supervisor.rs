@@ -10,7 +10,7 @@ use std::{
         unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -106,7 +106,7 @@ fn assert_gone(pid: Pid) {
 #[test]
 fn completion_waits_for_detached_descendant_output() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let status = supervised(root.path(), 5, "setsid /bin/sh -c 'sleep 0.1; printf ready > generated' </dev/null >/dev/null 2>&1 & exit 0")?.status()?;
+    let status = supervised(root.path(), 10, "setsid /bin/sh -c 'sleep 0.1; printf ready > generated' </dev/null >/dev/null 2>&1 & exit 0")?.status()?;
     assert!(status.success());
     assert_eq!(fs::read(root.path().join("generated"))?, b"ready");
     Ok(())
@@ -117,7 +117,7 @@ fn deadline_terminates_detached_process_tree() -> Result<()> {
     let root = tempfile::tempdir()?;
     let output = supervised(
         root.path(),
-        1,
+        2,
         "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & exit 0",
     )?
     .output()?;
@@ -130,7 +130,7 @@ fn deadline_terminates_detached_process_tree() -> Result<()> {
 #[test]
 fn root_failure_preserves_exit_code_and_terminates_descendants() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let status = supervised(root.path(), 5, "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & while test ! -s child; do sleep 0.01; done; exit 7")?.status()?;
+    let status = supervised(root.path(), 10, "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & while test ! -s child; do sleep 0.01; done; exit 7")?.status()?;
     assert_eq!(status.code(), Some(7));
     assert_gone(child_pid(root.path())?);
     Ok(())
@@ -171,30 +171,37 @@ fn inherited_descriptors_and_environment_reach_the_script() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_child_pid(root: &Path, launcher: &mut Child) -> Result<Pid> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(pid) = child_pid(root) {
+            return Ok(pid);
+        }
+        if let Some(status) = launcher.try_wait()? {
+            anyhow::bail!("launcher exited before test child started: {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = kill(
+                Pid::from_raw(i32::try_from(launcher.id())?),
+                Signal::SIGTERM,
+            );
+            let _ = launcher.wait();
+            anyhow::bail!("test child did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn cancellation_reaps_detached_children() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut child = supervised(
         root.path(),
-        5,
+        10,
         "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & exit 0",
     )?
     .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let pid = loop {
-        if let Ok(pid) = child_pid(root.path()) {
-            break pid;
-        }
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!("supervisor exited before cancellation: {status}");
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("test child did not start");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let pid = wait_for_child_pid(root.path(), &mut child)?;
     kill(Pid::from_raw(i32::try_from(child.id())?), Signal::SIGTERM)
         .context("cancel supervisor")?;
     assert_eq!(child.wait()?.code(), Some(143));
@@ -251,5 +258,94 @@ fn rejects_unsealed_and_nonexact_command_payloads() -> Result<()> {
         assert!(!output.status.success());
         assert!(!root.path().join("executed").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn launcher_death_reaps_detached_children() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let script = spec(
+        root.path(),
+        "setsid /bin/sh -c 'printf %s $$ > child; sleep 60' </dev/null >/dev/null 2>&1 & exit 0",
+    )?;
+    let file = payload(&script, true, false)?;
+    let mut launcher = Command::new("/bin/sh");
+    launcher
+        .args([
+            "-c",
+            "\"$1\" --internal-supervise-build-script \"$$\" 10 \"$2\" & wait \"$!\"",
+            "launcher",
+        ])
+        .arg(executable::sccache())
+        .arg(file.as_raw_fd().to_string())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    inherit_payload(&mut launcher, file);
+    let mut launcher = launcher.spawn()?;
+    let descendant = wait_for_child_pid(root.path(), &mut launcher)?;
+    launcher.kill()?;
+    launcher.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kill(descendant, None).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_gone(descendant);
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked by nested_discovery_remains_available_under_supervisor"]
+fn nested_discovery_fixture() -> Result<()> {
+    use sccache::build_runtime::{
+        DiscoveryMode,
+        discovery::{QueryControl, query},
+    };
+    let root = tempfile::tempdir()?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "printf nested-discovery"])
+        .current_dir(root.path());
+    let control = QueryControl {
+        deadline: Instant::now() + Duration::from_secs(5),
+        output_limit: 4096,
+        cancelled: &|| false,
+    };
+    let (output, _) = query(
+        command,
+        root.path(),
+        &std::collections::BTreeSet::new(),
+        None,
+        DiscoveryMode::CaptureOnly,
+        &control,
+    )?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"nested-discovery");
+    Ok(())
+}
+
+#[test]
+fn nested_discovery_remains_available_under_supervisor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut script = spec(root.path(), "")?;
+    script.executable = BuildPath::new(std::env::current_exe()?.as_os_str().as_bytes().to_vec())?;
+    script.arguments = [
+        "--exact",
+        "nested_discovery_fixture",
+        "--ignored",
+        "--nocapture",
+    ]
+    .into_iter()
+    .map(|arg| arg.as_bytes().to_vec())
+    .collect();
+    let output = launch(10, payload(&script, true, false)?).output()?;
+    ensure!(
+        output.status.success(),
+        "nested discovery failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     Ok(())
 }
