@@ -1139,6 +1139,7 @@ pub struct Scheduler {
     maintenance_drain_file: Option<PathBuf>,
     maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
+    worker_mesh: std::sync::OnceLock<Arc<sccache_cluster_identity::mesh::Mesh>>,
     // Placement is serialized by the worker-state lock. Queue contenders
     // asynchronously instead of allocating a blocked OS thread per request.
     placement_slot: Arc<tokio::sync::Semaphore>,
@@ -1168,6 +1169,7 @@ struct ServerDetails {
     // the state and unclaimed timeout are owned exclusively by JobDetail.
     jobs_assigning: HashMap<JobId, Instant>,
     last_seen: Instant,
+    visibility: Option<(ServerId, Arc<sccache_cluster_identity::mesh::Mesh>)>,
     last_error: Option<Instant>,
     cpu_capacity: f64,
     server_nonce: ServerNonce,
@@ -1223,7 +1225,11 @@ impl ServerDetails {
     }
 
     fn native_headroom(&self) -> usize {
-        if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT {
+        if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT
+            || self.visibility.as_ref().is_some_and(|(id, mesh)| {
+                !mesh.peer_visible(*id, sccache_cluster_identity::Role::Worker)
+            })
+        {
             return 0;
         }
         // A failed assignment requires a fresh heartbeat and one successful
@@ -1296,6 +1302,7 @@ impl Scheduler {
             maintenance_drain_file,
             maintenance_frozen: std::sync::atomic::AtomicBool::new(false),
             queue_changed: tokio::sync::Notify::new(),
+            worker_mesh: std::sync::OnceLock::new(),
             placement_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             jobs: Mutex::new(BTreeMap::new()),
             servers: Mutex::new(HashMap::new()),
@@ -2469,6 +2476,10 @@ impl SchedulerIncoming for Scheduler {
             server_id,
             ServerDetails {
                 last_seen: Instant::now(),
+                visibility: self
+                    .worker_mesh
+                    .get()
+                    .map(|mesh| (server_id, Arc::clone(mesh))),
                 last_error: None,
                 jobs_assigned: HashMap::new(),
                 jobs_assigning: HashMap::new(),
@@ -2487,6 +2498,21 @@ impl SchedulerIncoming for Scheduler {
             is_new: true,
             assigned_job_ids: Vec::new(),
         })
+    }
+
+    fn install_worker_visibility(
+        &self,
+        mesh: Arc<sccache_cluster_identity::mesh::Mesh>,
+    ) -> Result<()> {
+        self.worker_mesh
+            .set(mesh)
+            .map_err(|_| anyhow::anyhow!("scheduler mesh already installed"))
+    }
+
+    fn handle_topology_changed(&self) {
+        self.queue_changed.notify_waiters();
+        #[cfg(feature = "scheduler-dashboard")]
+        self.dashboard_changed();
     }
 
     fn handle_update_worker_name(

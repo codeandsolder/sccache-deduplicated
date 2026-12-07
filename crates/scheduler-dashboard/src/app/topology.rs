@@ -81,6 +81,7 @@ fn optional_rate(value: Option<u64>) -> String {
 const fn evidence(value: RouteEvidence) -> &'static str {
     match value {
         RouteEvidence::Advertised => "Advertised · not measured",
+        RouteEvidence::Connected => "Verified mesh connection",
         RouteEvidence::Measured => "Measured / observed",
         RouteEvidence::Transferring => "Transferring",
     }

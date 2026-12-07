@@ -51,6 +51,9 @@ struct Page {
     next: Option<PeerId>,
 }
 
+mod topology;
+#[cfg(feature = "dist-server")]
+pub(in crate::dist) use topology::Topology;
 #[cfg(feature = "dist-server")]
 mod roster;
 #[cfg(feature = "dist-server")]
@@ -168,7 +171,7 @@ async fn maintain_path(routes: Arc<ClusterRoutes>, candidate: Candidate) {
     }
 }
 
-struct PathTask(JoinHandle<()>);
+pub(in crate::dist) struct PathTask(JoinHandle<()>);
 impl Drop for PathTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -286,6 +289,17 @@ impl Membership {
         let member = Arc::new(Self {
             _task: PathTask(runtime.spawn(async move {
                 let (send, receive) = watch::channel(Vec::new());
+                let _topology = match peer
+                    .current()
+                    .and_then(|current| current.mesh())
+                    .and_then(|mesh| topology::register(&mesh))
+                {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        warn!("mesh topology service unavailable: {error:#}");
+                        return;
+                    }
+                };
                 tokio::select! {
                     result = read_roster(&routes, &peer, &send) => result,
                     result = maintain(Arc::clone(&routes), receive) => result,
@@ -320,6 +334,7 @@ pub(in crate::dist) async fn worker(
     advertise: impl Fn() -> RouteSet,
 ) -> Result<()> {
     let (send, receive) = watch::channel(Vec::new());
+    let _topology = topology::register(&peer.current()?.mesh()?)?;
     tokio::select! {
         result = read_roster(&routes, &peer, &send) => result,
         result = maintain(Arc::clone(&routes), receive) => result,

@@ -1536,8 +1536,13 @@ mod server {
                         .map_err(|_| anyhow!("scheduler credentials poisoned"))
                 })),
                 addresses: Mutex::default(),
+                topology: crate::dist::cluster::mesh::Topology::new(
+                    scheduler_id,
+                    Arc::clone(tls.mesh()),
+                ),
             });
             let handler = Arc::new(handler);
+            handler.install_worker_visibility(Arc::clone(tls.mesh()))?;
             let enrollment = Arc::new(SchedulerEnrollment::new(
                 authority,
                 move |role, id, _, token| match role {
@@ -1749,6 +1754,12 @@ mod server {
                 ),
             );
             let _roster_registration = roster.register(tls.mesh())?;
+            let topology_handler = Arc::downgrade(&handler);
+            let _topology = requester.topology.start(move || {
+                if let Some(handler) = topology_handler.upgrade() {
+                    handler.handle_topology_changed();
+                }
+            })?;
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
                 Arc::clone(&requester.routes),
@@ -1784,6 +1795,7 @@ mod server {
     pub(super) struct SchedulerRequester {
         routes: Arc<ClusterRoutes>,
         addresses: Mutex<HashMap<ServerId, (sccache_peer_identity::RouteSet, Instant)>>,
+        topology: Arc<crate::dist::cluster::mesh::Topology>,
     }
 
     impl SchedulerRequester {

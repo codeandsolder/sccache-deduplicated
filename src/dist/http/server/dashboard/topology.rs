@@ -262,6 +262,36 @@ pub(in crate::dist::http) fn enrich(
     for route in snapshot.topology.links.drain(..) {
         graph.observe(route);
     }
+    for (peer, info) in requester.topology.confirmed() {
+        let source = peer.to_string();
+        let target = info.remote.id.to_string();
+        if [&source, &target].iter().any(|id| {
+            graph
+                .hosts
+                .get(*id)
+                .is_some_and(|host| host.status == "Revoked")
+        }) {
+            continue;
+        }
+        let local = info.remote.local_path.local.to_string();
+        let remote = info.remote.remote_path.local.to_string();
+        for (source, target, from, to) in [
+            (
+                source.clone(),
+                target.clone(),
+                local.clone(),
+                remote.clone(),
+            ),
+            (target, source, remote, local),
+        ] {
+            graph.observe(link(
+                source,
+                target,
+                (Some(from), Some(to)),
+                RouteEvidence::Connected,
+            ));
+        }
+    }
     graph.meter(&scheduler, network);
     for host in graph.hosts.values_mut() {
         host.addresses.sort_unstable();

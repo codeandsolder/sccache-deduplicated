@@ -910,7 +910,7 @@ impl NativeQueueSnapshot {
         self.available_reservations(assigned) != 0
     }
 
-    #[must_use = "unobserved reservations and terminal replies also consume local capacity"]
+    #[must_use = "unobserved reservations consume local capacity independently of terminal receipts"]
     pub fn available_reservations(&self, assigned: impl Iterator<Item = JobId>) -> usize {
         let unobserved = assigned.filter(|id| !self.jobs.contains_key(id)).count();
         let active = self
@@ -1049,6 +1049,15 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         job_authorizer: Box<dyn JobAuthorizer>,
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
+    /// Install the process-owned live transport before accepting registrations.
+    fn install_worker_visibility(
+        &self,
+        _mesh: std::sync::Arc<sccache_cluster_identity::mesh::Mesh>,
+    ) -> ExtResult<(), Error> {
+        Ok(())
+    }
+    /// Notify observers that verified peer connectivity changed.
+    fn handle_topology_changed(&self) {}
     // From Server, best-effort observability metadata.
     /// # Errors
     /// Worker metadata could not be updated.

@@ -229,7 +229,7 @@ impl Heartbeat {
         }
         Ok(())
     }
-    fn pong(&mut self, link: &Link, id: u64) -> Result<()> {
+    fn pong(&mut self, link: &Link, id: u64) -> Result<bool> {
         let Some((pending, sent)) = self.pending.take() else {
             anyhow::bail!("unsolicited mesh pong");
         };
@@ -245,8 +245,7 @@ impl Heartbeat {
             self.smoothed = Some(sample);
             self.deviation = sample / 2;
         }
-        link.record_rtt(sample);
-        Ok(())
+        Ok(link.record_rtt(sample))
     }
 }
 
@@ -343,7 +342,11 @@ where
                 ensure!(authorized(), "mesh authorization expired or revoked");
                 match frame? {
                     Frame::Ping(id) => link.control.try_send(Frame::Pong(id)).map_err(|_| anyhow::anyhow!("mesh heartbeat queue unavailable"))?,
-                    Frame::Pong(id) => heartbeat.pong(link, id)?,
+                    Frame::Pong(id) => {
+                        if heartbeat.pong(link, id)? && let Some(mesh) = mesh.upgrade() {
+                            mesh.changed();
+                        }
+                    },
                     Frame::Call { id, method, body } => incoming.start(&mesh, link, id, method, body)?,
                     Frame::Reply { id, reply } => link.reply(id, reply),
                     Frame::Cancel(id) => if let Some(cancel) = incoming.calls.get(&id) { cancel.cancel(); },

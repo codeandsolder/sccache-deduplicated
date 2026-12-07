@@ -3,6 +3,7 @@
 //! and their round-trip responses establish visibility.
 use crate::{NetworkPath, PeerId, Role, TlsCredentials};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
@@ -29,7 +30,7 @@ pub struct LinkKey {
 }
 
 /// The verified principal and both actual socket perspectives.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemotePeer {
     pub id: PeerId,
     pub role: Role,
@@ -48,10 +49,12 @@ impl RemotePeer {
 }
 
 /// A currently connected path; RTT becomes available after a matching pong.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LinkInfo {
     pub remote: RemotePeer,
     pub initiated_by: PeerId,
+    /// A shared random identifier for this exact connection incarnation.
+    pub connection: [u8; 16],
     pub round_trip: Option<Duration>,
 }
 
@@ -158,7 +161,7 @@ impl Mesh {
             .cloned()
     }
 
-    /// Subscribe to connection additions and removals. Read the current
+    /// Subscribe to connection additions, verified round trips and removals. Read the current
     /// snapshot after subscribing, then await revisions without a lost wakeup.
     #[must_use = "link observations identify usable authenticated paths"]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -175,6 +178,26 @@ impl Mesh {
             .filter(|link| !link.closed())
             .map(|link| link.info())
             .collect()
+    }
+
+    /// A live, directly verified round trip is required for new assignments.
+    /// This does not revoke leases owned by already admitted operations.
+    #[must_use = "new work requires a live control path"]
+    pub fn peer_visible(&self, peer: PeerId, role: Role) -> bool {
+        let start = LinkKey {
+            peer,
+            local: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            remote: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        };
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let visible = links
+            .range(start..)
+            .take_while(|(key, _)| key.peer == peer)
+            .any(|(_, link)| {
+                !link.closed() && link.remote.role == role && link.info().round_trip.is_some()
+            });
+        drop(links);
+        visible
     }
 
     /// Select a verified path to this principal, independently of discovery

@@ -74,6 +74,7 @@ impl Link {
         LinkInfo {
             remote: self.remote,
             initiated_by: self.initiated_by,
+            connection: self.rank.1,
             round_trip: (ns != 0).then(|| Duration::from_nanos(ns)),
         }
     }
@@ -93,13 +94,13 @@ impl Link {
         self.stop.cancel();
     }
 
-    pub(super) fn record_rtt(&self, duration: Duration) {
-        self.rtt_ns.store(
+    pub(super) fn record_rtt(&self, duration: Duration) -> bool {
+        self.rtt_ns.swap(
             u64::try_from(duration.as_nanos())
                 .unwrap_or(u64::MAX)
                 .max(1),
             Ordering::Relaxed,
-        );
+        ) == 0
     }
 
     pub(super) fn reply(&self, id: u64, reply: Reply) {

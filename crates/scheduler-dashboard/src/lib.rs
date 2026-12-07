@@ -163,6 +163,7 @@ pub struct NetworkHost {
 #[serde(rename_all = "snake_case")]
 pub enum RouteEvidence {
     Advertised,
+    Connected,
     Measured,
     Transferring,
 }
