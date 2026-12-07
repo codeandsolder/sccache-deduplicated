@@ -251,15 +251,19 @@ impl ProjectionMemo {
             .map_err(|_| anyhow!("archive projection memo poisoned"))
     }
 
+    fn lookup(&self, original: BlobRef) -> Result<Option<Derivation>> {
+        self.lock()?.get(original)
+    }
+
     fn derive(&self, store: &crate::NativeStore, original: BlobRef) -> Result<Option<Derivation>> {
-        if let Some(saved) = self.lock()?.get(original)? {
+        if let Some(saved) = self.lookup(original)? {
             return Ok(Some(saved));
         }
         let index = usize::from(original.id.0[0]) % self.gates.len();
         let _gate = self.gates[index]
             .lock()
             .map_err(|_| anyhow!("archive projection gate poisoned"))?;
-        if let Some(saved) = self.lock()?.get(original)? {
+        if let Some(saved) = self.lookup(original)? {
             return Ok(Some(saved));
         }
         let Some(mut source) = store.open_available_blob(original)? else {
