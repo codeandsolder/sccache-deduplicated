@@ -195,26 +195,25 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
     )
 }
 
-/// GCC and Clang's implicit value for a bare object-like definition is 1.
-/// Work on parsed options so a flag-like operand to another option is never
-/// rewritten. Do not remove definitions or reorder them: redefinition
-/// diagnostics and intervening undefinitions are observable.
+/// GCC and Clang use 1 when a -D operand contains no '='. This also
+/// applies to function-like, extended and non-ASCII macro names. Canonicalize
+/// separated/concatenated -D and -U spellings without reordering definitions.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn canonical_object_macro_definitions(arguments: &[OsString]) -> Result<Vec<OsString>> {
+pub(super) fn canonical_macro_options(arguments: &[OsString]) -> Result<Vec<OsString>> {
     let mut result = Vec::new();
     for argument in
         ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes()
     {
         let argument = argument?;
-        if let Argument::WithValue("-D", PreprocessorArgument(value), _) = &argument
-            && let Some(name) = value.to_str()
-            && let Some((first, rest)) = name.as_bytes().split_first()
-            && (first.is_ascii_alphabetic() || *first == b'_')
-            && rest
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        if let Argument::WithValue(flag @ ("-D" | "-U"), PreprocessorArgument(value), _) = &argument
+            && !value.is_empty()
         {
-            result.push(format!("-D{name}=1").into());
+            let mut canonical = OsString::from(flag);
+            canonical.push(value);
+            if *flag == "-D" && !value.as_encoded_bytes().contains(&b'=') {
+                canonical.push("=1");
+            }
+            result.push(canonical);
         } else {
             result.extend(argument.iter_os_strings());
         }
@@ -1235,18 +1234,6 @@ where
         .get("obj")
         .ok_or_else(|| anyhow!("Missing object file output"))?;
     let out_file = &out_file.path;
-    let has_verbose_flag = parsed_args
-        .common_args
-        .iter()
-        .chain(&parsed_args.preprocessor_args)
-        .chain(&parsed_args.dependency_args)
-        .chain(&parsed_args.unhashed_args)
-        .chain(&parsed_args.arch_args)
-        .any(|arg| arg == "-v" || arg == "--verbose");
-    anyhow::ensure!(
-        !has_verbose_flag,
-        "verbose compiler invocation requires an exact local driver"
-    );
     anyhow::ensure!(
         parsed_args.language != Language::Cuda,
         "Clang CUDA requires separate host and device preprocessing"
@@ -3203,11 +3190,11 @@ mod test {
             CCompilerKind::Gcc,
             language_to_gcc_arg,
         );
-        if verbose.is_some() {
-            assert!(command.unwrap_err().to_string().contains("verbose"));
-        } else {
-            assert_compile_command_declared(&command?)?;
+        let command = command?;
+        if let Some(flag) = verbose {
+            assert!(command.arguments.iter().any(|arg| arg == flag));
         }
+        assert_compile_command_declared(&command)?;
         Ok(())
     }
 

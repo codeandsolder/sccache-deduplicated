@@ -59,6 +59,7 @@ struct CommandInputs {
     output: LinkOutput,
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
+    report_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
     information_exit: bool,
@@ -291,6 +292,7 @@ impl CommandInputs {
                 .unwrap_or_else(|| Path::new("a.out")),
         )
         .chain(self.side_outputs.iter().map(PathBuf::as_path))
+        .chain(self.report_outputs.iter().map(PathBuf::as_path))
         .chain(self.rpath.iter().map(PathBuf::as_path))
         .chain(self.rpath_link.iter().map(PathBuf::as_path))
         .chain(self.sysroot.as_deref())
@@ -342,11 +344,16 @@ impl CommandInputs {
             self.primary_output = Some(path.into());
             return Ok(());
         }
+        // Reports describe the actual normalized link. They are delivered
+        // separately, but need not pin physical paths or unprojected archives.
+        for option in [b"--Map".as_slice(), b"-Map", b"--why-extract"] {
+            if let Some(path) = value(arg, option, None, pending)? {
+                self.report_outputs.insert(path.into());
+                return Ok(());
+            }
+        }
         for option in [
-            b"--Map".as_slice(),
-            b"-Map",
-            b"--dependency-file",
-            b"--why-extract",
+            b"--dependency-file".as_slice(),
             b"--reproduce",
             b"--lto-obj-path",
         ] {
@@ -417,32 +424,13 @@ impl CommandInputs {
         pending: &mut VecDeque<OsString>,
     ) -> Result<bool> {
         let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
-        // Reports and explicit output formats may expose original archive
-        // offsets, sizes, headers or excluded sections. Preserve exact bytes.
-        if matches!(
-            flag,
-            b"-M"
-                | b"--print-map"
-                | b"-t"
-                | b"--trace"
-                | b"--stats"
-                | b"--verbose"
-                | b"--print-memory-usage"
-                | b"--print-gc-sections"
-                | b"--cref"
-                | b"--oformat"
-                | b"--trace-symbol"
-                | b"-y"
-                | b"--print-archive-stats"
-                | b"--print-symbol-order"
-                | b"--print-map-discarded"
-                | b"--print-map-locals"
-                | b"-tt"
-        ) {
+        // A non-ELF output format can make bytes not normally consumed by
+        // a native final link observable. Diagnostic reports instead describe
+        // the canonical input archive and do not disable its projection.
+        if flag == b"--oformat" {
             self.observes_archive_layout = true;
         }
         if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
-            self.observes_archive_layout = true;
             if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
                 return Ok(true);
             }
@@ -904,6 +892,7 @@ impl LinkClosure {
             output,
             primary_output,
             side_outputs,
+            report_outputs,
             allow_shlib_undefined,
             explicit_input_format,
             information_exit,
@@ -932,6 +921,7 @@ impl LinkClosure {
                 needed: Vec::new(),
                 outputs: std::iter::once(primary_output)
                     .chain(side_outputs)
+                    .chain(report_outputs)
                     .map(|path| cwd.join(path))
                     .collect(),
                 information_exit,
@@ -1695,6 +1685,11 @@ mod tests {
             &["-o", "program", "lib.rlib"][..],
             &["-m", "elf_x86_64", "-o", "program", "lib.rlib"],
             &["-shared", "-o", "lib.so", "lib.rlib"],
+            &["-Map", "report", "lib.rlib"],
+            &["--print-map", "lib.rlib"],
+            &["-tt", "lib.rlib"],
+            &["--trace-symbol", "sym", "lib.rlib"],
+            &["--why-extract=report", "lib.rlib"],
         ] {
             assert!(
                 CommandInputs::parse(words(args), InformationOptions::Bfd)?
@@ -1704,10 +1699,6 @@ mod tests {
         }
         for args in [
             &["-r", "lib.rlib"][..],
-            &["-Map", "report", "lib.rlib"],
-            &["--print-map", "lib.rlib"],
-            &["-tt", "lib.rlib"],
-            &["--trace-symbol", "sym", "lib.rlib"],
             &["--oformat", "binary", "lib.rlib"],
             &["-b", "binary", "lib.rlib"],
             &["-m", "i386pe", "lib.rlib"],

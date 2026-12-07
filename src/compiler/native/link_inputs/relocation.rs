@@ -109,20 +109,14 @@ pub(super) fn ordinary_input(path: &Path) -> bool {
     }
 }
 
+// Diagnostic traces, maps and statistics may show logical worker paths.
+// Outputs intended for downstream consumption and LTO still retain their
+// actual path relationships until their delivery is independently projected.
 fn observes_execution_path(argument: &OsStr) -> bool {
     let bytes = argument.as_encoded_bytes();
     [
-        b"-v".as_slice(),
-        b"-t",
-        b"-M",
-        b"--trace",
-        b"--print-map",
-        b"--verbose",
-        b"--cref",
-        b"--stats",
-        b"--reproduce",
+        b"--reproduce".as_slice(),
         b"--dependency-file",
-        b"--why-extract",
         b"--lto-obj-path",
         b"-save-temps",
         b"--save-temps",
@@ -315,18 +309,23 @@ mod tests {
     }
 
     #[test]
-    fn path_sensitive_linker_diagnostics_are_not_relocated() {
+    fn link_delivery_relationships_are_not_relocated() {
+        for arg in ["--dependency-file=deps", "-flto=auto", "-save-temps=obj"] {
+            assert!(observes_execution_path(OsStr::new(arg)));
+        }
         for arg in [
+            "-Lrelative",
+            "-lfoo",
+            "-o",
+            "main.o",
+            "--gc-sections",
             "-t",
             "--trace",
             "--verbose=2",
-            "--dependency-file=deps",
-            "-flto=auto",
-            "-save-temps=obj",
+            "-M",
+            "--stats",
+            "--cref",
         ] {
-            assert!(observes_execution_path(OsStr::new(arg)));
-        }
-        for arg in ["-Lrelative", "-lfoo", "-o", "main.o", "--gc-sections"] {
             assert!(!observes_execution_path(OsStr::new(arg)));
         }
     }

@@ -1658,9 +1658,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             || assembler_information_query(arguments, cwd)
             || requires_exact_driver(arguments, cwd)
             || matches!(&parsed, CompilerArguments::Ok(args) if
-                    args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
-                    || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
-                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
+                    matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
+                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg))))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
@@ -1977,29 +1976,23 @@ where
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
-            let absolute_identity = opaque
-                || opaque_executable
-                || arguments
-                    .iter()
-                    .any(|arg| arg == "-fdiagnostics-absolute-paths");
+            let absolute_identity = opaque || opaque_executable;
             // The original preprocessing and executable closure have already
-            // been observed. GCC and Clang define bare object-like -DNAME as
-            // -DNAME=1. Use the canonical spelling in the replay argv, key,
-            // and any compiler-recorded command line; retain actual macro
-            // values, ordering, and driver diagnostics.
+            // been observed. Canonical macro spelling is used in the replay
+            // argv, key, recorded metadata and verbose diagnostics alike.
+            // Actual macro values and ordering remain distinct.
             if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
                 && known_executables.is_some()
                 && !opaque
                 && !opaque_executable
                 && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
                 && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
-                && !arguments.iter().any(|arg| {
-                    let bytes = arg.as_encoded_bytes();
-                    matches!(bytes, b"-v" | b"--verbose" | b"-###")
-                })
+                && !environment
+                    .iter()
+                    .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
             {
                 parsed_args.preprocessor_args =
-                    super::gcc::canonical_object_macro_definitions(&parsed_args.preprocessor_args)?;
+                    super::gcc::canonical_macro_options(&parsed_args.preprocessor_args)?;
             }
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
@@ -2306,9 +2299,7 @@ where
             && parsed_args.extra_dist_files.is_empty()
             && !parsed_args.common_args.iter().any(|arg| {
                 let value = arg.as_encoded_bytes();
-                value == b"-v"
-                    || value == b"--verbose"
-                    || value == b"-Xassembler"
+                value == b"-Xassembler"
                     || value.strip_prefix(b"-Wa,").is_some_and(|flags| {
                         flags
                             .split(|byte| *byte == b',')
@@ -3385,7 +3376,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn validate_automatic_c_toolchain(
+pub(super) fn validate_automatic_c_toolchain(
     executable: &Path,
     env_vars: &[(OsString, OsString)],
 ) -> Result<()> {

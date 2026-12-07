@@ -282,9 +282,12 @@ before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
 by arbitrary extension code, rather than treating every tool-selection or
 forwarding argument as an extension. For ordinary GCC and Clang source actions,
-implicit object-like macro values (`-DNAME`) use their canonical explicit spelling
+implicit macro values (`-DNAME`) use their canonical explicit spelling
 (`-DNAME=1`) in both the key and the worker command, including compiler-recorded
-command-line metadata. Explicit driver verbosity retains its diagnostic spelling.
+command-line metadata and verbose diagnostics. Separated macro operands are
+canonicalized too, including function-like and extended names. Recording does
+not prevent independent object output relocation. Linker diagnostic traces,
+statistics and map displays may report the logical worker namespace.
 
 This policy must also be realized during dependency discovery, not merely in
 the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still

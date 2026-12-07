@@ -313,7 +313,8 @@ impl NativeCargoPaths {
 
 /// A regular, independent object may be produced at the sandbox's stable
 /// destination. Preserve physical names for linked outputs, output-derived
-/// profiling, recorded invocations and arbitrary compiler extensions.
+/// profiling and arbitrary compiler extensions. Recorded invocations use
+/// the same stable output destination as the actual worker command.
 pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
     args.outputs
         .get("obj")
@@ -329,10 +330,7 @@ pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
         && !args.common_args.iter().any(|arg| {
             let bytes = arg.as_encoded_bytes();
             [
-                b"-frecord-gcc-switches".as_slice(),
-                b"-grecord-command-line",
-                b"-frecord-command-line",
-                b"-fplugin",
+                b"-fplugin".as_slice(),
                 b"-fpass-plugin",
                 b"-load",
                 b"-add-plugin",

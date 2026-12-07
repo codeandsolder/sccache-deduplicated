@@ -6561,9 +6561,27 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
 fn native_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
         let cc = Path::new(compiler);
-        for record in [false, true] {
-            check_implicit_macro_value_equivalence(fixture, cc, record)?;
+        for flags in [
+            &[][..],
+            &["-frecord-gcc-switches"],
+            &["-v", "-frecord-gcc-switches"],
+        ] {
+            check_implicit_macro_value_equivalence(fixture, cc, flags)?;
         }
+        // A genuine multi-stage driver invocation follows a different native
+        // planner. Its equivalent macro spelling must also share a result.
+        let run = |definition: &str| {
+            fixture.run(
+                cc,
+                &[
+                    "-v", definition, "-DFN(x)", "-Dcafé", "-S", "macro.c", "-o", "macro.s",
+                ],
+                None,
+            )
+        };
+        let (key, origin) = action_report(&run("-DFEATURE")?)?;
+        assert_eq!(origin, "worker");
+        assert_eq!(action_report(&run("-DFEATURE=1")?)?, (key, "hit".into()));
     }
     Ok(())
 }
@@ -6571,57 +6589,67 @@ fn native_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) 
 fn check_implicit_macro_value_equivalence(
     fixture: &DirectCompilerFixture<'_>,
     cc: &Path,
-    record: bool,
+    flags: &[&str],
 ) -> Result<()> {
     use object::{Object as _, ObjectSection as _};
     fs::write(
         fixture.cwd.join("macro.c"),
-        "#ifndef FEATURE\n#error missing FEATURE\n#endif\nint probe(void) { return FEATURE; }\n",
+        "#ifndef FEATURE\n#error missing FEATURE\n#endif\nint probe(void) { return FEATURE + FN(0) + café; }\n",
     )?;
-    let run = |definition: &str, refresh: bool| {
+    let run = |definition: &str, aliases: bool, output: &str, refresh: bool| {
         let mut args = vec![
-            "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", "macro.o",
+            "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", output,
         ];
-        if record {
-            args.push("-frecord-gcc-switches");
+        if aliases {
+            args.extend(["-D", "FN(x)=1", "-D", "café=1", "-U", "UNUSED"]);
+        } else {
+            args.extend(["-DFN(x)", "-Dcafé", "-UUNUSED"]);
         }
+        args.extend_from_slice(flags);
         fixture.run_configured(cc, &args, None, |command| {
             if refresh {
                 command.env("SCCACHE_RECACHE", "1");
             }
         })
     };
-    let (key, origin) = action_report(&run("-DFEATURE", false)?)?;
+    let first = run("-DFEATURE", false, "macro.o", false)?;
+    let (key, origin) = action_report(&first)?;
     assert_eq!(origin, "worker");
+    if flags.contains(&"-v") {
+        assert!(String::from_utf8_lossy(&first.stderr).contains("FEATURE=1"));
+    }
     let object = fs::read(fixture.cwd.join("macro.o"))?;
-    if record && cc.ends_with("clang") {
+    if flags.contains(&"-frecord-gcc-switches") && cc.ends_with("clang") {
         let file = object::File::parse(object.as_slice())?;
         let section = file
             .section_by_name(".GCC.command.line")
             .context("missing recorded command line")?;
         let command = std::str::from_utf8(section.data()?)?;
-        assert!(command.contains("FEATURE=1"), "{command}");
+        assert!(
+            command.contains("FEATURE=1") && command.contains("/out/object.o"),
+            "{command}"
+        );
     }
     assert_eq!(
-        action_report(&run("-DFEATURE=1", false)?)?,
+        action_report(&run("-DFEATURE=1", true, "different.o", false)?)?,
         (key.clone(), "hit".into())
     );
-    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    assert_eq!(fs::read(fixture.cwd.join("different.o"))?, object);
     assert_eq!(
-        action_report(&run("-DFEATURE", true)?)?,
+        action_report(&run("-DFEATURE", false, "macro.o", true)?)?,
         (key.clone(), "worker".into())
     );
     assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
     assert_eq!(
-        action_report(&run("-DFEATURE=1", true)?)?,
+        action_report(&run("-DFEATURE=1", true, "different.o", true)?)?,
         (key.clone(), "worker".into())
     );
-    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
-    let (changed, origin) = action_report(&run("-DFEATURE=2", false)?)?;
+    assert_eq!(fs::read(fixture.cwd.join("different.o"))?, object);
+    let (changed, origin) = action_report(&run("-DFEATURE=2", false, "macro.o", false)?)?;
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(fixture.cwd.join("macro.o"))?, object);
-    if record {
+    if !flags.is_empty() {
         return Ok(());
     }
     let failure = fixture.run_raw(
@@ -6630,6 +6658,8 @@ fn check_implicit_macro_value_equivalence(
             "-Werror",
             "-DFEATURE=0",
             "-DFEATURE=1",
+            "-DFN(x)",
+            "-Dcafé",
             "-c",
             "macro.c",
             "-o",
@@ -6911,6 +6941,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
     assert!(Command::new(cwd.join("verbose-link")).status()?.success());
     verify_linker_information(fixture, cc)?;
+    verify_linker_report_relocation(fixture, cc)?;
     verify_guarded_assembly(fixture, cc)?;
     verify_compound_driver(fixture, cc)?;
     verify_rust_stream_delivery(fixture)?;
@@ -6921,6 +6952,64 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         stats.dist_compiles.values().sum::<usize>() >= 10,
         "{stats:?}"
     );
+    Ok(())
+}
+
+/// Diagnostic traces and maps describe the actual normalized link, not the
+/// incidental physical checkout. A report must still be delivered on a hit.
+fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    fixture.run(cc, &["-c", "main.c", "-o", "report-main.o"], None)?;
+    fixture.run(cc, &["-c", "value.c", "-o", "report-value.o"], None)?;
+    let roots = [
+        fixture.cwd.join("report-first"),
+        fixture.cwd.join("report-second"),
+    ];
+    for root in &roots {
+        fs::create_dir(root)?;
+        for file in ["report-main.o", "report-value.o"] {
+            fs::copy(fixture.cwd.join(file), root.join(file))?;
+        }
+    }
+    let link = |root: &Path, refresh: bool| {
+        fixture.run_configured(
+            cc,
+            &[
+                "-Wl,-t,-Map,report.map",
+                "report-main.o",
+                "report-value.o",
+                "-o",
+                "program",
+            ],
+            None,
+            |command| {
+                command.current_dir(root);
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )
+    };
+    let first = link(&roots[0], false)?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("report-main.o"));
+    let second = link(&roots[1], false)?;
+    assert_eq!(action_report(&second)?, (key.clone(), "hit".into()));
+    assert_eq!(second.stdout, first.stdout);
+    let report = fs::read(roots[0].join("report.map"))?;
+    let program = fs::read(roots[0].join("program"))?;
+    assert!(String::from_utf8_lossy(&report).contains("report-main.o"));
+    for refresh in [false, true] {
+        if refresh {
+            assert_eq!(
+                action_report(&link(&roots[1], true)?)?,
+                (key.clone(), "worker".into())
+            );
+        }
+        assert_eq!(fs::read(roots[1].join("report.map"))?, report);
+        assert_eq!(fs::read(roots[1].join("program"))?, program);
+        assert!(Command::new(roots[1].join("program")).status()?.success());
+    }
     Ok(())
 }
 
