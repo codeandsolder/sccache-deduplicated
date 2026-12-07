@@ -13,6 +13,13 @@ cat > "$root/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 case "${*: -1}" in
     */releases/tags/*) printf '{"published_at":"2026-01-01T00:00:00Z"}\n';;
+    */releases\?per_page=50)
+        case "${MOCK_RELEASE_RESPONSE:-ok}" in
+            failure) echo 'curl: (22) The requested URL returned error: 403' >&2; exit 22;;
+            malformed) printf 'not JSON\n';;
+            ok) printf '[{"draft":false,"prerelease":false,"tag_name":"%s","published_at":"2026-01-01T00:00:00Z","assets":[{"name":"sccache-linux-x86_64-v2"},{"name":"SHA256SUMS"},{"name":"build.txt"}]}]\n' "$MOCK_RELEASE_TAG";;
+        esac
+        ;;
     */compare/*) printf '{"status":"ahead"}\n';;
     *) echo "Unexpected request: $*" >&2; exit 1;;
 esac
@@ -82,6 +89,21 @@ result=$("$updater" --plan-only)
 cmp "$root/live" "$root/original-live"
 cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
+
+# Exercise release discovery itself, not just the explicit tag override.
+result=$(env -u SCCACHE_AUTOUPDATE_TAG MOCK_RELEASE_TAG="$tag" "$updater" --plan-only)
+[[ "$result" == *"plan update_required=1"* ]]
+for response in failure malformed; do
+    if result=$(env -u SCCACHE_AUTOUPDATE_TAG MOCK_RELEASE_RESPONSE="$response" "$updater" --plan-only 2>&1); then
+        echo "Invalid release response was accepted: $response" >&2
+        exit 1
+    fi
+    [[ "$result" == *"keeping installed release"* ]]
+    [[ "$result" != *"Traceback"* ]]
+    cmp "$root/live" "$root/original-live"
+    cmp "$root/state/release.json" "$root/original-state"
+done
+echo 'Release API failures and invalid payloads leave installed release unchanged'
 
 sed -i 's/^dist_protocol=3$/dist_protocol=4/' "$release/build.txt"
 checksum

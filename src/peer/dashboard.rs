@@ -1,6 +1,6 @@
 //! Read-only projection of the scheduler's authoritative state.
 use std::{
-    sync::atomic::Ordering,
+    sync::{Mutex, MutexGuard, TryLockError, atomic::Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -297,17 +297,20 @@ fn project_job(
     }
 }
 
+fn snapshot_lock<'a, T>(mutex: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::WouldBlock) => Err(sccache_dashboard::server::SnapshotBusy.into()),
+        Err(TryLockError::Poisoned(_)) => Err(anyhow!("dashboard {name} mutex poisoned")),
+    }
+}
+
 pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
-    // Filesystem checks and ordering work must not hold the scheduler mutexes.
+    // Never block scheduling to serve dashboard data. Contention is a
+    // missed observation, distinct from a broken scheduler.
     let draining = scheduler.is_draining();
-    let jobs = scheduler
-        .jobs
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard jobs lock unavailable: {error}"))?;
-    let servers = scheduler
-        .servers
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard servers lock unavailable: {error}"))?;
+    let jobs = snapshot_lock(&scheduler.jobs, "jobs")?;
+    let servers = snapshot_lock(&scheduler.servers, "servers")?;
     let now = Instant::now();
     let mut snapshot = Snapshot::default();
     snapshot.totals.draining = draining;
@@ -343,10 +346,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     }
     drop(servers);
     drop(jobs);
-    let clients = scheduler
-        .dashboard_clients
-        .try_lock()
-        .map_err(|error| anyhow!("dashboard client registry unavailable: {error}"))?;
+    let clients = snapshot_lock(&scheduler.dashboard_clients, "client registry")?;
     for (&id, (seen, rates)) in clients.iter() {
         if now.saturating_duration_since(*seen) > dist::http::HEARTBEAT_TIMEOUT {
             continue;
