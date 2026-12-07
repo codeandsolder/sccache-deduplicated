@@ -537,6 +537,82 @@ impl DistSystem {
     /// # Panics
     /// Panics if socket allocation, configuration, process startup or readiness fails.
     pub fn add_server(&mut self, environment: &[(&str, &str)]) -> ServerHandle {
+        self.add_peer(environment, |worker, path| {
+            fs::write(path, serde_json::to_vec(&worker).unwrap()).unwrap();
+            "server"
+        })
+    }
+
+    /// Start a single process exposing both submission and worker services.
+    /// # Panics
+    /// Panics if startup fails or the submission socket belongs to a different process.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub fn add_node(&mut self, config: sccache::config::FileConfig) -> ServerHandle {
+        let socket = self.tmpdir.join("client.sock");
+        let handle = self.add_peer(&[], |worker, path| {
+            use sccache::config::node::{NodeConfig, Submission};
+            let node = NodeConfig {
+                submission: Some(Submission {
+                    socket: socket.clone(),
+                    config,
+                }),
+                worker: Some(worker),
+                cas_codec: None,
+                traces: None,
+            };
+            fs::write(path, serde_json::to_vec(&node).unwrap()).unwrap();
+            "node"
+        });
+        let pid = self.servers[handle.index].child.id();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        wait_for(
+            || {
+                runtime.block_on(async {
+                    let stream = tokio::net::UnixStream::connect(&socket)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let peer = stream.peer_cred().map_err(|error| error.to_string())?;
+                    assert_eq!(
+                        peer.pid().and_then(|pid| u32::try_from(pid).ok()),
+                        Some(pid)
+                    );
+                    Ok(())
+                })
+            },
+            Duration::from_millis(100),
+            MAX_STARTUP_WAIT,
+        );
+        handle
+    }
+
+    /// Verify that stopping submission also terminates the worker process.
+    /// # Panics
+    /// Panics if the process cannot be reaped or fails to exit successfully in time.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub fn wait_node_exit(&mut self, handle: &ServerHandle) {
+        let child = &mut self.servers[handle.index].child;
+        let deadline = Instant::now() + MAX_STARTUP_WAIT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "node failed: {status}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node did not exit after shutdown"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn add_peer(
+        &mut self,
+        environment: &[(&str, &str)],
+        configure: impl FnOnce(sccache::config::server::Config, &Path) -> &'static str,
+    ) -> ServerHandle {
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
         let server_cfg = sccache_server_cfg(
@@ -549,7 +625,7 @@ impl DistSystem {
         let config = self
             .tmpdir
             .join(format!("worker-{}.json", server_addr.port()));
-        fs::write(&config, serde_json::to_vec(&server_cfg).unwrap()).unwrap();
+        let role = configure(server_cfg, &config);
         let directory = self
             .storage
             .path()
@@ -564,7 +640,7 @@ impl DistSystem {
         }
         let mut command = seed::service_command(&self.binary);
         command
-            .args(["--peer", "server", "--config"])
+            .args(["--peer", role, "--config"])
             .arg(config)
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")

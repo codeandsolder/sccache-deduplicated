@@ -58,7 +58,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    runtime::Runtime,
+    runtime::{Handle, Runtime},
     time,
 };
 use tokio_serde::Framed;
@@ -69,8 +69,10 @@ use crate::errors::{Error, HttpClientError, ProcessError, Result, anyhow, bail};
 mod stats_ingest;
 use stats_ingest::{StatsAccumulator, StatsDelta};
 
-type ServerRunner<F> = Box<dyn FnOnce(F) -> io::Result<()>>;
-type StartupRunner = ServerRunner<future::Pending<()>>;
+type StartupRunner = Box<
+    dyn FnOnce(tokio_util::sync::CancellationToken) -> future::BoxFuture<'static, io::Result<()>>
+        + Send,
+>;
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
 type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
 type RequestStream<I> = futures::stream::ErrInto<ResponseSink<I>, Error>;
@@ -235,21 +237,27 @@ pub struct NativeClient {
 impl NativeClient {
     fn from_config(config: &Config) -> Self {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if let Some(native) = &config.dist.native {
-            return Self::from_native(
-                crate::compiler::NativeCompilerClient::new(
-                    native.clone(),
-                    config.dist.scheduler_url.clone(),
-                    config.dist.cluster.clone(),
-                    config.dist.auth.clone(),
-                    &config.dist.native_installation_catalogs,
-                    config.compiler_aliases.clone(),
-                )
-                .with_provenance_directory(config.dist.native_provenance_directory.clone()),
-            );
+        if let Some(client) = Self::configured_compiler(config) {
+            return Self::from_native(client);
         }
         let _ = config;
         Self::default()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn configured_compiler(config: &Config) -> Option<crate::compiler::NativeCompilerClient> {
+        let native = config.dist.native.as_ref()?;
+        Some(
+            crate::compiler::NativeCompilerClient::new(
+                native.clone(),
+                config.dist.scheduler_url.clone(),
+                config.dist.cluster.clone(),
+                config.dist.auth.clone(),
+                &config.dist.native_installation_catalogs,
+                config.compiler_aliases.clone(),
+            )
+            .with_provenance_directory(config.dist.native_provenance_directory.clone()),
+        )
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -313,15 +321,28 @@ fn initialize_server_session(
     }
 }
 
+fn startup_runner<A: crate::net::Acceptor + Send + Sync + 'static>(
+    server: SccacheServer<A>,
+    bound_addr: SocketAddr,
+) -> (SocketAddr, StartupRunner)
+where
+    A::Socket: 'static,
+{
+    (
+        bound_addr,
+        Box::new(move |stop| Box::pin(server.run(stop.cancelled_owned()))),
+    )
+}
+
 fn bind_server(
     addr: &crate::net::SocketAddr,
-    runtime: Runtime,
+    runtime: &Runtime,
     client: &Client,
     native_client: NativeClient,
     session: Arc<CompilationSession>,
     config: &Config,
+    idle_timeout: Duration,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
-    crate::latency_trace::configure(config.traces.as_ref()).map_err(io::Error::other)?;
     let compiler_aliases = config.compiler_aliases.clone();
     let compile_limits = config.compile_limits;
     #[cfg(target_os = "linux")]
@@ -333,21 +354,22 @@ fn bind_server(
             let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
             )
-            .with_connection_limits(config.connection_limits, client.capacity());
+            .with_connection_limits(config.connection_limits, client.capacity())
+            .with_idle_timeout(idle_timeout);
             let bound_addr = server.try_local_addr()?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     "TCP listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok(startup_runner(server, bound_addr))
         }
         #[cfg(unix)]
         crate::net::SocketAddr::Unix(path) => {
@@ -366,14 +388,15 @@ fn bind_server(
             };
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
             )
-            .with_connection_limits(config.connection_limits, client.capacity());
+            .with_connection_limits(config.connection_limits, client.capacity())
+            .with_idle_timeout(idle_timeout);
             #[cfg(target_os = "linux")]
             let server = {
                 let mut server = server;
@@ -391,7 +414,7 @@ fn bind_server(
                     "Unix listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok(startup_runner(server, bound_addr))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         crate::net::SocketAddr::UnixAbstract(path) => {
@@ -405,18 +428,19 @@ fn bind_server(
             };
             let server = SccacheServer::<_>::with_listener(
                 listener,
-                runtime,
+                runtime.handle().clone(),
                 client,
                 native_client,
                 session,
                 compiler_aliases,
                 compile_limits,
             )
-            .with_connection_limits(config.connection_limits, client.capacity());
+            .with_connection_limits(config.connection_limits, client.capacity())
+            .with_idle_timeout(idle_timeout);
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
-            Ok((bound_addr, Box::new(move |shutdown| server.run(shutdown))))
+            Ok(startup_runner(server, bound_addr))
         }
     }
 }
@@ -447,6 +471,75 @@ fn notify_server_bind_error(notify: Option<&OsString>, error: &io::Error) -> Res
 /// The address accepted by the in-process server API.
 pub use crate::net::SocketAddr;
 
+/// Prepared local submission service; the caller owns its runtime.
+pub struct SubmissionService {
+    bound_addr: SocketAddr,
+    runner: StartupRunner,
+}
+
+impl SubmissionService {
+    /// Address at which the prepared listener is bound.
+    #[must_use = "the bound address identifies the submission endpoint"]
+    pub const fn bound_addr(&self) -> &SocketAddr {
+        &self.bound_addr
+    }
+
+    /// Run the listener and drain its active requests on shutdown.
+    /// # Errors
+    /// Listener failure or incomplete shutdown.
+    pub async fn run(self, stop: tokio_util::sync::CancellationToken) -> Result<()> {
+        (self.runner)(stop).await?;
+        Ok(())
+    }
+}
+
+fn prepare_submission(
+    config: &Config,
+    addr: &SocketAddr,
+    runtime: &Runtime,
+    idle_timeout: Duration,
+    notify: Option<&OsString>,
+    native_client: NativeClient,
+) -> Result<SubmissionService> {
+    install_panic_location_hook();
+    let client = Client::new();
+    let session = initialize_server_session(config, notify)?;
+    match bind_server(
+        addr,
+        runtime,
+        &client,
+        native_client,
+        session,
+        config,
+        idle_timeout,
+    ) {
+        Ok((bound_addr, runner)) => Ok(SubmissionService { bound_addr, runner }),
+        Err(error) => {
+            error!("failed to start server: {error}");
+            notify_server_bind_error(notify, &error)?;
+            Err(error.into())
+        }
+    }
+}
+
+/// Prepare a managed, persistent submission service for a node runtime.
+/// The node must initialize process-wide codec and tracing first.
+/// # Errors
+/// Missing start authority, invalid configuration or listener setup failure.
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+pub fn prepare_managed_submission(
+    config: &Config,
+    addr: &SocketAddr,
+    runtime: &Runtime,
+    local_content: Option<crate::dist::native::LocalContent>,
+) -> Result<SubmissionService> {
+    crate::commands::require_server_start_authority()?;
+    let client = NativeClient::configured_compiler(config)
+        .context("node requires native compiler client")?;
+    let native = NativeClient::from_native(client.with_local_content(local_content));
+    prepare_submission(config, addr, runtime, Duration::ZERO, None, native)
+}
+
 /// Start an sccache server, listening on `addr`.
 ///
 /// Spins an event loop handling client connections until a client
@@ -458,42 +551,35 @@ pub use crate::net::SocketAddr;
 /// server runtime fails.
 pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
     info!("start_server: {addr}");
-    install_panic_location_hook();
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
+    crate::latency_trace::configure(config.traces.as_ref())?;
 
-    let client = Client::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(std::cmp::max(20, 2 * util::num_cpus()))
         .build()?;
-    let native_client = NativeClient::from_config(config);
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
-    let session = initialize_server_session(config, notify.as_ref())?;
-
-    match bind_server(addr, runtime, &client, native_client, session, config) {
-        Ok((bound_addr, run)) => {
-            info!("server started, listening on {bound_addr}");
-            notify_server_startup(
-                notify.as_ref(),
-                ServerStartup::Ok {
-                    addr: bound_addr.to_string(),
-                },
-            )?;
-            let result = run(future::pending());
-            crate::latency_trace::flush();
-            result?;
-            Ok(())
-        }
-        Err(error) => {
-            error!("failed to start server: {error}");
-            notify_server_bind_error(notify.as_ref(), &error)?;
-            Err(error.into())
-        }
-    }
+    let service = prepare_submission(
+        config,
+        addr,
+        &runtime,
+        Duration::from_secs(get_idle_timeout()),
+        notify.as_ref(),
+        NativeClient::from_config(config),
+    )?;
+    info!("server started, listening on {}", service.bound_addr());
+    notify_server_startup(
+        notify.as_ref(),
+        ServerStartup::Ok {
+            addr: service.bound_addr().to_string(),
+        },
+    )?;
+    let result = runtime.block_on(service.run(tokio_util::sync::CancellationToken::new()));
+    crate::latency_trace::flush();
+    result
 }
 
 pub struct SccacheServer<A: crate::net::Acceptor, C: CommandCreatorSync = ProcessCommandCreator> {
-    runtime: Runtime,
     listener: A,
     rx: mpsc::Receiver<ServerMessage>,
     timeout: Duration,
@@ -513,7 +599,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
     /// or the TCP listener cannot be bound.
     pub fn new(
         port: u16,
-        runtime: Runtime,
+        runtime: &Runtime,
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
@@ -528,7 +614,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
 
         Ok(Self::with_listener(
             listener,
-            runtime,
+            runtime.handle().clone(),
             client,
             native_client,
             session,
@@ -541,7 +627,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
 impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     pub fn with_listener(
         listener: A,
-        runtime: Runtime,
+        pool: Handle,
         client: &Client,
         native_client: NativeClient,
         session: Arc<CompilationSession>,
@@ -552,7 +638,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // connections.
         let (tx, rx) = mpsc::channel(1);
         let (wait, info) = WaitUntilZero::new();
-        let pool = runtime.handle().clone();
         let mut service = SccacheService::new(
             native_client,
             session,
@@ -565,7 +650,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         service.compile_limits = compile_limits;
         Self {
-            runtime,
             listener,
             rx,
             service,
@@ -581,6 +665,11 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     fn with_connection_limits(mut self, limits: ConnectionLimits, job_capacity: usize) -> Self {
         self.service.connection_limits = limits;
         self.connection_capacity = limits.capacity(job_capacity);
+        self
+    }
+
+    const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.set_idle_timeout(timeout);
         self
     }
 
@@ -622,14 +711,14 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     /// # Errors
     ///
     /// Returns an I/O error if the server listener or runtime loop fails.
-    pub fn run<F>(self, shutdown: F) -> io::Result<()>
+    pub async fn run<F>(self, shutdown: F) -> io::Result<()>
     where
-        F: Future,
+        F: Future + Send,
         C: Send,
+        A: Send + Sync,
         A::Socket: 'static,
     {
         let Self {
-            runtime,
             listener,
             rx,
             service,
@@ -643,12 +732,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         let _live_traces = crate::latency_trace::instance()
             .zip(service.native_client.native())
             .map(|(instance, client)| {
-                tokio_util::task::AbortOnDropHandle::new(runtime.spawn(
+                tokio_util::task::AbortOnDropHandle::new(service.rt.spawn(
                     Arc::clone(&service.activities).report_live(Arc::clone(client), instance),
                 ))
             });
         #[cfg(feature = "direct-metrics")]
-        let telemetry_task = crate::telemetry::spawn(runtime.handle(), service.clone());
+        let telemetry_task = crate::telemetry::spawn(&service.rt, service.clone());
 
         let mut connections = connection::Connections::new(connection_capacity);
         let connection_shutdown = service.connection_shutdown.clone();
@@ -698,19 +787,17 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             info!("shutting down due to being idle or request");
         };
 
-        let listener_result = runtime.block_on(async {
-            futures::select! {
-                server = server.fuse() => server,
-                _res = shutdown.fuse() => Ok(()),
-                _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
-            }
-        });
+        let listener_result = futures::select! {
+            server = server.fuse() => server,
+            _res = shutdown.fuse() => Ok(()),
+            _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
+        };
         connection_shutdown.cancel();
 
         #[cfg(feature = "direct-metrics")]
         if let Some(task) = telemetry_task {
             task.abort();
-            let _ = runtime.block_on(task);
+            let _ = task.await;
         }
 
         info!(
@@ -726,15 +813,13 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         //
         // Note that we cap the amount of time this can take, however, as we
         // don't want to wait *too* long.
-        let drained = runtime.block_on(async {
-            time::timeout(SHUTDOWN_TIMEOUT, async {
-                connections.drain().await;
-                wait.await;
-            })
-            .await
-        });
+        let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
+            connections.drain().await;
+            wait.await;
+        })
+        .await;
         if drained.is_err() {
-            runtime.block_on(connections.abort());
+            connections.abort().await;
         }
         listener_result?;
         drained?;

@@ -17,7 +17,7 @@ pub use self::server::{
     ClientAuthCheck, ClientVisibleMsg, HEARTBEAT_TIMEOUT, Scheduler, ServerAuthCheck,
 };
 #[cfg(feature = "dist-server")]
-pub use self::server::{PackageService, Server};
+pub use self::server::{PackageService, Server, WorkerService};
 
 #[cfg(feature = "dist-server")]
 pub mod activation;
@@ -223,7 +223,7 @@ mod server {
         AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, route,
         routes,
     };
-    use crate::dist::cluster::{ClusterRoutes, refresh_blocking};
+    use crate::dist::cluster::ClusterRoutes;
     use crate::util::num_cpus;
     use axum::{
         Json, Router,
@@ -902,7 +902,7 @@ mod server {
         network: Option<crate::build_runtime::NetworkMeter>,
         handler: Arc<S>,
         requester: Arc<ServerRequester>,
-        job_authorizer: Box<JWTJobAuthorizer>,
+        job_authorizer: Arc<JWTJobAuthorizer>,
         request_count: atomic::AtomicUsize,
     }
 
@@ -2106,6 +2106,40 @@ mod server {
         }
     }
 
+    /// An initialized worker whose listener and heartbeat run on the node runtime.
+    /// Keep this owner outside the runtime until all its blocking handlers have drained.
+    pub struct WorkerService<S> {
+        _handler: Arc<S>,
+        runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
+        blocking_threads: usize,
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        local_content: crate::dist::native::LocalContent,
+    }
+
+    impl<S: dist::ServerIncoming + 'static> WorkerService<S> {
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        /// An authorized in-process endpoint for the co-resident submission service.
+        #[must_use = "the returned capability authorizes local content delivery"]
+        pub fn local_content(&self) -> crate::dist::native::LocalContent {
+            self.local_content.clone()
+        }
+
+        /// Blocking capacity required by the worker admission lanes.
+        #[must_use = "the node runtime must reserve this blocking capacity"]
+        pub const fn blocking_threads(&self) -> usize {
+            self.blocking_threads
+        }
+        /// Drive the prepared worker until its shutdown token is cancelled or the listener fails.
+        /// # Errors
+        /// Returns a listener failure or an attempt to run an already consumed service.
+        pub async fn run(&mut self) -> Result<()> {
+            self.runner
+                .take()
+                .context("worker service already run")?
+                .await
+        }
+    }
+
     pub struct Server<S> {
         public_addr: SocketAddr,
         bind_address: Option<SocketAddr>,
@@ -2149,15 +2183,37 @@ mod server {
             })
         }
 
-        /// Start worker heartbeats and the authenticated execution listener.
-        ///
+        /// Start a standalone worker. The listener and heartbeat share one runtime.
         /// # Errors
         /// Returns an error for invalid credentials, listener setup or server termination.
+        pub fn start(self, socket: Option<TcpListener>) -> Result<Infallible> {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut worker = self.prepare(socket, stop)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(num_cpus())
+                .max_blocking_threads(worker.blocking_threads())
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(worker.run());
+            // The final dispatcher owner must be dropped outside any async runtime,
+            // after its admitted blocking HTTP handlers have returned.
+            drop(runtime);
+            result?;
+            Err(anyhow!("worker HTTPS listener terminated"))
+        }
+
+        /// Prepare worker heartbeats and the authenticated listener without starting another runtime.
+        /// # Errors
+        /// Returns an error for invalid credentials or listener setup.
         #[expect(
             clippy::too_many_lines,
             reason = "worker startup captures the same job reservations and authentication state in the heartbeat and execution loops"
         )]
-        pub fn start(self, socket: Option<TcpListener>) -> Result<Infallible> {
+        pub fn prepare(
+            self,
+            socket: Option<TcpListener>,
+            stop: tokio_util::sync::CancellationToken,
+        ) -> Result<WorkerService<S>> {
             let Self {
                 public_addr,
                 bind_address,
@@ -2177,7 +2233,7 @@ mod server {
             let handler = Arc::new(handler);
             let heartbeat_handler = Arc::clone(&handler);
             let heartbeat_jwt_key = jwt_key.clone();
-            let job_authorizer = JWTJobAuthorizer::boxed(&jwt_key)?;
+            let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
             let scheduler_id = peer.scheduler_id();
@@ -2189,10 +2245,37 @@ mod server {
             let heartbeat_tls = Arc::clone(&tls);
             let revocations = Arc::new(cluster_http::Revocations::default());
             let heartbeat_revocations = Arc::clone(&revocations);
-            thread::spawn(move || {
+            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+            let local_content = {
+                let worker = Arc::downgrade(&handler);
+                let authorizer = Arc::clone(&job_authorizer);
+                let revocations = Arc::clone(&revocations);
+                let worker_identity = Arc::clone(&peer);
+                crate::dist::native::LocalContent::new(
+                    credentials.id()?,
+                    move |blob, recipient, token| {
+                        use crate::build_runtime::wire::BlobRecipient;
+                        let BlobRecipient::Client(client) = recipient else {
+                            return Ok(None);
+                        };
+                        if worker_identity.current()?.renewal_due(Duration::ZERO)
+                            || !revocations.permits(client)
+                            || authorizer
+                                .verify_blob_token(blob, recipient, token)
+                                .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        worker
+                            .upgrade()
+                            .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+                    },
+                )
+            };
+            let heartbeat = async move {
                 let mut last_renewal = Instant::now();
                 let mut active = credentials;
-                thread::sleep(Duration::from_millis(250));
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 loop {
                     // A new assignment can arrive after this request starts but
                     // before its response. Never prune that assignment.
@@ -2225,7 +2308,7 @@ mod server {
                     };
                     if last_renewal.elapsed() >= Duration::from_hours(1) {
                         last_renewal = Instant::now();
-                        match refresh_blocking(&peer) {
+                        match peer.refresh().await {
                             Ok(next) if !Arc::ptr_eq(&active, &next) => {
                                 if let Err(error) = heartbeat_tls.reload(&next) {
                                     warn!("Worker TLS reload failed: {error:#}");
@@ -2237,7 +2320,7 @@ mod server {
                             Err(error) => warn!("Worker certificate renewal failed: {error:#}"),
                         }
                     }
-                    let heartbeat_result = (|| -> Result<HeartbeatReply> {
+                    let heartbeat_result: Result<HeartbeatReply> = async {
                         let client = heartbeat_requester.endpoint()?;
                         let mut heartbeat_request = client
                             .request(http::Method::POST, paths::SCHEDULER_HEARTBEAT)?
@@ -2253,9 +2336,9 @@ mod server {
                                 BASE64_URL_SAFE_ENGINE.encode(platform.0),
                             );
                         }
-                        crate::http_client::io_runtime()?
-                            .block_on(send_control(heartbeat_request.bincode(&heartbeat_req)?))
-                    })();
+                        send_control(heartbeat_request.bincode(&heartbeat_req)?).await
+                    }
+                    .await;
                     match heartbeat_result {
                         Ok(HeartbeatReply {
                             result:
@@ -2283,15 +2366,15 @@ mod server {
                             if is_new {
                                 info!("Server connected to scheduler");
                             }
-                            thread::sleep(HEARTBEAT_INTERVAL);
+                            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
                         }
                         Err(e) => {
                             error!(target: "sccache_heartbeat", "Failed to send heartbeat to server: {e}");
-                            thread::sleep(HEARTBEAT_ERROR_INTERVAL);
+                            tokio::time::sleep(HEARTBEAT_ERROR_INTERVAL).await;
                         }
                     }
                 }
-            });
+            };
 
             info!("Server listening for clients on {bind_address}");
             let server = Listener::from_socket(
@@ -2305,14 +2388,26 @@ mod server {
                 worker_routes(WorkerHttp {
                     network: log::log_enabled!(target: "native_body_transfer", log::Level::Trace)
                         .then(crate::build_runtime::NetworkMeter::default),
-                    handler,
+                    handler: Arc::clone(&handler),
                     requester,
                     job_authorizer,
                     request_count: atomic::AtomicUsize::new(0),
                 }),
             )?;
-            server.run()?;
-            Err(anyhow!("worker HTTPS listener terminated"))
+            let blocking_threads = server.blocking_threads();
+            let runner = Box::pin(async move {
+                tokio::select! {
+                    result = server.run_async(stop.cancelled_owned()) => result,
+                    () = heartbeat => Err(anyhow!("worker heartbeat terminated")),
+                }
+            });
+            Ok(WorkerService {
+                _handler: handler,
+                runner: Some(runner),
+                blocking_threads,
+                #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+                local_content,
+            })
         }
     }
 

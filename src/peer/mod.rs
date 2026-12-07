@@ -28,6 +28,8 @@ use placement::{Exploration, NativeTransferPlan, choose_worker, native_estimate}
 mod native;
 #[cfg(target_os = "linux")]
 mod native_dispatch;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod node;
 #[cfg(target_os = "linux")]
 mod rustup;
 #[cfg(target_os = "linux")]
@@ -321,15 +323,13 @@ unsafe fn run(command: Command) -> Result<i32> {
             archive,
             source,
             manifest_output,
-        } => {
-            provision_rust_package(
-                &client_config,
-                archive.as_deref(),
-                source,
-                manifest_output.as_deref(),
-            )?;
-            Ok(0)
-        }
+        } => provision_rust_package(
+            &client_config,
+            archive.as_deref(),
+            source,
+            manifest_output.as_deref(),
+        )
+        .map(|()| 0),
         Command::NativeImportRust {
             store,
             archive,
@@ -366,10 +366,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             recipe_output,
             full,
             jobs,
-        } => {
-            rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs)?;
-            Ok(0)
-        }
+        } => rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs).map(|()| 0),
         #[cfg(target_os = "linux")]
         Command::NativeAttestInstallation {
             root,
@@ -399,6 +396,9 @@ unsafe fn run(command: Command) -> Result<i32> {
         Command::Server(config, fds) => unsafe {
             start_activated_worker(*config, inherited_listeners(&fds)?)
         },
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        // SAFETY: fresh executable startup transfers the inherited descriptors.
+        Command::Node(command) => unsafe { node::run(command) },
     }
 }
 
@@ -721,17 +721,21 @@ fn audit_index(
 }
 
 fn cluster_status(client_config: &Path) -> Result<i32> {
-    use sccache::config::{DistAuth, FileConfig, try_read_config_file};
-    use sccache_cluster_identity::Role;
+    use sccache::config::{FileConfig, try_read_config_file};
     let config: FileConfig =
         try_read_config_file(client_config)?.context("client configuration unavailable")?;
-    let DistAuth::Token { token } = config.dist.auth else {
+    cluster_status_with_config(config.dist)
+}
+
+fn cluster_status_with_config(config: sccache::config::DistConfig) -> Result<i32> {
+    use sccache::config::DistAuth;
+    use sccache_cluster_identity::Role;
+    let DistAuth::Token { token } = config.auth else {
         bail!("cluster status requires token authentication")
     };
     let peer = dist::cluster::open_peer(
-        config.dist.cluster.context("cluster trust required")?,
+        config.cluster.context("cluster trust required")?,
         &config
-            .dist
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),
@@ -895,6 +899,13 @@ fn start_worker(
     config: server_config::Config,
     socket: Option<std::net::TcpListener>,
 ) -> Result<i32> {
+    sccache::config::configure_cas_codec(config.cas_codec.as_deref())?;
+    sccache::latency_trace::configure(config.traces.as_ref())?;
+    match worker_server(config)?.start(socket)? {}
+}
+
+#[cfg(target_os = "linux")]
+fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
         cluster,
         public_addr,
@@ -903,11 +914,9 @@ fn start_worker(
         scheduler_url,
         scheduler_auth,
         native_worker,
-        cas_codec,
-        traces,
+        cas_codec: _,
+        traces: _,
     } = config;
-    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
-    sccache::latency_trace::configure(traces.as_ref())?;
 
     let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
 
@@ -924,7 +933,7 @@ fn start_worker(
     ));
     let server = NativeDispatcher::new(worker, queue)?;
     let worker_name = dist_worker_name()?;
-    let http_server = dist::http::Server::new(
+    dist::http::Server::new(
         public_addr,
         bind_address,
         advertised_routes.as_deref(),
@@ -932,9 +941,7 @@ fn start_worker(
         Some(worker_name),
         server,
     )
-    .context("Failed to create sccache HTTP server instance")?;
-    // A running server never exits successfully (Result<Infallible>).
-    match http_server.start(socket)? {}
+    .context("Failed to create sccache HTTP server instance")
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -71,6 +71,8 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     "scheduler-config-v2",
     #[cfg(feature = "dist-server")]
     "worker-config-v2",
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    "node-config-v1",
     #[cfg(feature = "dist-server")]
     "peer-log-filter-v1",
     #[cfg(feature = "direct-metrics")]
