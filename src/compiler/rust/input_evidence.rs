@@ -112,13 +112,19 @@ mod tests {
 
     #[test]
     fn explicit_semantic_markers_are_distinct() {
-        let markers = [
-            ("pathless".into(), ExternIdentity::Pathless),
-            ("unselected".into(), ExternIdentity::Unselected),
-        ];
-        let evidence = extern_fields(&markers);
-        assert_eq!(evidence.len(), 2);
-        assert_ne!(evidence[0].1, evidence[1].1);
+        // A marker change for the same logical operand must change the
+        // evidence value, not just its field label.
+        let pathless = extern_fields(&[("dep".into(), ExternIdentity::Pathless)]);
+        let unselected = extern_fields(&[("dep".into(), ExternIdentity::Unselected)]);
+        let selected = extern_fields(&[("dep".into(), selected(b"metadata"))]);
+        assert_eq!(pathless.len(), 1);
+        assert_eq!(unselected.len(), 1);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(pathless[0].0, unselected[0].0);
+        assert_eq!(pathless[0].0, selected[0].0);
+        assert_ne!(pathless[0].1, unselected[0].1);
+        assert_ne!(pathless[0].1, selected[0].1);
+        assert_ne!(unselected[0].1, selected[0].1);
     }
 
     #[test]
@@ -174,8 +180,13 @@ mod tests {
         let mut relocated = env;
         relocated[0].1 = Some("/physical/b".into());
         assert_ne!(baseline, fields(&sources, &externs, &relocated));
+        let moved = fields(&sources, &externs, &relocated);
         relocated[1].1 = Some("".into());
-        assert_ne!(baseline, fields(&sources, &externs, &relocated));
+        let present = fields(&sources, &externs, &relocated);
+        assert_ne!(
+            moved, present,
+            "absent and explicitly empty values must differ"
+        );
         assert!(
             baseline
                 .iter()
@@ -201,6 +212,26 @@ mod tests {
         sources[999].1 = ContentId::of(b"changed");
         let after = fields(&sources, &externs, &[]);
         assert_ne!(before, after);
-        assert_eq!(before.iter().zip(after).filter(|(a, b)| *a != b).count(), 1);
+        let before = before
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let after = after
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            before
+                .iter()
+                .any(|(name, digest)| name.starts_with("source-") && after[name] != *digest)
+        );
+        assert!(
+            before
+                .iter()
+                .filter(|(name, _)| name.starts_with("extern/"))
+                .all(|(name, digest)| after[name] == *digest)
+        );
     }
 }
