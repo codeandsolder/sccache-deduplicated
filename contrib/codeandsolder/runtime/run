@@ -276,16 +276,6 @@ mounts+=(--mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,read
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
-# This container runs exactly one top-level managed Cargo invocation, so
-# its private /tmp can use a fixed FUSE mount path. Cargo's own child-env
-# configuration partitions recursive stock Cargo by workspace, including
-# callers using the absolute $CARGO binary instead of the site wrapper.
-# Explicit caller-owned intermediate directories keep their existing policy.
-if [[ $managed_cargo == true && $native_rust == false && ! -v CARGO_BUILD_BUILD_DIR ]]; then
-    /usr/local/bin/sccache --cargo-runtime-config > "$session/cargo-primary.toml"
-    mounts+=(--mount "type=bind,src=$session/cargo-primary.toml,dst=/.cargo/config.toml,readonly"
-             --mount "type=bind,src=$session/cargo-primary.toml,dst=/run/sccache-runtime-primary-cargo,readonly")
-fi
 # FUSE resolves the authenticated UID through NSS. Do not mount the
 # host's account database or invent a different effective identity.
 uid=$(id -u)
@@ -327,7 +317,12 @@ if [[ $managed_cargo == true ]]; then
         fi
         set -- /usr/local/bin/sccache --native-rust "${handoff_args[@]}" -- "${cargo_args[@]}"
     else
-        set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+        # Only the owning invocation selects the stable primary layout.
+        if [[ -v CARGO_BUILD_BUILD_DIR ]]; then
+            set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+        else
+            set -- /usr/local/bin/sccache --cargo-primary -- "${cargo_args[@]}"
+        fi
     fi
 fi
 

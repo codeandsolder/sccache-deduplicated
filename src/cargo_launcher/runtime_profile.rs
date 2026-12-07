@@ -46,7 +46,7 @@ struct Package {
 }
 
 fn json<T: serde::de::DeserializeOwned>(args: Vec<OsString>) -> Result<T> {
-    let output = cargo_command(args)?.output()?;
+    let output = cargo_command(args, None)?.output()?;
     ensure!(
         output.status.success(),
         "Cargo runtime dependency discovery failed: {}",
@@ -213,7 +213,7 @@ fn host_platform(args: &[OsString]) -> Result<String> {
         query.push(first.clone());
     }
     query.push("-vV".into());
-    let output = cargo_command(query)?.output()?;
+    let output = cargo_command(query, None)?.output()?;
     ensure!(
         output.status.success(),
         "query selected Cargo host platform"

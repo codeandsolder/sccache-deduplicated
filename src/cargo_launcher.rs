@@ -7,7 +7,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Write},
+    io,
     os::{
         fd::AsRawFd,
         unix::{
@@ -27,10 +27,6 @@ const PREFIX: &str = "lease-";
 const DESCENDANTS: &str = ".descendants";
 const PRIMARY_BASE: &str = "/tmp/sccache-cargo";
 const PRIMARY_LEASE: &str = "lease-primary";
-#[cfg(feature = "dist-client")]
-const PRIMARY_CONFIG: &str = "/.cargo/config.toml";
-#[cfg(feature = "dist-client")]
-const PRIMARY_MARKER: &str = "/run/sccache-runtime-primary-cargo";
 
 /// An exclusive runtime owns its private /tmp for one top-level Cargo
 /// invocation. Other callers can share a host or a shell runtime and need
@@ -39,35 +35,6 @@ const PRIMARY_MARKER: &str = "/run/sccache-runtime-primary-cargo";
 pub enum ScratchLayout {
     Unique,
     RuntimePrimary,
-}
-
-fn primary_runtime_config() -> String {
-    let nested = Path::new(PRIMARY_BASE)
-        .join(PRIMARY_LEASE)
-        .join("intermediates/nested/{workspace-path-hash}");
-    format!(
-        "[env]\nCARGO_BUILD_BUILD_DIR = {{ value = \"{}\", force = true }}\n",
-        nested.display()
-    )
-}
-
-#[cfg(feature = "dist-client")]
-fn cargo_scratch_layout() -> Result<ScratchLayout> {
-    let config = match fs::read_to_string(PRIMARY_MARKER) {
-        Ok(config) => config,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(ScratchLayout::Unique);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        Path::new("/run/sccache-runtime-session").is_file()
-            && config == primary_runtime_config()
-            && fs::read_to_string(PRIMARY_CONFIG)? == config
-            && !Path::new("/.cargo/config").exists(),
-        "exclusive Cargo runtime is missing its nested build-directory policy"
-    );
-    Ok(ScratchLayout::RuntimePrimary)
 }
 
 pub struct ScratchLease {
@@ -313,14 +280,36 @@ impl ScratchLease {
         Ok(child)
     }
 
-    fn configure_build_directory(&self, command: &mut Command) {
-        command.env(
-            "CARGO_BUILD_BUILD_DIR",
-            self.path.join("intermediates").join(match self.layout {
-                ScratchLayout::Unique => "{workspace-path-hash}",
-                ScratchLayout::RuntimePrimary => "primary",
-            }),
-        );
+    #[cfg(any(feature = "dist-client", test))]
+    fn configure_build_directory(&self, command: &mut Command) -> Result<()> {
+        let intermediates = self.path.join("intermediates");
+        match self.layout {
+            ScratchLayout::Unique => {
+                command.env(
+                    "CARGO_BUILD_BUILD_DIR",
+                    intermediates.join("{workspace-path-hash}"),
+                );
+            }
+            ScratchLayout::RuntimePrimary => {
+                // Cargo's CLI config wins over its environment for this
+                // invocation only. Stock recursive Cargo and external Cargo
+                // subcommands inherit the workspace-partitioned template.
+                // No ancestor-directory config is installed in the runtime.
+                command.env(
+                    "CARGO_BUILD_BUILD_DIR",
+                    intermediates.join("nested/{workspace-path-hash}"),
+                );
+                let primary = intermediates.join("primary");
+                let primary = primary
+                    .to_str()
+                    .context("non-Unicode primary Cargo directory")?;
+                command.arg("--config").arg(format!(
+                    "build.build-dir={}",
+                    toml::Value::String(primary.into())
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -377,7 +366,7 @@ fn toolchain(args: &mut Vec<OsString>) -> Result<OsString> {
     Ok(OsString::from_vec(name.to_vec()))
 }
 
-fn cargo_command(mut args: Vec<OsString>) -> Result<Command> {
+fn cargo_command(mut args: Vec<OsString>, scratch: Option<&ScratchLease>) -> Result<Command> {
     let toolchain = toolchain(&mut args)?;
     let path = rustup_output(&[
         OsStr::new("which"),
@@ -396,7 +385,14 @@ fn cargo_command(mut args: Vec<OsString>) -> Result<Command> {
     // Passing rustup's resolved binary path both avoids recursion and lets
     // rustup establish the correct toolchain for rustc and nested commands.
     let mut command = Command::new("rustup");
-    command.arg("run").arg(toolchain).arg(path).args(args);
+    command.arg("run").arg(toolchain).arg(path);
+    #[cfg(any(feature = "dist-client", test))]
+    if let Some(scratch) = scratch {
+        scratch.configure_build_directory(&mut command)?;
+    }
+    #[cfg(not(any(feature = "dist-client", test)))]
+    let _ = scratch;
+    command.args(args);
     // Incremental rustc output is not a distributed cache artifact.
     if env::var_os("CARGO_INCREMENTAL").is_none() {
         command.env("CARGO_INCREMENTAL", "0");
@@ -411,24 +407,26 @@ fn exit_code(status: ExitStatus) -> Result<i32> {
         .context("Cargo returned an unknown exit status")
 }
 
-fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
-    let mut command = cargo_command(args)?;
-    if !final_only {
-        return Err(command.exec()).context("execute upstream Cargo");
-    }
+fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
+    let Some(layout) = layout else {
+        return Err(cargo_command(args, None)?.exec()).context("execute upstream Cargo");
+    };
     #[cfg(feature = "dist-client")]
     {
-        // The leased filesystem is the default intermediate lifetime, not
-        // an override of a deliberately selected upstream Cargo build-dir.
-        // In particular a multi-command validation transaction owns and
-        // cleans its build directory, and nested Cargo must keep its lease.
-        // Remote compiler routing remains unchanged in either mode.
         if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
-            return Err(command.exec())
+            // Explicit/inherited build-directory ownership remains with the
+            // caller. Remote compiler routing remains unchanged.
+            return Err(cargo_command(args, None)?.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }
-        with_build_intermediates(cargo_scratch_layout()?, |scratch, _, _| {
-            scratch.configure_build_directory(&mut command);
+        if matches!(layout, ScratchLayout::RuntimePrimary) {
+            ensure!(
+                Path::new("/run/sccache-runtime-session").is_file(),
+                "primary Cargo launcher requires an exclusive managed runtime"
+            );
+        }
+        with_build_intermediates(layout, |scratch, _, _| {
+            let command = cargo_command(args, Some(scratch))?;
             exit_code(
                 scratch
                     .spawn(command)?
@@ -438,7 +436,10 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
         })
     }
     #[cfg(not(feature = "dist-client"))]
-    anyhow::bail!("Cargo final-only mode requires native distributed compilation")
+    {
+        let _ = (layout, args);
+        anyhow::bail!("Cargo final-only mode requires native distributed compilation")
+    }
 }
 
 /// Own the connection, filesystem and scratch lease across one native build.
@@ -492,18 +493,6 @@ pub fn with_build_intermediates<T>(
 pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = env::args_os().skip(1);
     let flag = args.next()?;
-    if flag == "--cargo-runtime-config" {
-        return Some((|| {
-            ensure!(
-                args.next().is_none(),
-                "usage: sccache --cargo-runtime-config"
-            );
-            io::stdout()
-                .lock()
-                .write_all(primary_runtime_config().as_bytes())?;
-            Ok(0)
-        })());
-    }
     if flag == "--cargo-project-directory" {
         if args.next().as_deref() != Some(OsStr::new("--")) {
             return Some(Err(anyhow::anyhow!(
@@ -522,9 +511,10 @@ pub fn run_if_requested() -> Option<Result<i32>> {
         }
         return Some(runtime_profile::run(&args.collect::<Vec<_>>()));
     }
-    let final_only = match flag.to_str()? {
-        "--cargo-final" => true,
-        "--cargo-all" => false,
+    let layout = match flag.to_str()? {
+        "--cargo-final" => Some(ScratchLayout::Unique),
+        "--cargo-primary" => Some(ScratchLayout::RuntimePrimary),
+        "--cargo-all" => None,
         _ => return None,
     };
     if args.next().as_deref() != Some(OsStr::new("--")) {
@@ -533,7 +523,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             flag.to_string_lossy()
         )));
     }
-    Some(run(final_only, args.collect()))
+    Some(run(layout, args.collect()))
 }
 
 #[cfg(test)]
@@ -566,25 +556,49 @@ mod tests {
         assert_eq!(a.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
         assert!(ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary).is_err());
         let mut command = Command::new("cargo");
-        a.configure_build_directory(&mut command);
+        a.configure_build_directory(&mut command)?;
         assert_eq!(
             command.get_envs().find_map(|(name, value)| {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
             }),
-            Some(a.path.join("intermediates/primary").as_os_str())
+            Some(
+                a.path
+                    .join("intermediates/nested/{workspace-path-hash}")
+                    .as_os_str()
+            )
         );
-        let config: toml::Value = toml::from_str(&primary_runtime_config())?;
-        let nested = Path::new(PRIMARY_BASE)
-            .join(PRIMARY_LEASE)
-            .join("intermediates/nested/{workspace-path-hash}");
+        let config = format!(
+            "build.build-dir={}",
+            toml::Value::String(
+                a.path
+                    .join("intermediates/primary")
+                    .to_str()
+                    .context("primary path")?
+                    .into()
+            )
+        );
         assert_eq!(
-            config["env"]["CARGO_BUILD_BUILD_DIR"]["value"].as_str(),
-            nested.to_str()
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new("--config"), OsStr::new(&config)]
         );
+        // An independent launcher remains unique even while the primary
+        // lease is live. It must not inherit the primary CLI override.
+        let nested = ScratchLease::create(first.path(), ScratchLayout::Unique)?;
+        let mut command = Command::new("cargo");
+        nested.configure_build_directory(&mut command)?;
+        assert_eq!(command.get_args().count(), 0);
         assert_eq!(
-            config["env"]["CARGO_BUILD_BUILD_DIR"]["force"].as_bool(),
-            Some(true)
+            command.get_envs().find_map(|(name, value)| {
+                (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
+            }),
+            Some(
+                nested
+                    .path
+                    .join("intermediates/{workspace-path-hash}")
+                    .as_os_str()
+            )
         );
+        assert_ne!(a.path, nested.path);
         // No child was actually started, so the lease descriptor is closed
         // and the fixed slot is reclaimed just like an ordinary invocation.
         let path = a.path.clone();
@@ -592,6 +606,114 @@ mod tests {
         assert!(!path.exists());
         let next = ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary)?;
         assert_eq!(next.path, path);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned stock Cargo and Rustup installation"]
+    fn primary_cargo_configuration_is_invocation_scoped() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let primary = ScratchLease::create(root.path(), ScratchLayout::RuntimePrimary)?;
+        let independent = ScratchLease::create(root.path(), ScratchLayout::Unique)?;
+        let template = primary
+            .path
+            .join("intermediates/nested/{workspace-path-hash}");
+        let mut directories = Vec::new();
+        for name in ["first", "relocated"] {
+            let workspace = root.path().join(name);
+            fs::create_dir_all(workspace.join("src"))?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname = \"lease-oracle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+            )?;
+            fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
+            directories.push(workspace);
+        }
+        let query = |workspace: &Path,
+                     scratch: Option<&ScratchLease>,
+                     inherited: Option<&Path>,
+                     extra: &[OsString]|
+         -> Result<PathBuf> {
+            let mut args = vec![
+                "metadata".into(),
+                "--offline".into(),
+                "--no-deps".into(),
+                "--format-version".into(),
+                "1".into(),
+            ];
+            args.extend_from_slice(extra);
+            let mut command = cargo_command(args, scratch)?;
+            command.current_dir(workspace);
+            if let Some(inherited) = inherited {
+                command.env("CARGO_BUILD_BUILD_DIR", inherited);
+            }
+            let output = command.output()?;
+            ensure!(
+                output.status.success(),
+                "stock Cargo metadata: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            Ok(PathBuf::from(
+                metadata["build_directory"]
+                    .as_str()
+                    .context("missing Cargo build directory")?,
+            ))
+        };
+        let mut nested_dirs = Vec::new();
+        for workspace in &directories {
+            assert_eq!(
+                query(workspace, Some(&primary), None, &[])?,
+                primary.path.join("intermediates/primary")
+            );
+            let nested = query(workspace, None, Some(&template), &[])?;
+            assert!(nested.starts_with(primary.path.join("intermediates/nested")));
+            nested_dirs.push(nested);
+            assert!(
+                query(workspace, Some(&independent), None, &[])?
+                    .starts_with(independent.path.join("intermediates"))
+            );
+            let explicit = root.path().join("caller-owned");
+            let config = format!(
+                "build.build-dir={}",
+                toml::Value::String(explicit.to_str().context("explicit path")?.into())
+            );
+            assert_eq!(
+                query(
+                    workspace,
+                    Some(&primary),
+                    None,
+                    &["--config".into(), config.into()]
+                )?,
+                explicit
+            );
+        }
+        assert_ne!(nested_dirs[0], nested_dirs[1]);
+
+        // Cargo's external-command path does not propagate its own CLI
+        // config. The inherited template must still select this lease.
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin)?;
+        let probe = bin.join("cargo-lease-probe");
+        fs::write(
+            &probe,
+            b"#!/bin/sh\nprintf '%s' \"$CARGO_BUILD_BUILD_DIR\"\n",
+        )?;
+        fs::set_permissions(probe, fs::Permissions::from_mode(0o755))?;
+        let paths = env::join_paths(
+            std::iter::once(bin).chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+        )?;
+        let output = cargo_command(vec!["lease-probe".into()], Some(&primary))?
+            .env("PATH", paths)
+            .current_dir(&directories[0])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "external Cargo subcommand: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, template.as_os_str().as_bytes());
         Ok(())
     }
 
@@ -621,7 +743,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read value"]);
         command.stdin(std::process::Stdio::piped());
-        scratch.configure_build_directory(&mut command);
+        scratch.configure_build_directory(&mut command)?;
         let mut child = scratch.spawn(command)?;
         drop(scratch);
         assert!(path.exists());
