@@ -2421,10 +2421,9 @@ where
                 prefix_maps,
             }
         });
-        if let Some(identity) = canonical_native
-            .as_ref()
-            .and_then(|paths| paths.builtin_file_identity(&preprocessor_output, &key_args))
-        {
+        if let Some(identity) = canonical_native.as_ref().and_then(|paths| {
+            paths.builtin_file_identity(&preprocessor_output, &key_args, &cwd, self.compiler.kind())
+        }) {
             extra_hashes.push(identity);
         }
         let mapped_input = analysis.key_bytes;

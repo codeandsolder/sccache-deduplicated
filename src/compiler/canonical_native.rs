@@ -343,6 +343,8 @@ impl NativeSourcePaths {
         &self,
         bytes: &[u8],
         args: &ParsedArguments,
+        cwd: &Path,
+        kind: CCompilerKind,
     ) -> Option<ContentId> {
         if !self.debug_only
             || ![b"__builtin_FILE".as_slice(), b"__builtin_source_location"]
@@ -366,9 +368,26 @@ impl NativeSourcePaths {
             .collect::<Vec<_>>();
         let mut digest = CompilerKeyHasher::audited("c-builtin-file-coordinates");
         digest.delimiter(b"native-c-frontend-file-coordinates-v1");
+        // GCC's optional second preamble marker records the working
+        // directory for preprocessed debug info, not a source location.
+        // Its remapped value is already accounted for by the debug key.
+        // A later #line directive with the same spelling is a filename.
+        let working_directory_marker = (kind == CCompilerKind::Gcc)
+            .then(|| bytes.split(|byte| *byte == b'\n').nth(1))
+            .flatten()
+            .and_then(|line| {
+                let (start, end) = linemarker_filename(line)?;
+                let name = &line[start..end];
+                (line.starts_with(b"# 1 \"")
+                    && name.strip_suffix(b"//") == Some(cwd.as_os_str().as_encoded_bytes()))
+                .then_some(name)
+            });
         // This is a read-only visit of genuine line markers. Never interpret
         // a source literal or a line inside a raw string as a filename.
         rewrite_linemarkers(bytes, |name| {
+            if working_directory_marker.is_some_and(|marker| std::ptr::eq(marker, name)) {
+                return None;
+            }
             if matches!(self.map_bytes(name), Cow::Owned(_)) {
                 let mut matched = false;
                 for (from, to) in &mappings {
