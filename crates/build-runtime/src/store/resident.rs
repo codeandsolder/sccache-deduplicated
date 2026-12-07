@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
     NativeStore, UploadReservation,
-    space::{Root, UsageRoot},
+    space::UsageRoot,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
 use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
@@ -188,10 +188,7 @@ impl ResidentRuntime {
             .map_err(|_| anyhow!("resident tree lock poisoned"))?;
         if let Some(lease) = memo.upgrade() {
             drop(memo);
-            store
-                .inner
-                .lock_pins()?
-                .touch(UsageRoot::Tree(id));
+            store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
             return Ok(Some(lease));
         }
         let lease = store.lookup_tree(id)?.map(Arc::new);

@@ -314,9 +314,7 @@ impl NativeStore {
                 let stored: TreeManifest = encoding().deserialize(stored.value())?;
                 ensure!(stored == *manifest, "conflicting native tree");
                 if self.blobs_present(&blobs)? {
-                    self.inner
-                        .lock_pins()?
-                        .touch(UsageRoot::Tree(id));
+                    self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
                     return Ok(id);
                 }
             }
@@ -397,9 +395,7 @@ impl NativeStore {
             }
         }
         publication.commit(&self.inner, write)?;
-        self.inner
-            .lock_pins()?
-            .touch(UsageRoot::Tree(id));
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
         Ok(id)
     }
 
@@ -572,9 +568,7 @@ impl NativeStore {
         if !self.blobs_present(&blobs)? {
             return Ok(None);
         }
-        self.inner
-            .lock_pins()?
-            .touch(UsageRoot::Tree(id));
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
         Ok(Some(TreeLease {
             inner: Arc::clone(&self.inner),
             id,

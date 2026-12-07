@@ -67,7 +67,7 @@ impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
     /// A blob shared by multiple roots occupies storage once. Its observed
-    /// reuse is the sum of distinct referencing root touches, not network
+    /// reuse is the sum of distinct immutable owner touches, not network
     /// traffic. Publications also touch roots; these are not cache-hit counts.
     /// Filesystem metadata is sampled best-effort because GC can race the read.
     ///

@@ -2406,7 +2406,9 @@ impl NativeStore {
             )?;
         }
         if let Some(result) = retired_result {
-            write.open_table(USAGE)?.remove(&space::UsageRoot::Result(result).key())?;
+            write
+                .open_table(USAGE)?
+                .remove(&space::UsageRoot::Result(result).key())?;
         }
         // Durable deletion intent precedes physical deletion. The collector
         // can batch work and retry failures without scanning the live store.

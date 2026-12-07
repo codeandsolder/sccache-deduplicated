@@ -77,6 +77,7 @@ pub struct EvictionObservation {
 }
 
 impl EvictionTarget {
+    #[cfg(test)]
     const fn root(self) -> Root {
         match self {
             Self::Action(key, _) => Root::Action(key),
