@@ -2217,7 +2217,14 @@ fn verify_gcc_effective_tuning(fixture: &mut WarmDistFixture) -> anyhow::Result<
         assert_eq!(1, info.stats.cache_hits.all());
     });
     assert_eq!(implicit, compile(Some("-mtune=generic"), true)?);
-    assert_ne!(implicit, compile(Some("-mtune=haswell"), false)?);
+    // Distinct tuning policies must still execute separately even if this
+    // particular translation unit produces identical machine instructions.
+    zero_stats();
+    compile(Some("-mtune=haswell"), false)?;
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
     Ok(())
 }
 
