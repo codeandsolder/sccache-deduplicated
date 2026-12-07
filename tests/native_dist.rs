@@ -10864,6 +10864,7 @@ fn verify_declared_command_input_changes(
         b"executable",
         0,
     )?;
+    verify_declared_toolchain_changes(root, manifest, execute)?;
     fs::write(relocated.join("optional"), b"present")?;
     manifest["outputs"]["tree"]["destination"] = "failed".into();
     manifest["receipt"] = "failed.json".into();
@@ -10872,6 +10873,44 @@ fn verify_declared_command_input_changes(
     assert_eq!(failure.stderr, b"failed\n");
     assert!(!root.join("failed").exists());
     assert!(!root.join("failed.json").exists());
+    Ok(())
+}
+
+fn verify_declared_toolchain_changes(
+    root: &Path,
+    manifest: &mut serde_json::Value,
+    execute: impl Fn(&mut serde_json::Value, &str, &[u8], &[u8], i64) -> Result<()>,
+) -> Result<()> {
+    // Replace a tool at the same logical path, without changing its invocation.
+    let bin = root.join("toolchain/usr/bin");
+    let stat = bin.join("stat");
+    fs::write(&stat, b"#!/usr/bin/sh\nprintf '42\\n'\n")?;
+    execute(
+        manifest,
+        "tool-change",
+        b"changed:new data:new stdin",
+        b"executable",
+        42,
+    )?;
+    fs::copy("/usr/bin/stat", &stat)?;
+
+    // Replace the declared interpreter itself. Its new implementation changes
+    // the environment delivered to the same script, not just the input digest.
+    let shell = bin.join("sh");
+    let real_shell = bin.join("sh-real");
+    fs::copy(&shell, &real_shell)?;
+    fs::write(
+        &shell,
+        b"#!/usr/bin/sh-real\nexport PREFIX=interpreter\nexec /usr/bin/sh-real \"$@\"\n",
+    )?;
+    execute(
+        manifest,
+        "interpreter-change",
+        b"interpreter:new data:new stdin",
+        b"executable",
+        0,
+    )?;
+    fs::rename(&real_shell, &shell)?;
     Ok(())
 }
 
