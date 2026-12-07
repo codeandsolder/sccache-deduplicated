@@ -61,6 +61,15 @@ bind_dir "$workspace"
 bind_dir "$cargo_home"
 network=()
 leased=()
+enable_leased_intermediates() {
+    # The trusted managed runtime must support both setuid fusermount3 and
+    # nested native worker isolation. Docker's default seccomp profile blocks
+    # pivot_root; masked procfs paths prevent a fresh procfs in a nested
+    # user namespace. Keep the existing nonroot UID and read-only image.
+    [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
+    leased=(--device /dev/fuse --cap-add SYS_ADMIN
+        --security-opt seccomp=unconfined --security-opt systempaths=unconfined)
+}
 report=()
 separator=false
 host_toolchain=false
@@ -89,8 +98,7 @@ while (($#)); do
             # fusermount3 is setuid in the image. A nonroot build receives
             # no effective CAP_SYS_ADMIN, but the mount helper requires
             # the capability in its bounding set and access to /dev/fuse.
-            [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
-            leased=(--device /dev/fuse --cap-add SYS_ADMIN)
+            enable_leased_intermediates
             shift ;;
         --)
             separator=true
@@ -156,8 +164,7 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
     if [[ $1 == native-rust ]]; then
         native_rust=true
         profile_request=native-request
-        [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
-        leased=(--device /dev/fuse --cap-add SYS_ADMIN)
+        enable_leased_intermediates
     fi
     cargo_args=("${@:2}")
     if (("${#network[@]}")); then

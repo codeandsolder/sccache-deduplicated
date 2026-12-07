@@ -108,8 +108,14 @@ mapping supports FUSE. Temporary session scratch resides on the host's
 existing temporary filesystem and is reclaimed on exit.
 
 `--leased-intermediates` supplies the FUSE device and SYS_ADMIN capability
-bounding set for the image's setuid fusermount3 helper. Use it for the
-normal Cargo launcher; omit it for full-export or ordinary C/C++ builds.
+bounding set for the image's setuid fusermount3 helper. It also selects the
+namespace-capable Docker policy (`seccomp=unconfined` and
+`systempaths=unconfined`), allowing real native workers to create their own
+user/PID/mount namespaces, pivot_root and fresh procfs. The native Rust
+frontend selects the same policy automatically. The managed build still
+runs as the caller UID in a read-only image, with no Docker socket. This
+policy is for trusted managed builds only; ordinary sessions without leased
+intermediates retain Docker's default restrictions.
 The exclusive top-level managed Cargo command uses a stable primary
 intermediate path inside the private runtime. A runtime-owned read-only
 Cargo configuration assigns nested subprocess Cargo calls a distinct
@@ -130,41 +136,24 @@ image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
 are not silently injected; additional system packages belong in an immutable package profile, not
 in the common base or host library mounts.
 
-## Host worker integration tests
+## Native worker integration tests
 
-Run tests that launch real native workers on the Linux host, not inside the
-managed compiler container. Docker's default seccomp policy rejects the
-worker's nested Bubblewrap pivot_root; masked procfs mounts also prevent a
-fresh procfs in the nested user namespace. Neither relaxing the managed build
-container nor changing the host's namespace policy is necessary. First
-compile the integration executable and its subject through the normal managed
-Cargo launcher, then run that exact executable on the host. The fixture
-owns its isolated scheduler and worker stores; it does not replace the site
-compiler daemon.
-
-From the sccache checkout, with a working managed Cargo launcher, Bubblewrap,
-FUSE, jq and the fixture's host tools installed:
+The leased-intermediate runtime supports nested worker namespaces. Run the
+actual integration test normally through the managed Cargo launcher:
 
 ```sh
-mkdir -p "$HOME/build"
-scratch=$(mktemp -d "$HOME/build/sccache-worker-test.XXXXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
 cargo test --locked -p sccache --no-default-features --features dist-tests \
-    --test native_dist --no-run \
-    --config "build.build-dir=\"$scratch/intermediates\"" \
-    --target-dir "$scratch/target" --message-format=json > "$scratch/artifacts.jsonl"
-exe=$(jq -er 'select(.reason=="compiler-artifact" and .target.name=="native_dist" and .executable!=null)|.executable' "$scratch/artifacts.jsonl")
-"$exe" --exact native_exact_script_replays_verified_tree_and_diagnostics --ignored --nocapture
+    --test native_dist -- native_exact_script_replays_verified_tree_and_diagnostics --ignored --exact
 ```
 
-Use the selected checkout's pinned toolchain for both phases. The explicit
-build directory keeps the test executable reachable after the managed
-container exits; Cargo's final subject executable remains in the same scoped
-target directory. The explicit directories do not change compiler routing.
-The host must be ABI-compatible with the built executable. The example uses
-an exact test filter rather than running all integration fixtures, some of
-which need additional host tools. Keep this scratch directory only for the
-lifetime of the test transaction; never use it as a persistent compiler cache.
+This runs compilation and the fixture's isolated scheduler, worker and CAS
+inside the same immutable runtime. No host namespace-policy change or
+compiler-daemon replacement is required. Do not use the outer container as
+an isolation boundary for untrusted code; native workers still enforce their
+own Bubblewrap execution contract. Hosts must support unprivileged user
+namespaces and the installed FUSE helper. The runtime requires a Docker
+engine supporting both security options; a launch failure must not silently
+fall back to an incompatible policy.
 
 ## Acceptance
 
