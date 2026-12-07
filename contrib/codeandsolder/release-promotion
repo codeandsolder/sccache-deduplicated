@@ -105,8 +105,7 @@ case "${1:?expected gates or publish}" in
       "${target_flags[@]}" \
       --title "CI sccache bundle $sha" \
       --notes "Pinned Linux x86-64-v2 unified sccache peer bundle for centrally managed CI." \
-      "$2/sccache-linux-x86_64-v2" "$2/SHA256SUMS" "$2/build.txt" \
-      "$2/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz" "$2/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256"
+      "$2/sccache-linux-x86_64-v2" "$2/SHA256SUMS" "$2/build.txt"
     ;;
   *) echo "Unknown release operation: $1" >&2; exit 2 ;;
 esac

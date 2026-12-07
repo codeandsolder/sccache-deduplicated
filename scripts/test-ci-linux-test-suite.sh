@@ -106,10 +106,13 @@ bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
 rm "$scratch/compile"
-bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
+bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 [[ ! -e "$scratch/compile" && ! -e "$scratch/doctests" ]]
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
+rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
+bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
+rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"
 mkdir -p "$scratch/target/nextest-release/target/nextest" \
   "$scratch/target/nextest-release/target/debug" "$scratch/target/scheduler-dashboard"
 printf '{"rust-build-meta":{"non-test-binaries":{"fixture":[{"name":"sccache","kind":"bin-exe","path":"debug/sccache"}]}}}\n' \
@@ -118,8 +121,8 @@ printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
 printf 'peer\n' > "$scratch/peer"
 printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
-printf 'peer\ndashboard\n' > "$scratch/expected-subjects"
+printf 'peer\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
 [[ ! -e "$scratch/compile" ]]
 printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
-printf 'Both final executables receive the focused smoke, without rebuilding or rerunning the full contract.\n'
+printf 'The one final executable receives the focused smoke, without rebuilding or rerunning the full contract.\n'
