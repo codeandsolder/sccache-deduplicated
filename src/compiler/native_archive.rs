@@ -383,14 +383,22 @@ mod tests {
         let symbols: &[(&[u8], usize)] = &[(b"same", 0), (b"same", 1), (b"other", 2)];
         let bytes = write_gnu_archive(&members, Some(symbols))?;
         let archive = ArchiveFile::parse(bytes.as_slice())?;
-        let index = archive.symbols()?.context("missing symbol index")?;
-        for (symbol, (expected_name, ordinal)) in index.zip(symbols) {
-            let symbol = symbol?;
+        let mut index = archive.symbols()?.context("missing symbol index")?;
+        for (expected_name, ordinal) in symbols {
+            let symbol = index.next().context("missing indexed symbol")??;
             assert_eq!(symbol.name(), *expected_name);
             let member = archive.member(symbol.offset())?;
             assert_eq!(member.name(), members[*ordinal].0);
             assert_eq!(member.data(bytes.as_slice())?, members[*ordinal].1.as_ref());
         }
+        assert!(index.next().is_none(), "unexpected extra indexed symbol");
+        let mut actual = archive.members();
+        for (name, contents) in &members {
+            let member = actual.next().context("missing archive member")??;
+            assert_eq!(member.name(), *name);
+            assert_eq!(member.data(bytes.as_slice())?, contents.as_ref());
+        }
+        assert!(actual.next().is_none(), "unexpected extra archive member");
         let mut modified = bytes.clone();
         for (offset, _) in archive_header_ranges(&bytes).context("invalid headers")? {
             modified[offset + 16..offset + 28].copy_from_slice(b"123456      ");

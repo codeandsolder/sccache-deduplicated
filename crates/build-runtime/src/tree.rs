@@ -56,6 +56,19 @@ pub(crate) use validated_path;
 validated_path!(
     /// An exact relative POSIX path encoded as bytes, without traversal or
     /// ambiguous spellings. Non-UTF-8 filenames are supported.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sccache_build::TreePath;
+    ///
+    /// let path = TreePath::new(b"lib/obj-\xff.o".to_vec())?;
+    /// assert_eq!(path.as_bytes(), b"lib/obj-\xff.o");
+    /// assert!(TreePath::new(b"/lib/object.o".to_vec()).is_err());
+    /// assert!(TreePath::new(b"lib/../object.o".to_vec()).is_err());
+    /// assert!(TreePath::new(b"lib//object.o".to_vec()).is_err());
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     TreePath
 );
 
@@ -200,8 +213,21 @@ impl TreeManifest {
     }
 
     pub(crate) fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
-        self.root.validate()?;
         let mut blobs = BTreeMap::new();
+        self.collect_validated_blobs(|id, size| {
+            if let Some(previous) = blobs.insert(id, size) {
+                ensure!(previous == size, "inconsistent tree content length");
+            }
+            Ok(())
+        })?;
+        Ok(blobs)
+    }
+
+    pub(crate) fn collect_validated_blobs(
+        &self,
+        mut insert: impl FnMut(ContentId, u64) -> Result<()>,
+    ) -> Result<()> {
+        self.root.validate()?;
         for (path, entry) in &self.entries {
             path.validate()?;
             if let Some(parent) = path.ancestors().next() {
@@ -214,9 +240,7 @@ impl TreeManifest {
                 TreeEntry::Directory(metadata) => metadata.validate()?,
                 TreeEntry::File { blob, metadata } => {
                     metadata.validate()?;
-                    if let Some(previous) = blobs.insert(blob.id, blob.size) {
-                        ensure!(previous == blob.size, "inconsistent tree content length");
-                    }
+                    insert(blob.id, blob.size)?;
                 }
                 TreeEntry::Symlink { target, modified } => {
                     ensure!(
@@ -237,7 +261,7 @@ impl TreeManifest {
                 }
             }
         }
-        Ok(blobs)
+        Ok(())
     }
 
     /// Derive a stable identity for a valid normalized tree.

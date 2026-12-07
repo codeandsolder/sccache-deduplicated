@@ -4,6 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Immutable identity of an enrolled public key, independent of the leaf certificate.
+///
+/// # Examples
+///
+/// A textual identity names the same enrolled key regardless of its route.
+/// Parsing a digest does not authenticate the key or grant a role.
+///
+/// ```
+/// use sccache_peer_identity::{PeerId, Role};
+///
+/// let peer = PeerId::from_digest([0x42; 32]);
+/// let text = peer.to_string();
+/// assert_eq!(text.len(), 64);
+/// assert_eq!(text.parse::<PeerId>()?, peer);
+/// assert!("not-a-digest".parse::<PeerId>().is_err());
+/// assert_ne!(Role::Worker.tls_name(peer), Role::Client.tls_name(peer));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PeerId([u8; 32]);
 
@@ -271,8 +288,74 @@ mod tests {
             .chain((1..=16).map(|last| {
                 SocketAddr::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last).into(), 10501)
             }));
-        let routes = RouteSet::new(primary, candidates);
+        let candidates = candidates.collect::<Vec<_>>();
+        let routes = RouteSet::new(primary, candidates.iter().copied());
         assert!(routes.valid());
+        assert_eq!(routes.iter().next(), Some(primary));
+        let invalid = [
+            "0.0.0.0:10501",
+            "224.0.0.1:10501",
+            "255.255.255.255:10501",
+            "169.254.1.1:10501",
+            "192.168.0.1:0",
+            "[::]:10501",
+            "[ff02::1]:10501",
+            "[fe80::1%1]:10501",
+            "[::ffff:192.168.0.1]:10501",
+        ]
+        .map(|text| text.parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            RouteSet::new(
+                primary,
+                candidates
+                    .iter()
+                    .copied()
+                    .rev()
+                    .chain(candidates.iter().copied())
+                    .chain([primary])
+                    .chain(invalid)
+            ),
+            routes
+        );
+        for address in invalid {
+            let malformed = RouteSet {
+                primary,
+                alternatives: vec![address],
+            };
+            assert!(!malformed.valid(), "accepted invalid route {address}");
+        }
+        for ipv4 in [true, false] {
+            let one_family = RouteSet::new(
+                primary,
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|address| address.is_ipv4() == ipv4),
+            );
+            assert!(one_family.valid());
+            assert_eq!(one_family.alternatives.len(), RouteSet::MAX_ALTERNATIVES);
+            assert!(
+                one_family
+                    .alternatives
+                    .iter()
+                    .all(|address| address.is_ipv4() == ipv4)
+            );
+        }
+        let first = candidates[0];
+        assert!(
+            !RouteSet {
+                primary,
+                alternatives: vec![first, first]
+            }
+            .valid()
+        );
+        assert!(
+            !RouteSet {
+                primary,
+                alternatives: vec![primary]
+            }
+            .valid()
+        );
         assert_eq!(routes.alternatives.len(), RouteSet::MAX_ALTERNATIVES);
         assert_eq!(
             routes

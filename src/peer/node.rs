@@ -102,6 +102,22 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
     let mut worker = worker
         .map(|config| worker_server(config)?.prepare(worker_socket, stop.clone()))
         .transpose()?;
+    #[cfg(feature = "direct-metrics")]
+    let _runtime_metrics = {
+        use sccache::telemetry::{RuntimeRole, register_runtime};
+        let role = match (submission.is_some(), worker.is_some()) {
+            (true, true) => RuntimeRole::Node,
+            (true, false) => RuntimeRole::Submission,
+            (false, _) => RuntimeRole::Worker,
+        };
+        register_runtime(role, runtime.handle())
+    };
+    #[cfg(feature = "direct-metrics")]
+    let _worker_metrics = if submission.is_none() {
+        sccache::telemetry::spawn_runtime_only(runtime.handle())
+    } else {
+        None
+    };
     let submission = submission
         .map(|(socket, config)| {
             sccache::server::prepare_managed_submission(

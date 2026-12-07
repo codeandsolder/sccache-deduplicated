@@ -31,6 +31,20 @@ struct IoRuntime {
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
 static IO_RUNTIME: std::sync::OnceLock<std::io::Result<IoRuntime>> = std::sync::OnceLock::new();
 
+// Observation must not initialize a previously unused network reactor.
+#[cfg(all(
+    feature = "direct-metrics",
+    any(feature = "dist-server", feature = "dist-client")
+))]
+pub(crate) fn io_runtime_metrics() -> Option<tokio::runtime::RuntimeMetrics> {
+    let runtime = IO_RUNTIME.get()?.as_ref().ok()?;
+    // The node registers its shared physical reactor under its actual role.
+    runtime
+        ._owner
+        .as_ref()
+        .map(tokio::runtime::Runtime::metrics)
+}
+
 /// Shared asynchronous network reactor for synchronous compiler/storage callers.
 /// Use only at synchronous boundaries; async callers await requests directly.
 /// # Errors

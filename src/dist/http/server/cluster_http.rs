@@ -827,6 +827,25 @@ fn process_connections() -> Arc<Semaphore> {
 }
 
 /// Bind the listener before starting any dependent background services.
+#[derive(Clone, Copy)]
+pub(super) enum ListenerKind {
+    SchedulerControl,
+    SchedulerNative,
+    Worker,
+}
+
+#[cfg(feature = "direct-metrics")]
+impl ListenerKind {
+    const fn metrics_role(self) -> crate::telemetry::RuntimeRole {
+        use crate::telemetry::RuntimeRole;
+        match self {
+            Self::SchedulerControl => RuntimeRole::SchedulerControl,
+            Self::SchedulerNative => RuntimeRole::SchedulerNative,
+            Self::Worker => RuntimeRole::Worker,
+        }
+    }
+}
+
 pub(super) struct Listener {
     socket: TcpListener,
     tls: Arc<ClusterListener>,
@@ -875,18 +894,32 @@ impl Listener {
             .max_blocking_threads(self.blocking_threads())
             .enable_all()
             .build()?;
-        runtime.block_on(self.run_async(async {
-            let _ = stop.await;
-        }))
+        runtime.block_on(self.run_async(
+            async {
+                let _ = stop.await;
+            },
+            None,
+        ))
     }
 
-    pub(super) fn run(self) -> Result<()> {
+    pub(super) fn run(self, kind: ListenerKind) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(crate::util::num_cpus())
             .max_blocking_threads(self.blocking_threads())
             .enable_all()
             .build()?;
-        runtime.block_on(self.run_async(std::future::pending()))
+        #[cfg(feature = "direct-metrics")]
+        let _runtime_metrics =
+            crate::telemetry::register_runtime(kind.metrics_role(), runtime.handle());
+        // The control listener owns the sole scheduler publisher, which also
+        // observes the independently registered native cache reactor.
+        #[cfg(feature = "direct-metrics")]
+        let _metrics_task = if matches!(kind, ListenerKind::SchedulerControl) {
+            crate::telemetry::spawn_runtime_only(runtime.handle())
+        } else {
+            None
+        };
+        runtime.block_on(self.run_async(std::future::pending(), Some(kind)))
     }
 
     pub(super) fn blocking_threads(&self) -> usize {
@@ -899,7 +932,11 @@ impl Listener {
             .max(8)
     }
 
-    pub(super) async fn run_async(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub(super) async fn run_async(
+        self,
+        shutdown: impl Future<Output = ()>,
+        kind: Option<ListenerKind>,
+    ) -> Result<()> {
         crate::build_runtime::initialize_async_disk()?;
         let Self {
             socket,
@@ -912,6 +949,26 @@ impl Listener {
         let connections = Arc::new(Semaphore::new(LISTENER_CONNECTION_LIMIT));
         let process_connections = process_connections();
         let pools = Arc::new(AdmissionPools::new(threads));
+        #[cfg(feature = "direct-metrics")]
+        let _admission_metrics = kind.and_then(|kind| {
+            use crate::telemetry::{AdmissionLane, register_admission};
+            register_admission(
+                kind.metrics_role(),
+                [
+                    ("control", &pools.control),
+                    ("metadata", &pools.metadata),
+                    ("dispatch", &pools.dispatch),
+                    ("bulk", &pools.bulk),
+                ]
+                .map(|(class, permits)| AdmissionLane {
+                    class,
+                    capacity: threads,
+                    permits: Arc::clone(permits),
+                }),
+            )
+        });
+        #[cfg(not(feature = "direct-metrics"))]
+        let _ = kind;
         let router = router.layer(Extension(Arc::clone(&pools)));
         let router = match role {
             ListenerRole::Scheduler(enrollment) => tls.scheduler_router(enrollment, router)?,

@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@1c67792e41636cd6021e2c44f5e03713a382c5b7 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
@@ -137,7 +137,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
+          # The exact source owns its final-executable harness and smoke selection.
+          bash scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@1c67792e41636cd6021e2c44f5e03713a382c5b7 # main

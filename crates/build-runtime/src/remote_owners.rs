@@ -133,7 +133,7 @@ impl OwnerManifest for RetainedPackage {
 pub struct VerifiedOwnerManifest<M: OwnerManifest> {
     manifest: Arc<M>,
     id: M::Id,
-    blobs: BTreeMap<ContentId, u64>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
@@ -144,7 +144,7 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
         Ok(Arc::new(Self {
             manifest: Arc::new(manifest),
             id,
-            blobs,
+            blobs: Arc::new(blobs),
         }))
     }
 
@@ -158,9 +158,19 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
         &self.manifest
     }
 
+    /// Share the immutable manifest for another local protocol request.
+    #[must_use = "the returned manifest shares the verified metadata"]
+    pub(crate) fn shared_manifest(&self) -> Arc<M> {
+        Arc::clone(&self.manifest)
+    }
+
     #[must_use = "the closure describes every verified content reference"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
+    }
+
+    pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
+        Arc::clone(&self.blobs)
     }
 }
 
@@ -482,6 +492,58 @@ impl<M: OwnerManifest> RemoteLease<M> {
 }
 
 /// Shared metadata-only owner discovery for all immutable manifest types.
+///
+/// # Examples
+///
+/// Owner discovery requires an authenticated transport in production. This
+/// example connects the actual worker lease service directly in-process;
+/// it does not open a listener or require credentials or a mounted tree.
+///
+/// ```
+/// use sccache_build::{OwnerDirectory, PeerId, VerifiedOwnerManifest};
+/// use std::{sync::Arc, time::Duration};
+/// # use sccache_build::{NativeStore, OwnerLeaseFuture, OwnerLeaseTransport, OwnerLeases};
+/// # use sccache_build::wire::OwnerLeaseRequest;
+/// # struct InProcess { id: PeerId, leases: OwnerLeases }
+/// # impl OwnerLeaseTransport for InProcess {
+/// #     fn live_workers(&self) -> anyhow::Result<Vec<PeerId>> { Ok(vec![self.id]) }
+/// #     fn request(&self, worker: PeerId, request: OwnerLeaseRequest) -> OwnerLeaseFuture<'_> {
+/// #         Box::pin(async move {
+/// #             anyhow::ensure!(worker == self.id, "unknown example worker");
+/// #             self.leases.handle(request)
+/// #         })
+/// #     }
+/// # }
+/// # let directory = tempfile::tempdir()?;
+/// # let store = NativeStore::open(directory.path())?;
+/// # let staged = store.stage(b"toolchain input".as_slice())?;
+/// # let manifest = NativeStore::blob_retention_manifest(staged.reference())?;
+/// # store.publish_tree(&manifest, vec![staged])?;
+/// # let worker = PeerId::from_digest([7; 32]);
+/// # let transport = Arc::new(InProcess {
+/// #     id: worker, leases: OwnerLeases::new(store, Duration::from_secs(30), 1 << 20)?,
+/// # });
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+/// let owners = OwnerDirectory::new(transport, Duration::from_millis(5), 1)?;
+/// let verified = VerifiedOwnerManifest::new(manifest)?;
+/// let lease = owners.discover(Some(worker), &verified).await?.into_lease()
+///     .ok_or_else(|| anyhow::anyhow!("no complete owner"))?;
+/// assert_eq!(lease.worker(), worker);
+/// assert_eq!(lease.id(), verified.id());
+/// assert!(lease.valid());
+///
+/// // A retained group remains live independently of any one object handle.
+/// let group = lease.group();
+/// drop(lease);
+/// let again = group.acquire(verified).await?
+///     .ok_or_else(|| anyhow::anyhow!("closure unavailable"))?;
+/// assert!(again.valid());
+/// drop(group);
+/// assert!(again.valid());
+/// # Ok::<(), anyhow::Error>(())
+/// # })?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Clone)]
 pub struct OwnerDirectory {
     transport: Arc<dyn OwnerLeaseTransport>,

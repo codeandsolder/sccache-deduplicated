@@ -756,6 +756,7 @@ impl LinkInputs {
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
         environment: &BTreeMap<OsString, OsString>,
+        ordinary_inputs: &dyn Fn() -> bool,
     ) -> Option<PathBuf> {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
         if !driver.compilation.auxiliary.files.is_empty()
@@ -765,7 +766,7 @@ impl LinkInputs {
         {
             return None;
         }
-        relocation::discover(driver, closure, capture, environment)
+        relocation::discover(driver, closure, capture, environment, ordinary_inputs)
     }
 
     fn prepare_link_toolchain(
@@ -855,9 +856,85 @@ impl LinkInputs {
             && self.relocatable_plugin_selection(driver, closure, capture)
     }
 
+    fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
+        closure.files.iter().all(|path| {
+            closure.paths.scripts.contains(path)
+                || closure.opaque_files.contains(path)
+                || self
+                    .physical(path)
+                    .is_ok_and(|path| relocation::ordinary_input(&path))
+        })
+    }
+
+    fn projected_archive_sources(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        generated: &dyn Fn(&Path) -> bool,
+        enabled: bool,
+    ) -> Result<Option<BTreeSet<PathBuf>>> {
+        if enabled
+            && driver.native_elf_linker
+            && closure.paths.archive_projection
+            && driver.compilation.auxiliary.files.is_empty()
+            && driver.compilation.auxiliary.generated_dirs.is_empty()
+            && !driver.compilation.auxiliary.fresh
+        {
+            self.exclusive_archives(driver, closure, generated)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn extend_deferred_lto(
+        &self,
+        driver: &mut driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+        generated_inputs: bool,
+        ordinary_inputs: &impl Fn() -> bool,
+    ) -> Result<()> {
+        // A plugin can claim LTO from an archive, including a thin archive
+        // whose members are already part of the closure. Generated or
+        // otherwise unclassified inputs cannot prove the plugin inactive.
+        if !closure.information_exit
+            && driver.plugin_loader != driver::PluginLoader::Ignored
+            && let Some(lto) = &driver.gcc_lto
+            && (driver.opaque_driver
+                || closure.paths.opaque
+                || generated_inputs
+                || !driver.compilation.generated.is_empty()
+                || driver
+                    .arguments
+                    .iter()
+                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-flto"))
+                || !ordinary_inputs())
+        {
+            let cwd = self.physical(&capture.cwd)?;
+            let environment = driver::environment(self, capture)?;
+            let discovered = lto.extend_tools(self, &cwd, &environment, &mut driver.tools)?;
+            driver.discovery.files.extend(discovered.files);
+            driver
+                .discovery
+                .opened_files
+                .extend(discovered.opened_files);
+            driver.discovery.directories.extend(discovered.directories);
+            driver
+                .discovery
+                .executed_files
+                .extend(discovered.executed_files);
+            driver
+                .discovery
+                .interpreter_files
+                .extend(discovered.interpreter_files);
+        }
+        Ok(())
+    }
+
     fn prepare_mappings(
         &self,
-        driver: driver::DriverPlan,
+        mut driver: driver::DriverPlan,
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
@@ -871,6 +948,20 @@ impl LinkInputs {
         };
         let closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        // Share the section-header proof with link relocation; a large
+        // archive need not be inspected twice just to classify the inputs.
+        let ordinary = std::cell::OnceCell::new();
+        let ordinary_inputs = || *ordinary.get_or_init(|| self.ordinary_link_inputs(&closure));
+        self.extend_deferred_lto(
+            &mut driver,
+            &closure,
+            capture,
+            !generated_paths.is_empty(),
+            &ordinary_inputs,
+        )?;
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
         let compatible = (projection.metadata || projection.archives)
             && self.metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
@@ -881,7 +972,9 @@ impl LinkInputs {
         // ordinary driver execution does not retain orchestration variables.
         let environment = execution_environment(capture, &tools, preserve_search);
         let relative_root = relocate_relative
-            .then(|| self.relative_link_root(&driver, &closure, capture, &environment))
+            .then(|| {
+                self.relative_link_root(&driver, &closure, capture, &environment, &ordinary_inputs)
+            })
             .flatten();
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
@@ -890,18 +983,12 @@ impl LinkInputs {
         if let Some(root) = &relative_root {
             inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
-        let archive_sources = if projection.archives
-            && compatible
-            && driver.native_elf_linker
-            && closure.paths.archive_projection
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh
-        {
-            Some(self.exclusive_archives(&driver, &closure, &generated)?)
-        } else {
-            None
-        };
+        let archive_sources = self.projected_archive_sources(
+            &driver,
+            &closure,
+            &generated,
+            projection.archives && compatible,
+        )?;
         let mut normalized =
             self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
         for directory in closure
