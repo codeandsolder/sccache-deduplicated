@@ -956,6 +956,37 @@ impl WorkerLease {
             .check()
     }
 
+    fn start_early_publication(
+        &self,
+        artifact: crate::build_runtime::EarlyArtifact,
+    ) -> Result<tokio_util::task::AbortOnDropHandle<()>> {
+        let crate::build_runtime::Artifact::File {
+            blob,
+            mode: Some(mode),
+        } = artifact.artifact
+        else {
+            anyhow::bail!("invalid early file artifact");
+        };
+        let receipt = crate::build_runtime::wire::EarlyArtifactReceipt {
+            name: artifact.name,
+            blob,
+            mode,
+        };
+        let client = self.client.clone();
+        let ticket = self.ticket;
+        let runtime = crate::http_client::io_runtime()?;
+        // Never block compiler supervision on an advisory network operation.
+        // Own the pin until the scheduler acquires its own lease. A terminal
+        // result can supersede an in-flight receipt without waiting for it.
+        Ok(crate::util::spawn_on(runtime, async move {
+            let pin = artifact.lease;
+            if let Err(error) = client.publish_early_artifact(ticket, receipt).await {
+                debug!("early artifact publication unavailable: {error:#}");
+            }
+            drop(pin);
+        }))
+    }
+
     async fn finish(mut self) {
         if let Some(renewals) = self.renewals.take()
             && let Err(error) = renewals.finish_async().await
@@ -1030,30 +1061,14 @@ impl PreparedWorker {
             store,
             policy,
         };
-        let mut publish_early = |artifact: crate::build_runtime::EarlyArtifact| -> Result<()> {
+        let mut publications = Vec::new();
+        let mut publish_early = |artifact| -> Result<()> {
             self.lease.check()?;
-            let crate::build_runtime::Artifact::File {
-                blob,
-                mode: Some(mode),
-            } = artifact.artifact
-            else {
-                anyhow::bail!("invalid early file artifact");
-            };
-            let receipt = crate::build_runtime::wire::EarlyArtifactReceipt {
-                name: artifact.name,
-                blob,
-                mode,
-            };
-            // Keep the worker's immutable pin until scheduler acquisition
-            // completes. Failure to accelerate is not compilation failure.
-            let result = self
-                .lease
-                .client
-                .publish_early_artifact(self.lease.ticket, receipt);
-            if let Err(error) = result {
-                debug!("early artifact publication unavailable: {error:#}");
+            match self.lease.start_early_publication(artifact) {
+                Ok(task) => publications.push(task),
+                Err(error) => debug!("early artifact publication unavailable: {error:#}"),
             }
-            self.lease.check()
+            Ok(())
         };
         let early = (!self.spec.early_outputs.is_empty()).then_some(
             crate::build_runtime::EarlyArtifactObserver {
@@ -1072,6 +1087,8 @@ impl PreparedWorker {
                 early,
             },
         );
+        // Terminal capture supersedes an unfinished early publication.
+        drop(publications);
         // Captured outputs own descriptors. Input pins are no longer needed.
         drop(inputs);
         CompletedWorker {

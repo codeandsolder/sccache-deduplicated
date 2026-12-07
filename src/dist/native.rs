@@ -981,12 +981,13 @@ impl NativeCacheClient {
     /// Publish a verified immutable early output for an assigned action.
     /// # Errors
     /// Invalid publication authority or unavailable immutable content.
-    pub fn publish_early_artifact(
+    pub async fn publish_early_artifact(
         &self,
         ticket: Ticket,
         receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
     ) -> Result<bool> {
-        self.control("early_artifact", &(ticket, receipt))
+        self.control_with_timeout_async("early_artifact", &(ticket, receipt), self.timeout)
+            .await
     }
 
     /// Retain the requested output in the build group before returning its receipt.

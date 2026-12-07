@@ -2531,10 +2531,13 @@ fn http_early_receipt_retains_bytes_independently_of_action() -> Result<()> {
             .worker_store
             .publish_tree_pinned(&tree, vec![staged])?;
         assert!(
-            worker
-                .clone()
-                .for_worker(JobId(43))
-                .publish_early_artifact(ticket, receipt.clone())
+            crate::http_client::io_runtime()?
+                .block_on(
+                    worker
+                        .clone()
+                        .for_worker(JobId(43))
+                        .publish_early_artifact(ticket, receipt.clone())
+                )
                 .is_err()
         );
         let observed =
@@ -2577,8 +2580,7 @@ fn observe_delayed_early_receipt(
                 // Deliberately exceed the ordinary RPC budget while the
                 // action is still live, then publish through the worker API.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                tokio::task::spawn_blocking(move || worker.publish_early_artifact(ticket, receipt))
-                    .await?
+                worker.publish_early_artifact(ticket, receipt).await
             }
         );
         assert!(published?);
