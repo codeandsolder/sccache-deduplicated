@@ -65,6 +65,7 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: routine
