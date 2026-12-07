@@ -550,17 +550,23 @@ impl DistSystem {
     /// # Panics
     /// Panics if startup fails or the submission socket belongs to a different process.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    pub fn add_node(&mut self, config: sccache::config::FileConfig) -> ServerHandle {
-        let socket = self.tmpdir.join("client.sock");
-        let notification_path = self.tmpdir.join("node-ready.sock");
+    pub fn add_node(&mut self, config: sccache::config::FileConfig, cores: usize) -> ServerHandle {
+        let index = self.servers.len();
+        let socket = self.tmpdir.join(if index == 0 {
+            "client.sock".to_owned()
+        } else {
+            format!("client-{index}.sock")
+        });
+        let notification_path = self.tmpdir.join(format!("node-{index}-ready.sock"));
         let notification = std::os::unix::net::UnixDatagram::bind(&notification_path).unwrap();
         notification
             .set_read_timeout(Some(MAX_STARTUP_WAIT))
             .unwrap();
         let handle = self.add_peer(
             &[("NOTIFY_SOCKET", notification_path.to_str().unwrap())],
-            |worker, path| {
+            |mut worker, path| {
                 use sccache::config::node::{NodeConfig, Submission};
+                worker.native_worker.execution_cores = Some(cores);
                 let node = NodeConfig::compose(
                     Submission {
                         socket: socket.clone(),
@@ -754,15 +760,7 @@ impl DistSystem {
         wait_for(
             || {
                 let status = self.scheduler_status()?;
-                if matches!(
-                    status,
-                    SchedulerStatusResult {
-                        num_servers: 1,
-                        num_cpus: _,
-                        in_progress: 0,
-                        ..
-                    }
-                ) {
+                if status.num_servers == self.servers.len() && status.in_progress == 0 {
                     Ok(())
                 } else {
                     Err(format!("{status:?}"))
@@ -827,7 +825,10 @@ impl DistSystem {
         }
     }
 
-    fn scheduler_status(&self) -> Result<SchedulerStatusResult, String> {
+    /// Read the authenticated live scheduler status.
+    /// # Errors
+    /// The scheduler is unreachable or its status is invalid.
+    pub fn scheduler_status(&self) -> Result<SchedulerStatusResult, String> {
         let config = self.cluster_config();
         let id = config.scheduler_id;
         let peer = sccache::dist::cluster::open_peer(

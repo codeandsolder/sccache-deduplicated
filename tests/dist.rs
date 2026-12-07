@@ -79,7 +79,22 @@ fn test_dist_basic() {
     write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
     let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
 
-    let node = system.add_node(sccache_cfg);
+    let node = system.add_node(sccache_cfg.clone(), 0);
+    // The origin is a complete node even when it cannot execute a job.
+    let status = system.scheduler_status().unwrap();
+    assert_eq!(
+        (
+            status.num_servers,
+            status.num_cpus,
+            status.max_jobs,
+            status.available_jobs
+        ),
+        (1, 0, 0, 0)
+    );
+    let _executor = system.add_node(sccache_cfg, 1);
+    let status = system.scheduler_status().unwrap();
+    assert_eq!(status.num_servers, 2);
+    assert!(status.max_jobs > 0);
     basic_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
         .assert()
         .success();

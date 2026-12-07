@@ -77,7 +77,7 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker state updates advertise native execution capacity. Protocol 18 introduces
+Worker state updates advertise native execution capacity. Protocol 19 includes
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by live
 worker connections. Advertisements are hints, not reachability evidence.
