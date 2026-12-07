@@ -103,9 +103,9 @@ pub(super) fn normalize_metadata_options(
     }
 }
 
-/// CodeView's object name and frontend command line are independent of
+/// `CodeView`'s object name and frontend command line are independent of
 /// DWARF producer recording. Query the effective driver stage rather than
-/// assuming all Windows targets use CodeView (MinGW defaults to DWARF).
+/// assuming all Windows targets use `CodeView` (MinGW defaults to DWARF).
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) async fn normalize_codeview(
     executable: &Path,
