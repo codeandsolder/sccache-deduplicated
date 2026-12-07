@@ -11012,7 +11012,7 @@ fn native_declared_command_cli(
             .arg(&path)
             .output()?)
     };
-    verify_failed_command_preparation(root, collector, &manifest, &run)?;
+    verify_failed_command_preparation(root, collector, &manifest, run)?;
     let cold = run(&manifest)?;
     ensure!(
         cold.status.success(),
