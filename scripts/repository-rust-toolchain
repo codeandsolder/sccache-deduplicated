@@ -3,6 +3,8 @@
 # (which could install a toolchain or honor an unrelated local override).
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+[[ $# -le 1 ]] || exit 2
+root=${1:-$root}
 pattern='^"(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"[[:space:]]*(#.*)?$'
 if ! assignment=$(awk '
     /^[[:space:]]*\[/ {

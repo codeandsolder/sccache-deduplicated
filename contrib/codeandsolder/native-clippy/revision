@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Resolve the exact source commit from the installed, dated compiler pin.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+toolchain=$("$here/../../../scripts/repository-rust-toolchain" "$here")
+revision=$(rustup run "$toolchain" rustc -vV | sed -n 's/^commit-hash: //p')
+[[ $revision =~ ^[a-f0-9]{40}$ ]]
+printf '%s\n' "$revision"
