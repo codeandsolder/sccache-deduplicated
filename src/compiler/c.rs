@@ -1098,18 +1098,19 @@ impl ParsedArguments {
 struct SourceReplay {
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
-    prefix_maps: pkg::SourcePrefixMaps,
+    prefix_maps: Option<pkg::SourcePrefixMaps>,
     projection: Option<super::canonical_native::ExecutionProjection>,
 }
 
 /// Retain only the payload the selected execution path actually consumes.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone)]
 enum CSourceInput {
     Replay {
         files: std::collections::BTreeSet<PathBuf>,
         directories: std::collections::BTreeSet<PathBuf>,
         stdin: Option<Arc<[u8]>>,
-        prefix_maps: pkg::SourcePrefixMaps,
+        prefix_maps: Option<pkg::SourcePrefixMaps>,
         projection: Option<super::canonical_native::ExecutionProjection>,
     },
     File {
@@ -1163,6 +1164,7 @@ impl CSourceInput {
 }
 
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
+#[derive(Clone)]
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
     eligibility: NativeEligibility,
@@ -1935,7 +1937,7 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(preparation) = native
+        let native_toolchain = if let Some(preparation) = native.clone()
             && matches!(
                 self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
@@ -2671,7 +2673,7 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps,
+                prefix_maps: projection.is_none().then_some(prefix_maps),
                 projection,
             }
         });
@@ -3637,6 +3639,22 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
 impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+        self.source.projection()?;
+        let mut replay = self.clone();
+        if let CSourceInput::Replay {
+            projection,
+            prefix_maps,
+            ..
+        } = &mut replay.source
+        {
+            *projection = None;
+            *prefix_maps = None;
+        }
+        Some(Box::new(replay))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.source.stdin()
     }
@@ -3716,8 +3734,12 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 native_source: true,
             })?;
             CPackagingPolicy::ProjectedSourceReplay(Box::new(physical.into_spec()?))
-        } else if matches!(self.source, CSourceInput::Replay { .. }) {
-            CPackagingPolicy::SourceReplay
+        } else if let CSourceInput::Replay { prefix_maps, .. } = &self.source {
+            if prefix_maps.is_some() {
+                CPackagingPolicy::SourceReplay
+            } else {
+                CPackagingPolicy::ExactSourceReplay
+            }
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -3877,7 +3899,7 @@ impl CInputsPackager {
                 for file in files {
                     inputs.file(&file, None)?;
                 }
-                source_prefix_maps = projection.is_none().then_some(prefix_maps);
+                source_prefix_maps = prefix_maps;
                 if let Some(projection) = projection {
                     verified_tree = Some(
                         projection
@@ -5403,7 +5425,7 @@ mod test {
             files: std::collections::BTreeSet::from([file]),
             directories: std::collections::BTreeSet::from([root.clone()]),
             stdin: Some(Arc::clone(&stdin)),
-            prefix_maps: prefix_maps.clone(),
+            prefix_maps: Some(prefix_maps.clone()),
             projection: None,
         };
         assert_eq!(

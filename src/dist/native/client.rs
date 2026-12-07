@@ -38,9 +38,17 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
-    /// Reject a semantic result containing path-dependent compiler messages
-    /// before transferring or installing any part of it.
-    pub exact_diagnostics: bool,
+    /// Reject path-dependent diagnostics before installing any output.
+    pub diagnostics: DiagnosticPolicy,
+}
+
+/// A compiler result may be relocatable without its diagnostic text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiagnosticPolicy {
+    #[default]
+    Unrestricted,
+    PhysicalOnSemanticHit,
+    PhysicalOnAnyMessages,
 }
 
 // Exact test reuse is deliberately separate from ordinary compiler cache
@@ -93,7 +101,7 @@ pub struct PhysicalDiagnosticsRequired;
 
 impl std::fmt::Display for PhysicalDiagnosticsRequired {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("semantic cache hit requires physical diagnostic identity")
+        formatter.write_str("compiler result requires physical diagnostic coordinates")
     }
 }
 
@@ -105,9 +113,14 @@ pub(super) fn requires_physical_diagnostics(
     source: NativeBuildSource,
     manifest: &ResultManifest,
 ) -> bool {
-    policy.exact_diagnostics
-        && source == NativeBuildSource::Hit
-        && spec.compiler_result.is_some()
+    let physical = match policy.diagnostics {
+        DiagnosticPolicy::Unrestricted => false,
+        DiagnosticPolicy::PhysicalOnSemanticHit => {
+            source == NativeBuildSource::Hit && spec.compiler_result.is_some()
+        }
+        DiagnosticPolicy::PhysicalOnAnyMessages => true,
+    };
+    physical
         && manifest
             .stdout
             .into_iter()

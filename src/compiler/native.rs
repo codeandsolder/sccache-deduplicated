@@ -30,7 +30,7 @@ use crate::{
     config::{DistAuth, HTTPUrl, NativeClientConfig},
     dist::{
         self,
-        native::{NativeBuildResult, NativeCacheClient, broker},
+        native::{DiagnosticPolicy, NativeBuildResult, NativeCacheClient, broker},
         pkg,
     },
     protocol::{NativeNamespacePolicy, Request, Response},
@@ -899,7 +899,7 @@ impl NativeCompilerClient {
         // text. A reusable result with messages may contain a producer's
         // physical checkout path, even when its artifact bytes are exact.
         // Fall back to the physical action rather than rewriting user text.
-        let physical = plan.relocated_diagnostics
+        let physical = plan.diagnostics == DiagnosticPolicy::PhysicalOnSemanticHit
             && plan.spec.compiler_result.is_some()
             && mode == ActionMode::Reuse;
         if !physical {
@@ -975,7 +975,7 @@ impl NativeCompilerClient {
                         };
                         let mut policy = self.policy.build_policy(mode);
                         policy.delivery_umask = crate::util::current_umask();
-                        policy.exact_diagnostics = plan.relocated_diagnostics;
+                        policy.diagnostics = plan.diagnostics;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &plan.spec,
                             &plan.inputs,
@@ -1003,7 +1003,7 @@ impl NativeCompilerClient {
                     broker::ActionSubmission {
                         spec: plan.spec,
                         mode,
-                        exact_diagnostics: plan.relocated_diagnostics,
+                        diagnostics: plan.diagnostics,
                         inputs: plan.inputs,
                         destinations: plan.destinations,
                         retained,
@@ -1334,7 +1334,7 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
-    relocated_diagnostics: bool,
+    diagnostics: DiagnosticPolicy,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1855,10 +1855,16 @@ impl CompilerPlan {
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
-        let relocated_diagnostics = source_prefix_maps.as_ref().is_some_and(|maps| {
+        let diagnostics = if verified_tree.is_some() {
+            DiagnosticPolicy::PhysicalOnAnyMessages
+        } else if source_prefix_maps.as_ref().is_some_and(|maps| {
             maps.iter()
                 .any(|(_, destination)| destination.starts_with(b"/__sccache/"))
-        });
+        }) {
+            DiagnosticPolicy::PhysicalOnSemanticHit
+        } else {
+            DiagnosticPolicy::Unrestricted
+        };
         let compiler_result = match source_prefix_maps {
             Some(maps) => {
                 let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
@@ -1890,7 +1896,7 @@ impl CompilerPlan {
             coordinates,
             rust_argument_offset,
             codegen_provenance: false,
-            relocated_diagnostics,
+            diagnostics,
         })
     }
 }
@@ -2414,6 +2420,7 @@ pub(super) async fn compile(
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
+    let physical_replay = compilation.native_physical_replay();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2439,11 +2446,12 @@ pub(super) async fn compile(
     let direct_link = packagers.is_direct_link();
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
+    let directory = cwd.clone();
     let (plan, split, stdout_artifact) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
-                &cwd,
+                &directory,
                 (outputs, scratch_directories),
                 layout,
                 packagers,
@@ -2463,9 +2471,27 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, key) = Arc::clone(client)
+        let outcome = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
-            .await?;
+            .await;
+        if let Some(replay) = physical_replay
+            && match &outcome {
+                Ok((result, _)) => !result.output.status.success(),
+                Err(error) => error.is::<crate::dist::native::PhysicalDiagnosticsRequired>(),
+            }
+        {
+            let admission = client.acquire_preparation().await?;
+            return Box::pin(compile(
+                invocation,
+                admission,
+                cwd,
+                replay,
+                (mode, &key),
+                pool,
+            ))
+            .await;
+        }
+        let (result, key) = outcome?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
             mode,

@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
+    DiagnosticPolicy, NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
         PhysicalDiagnosticsRequired, PreparedResult, StagedResult, failed_output, prepare_result,
@@ -116,7 +116,7 @@ impl NativeNamespacePolicy {
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
-            exact_diagnostics: false,
+            diagnostics: DiagnosticPolicy::Unrestricted,
         }
     }
 
@@ -364,7 +364,7 @@ fn serve_result_bytes(
 pub struct ActionSubmission {
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
-    pub exact_diagnostics: bool,
+    pub diagnostics: DiagnosticPolicy,
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -380,14 +380,14 @@ pub async fn run_action(
     let ActionSubmission {
         spec,
         mode,
-        exact_diagnostics,
+        diagnostics,
         inputs,
         destinations,
         retained,
         native_descriptors,
     } = submission;
     let build_policy = NativeBuildPolicy {
-        exact_diagnostics,
+        diagnostics,
         ..policy.build_policy(mode)
     };
     ensure!(
@@ -490,7 +490,7 @@ fn run_inner(
                     send(stream, &ResultRequest::Finish, limit)?;
                     ensure!(
                         matches!(receive(stream, limit)?, Event::Done),
-                        "unexpected declined semantic receipt response"
+                        "unexpected declined compiler receipt response"
                     );
                     return Err(PhysicalDiagnosticsRequired.into());
                 }

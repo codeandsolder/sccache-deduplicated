@@ -28,6 +28,7 @@ pub(super) enum CPackagingPolicy {
     Full,
     Preprocessed,
     SourceReplay,
+    ExactSourceReplay,
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
 }
 
@@ -134,7 +135,9 @@ impl DeferredToolchain {
                 | Self::DirectDriver(_)
                 | Self::C(
                     _,
-                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay(_)
+                    CPackagingPolicy::SourceReplay
+                        | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::ProjectedSourceReplay(_)
                 )
         )
     }
@@ -165,7 +168,9 @@ impl DeferredToolchain {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
-                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay(_)
+                    CPackagingPolicy::SourceReplay
+                        | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::ProjectedSourceReplay(_)
                 ) || (matches!(policy, CPackagingPolicy::Preprocessed)
                     && !opaque);
                 let scope = if preprocessed {

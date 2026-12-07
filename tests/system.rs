@@ -1621,6 +1621,14 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             verify_native_serialized_coordinates,
         ),
         (
+            "serialized IR link and source contracts",
+            verify_native_ir_link_contracts,
+        ),
+        (
+            "serialized IR physical diagnostics",
+            verify_native_ir_diagnostics,
+        ),
+        (
             "content-validated Clang PCH",
             verify_clang_pch_content_validation,
         ),
@@ -2326,6 +2334,186 @@ fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow
         // The actual execution namespace must be identical across roots.
         assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
+    }
+    Ok(())
+}
+
+/// Exercise the delivered IR through a real linker. This is a compiler
+/// oracle, independent of the separately qualified managed link planner.
+fn link_ir_oracle(
+    compiler: &Path,
+    cwd: &Path,
+    expected: i32,
+    argument: Option<&Path>,
+) -> anyhow::Result<()> {
+    let mut link = Command::new(compiler);
+    link.current_dir(cwd)
+        .args(["-flto", "unit.o", "-o", "unit"]);
+    if compiler
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("clang"))
+    {
+        link.arg("-fuse-ld=lld");
+    }
+    link.assert().success();
+    let mut program = Command::new(cwd.join("unit"));
+    if let Some(argument) = argument {
+        program.arg(argument);
+    }
+    program.assert().code(expected);
+    Ok(())
+}
+
+fn verify_native_ir_link_contracts(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for (index, root_name, value) in [
+            (0, "ir-a", 42),
+            (1, "ir-b", 42),
+            (2, "ir-b", 42),
+            (3, "ir-b", 43),
+        ] {
+            let root = case.root.path().join(root_name);
+            let cwd = root.join("build");
+            let input = root.join("src/unit.c");
+            let includes = root.join("include");
+            for dir in [&cwd, &root.join("src"), &includes] {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(includes.join("value.h"), format!("#define VALUE {value}\n"))?;
+            fs::write(
+                &input,
+                r#"#include "value.h"
+int main(void) {
+    if (__builtin_strcmp(__FILE__, "src/unit.c")) return 101;
+    if (__builtin_strcmp(__builtin_FILE(), "src/unit.c")) return 102;
+    return VALUE;
+}
+"#,
+            )?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-O2", "-flto", "-MMD", "-MF", "unit.d", "-I"])
+                .arg(&includes)
+                .arg(format!("-fmacro-prefix-map={}/=", root.display()))
+                .arg("-c")
+                .arg(&input)
+                .args(["-o", "unit.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            objects.push(fs::read(cwd.join("unit.o"))?);
+            let depfile = fs::read_to_string(cwd.join("unit.d"))?;
+            assert!(depfile.contains(input.to_str().unwrap()), "{depfile}");
+            assert!(
+                depfile.contains(includes.join("value.h").to_str().unwrap()),
+                "{depfile}"
+            );
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
+                });
+            }
+            link_ir_oracle(&compiler, &cwd, value, None)?;
+        }
+        assert_eq!(objects[0], objects[1]);
+        assert_eq!(objects[1], objects[2]);
+        assert_ne!(objects[2], objects[3]);
+        verify_ir_unmapped_builtin(&compiler, case.root.path())?;
+    }
+    Ok(())
+}
+
+fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()> {
+    zero_stats();
+    for name in ["unmapped-ir-a", "unmapped-ir-b"] {
+        let cwd = root.join(name);
+        fs::create_dir_all(&cwd)?;
+        let input = cwd.join("unit.c");
+        fs::write(
+            &input,
+            r#"int main(int argc, char **argv) {
+    return argc != 2 || __builtin_strcmp(__builtin_FILE(), argv[1]);
+}
+"#,
+        )?;
+        sccache_command()
+            .arg(compiler)
+            .current_dir(&cwd)
+            .args(["-O2", "-flto", "-c"])
+            .arg(&input)
+            .args(["-o", "unit.o"])
+            .assert()
+            .success();
+        link_ir_oracle(compiler, &cwd, 0, Some(&input))?;
+    }
+    get_stats(|info| {
+        assert_eq!(2, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Ok(())
+}
+
+fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        for (name, client_side) in [
+            ("ir-warning-a", false),
+            ("ir-warning-b", true),
+            ("ir-warning-b", true),
+        ] {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("warning.c");
+            fs::write(&input, "int f(void) { int unused = 0; return 7; }\n")?;
+            let command = |fatal| {
+                let mut command = sccache_command();
+                command
+                    .arg(&compiler)
+                    .current_dir(&cwd)
+                    .args(["-g", "-O2", "-flto", "-Wall", "-c"])
+                    .arg(format!("-fmacro-prefix-map={}/=", cwd.display()))
+                    .arg(&input)
+                    .args(["-o", "warning.o"]);
+                if fatal {
+                    command.arg("-Werror");
+                }
+                if client_side {
+                    command
+                        .env("SCCACHE_CONF", &case.config)
+                        .env("SCCACHE_CLIENT_SIDE", "true");
+                }
+                command
+            };
+            let output = command(false).output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let diagnostics = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostics.contains(input.to_str().unwrap()),
+                "{diagnostics}"
+            );
+            assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+            let output = command(true).output()?;
+            assert!(!output.status.success());
+            let diagnostics = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostics.contains(input.to_str().unwrap()),
+                "{diagnostics}"
+            );
+            assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+        }
     }
     Ok(())
 }
