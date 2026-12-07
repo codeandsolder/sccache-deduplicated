@@ -160,7 +160,7 @@ impl NativeSessions {
                         Kind::Tree => status.tree += 1,
                     }
                     match session.phase {
-                        Phase::Pending(_) => status.pending += 1,
+                        Phase::Admitting(_) | Phase::Pending(_) => status.pending += 1,
                         Phase::Publishing(_) => status.publishing += 1,
                         Phase::Ready(_) => status.ready += 1,
                         Phase::Failed => status.failed += 1,

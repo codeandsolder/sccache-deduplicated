@@ -11,15 +11,14 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
 use crate::{
-    ActionKey, ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit,
-    OwnerMissEvidence, OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers,
-    ResultManifest, TreeId, TreeIngressTransport, TreeManifest,
+    ActionKey, BlobRef, ContentId, NativeStore, OwnerCompilePermit, OwnerMissEvidence,
+    OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest,
+    TreeId, TreeIngressTransport, TreeManifest,
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeReserveReply,
-        RecomputeReserveRequest, RecomputeWitness, ScheduleReply, Ticket, TreeRead,
-        WorkerAllocation,
+        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeWitness, ScheduleReply, Ticket,
+        TreeRead, WorkerAllocation,
     },
 };
 
@@ -337,6 +336,7 @@ impl Ready {
 }
 
 enum Phase {
+    Admitting(Option<tokio::sync::oneshot::Sender<()>>),
     Pending(Box<PendingAction>),
     Publishing(Option<ResultManifest>),
     Ready(Ready),
@@ -393,7 +393,8 @@ pub struct DeliveryReceipt {
 struct Session {
     /// A hit ticket is bound to the exact admitted action, never an arbitrary spec.
     hit_action: Option<ActionKey>,
-    recompute_replay: Option<(ContentId, Ticket)>,
+    admission_owner: Option<crate::PeerId>,
+    recompute_identity: Option<ContentId>,
     allocating: Option<Arc<AllocationIntent>>,
     allocation: Option<DelegatedAllocation>,
     expires: Instant,
@@ -706,12 +707,10 @@ impl NativeSessions {
         publisher: Publisher,
         phase: Phase,
         hit_action: Option<ActionKey>,
+        admission_owner: Option<crate::PeerId>,
     ) -> Result<Ticket> {
         let mut sessions = self.sessions()?;
-        ensure!(
-            sessions.len() < self.limits.max_sessions,
-            "native session capacity exceeded"
-        );
+        ensure!(sessions.len() < self.limits.max_sessions, NativeServiceBusy);
         let ticket = loop {
             let candidate = Ticket(rand::random());
             if !sessions.contains_key(&candidate) {
@@ -722,10 +721,15 @@ impl NativeSessions {
             ticket,
             Arc::new(Mutex::new(Session {
                 hit_action,
-                recompute_replay: None,
+                admission_owner,
+                recompute_identity: None,
                 allocating: None,
                 allocation: None,
-                expires: self.deadline(),
+                expires: if admission_owner.is_some() {
+                    Instant::now() + self.limits.idle_timeout.min(Duration::from_secs(30))
+                } else {
+                    self.deadline()
+                },
                 publisher,
                 kind,
                 phase,
@@ -909,81 +913,6 @@ impl NativeSessions {
         Ok(Some(input))
     }
 
-    /// Admit an action from verified manifest identities, without requiring
-    /// its entire content closure in the scheduler CAS.
-    ///
-    /// # Errors
-    /// Returns an error for invalid inputs, missing trees, capacity exhaustion
-    /// or storage failure.
-    pub async fn admit(
-        self: &Arc<Self>,
-        trace: Option<crate::wire::TraceContext>,
-        request: ActionRequest,
-        publisher: Publisher,
-        mode: ActionMode,
-        declared: BTreeMap<TreeId, TreeManifest>,
-    ) -> Result<AdmissionDecision> {
-        let result = self
-            .admit_inner(trace, request, publisher, mode, declared)
-            .await;
-        self.admission_counters
-            .record(result.as_ref().map(AdmissionDecision::reason));
-        result
-    }
-
-    async fn admit_inner(
-        self: &Arc<Self>,
-        trace: Option<crate::wire::TraceContext>,
-        request: ActionRequest,
-        publisher: Publisher,
-        mode: ActionMode,
-        declared: BTreeMap<TreeId, TreeManifest>,
-    ) -> Result<AdmissionDecision> {
-        self.reap()?;
-        let fingerprint = request.action_fingerprint()?;
-        let key = fingerprint.key()?;
-        let (reply, reason, owner_miss) = match self.results.admit(trace, fingerprint, mode).await?
-        {
-            OwnerAdmission::InFlight(producer) => (
-                NativeAdmission::InFlight { producer },
-                AdmissionReason::InFlight,
-                None,
-            ),
-            OwnerAdmission::Hit(lease) => {
-                request.validate_result(lease.manifest())?;
-                self.validate_result_limits(lease.manifest())?;
-                ensure!(lease.valid(), NativeLeaseRejected::Expired);
-                let manifest = lease.manifest().clone();
-                let ticket = self.register(
-                    Kind::Action,
-                    publisher,
-                    Phase::Ready(Ready::Result(Arc::new(lease))),
-                    Some(key),
-                )?;
-                (
-                    NativeAdmission::Hit { ticket, manifest },
-                    AdmissionReason::Hit,
-                    None,
-                )
-            }
-            OwnerAdmission::Compile(mut permit) => {
-                let owner_miss = permit.take_owner_miss();
-                let sessions = Arc::clone(self);
-                let (reply, reason) = tokio::task::spawn_blocking(move || {
-                    sessions.prepare_pending_action(request, publisher, declared, permit)
-                })
-                .await??;
-                (reply, reason, owner_miss)
-            }
-        };
-        Ok(AdmissionDecision {
-            action: key,
-            reply,
-            reason,
-            owner_miss,
-        })
-    }
-
     fn resolve_action_inputs(
         &self,
         request: &ActionRequest,
@@ -1013,57 +942,6 @@ impl NativeSessions {
         request.root.verify(composed.id()?)?;
         self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
         Ok(Ok(inputs))
-    }
-
-    fn prepare_pending_action(
-        &self,
-        request: ActionRequest,
-        publisher: Publisher,
-        declared: BTreeMap<TreeId, TreeManifest>,
-        permit: OwnerCompilePermit,
-    ) -> Result<(NativeAdmission, AdmissionReason)> {
-        let inputs = match self.resolve_action_inputs(&request, declared)? {
-            Ok(inputs) => inputs,
-            Err(trees) => {
-                return Ok((
-                    NativeAdmission::MissingInputs { trees },
-                    AdmissionReason::MissingInputs,
-                ));
-            }
-        };
-        let reason = AdmissionReason::Compile(permit.reason());
-        Ok((
-            self.register_pending_action(request, publisher, inputs, permit, None)?,
-            reason,
-        ))
-    }
-
-    fn register_pending_action(
-        &self,
-        request: ActionRequest,
-        publisher: Publisher,
-        inputs: BTreeMap<TreeId, Arc<InputManifest>>,
-        permit: OwnerCompilePermit,
-        recompute: Option<RecomputeConstraint>,
-    ) -> Result<NativeAdmission> {
-        let pending = PendingAction {
-            recompute,
-            request,
-            permit,
-            inputs,
-            inputs_staged: false,
-            demands: BTreeMap::new(),
-            unavailable: BTreeSet::new(),
-            origin: Arc::new(()),
-            result: None,
-        };
-        let ticket = self.register(
-            Kind::Action,
-            publisher,
-            Phase::Pending(Box::new(pending)),
-            None,
-        )?;
-        Ok(NativeAdmission::Compile { ticket })
     }
 
     /// Prepare a read-only comparison against a live hit. Exact missing
@@ -1155,137 +1033,6 @@ impl NativeSessions {
             }))
         })
         .await?
-    }
-
-    // The original hit owns at most one replay record. An exact retry after
-    // a lost reply returns the same still-live ticket, not another flight.
-    fn recompute_replay(&self, hit: Ticket, identity: ContentId) -> Result<Option<Ticket>> {
-        let session = self.get(hit)?;
-        let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, Publisher::Client)?;
-        let Some((previous, ticket)) = state.recompute_replay else {
-            return Ok(None);
-        };
-        if previous != identity {
-            return Ok(None);
-        }
-        let Ok(child) = self.get(ticket) else {
-            state.recompute_replay = None;
-            return Ok(None);
-        };
-        let mut child = Self::lock(&child)?;
-        if matches!(child.phase, Phase::Failed) || self.touch(&mut child).is_err() {
-            state.recompute_replay = None;
-            return Ok(None);
-        }
-        drop(child);
-        drop(state);
-        Ok(Some(ticket))
-    }
-
-    /// Revalidate the exact comparison and reserve an alternate computation
-    /// while retaining the original hit ticket. No wait on an active flight.
-    /// The subsequent placement transaction re-prices the selected worker.
-    ///
-    /// # Errors
-    /// Invalid quote, trace, hit or manifest; failed metadata/admission state.
-    pub async fn reserve_recompute(
-        self: &Arc<Self>,
-        reservation: RecomputeReserveRequest,
-        requester: crate::PeerId,
-    ) -> Result<RecomputeReserveReply> {
-        let started = Instant::now();
-        let identity = ContentId(crate::identity::typed_digest(
-            b"sccache-recompute-reservation-v1\0",
-            &(requester, &reservation),
-        )?);
-        if let Some(ticket) = self.recompute_replay(reservation.comparison.ticket, identity)? {
-            return Ok(RecomputeReserveReply::Reserved(ticket));
-        }
-        let RecomputeReserveRequest {
-            comparison,
-            quote,
-            max_cost,
-            trace,
-        } = reservation;
-        ensure!(
-            trace.is_none_or(crate::wire::TraceContext::valid),
-            "invalid recomputation trace context"
-        );
-        ensure!(
-            comparison.receiver.valid(),
-            "invalid client delivery telemetry"
-        );
-        if quote.cost >= max_cost || quote.worker == quote.witness.producer() {
-            return Ok(RecomputeReserveReply::Unavailable);
-        }
-        let request = comparison.spec.action_request()?;
-        let selection = DeliverySelection::new(&comparison.spec, comparison.selected)?;
-        let prepared = self
-            .prepare_recompute_quote(
-                comparison.ticket,
-                request.clone(),
-                selection.outputs,
-                comparison.missing,
-                comparison.declared,
-            )
-            .await?;
-        let prepared = match prepared {
-            RecomputePreparation::Ready(prepared) => prepared,
-            RecomputePreparation::MissingInputs { trees } => {
-                return Ok(RecomputeReserveReply::MissingInputs { trees });
-            }
-            RecomputePreparation::Unavailable => return Ok(RecomputeReserveReply::Unavailable),
-        };
-        if prepared.witness != quote.witness {
-            return Ok(RecomputeReserveReply::Unavailable);
-        }
-        let Some(permit) = self
-            .results
-            .reserve_recompute(
-                trace,
-                request.action_fingerprint()?,
-                quote.witness,
-                quote.worker,
-            )
-            .await?
-        else {
-            return Ok(self.recompute_replay(comparison.ticket, identity)?.map_or(
-                RecomputeReserveReply::Unavailable,
-                RecomputeReserveReply::Reserved,
-            ));
-        };
-        // Serialize the final registration with hit close and replay lookup.
-        // Reaping uses try_lock and never waits on the session under the map lock.
-        let session = self.get(comparison.ticket)?;
-        let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, Publisher::Client)?;
-        let Some(deadline) = started
-            .checked_add(max_cost)
-            .filter(|deadline| *deadline > Instant::now())
-        else {
-            return Ok(RecomputeReserveReply::Unavailable);
-        };
-        let constraint = RecomputeConstraint {
-            worker: quote.worker,
-            requester,
-            profile: selection.profile,
-            deadline,
-            remote_fraction: prepared.remote_fraction,
-        };
-        let NativeAdmission::Compile { ticket } = self.register_pending_action(
-            request,
-            Publisher::Client,
-            prepared.inputs,
-            permit,
-            Some(constraint),
-        )?
-        else {
-            unreachable!("register_pending_action always returns a compile ticket");
-        };
-        state.recompute_replay = Some((identity, ticket));
-        drop(state);
-        Ok(RecomputeReserveReply::Reserved(ticket))
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -1598,6 +1345,7 @@ impl NativeSessions {
                 package_offers: BTreeMap::new(),
             }))),
             None,
+            None,
         )?;
         Ok(TreeRead { ticket, manifest })
     }
@@ -1778,7 +1526,7 @@ impl NativeSessions {
                 ensure!(pending.result.is_some(), "missing result declaration");
             }
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
-            Phase::Failed => bail!("native session cannot commit"),
+            Phase::Admitting(_) | Phase::Failed => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =
@@ -1876,6 +1624,7 @@ impl NativeSessions {
                 NativeStatus::Ready(lease.manifest().clone())
             }
             Phase::Ready(Ready::Tree(_)) => bail!("native action has a tree result"),
+            Phase::Admitting(_) => bail!("native admission is not complete"),
             Phase::Failed => NativeStatus::Failed,
         })
     }
@@ -2438,10 +2187,18 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
+        self.close_checked(ticket, |state| self.authorize_reader(state, reader))
+    }
+
+    fn close_checked(
+        &self,
+        ticket: Ticket,
+        authorize: impl FnOnce(&mut Session) -> Result<()>,
+    ) -> Result<()> {
         let session = self.get(ticket)?;
         let previous = {
             let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
+            authorize(&mut state)?;
             ensure!(
                 !matches!(state.phase, Phase::Publishing(_)),
                 "native publication in progress"
@@ -2475,6 +2232,7 @@ impl NativeSessions {
     }
 }
 
+mod admission;
 mod live;
 mod retention;
 mod telemetry;

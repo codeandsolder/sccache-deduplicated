@@ -1,0 +1,383 @@
+//! An admission reservation has a caller-known ticket before any expensive
+//! owner lookup or single-flight acquisition. Only its active claim may
+//! publish the final session; cancellation or expiry destroys that claim's
+//! authority even if a blocking preparation job is still unwinding.
+
+use super::*;
+use crate::{
+    ActionMode, OwnerAdmission,
+    wire::{RecomputeReserveReply, RecomputeReserveRequest},
+};
+use tokio::sync::oneshot;
+
+struct Claim {
+    session: SharedSession,
+    ticket: Ticket,
+    idle_timeout: Duration,
+}
+
+impl Claim {
+    fn publish(
+        &self,
+        phase: Phase,
+        hit_action: Option<ActionKey>,
+        recompute_identity: Option<ContentId>,
+    ) -> Result<()> {
+        let mut state = NativeSessions::lock(&self.session)?;
+        ensure!(
+            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
+            NativeLeaseRejected::Expired
+        );
+        state.hit_action = hit_action;
+        state.recompute_identity = recompute_identity;
+        state.expires = Instant::now() + self.idle_timeout;
+        state.phase = phase;
+        drop(state);
+        Ok(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.session.lock()
+            && let Phase::Admitting(attempt) = &mut state.phase
+        {
+            attempt.take();
+        }
+    }
+}
+
+impl NativeSessions {
+    /// Reserve a bounded, initially inert admission ticket for this peer.
+    /// No compile permit, worker lease or result lookup is started.
+    /// # Errors
+    /// The session capacity is exhausted or its state is unavailable.
+    pub fn open_admission(&self, owner: crate::PeerId) -> Result<Ticket> {
+        self.reap()?;
+        self.register(
+            Kind::Action,
+            Publisher::Client,
+            Phase::Admitting(None),
+            None,
+            Some(owner),
+        )
+    }
+
+    /// Cancel an admission by its already known, authenticated ticket.
+    /// Unknown tickets are already released; a late admission cannot recreate one.
+    /// # Errors
+    /// The ticket belongs to another peer, publication has begun, or state is unavailable.
+    pub fn cancel_admission(&self, ticket: Ticket, owner: crate::PeerId) -> Result<()> {
+        match self.close_checked(ticket, |state| {
+            ensure!(
+                state.admission_owner == Some(owner),
+                NativeLeaseRejected::Unauthorized
+            );
+            Ok(())
+        }) {
+            Err(error)
+                if error.downcast_ref::<NativeLeaseRejected>()
+                    == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn claim_admission(
+        &self,
+        ticket: Ticket,
+        owner: crate::PeerId,
+    ) -> Result<(Claim, oneshot::Receiver<()>)> {
+        let session = self.get(ticket)?;
+        let (sender, cancelled) = oneshot::channel();
+        {
+            let mut state = Self::lock(&session)?;
+            ensure!(
+                state.admission_owner == Some(owner),
+                NativeLeaseRejected::Unauthorized
+            );
+            ensure!(state.expires > Instant::now(), NativeLeaseRejected::Expired);
+            let Phase::Admitting(attempt) = &mut state.phase else {
+                bail!("native admission ticket already used");
+            };
+            ensure!(attempt.is_none(), NativeServiceBusy);
+            *attempt = Some(sender);
+            state.expires = self.deadline();
+        }
+        Ok((
+            Claim {
+                session,
+                ticket,
+                idle_timeout: self.limits.idle_timeout,
+            },
+            cancelled,
+        ))
+    }
+
+    /// Admit an action using the caller's existing reservation. Nonterminal
+    /// input/producer replies leave the reservation available for another attempt.
+    /// # Errors
+    /// Invalid or expired reservation, invalid inputs or storage failure.
+    pub async fn admit(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        owner: crate::PeerId,
+        trace: Option<crate::wire::TraceContext>,
+        request: ActionRequest,
+        mode: ActionMode,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<AdmissionDecision> {
+        let (claim, cancelled) = self.claim_admission(ticket, owner)?;
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
+            result = Box::pin(self.admit_inner(&claim, trace, request, mode, declared)) => result,
+        };
+        self.admission_counters
+            .record(result.as_ref().map(AdmissionDecision::reason));
+        result
+    }
+
+    async fn admit_inner(
+        self: &Arc<Self>,
+        claim: &Claim,
+        trace: Option<crate::wire::TraceContext>,
+        request: ActionRequest,
+        mode: ActionMode,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<AdmissionDecision> {
+        let fingerprint = request.action_fingerprint()?;
+        let key = fingerprint.key()?;
+        let (reply, reason, owner_miss) = match self.results.admit(trace, fingerprint, mode).await?
+        {
+            OwnerAdmission::InFlight(producer) => (
+                NativeAdmission::InFlight { producer },
+                AdmissionReason::InFlight,
+                None,
+            ),
+            OwnerAdmission::Hit(lease) => {
+                request.validate_result(lease.manifest())?;
+                self.validate_result_limits(lease.manifest())?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                let manifest = lease.manifest().clone();
+                claim.publish(
+                    Phase::Ready(Ready::Result(Arc::new(lease))),
+                    Some(key),
+                    None,
+                )?;
+                (
+                    NativeAdmission::Hit {
+                        ticket: claim.ticket,
+                        manifest,
+                    },
+                    AdmissionReason::Hit,
+                    None,
+                )
+            }
+            OwnerAdmission::Compile(mut permit) => {
+                let owner_miss = permit.take_owner_miss();
+                let sessions = Arc::clone(self);
+                let reason = AdmissionReason::Compile(permit.reason());
+                let prepared = tokio::task::spawn_blocking(move || {
+                    match sessions.resolve_action_inputs(&request, declared)? {
+                        Ok(inputs) => Ok::<_, anyhow::Error>(Ok(pending_action(
+                            request, inputs, permit, None,
+                        ))),
+                        Err(trees) => Ok(Err(trees)),
+                    }
+                })
+                .await??;
+                match prepared {
+                    Ok(pending) => {
+                        claim.publish(pending, None, None)?;
+                        (
+                            NativeAdmission::Compile {
+                                ticket: claim.ticket,
+                            },
+                            reason,
+                            owner_miss,
+                        )
+                    }
+                    Err(trees) => (
+                        NativeAdmission::MissingInputs { trees },
+                        AdmissionReason::MissingInputs,
+                        owner_miss,
+                    ),
+                }
+            }
+        };
+        Ok(AdmissionDecision {
+            action: key,
+            reply,
+            reason,
+            owner_miss,
+        })
+    }
+
+    // Replay belongs to the exact child reservation, not the original hit.
+    fn recompute_replay(
+        &self,
+        ticket: Ticket,
+        owner: crate::PeerId,
+        identity: ContentId,
+    ) -> Result<bool> {
+        let session = self.get(ticket)?;
+        let mut state = Self::lock(&session)?;
+        ensure!(
+            state.admission_owner == Some(owner),
+            NativeLeaseRejected::Unauthorized
+        );
+        if matches!(state.phase, Phase::Admitting(_)) {
+            return Ok(false);
+        }
+        ensure!(
+            state.recompute_identity == Some(identity),
+            "native admission replay differs"
+        );
+        ensure!(
+            !matches!(state.phase, Phase::Failed),
+            NativeLeaseRejected::Expired
+        );
+        self.touch(&mut state)?;
+        Ok(true)
+    }
+
+    /// Reserve the exact quoted alternate on an already known child ticket.
+    /// The original hit remains independent and available to the caller.
+    /// # Errors
+    /// Invalid or expired reservation, changed comparison or storage failure.
+    pub async fn reserve_recompute(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        reservation: RecomputeReserveRequest,
+        requester: crate::PeerId,
+    ) -> Result<RecomputeReserveReply> {
+        let identity = ContentId(crate::identity::typed_digest(
+            b"sccache-recompute-reservation-v1\0",
+            &(requester, &reservation),
+        )?);
+        if self.recompute_replay(ticket, requester, identity)? {
+            return Ok(RecomputeReserveReply::Reserved(ticket));
+        }
+        ensure!(
+            ticket != reservation.comparison.ticket,
+            "alternate must own a distinct ticket"
+        );
+        let (claim, cancelled) = self.claim_admission(ticket, requester)?;
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
+            result = Box::pin(self.reserve_recompute_inner(&claim, reservation, requester, identity)) => result,
+        }
+    }
+
+    async fn reserve_recompute_inner(
+        self: &Arc<Self>,
+        claim: &Claim,
+        reservation: RecomputeReserveRequest,
+        requester: crate::PeerId,
+        identity: ContentId,
+    ) -> Result<RecomputeReserveReply> {
+        let started = Instant::now();
+        let RecomputeReserveRequest {
+            comparison,
+            quote,
+            max_cost,
+            trace,
+        } = reservation;
+        ensure!(
+            trace.is_none_or(crate::wire::TraceContext::valid),
+            "invalid recomputation trace context"
+        );
+        ensure!(
+            comparison.receiver.valid(),
+            "invalid client delivery telemetry"
+        );
+        if quote.cost >= max_cost || quote.worker == quote.witness.producer() {
+            return Ok(RecomputeReserveReply::Unavailable);
+        }
+        let request = comparison.spec.action_request()?;
+        let selection = DeliverySelection::new(&comparison.spec, comparison.selected)?;
+        let prepared = self
+            .prepare_recompute_quote(
+                comparison.ticket,
+                request.clone(),
+                selection.outputs,
+                comparison.missing,
+                comparison.declared,
+            )
+            .await?;
+        let prepared = match prepared {
+            RecomputePreparation::Ready(prepared) => prepared,
+            RecomputePreparation::MissingInputs { trees } => {
+                return Ok(RecomputeReserveReply::MissingInputs { trees });
+            }
+            RecomputePreparation::Unavailable => return Ok(RecomputeReserveReply::Unavailable),
+        };
+        if prepared.witness != quote.witness {
+            return Ok(RecomputeReserveReply::Unavailable);
+        }
+        let Some(permit) = self
+            .results
+            .reserve_recompute(
+                trace,
+                request.action_fingerprint()?,
+                quote.witness,
+                quote.worker,
+            )
+            .await?
+        else {
+            return Ok(RecomputeReserveReply::Unavailable);
+        };
+        // Keep the original hit live until the child commits. No map lock is
+        // held while locking either session; the child is a distinct ticket.
+        let session = self.get(comparison.ticket)?;
+        let mut state = Self::lock(&session)?;
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        ensure!(
+            matches!(state.phase, Phase::Ready(Ready::Result(_))),
+            NativeLeaseRejected::Expired
+        );
+        let Some(deadline) = started
+            .checked_add(max_cost)
+            .filter(|deadline| *deadline > Instant::now())
+        else {
+            return Ok(RecomputeReserveReply::Unavailable);
+        };
+        let constraint = RecomputeConstraint {
+            worker: quote.worker,
+            requester,
+            profile: selection.profile,
+            deadline,
+            remote_fraction: prepared.remote_fraction,
+        };
+        claim.publish(
+            pending_action(request, prepared.inputs, permit, Some(constraint)),
+            None,
+            Some(identity),
+        )?;
+        drop(state);
+        Ok(RecomputeReserveReply::Reserved(claim.ticket))
+    }
+}
+
+fn pending_action(
+    request: ActionRequest,
+    inputs: ResolvedInputs,
+    permit: OwnerCompilePermit,
+    recompute: Option<RecomputeConstraint>,
+) -> Phase {
+    Phase::Pending(Box::new(PendingAction {
+        recompute,
+        request,
+        permit,
+        inputs,
+        inputs_staged: false,
+        demands: BTreeMap::new(),
+        unavailable: BTreeSet::new(),
+        origin: Arc::new(()),
+        result: None,
+    }))
+}

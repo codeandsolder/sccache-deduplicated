@@ -1,4 +1,5 @@
 use super::*;
+use crate::ActionMode;
 use crate::{
     ActionFingerprint, Artifact, BlobEncoding, ContentId, Eviction, ExecutionRoot, PackageIdentity,
     TreeMetadata, TreeRecipe, TreeTimestamp,
@@ -176,10 +177,22 @@ impl TestService {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        run(self
+        let owner = crate::PeerId::from_digest([3; 32]);
+        let ticket = self.sessions.open_admission(owner)?;
+        let result = run(self
             .sessions
-            .admit(trace, request, publisher, mode, declared))
-        .map(AdmissionDecision::into_reply)
+            .admit(ticket, owner, trace, request, mode, declared))
+        .map(AdmissionDecision::into_reply);
+        if matches!(
+            &result,
+            Ok(NativeAdmission::Hit { .. } | NativeAdmission::Compile { .. })
+        ) {
+            // In-process fixture directly assigns the simulated worker.
+            NativeSessions::lock(&self.sessions.get(ticket)?)?.publisher = publisher;
+        } else {
+            self.sessions.cancel_admission(ticket, owner)?;
+        }
+        result
     }
     fn commit(&self, ticket: Ticket, publisher: Publisher) -> Result<ResultManifest> {
         run(self.sessions.commit_async(ticket, publisher))
@@ -1595,6 +1608,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
             package_offers: BTreeMap::new(),
         }))),
         None,
+        None,
     )?;
     let archive = BlobRef {
         id: ContentId::of(&archive_bytes),
@@ -2365,11 +2379,133 @@ fn test_peer(value: u8) -> crate::PeerId {
     crate::PeerId::from_digest([value; 32])
 }
 
+#[tokio::test]
+async fn cancelled_reservation_rejects_late_admission_and_wrong_owner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slot = service.open_admission(owner)?;
+    assert_eq!(
+        service
+            .cancel_admission(slot, test_peer(4))
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Unauthorized)
+    );
+    service.cancel_admission(slot, owner)?;
+    service.cancel_admission(slot, owner)?;
+    let error = service
+        .sessions
+        .admit(
+            slot,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    assert_eq!(
+        service
+            .telemetry()?
+            .tickets
+            .context("ticket snapshot")?
+            .registered,
+        0
+    );
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignored_admission_receipt_is_released_by_known_ticket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slot = service.open_admission(owner)?;
+    let reply = service
+        .sessions
+        .admit(
+            slot,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(reply.reply(), &NativeAdmission::Compile { ticket: slot });
+    // The transport can lose that reply; the caller already knows slot.
+    drop(reply);
+    service.cancel_admission(slot, owner)?;
+    let next = service.open_admission(owner)?;
+    let reply = service
+        .sessions
+        .admit(
+            next,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(reply.reply(), &NativeAdmission::Compile { ticket: next });
+    service.cancel_admission(next, owner)?;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_and_expired_admission_reservations_release_capacity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let slots = (0..service.limits.max_sessions)
+        .map(|_| service.open_admission(owner))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        service
+            .open_admission(owner)
+            .unwrap_err()
+            .is::<NativeServiceBusy>()
+    );
+    for slot in &slots {
+        NativeSessions::lock(&service.get(*slot)?)?.expires = Instant::now();
+    }
+    assert_eq!(service.reap()?, slots.len());
+    let fresh = service.open_admission(owner)?;
+    let error = service
+        .sessions
+        .admit(
+            slots[0],
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    service.cancel_admission(fresh, owner)?;
+    drop(service);
+    Ok(())
+}
+
 #[test]
 fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let service = service(temp.path())?;
-    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed, None)?;
+    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed, None, None)?;
     let shared = service.get(ticket)?;
     let state = NativeSessions::lock(&shared)?;
     let original_expiry = state.expires;

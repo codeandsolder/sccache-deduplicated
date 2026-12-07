@@ -26,7 +26,7 @@ use crate::build_runtime::{
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
-        RecomputeReserveReply, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
+        RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
     },
 };
 
@@ -398,14 +398,9 @@ impl<'a> Delivery<'a> {
             max_cost,
             trace: self.pin.trace,
         };
-        let reply: Result<RecomputeReserveReply> = client.control_receipt(
-            "reserve_recompute",
-            &reservation,
-            max_cost.saturating_sub(quote.cost),
-        );
-        let ticket = match reply {
-            Ok(RecomputeReserveReply::Reserved(ticket)) => ticket,
-            Ok(_) => return Ok(None),
+        let ticket = match client.reserve_alternate(reservation) {
+            Ok(Some(ticket)) => ticket,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 debug!("optional alternate reservation unavailable: {error:#}");
                 return Ok(None);
@@ -846,6 +841,7 @@ impl NativeCacheClient {
         let mut declared = BTreeMap::new();
         let trace = inputs.trace_context();
         let mut waiting = None;
+        let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
 
         loop {
             self.check_action()?;
@@ -853,12 +849,19 @@ impl NativeCacheClient {
                 start.elapsed() < policy.timeout,
                 "native admission timed out"
             );
-            let admission = self.admit(trace, spec, mode, &declared)?;
+            let admission = reservation.admit(trace, spec, mode, &declared)?;
             let resumed =
                 !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
             match admission {
                 NativeAdmission::Hit { ticket, manifest } => {
-                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
+                    let pin = self.admission_pin(
+                        &mut reservation,
+                        ticket,
+                        trace,
+                        selected,
+                        resumed,
+                        inputs,
+                    )?;
                     ensure!(
                         mode == ActionMode::Reuse,
                         "forced execution returned a cache hit"
@@ -867,6 +870,7 @@ impl NativeCacheClient {
                         // Reject the receipt before any output staging or transfer.
                         drop(pin);
                         mode = ActionMode::Refresh;
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
                         continue;
                     }
                     return Ok(Outcome::Ready {
@@ -919,12 +923,20 @@ impl NativeCacheClient {
                     }
                 }
                 NativeAdmission::Compile { ticket } => {
-                    let pin = self.admission_pin(ticket, trace, selected, resumed, inputs)?;
+                    let pin = self.admission_pin(
+                        &mut reservation,
+                        ticket,
+                        trace,
+                        selected,
+                        resumed,
+                        inputs,
+                    )?;
                     if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
                         drop(pin);
                         mode = ActionMode::Refresh;
+                        reservation = super::admission::Reservation::open(self, self.timeout)?;
                         continue;
                     }
                     let effective = NativeBuildPolicy { mode, ..*policy };
@@ -936,12 +948,14 @@ impl NativeCacheClient {
 
     fn admission_pin(
         &self,
+        reservation: &mut super::admission::Reservation<'_>,
         ticket: Ticket,
         trace: Option<TraceContext>,
         selected: &BTreeSet<String>,
         resumed: bool,
         inputs: &mut impl InputProvider,
     ) -> Result<Pin<'_>> {
+        reservation.transfer(ticket)?;
         let pin = Pin {
             client: self,
             ticket,
