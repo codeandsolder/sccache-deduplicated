@@ -29,16 +29,10 @@ enum Action {
         test: bool,
         metadata: bool,
         script: bool,
-        tag: String,
-        profile: Profile,
     },
     Script {
         unit: usize,
         compiler: usize,
-        stdout: PathBuf,
-        stderr: PathBuf,
-        out: PathBuf,
-        result: OnceLock<Box<ScriptOutput>>,
     },
     Publish {
         compiler: usize,
@@ -153,6 +147,14 @@ struct Node {
 
 type SelectedTarget = (usize, usize, usize, bool);
 
+/// Concrete execution state belongs only to actions in the selected closure.
+struct ScriptState {
+    stdout: PathBuf,
+    stderr: PathBuf,
+    out: PathBuf,
+    result: OnceLock<Box<ScriptOutput>>,
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FilenameSignature {
     host: bool,
@@ -167,6 +169,9 @@ pub struct Planner<'a> {
     toolchain: &'a Toolchain,
     options: &'a PlanOptions,
     profiles: ProfileResolver,
+    effective_profiles: BTreeMap<(usize, bool), Profile>,
+    compiler_tags: BTreeMap<usize, String>,
+    script_states: BTreeMap<usize, ScriptState>,
     intermediate: PathBuf,
     final_root: PathBuf,
     nodes: Vec<Node>,
@@ -203,7 +208,7 @@ impl<'a> SelectedPlan<'a> {
     pub fn lower(mut self) -> Result<(Planner<'a>, BuildGraph)> {
         self.planner.resolve_companions(&self.readiness)?;
         self.planner.lower_outputs(&self.readiness)?;
-        self.planner.resolve_lto(&self.readiness);
+        self.planner.resolve_lto(&self.readiness)?;
         Ok((self.planner, self.readiness))
     }
 }
@@ -302,6 +307,9 @@ impl<'a> Planner<'a> {
             toolchain,
             options,
             profiles: ProfileResolver::new(&workspace.document, settings, options.profile_name())?,
+            effective_profiles: BTreeMap::new(),
+            compiler_tags: BTreeMap::new(),
+            script_states: BTreeMap::new(),
             intermediate,
             final_root,
             nodes: Vec::new(),
@@ -396,7 +404,26 @@ impl<'a> Planner<'a> {
             .join("deps")
     }
 
-    fn profile(&self, unit: usize, script: bool) -> Result<Profile> {
+    fn profile_key(&self, unit: usize, script: bool) -> (usize, bool) {
+        (self.graph.units[unit].package, self.host(unit, script))
+    }
+
+    fn profile(&self, unit: usize, script: bool) -> Result<&Profile> {
+        self.effective_profiles
+            .get(&self.profile_key(unit, script))
+            .context("missing effective profile for selected action")
+    }
+
+    fn cache_profile(&mut self, unit: usize, script: bool) -> Result<()> {
+        let key = self.profile_key(unit, script);
+        if !self.effective_profiles.contains_key(&key) {
+            let profile = self.resolve_profile(unit, script)?;
+            self.effective_profiles.insert(key, profile);
+        }
+        Ok(())
+    }
+
+    fn resolve_profile(&self, unit: usize, script: bool) -> Result<Profile> {
         let manifest = self.unit_manifest(unit);
         let mut profile = self.profiles.resolve(
             manifest,
@@ -468,13 +495,11 @@ impl<'a> Planner<'a> {
         Ok(blake3::hash(&key).to_hex()[..24].to_owned())
     }
 
-    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> Result<usize> {
+    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> usize {
         let manifest = self.unit_manifest(unit);
-        let target_spec = manifest.targets[target].clone();
+        let target_spec = &manifest.targets[target];
         let host = self.host(unit, script);
         let metadata = !host && matches!(self.options.mode, Mode::Check | Mode::Clippy);
-        let profile = self.profile(unit, script)?;
-        let tag = self.compile_tag(unit, &target_spec, test, metadata, host, &profile)?;
         let label = format!(
             "{} {} ({})",
             manifest.package.name,
@@ -497,14 +522,12 @@ impl<'a> Planner<'a> {
                 test,
                 metadata,
                 script,
-                tag,
-                profile,
             },
             deps: BTreeSet::new(),
             outputs: Vec::new(),
             label,
         });
-        Ok(index)
+        index
     }
 
     fn naming_signature(
@@ -526,15 +549,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn compiler_outputs(&mut self, index: usize) -> Result<Vec<PathBuf>> {
+    fn compiler_outputs(&mut self, index: usize, tag: &str) -> Result<Vec<PathBuf>> {
         let Action::Compile {
             unit,
             target,
             test,
             metadata,
             script,
-            ref tag,
-            ..
         } = self.nodes[index].action
         else {
             bail!("not a compile action");
@@ -569,7 +590,7 @@ impl<'a> Planner<'a> {
     }
 
     fn allocate(&mut self) -> Result<()> {
-        self.allocate_dependency_units()?;
+        self.allocate_dependency_units();
         if self.options.mode == Mode::Doc {
             return self.allocate_docs();
         }
@@ -592,7 +613,7 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn allocate_dependency_units(&mut self) -> Result<()> {
+    fn allocate_dependency_units(&mut self) {
         for unit in 0..self.graph.units.len() {
             let manifest = self.unit_manifest(unit);
             let library = manifest
@@ -604,36 +625,21 @@ impl<'a> Planner<'a> {
                 .iter()
                 .position(|t| t.kind == TargetKind::BuildScript);
             if let Some(target) = library {
-                self.libraries[unit] = Some(self.compile(unit, target, false, false)?);
+                self.libraries[unit] = Some(self.compile(unit, target, false, false));
             }
             if let Some(target) = script {
-                let compiler = self.compile(unit, target, false, true)?;
-                let Action::Compile { tag, .. } = &self.nodes[compiler].action else {
-                    bail!("invalid build script compile action")
-                };
-                let directory = self.intermediate.join("scripts").join(tag);
-                let stdout = directory.join("stdout");
-                let stderr = directory.join("stderr");
-                let out = directory.join("out");
+                let compiler = self.compile(unit, target, false, true);
                 let index = self.nodes.len();
                 let label = format!("{} build script run", self.unit_manifest(unit).package.name);
                 self.nodes.push(Node {
-                    action: Action::Script {
-                        unit,
-                        compiler,
-                        stdout: stdout.clone(),
-                        stderr: stderr.clone(),
-                        out,
-                        result: OnceLock::new(),
-                    },
+                    action: Action::Script { unit, compiler },
                     deps: BTreeSet::from([compiler]),
-                    outputs: vec![stdout, stderr],
+                    outputs: Vec::new(),
                     label,
                 });
                 self.scripts[unit] = Some(index);
             }
         }
-        Ok(())
     }
 
     fn selects(&self, unit: usize, target: &Target) -> bool {
@@ -669,7 +675,7 @@ impl<'a> Planner<'a> {
             }
             let selected = self.selects(unit, target);
             if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
-                let compiled = self.compile(unit, index, false, false)?;
+                let compiled = self.compile(unit, index, false, false);
                 let Action::Compile { metadata, .. } = self.nodes[compiled].action else {
                     bail!("invalid binary compile action")
                 };
@@ -728,7 +734,7 @@ impl<'a> Planner<'a> {
                     } else if target.kind == TargetKind::Binary && !test_mode {
                         self.binaries[unit][&target.name]
                     } else {
-                        self.compile(unit, index, test_mode, false)?
+                        self.compile(unit, index, test_mode, false)
                     };
                     roots.push((unit, index, compiled, test_mode));
                 }
@@ -738,7 +744,7 @@ impl<'a> Planner<'a> {
                     && !harness_target
                     && matches!(target.kind, TargetKind::Library | TargetKind::Binary)
                 {
-                    let compiled = self.compile(unit, index, true, false)?;
+                    let compiled = self.compile(unit, index, true, false);
                     roots.push((unit, index, compiled, true));
                 }
             }
@@ -806,13 +812,12 @@ impl<'a> Planner<'a> {
             test,
             script,
             metadata,
-            ref tag,
-            ..
         } = self.nodes[compiler].action
         else {
             bail!("publication requires a compiler action");
         };
         ensure!(!metadata, "metadata-only action cannot publish artifacts");
+        let tag = self.compiler_tag(compiler)?;
         let spec = self.target(unit, target);
         let directory = if test {
             self.final_root.join("tests")
@@ -831,7 +836,7 @@ impl<'a> Planner<'a> {
         } else {
             crate_name(&spec.name)
         };
-        Ok(directory.join(pattern.render(&name, test.then_some(tag.as_str()))))
+        Ok(directory.join(pattern.render(&name, test.then_some(tag))))
     }
 
     fn binary_destination(&self, compiler: usize) -> Result<PathBuf> {
@@ -1039,11 +1044,64 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn compiler_tag(&self, index: usize) -> Result<&str> {
+        self.compiler_tags
+            .get(&index)
+            .map(String::as_str)
+            .context("compiler action has not been lowered")
+    }
+
+    fn lower_compiler(&mut self, index: usize) -> Result<Vec<PathBuf>> {
+        let Action::Compile {
+            unit,
+            target,
+            test,
+            metadata,
+            script,
+        } = self.nodes[index].action
+        else {
+            bail!("not a compile action");
+        };
+        self.cache_profile(unit, script)?;
+        let tag = self.compile_tag(
+            unit,
+            self.target(unit, target),
+            test,
+            metadata,
+            self.host(unit, script),
+            self.profile(unit, script)?,
+        )?;
+        let outputs = self.compiler_outputs(index, &tag)?;
+        self.compiler_tags.insert(index, tag);
+        Ok(outputs)
+    }
+
+    fn lower_script(&mut self, unit: usize, compiler: usize) -> Result<Vec<PathBuf>> {
+        self.cache_profile(unit, false)?;
+        let directory = self
+            .intermediate
+            .join("scripts")
+            .join(self.compiler_tag(compiler)?);
+        let state = ScriptState {
+            stdout: directory.join("stdout"),
+            stderr: directory.join("stderr"),
+            out: directory.join("out"),
+            result: OnceLock::new(),
+        };
+        let outputs = vec![state.stdout.clone(), state.stderr.clone()];
+        ensure!(
+            self.script_states.insert(unit, state).is_none(),
+            "duplicate script action for unit {unit}"
+        );
+        Ok(outputs)
+    }
+
     fn lower_outputs(&mut self, readiness: &BuildGraph) -> Result<()> {
         // Predecessors before consumers; only selected compiler actions query names.
         for index in readiness.reverse_topological().rev() {
             let outputs = match self.nodes[index].action {
-                Action::Compile { .. } => self.compiler_outputs(index)?,
+                Action::Compile { .. } => self.lower_compiler(index)?,
+                Action::Script { unit, compiler } => self.lower_script(unit, compiler)?,
                 Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len())
                     .map(|ordinal| self.publication_destination(compiler, ordinal))
                     .collect::<Result<_>>()?,
@@ -1064,7 +1122,7 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn resolve_lto(&mut self, readiness: &BuildGraph) {
+    fn resolve_lto(&mut self, readiness: &BuildGraph) -> Result<()> {
         let mut demand = vec![0_u8; self.nodes.len()];
         let mut policies = vec![LtoPolicy::Object; self.nodes.len()];
         for index in readiness.reverse_topological() {
@@ -1074,13 +1132,12 @@ impl<'a> Planner<'a> {
                 target,
                 test,
                 script,
-                profile,
                 ..
             } = &node.action
             {
                 let types = &self.target(*unit, *target).crate_types;
                 let policy = choose_lto(
-                    profile,
+                    self.profile(*unit, *script)?,
                     self.host(*unit, *script),
                     *test,
                     types,
@@ -1102,6 +1159,7 @@ impl<'a> Planner<'a> {
             }
         }
         self.lto = policies;
+        Ok(())
     }
 
     fn build_graph(&self) -> Result<BuildGraph> {
@@ -1134,27 +1192,31 @@ impl<'a> Planner<'a> {
         self.active_count == 0
     }
 
+    fn script_state(&self, unit: usize) -> Result<&ScriptState> {
+        self.script_states
+            .get(&unit)
+            .context("build script action has not been lowered")
+    }
+
     fn script_out(&self, unit: usize) -> Option<&Path> {
-        let node = self.scripts[unit]?;
-        match &self.nodes[node].action {
-            Action::Script { out, .. } => Some(out),
-            _ => None,
-        }
+        self.script_states
+            .get(&unit)
+            .map(|state| state.out.as_path())
     }
 
     fn script_result(&self, unit: usize) -> Result<Option<&ScriptOutput>> {
-        let Some(node) = self.scripts[unit] else {
+        if self.scripts[unit].is_none() {
             return Ok(None);
-        };
-        let Action::Script { result, .. } = &self.nodes[node].action else {
-            bail!("invalid script action")
-        };
-        Ok(Some(result.get().map(Box::as_ref).with_context(|| {
-            format!(
-                "build script for {} has not completed",
-                self.unit_manifest(unit).package.name
-            )
-        })?))
+        }
+        let state = self.script_state(unit)?;
+        Ok(Some(state.result.get().map(Box::as_ref).with_context(
+            || {
+                format!(
+                    "build script for {} has not completed",
+                    self.unit_manifest(unit).package.name
+                )
+            },
+        )?))
     }
 
     fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
@@ -1331,16 +1393,14 @@ impl<'a> Planner<'a> {
         Ok(result)
     }
 
-    fn compile_action(&self, action: &Action, lto: &LtoPolicy) -> Result<PlanAction> {
+    fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
             target: target_index,
             test,
             metadata,
             script,
-            tag,
-            profile,
-        } = action
+        } = &self.nodes[index].action
         else {
             bail!("expected compiler action");
         };
@@ -1349,6 +1409,8 @@ impl<'a> Planner<'a> {
         let manifest = self.unit_manifest(unit);
         let target = self.target(unit, target_index);
         let host = self.host(unit, script);
+        let tag = self.compiler_tag(index)?;
+        let profile = self.profile(unit, script)?;
         let platform = if host {
             &self.toolchain.host
         } else {
@@ -1388,7 +1450,7 @@ impl<'a> Planner<'a> {
         }
         args.extend(profile.arguments(test).into_iter().map(OsString::from));
         if !metadata {
-            args.extend(lto.arguments());
+            args.extend(self.lto[index].arguments());
         }
         if let Some(linker) = self.settings.linker(platform)? {
             let mut arg = OsString::from("linker=");
@@ -1700,14 +1762,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn script_action(
-        &self,
-        unit: usize,
-        compiler: usize,
-        stdout: &Path,
-        stderr: &Path,
-        out: &Path,
-    ) -> Result<PlanAction> {
+    fn script_action(&self, unit: usize, compiler: usize) -> Result<PlanAction> {
+        let ScriptState {
+            stdout,
+            stderr,
+            out,
+            ..
+        } = self.script_state(unit)?;
         let manifest = self.unit_manifest(unit);
         let target = manifest
             .targets
@@ -1836,15 +1897,8 @@ impl<'a> Planner<'a> {
     pub fn prepare(&self, index: usize) -> Result<PlanNode> {
         let node = self.nodes.get(index).context("unknown build action")?;
         let action = match &node.action {
-            action @ Action::Compile { .. } => self.compile_action(action, &self.lto[index])?,
-            Action::Script {
-                unit,
-                compiler,
-                stdout,
-                stderr,
-                out,
-                ..
-            } => self.script_action(*unit, *compiler, stdout, stderr, out)?,
+            Action::Compile { .. } => self.compile_action(index)?,
+            Action::Script { unit, compiler } => self.script_action(*unit, *compiler)?,
             Action::Publish { compiler } => PlanAction::Publish {
                 artifacts: self.nodes[*compiler]
                     .outputs
@@ -1879,8 +1933,8 @@ impl<'a> Planner<'a> {
         {
             directories.push(path(&self.intermediate.join("test-tmp"))?);
         }
-        if let Action::Script { out, .. } = &node.action {
-            directories.push(path(out)?);
+        if let Action::Script { unit, .. } = node.action {
+            directories.push(path(&self.script_state(unit)?.out)?);
         }
         Ok(PlanNode {
             label: node.label.clone(),
@@ -1902,7 +1956,8 @@ impl<'a> Planner<'a> {
     /// Invalid action ID or unreadable or malformed build-script output.
     pub fn complete(&self, index: usize) -> Result<()> {
         let node = self.nodes.get(index).context("unknown build action")?;
-        if let Action::Script { stdout, result, .. } = &node.action {
+        if let Action::Script { unit, .. } = node.action {
+            let ScriptState { stdout, result, .. } = self.script_state(unit)?;
             ensure!(
                 result.get().is_none(),
                 "build script completed twice: {}",
@@ -2272,9 +2327,10 @@ default-run = "shared"
     }
 
     fn assert_script_completion(planner: &Planner<'_>, index: usize) -> Result<()> {
-        let Action::Script { unit, stdout, .. } = &planner.nodes[index].action else {
+        let Action::Script { unit, .. } = &planner.nodes[index].action else {
             bail!("not a script action");
         };
+        let stdout = &planner.script_state(*unit)?.stdout;
         assert!(planner.script_result(*unit).is_err());
         fs::write(stdout, b"cargo::error=broken\n")?;
         assert!(planner.complete(index).is_err());
@@ -2346,7 +2402,8 @@ default-run = "shared"
         while let Some(index) = ready.take_ready() {
             let node = &planner.nodes[index];
             assert!(node.deps.iter().all(|dep| seen.contains(dep)));
-            if let Action::Script { stdout, .. } = &node.action {
+            if let Action::Script { unit, .. } = node.action {
+                let stdout = &planner.script_state(unit)?.stdout;
                 fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
                 fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
             }
@@ -2383,6 +2440,78 @@ default-run = "shared"
         }
         assert!(ready.is_complete());
         assert_eq!(&seen, active);
+        Ok(())
+    }
+
+    fn assert_lowered_state(planner: &Planner<'_>, active: &BTreeSet<usize>) -> Result<()> {
+        let mut profiles = BTreeSet::new();
+        let mut scripts = BTreeSet::new();
+        let mut compilers = BTreeSet::new();
+        for &index in active {
+            match planner.nodes[index].action {
+                Action::Compile {
+                    unit,
+                    target,
+                    test,
+                    metadata,
+                    script,
+                } => {
+                    compilers.insert(index);
+                    profiles.insert(planner.profile_key(unit, script));
+                    // Independently resolve the same effective profile rather than consulting the cache.
+                    let expected = planner.resolve_profile(unit, script)?;
+                    let actual = planner.profile(unit, script)?;
+                    assert_eq!(actual.options, expected.options);
+                    assert_eq!(actual.name, expected.name);
+                    assert_eq!(actual.release, expected.release);
+                    assert_eq!(
+                        planner.compiler_tag(index)?,
+                        planner.compile_tag(
+                            unit,
+                            planner.target(unit, target),
+                            test,
+                            metadata,
+                            planner.host(unit, script),
+                            &expected
+                        )?
+                    );
+                }
+                Action::Script { unit, compiler } => {
+                    profiles.insert(planner.profile_key(unit, false));
+                    scripts.insert(unit);
+                    let expected = planner
+                        .intermediate
+                        .join("scripts")
+                        .join(planner.compiler_tag(compiler)?);
+                    assert_eq!(planner.script_state(unit)?.out, expected.join("out"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            planner
+                .compiler_tags
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            compilers
+        );
+        assert_eq!(
+            planner
+                .script_states
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            scripts
+        );
+        assert_eq!(
+            planner
+                .effective_profiles
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            profiles
+        );
         Ok(())
     }
 
@@ -2435,7 +2564,7 @@ default-run = "shared"
                 },
                 ..PlanOptions::default()
             };
-            let (planner, ready) = Planner::select(
+            let selected = Planner::select(
                 &graph,
                 &workspace,
                 &settings,
@@ -2443,10 +2572,14 @@ default-run = "shared"
                 &options,
                 temp.path().join("intermediate"),
                 final_root.clone(),
-            )?
-            .lower()?;
+            )?;
+            assert!(selected.planner.effective_profiles.is_empty());
+            assert!(selected.planner.compiler_tags.is_empty());
+            assert!(selected.planner.script_states.is_empty());
+            let (planner, ready) = selected.lower()?;
             let active = ready.reverse_topological().collect::<BTreeSet<_>>();
             assert_eq!(active.len(), planner.len());
+            assert_lowered_state(&planner, &active)?;
             if mode == Mode::Build {
                 assert_thin_lto(&planner, &ready);
             }
