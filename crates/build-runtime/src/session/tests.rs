@@ -2501,6 +2501,56 @@ async fn unused_and_expired_admission_reservations_release_capacity() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let waiting = (0..service.limits.max_sessions)
+        .map(|_| service.open_admission(owner))
+        .collect::<Result<Vec<_>>>()?;
+    let active = (0..service.limits.max_sessions)
+        .map(|_| service.register(Kind::Tree, Publisher::Client, Phase::Failed, None, None))
+        .collect::<Result<Vec<_>>>()?;
+    let reserved = waiting[0];
+    let request = request()?;
+    let busy = service
+        .sessions
+        .admit(
+            reserved,
+            owner,
+            None,
+            request.clone(),
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(busy.is::<NativeServiceBusy>());
+    // Keep an old Arc alive: closing must release capacity immediately.
+    let old = service.get(active[0])?;
+    service.close(active[0], Publisher::Client)?;
+    let admitted = service
+        .sessions
+        .admit(
+            reserved,
+            owner,
+            None,
+            request,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?;
+    assert_eq!(
+        admitted.reply(),
+        &NativeAdmission::Compile { ticket: reserved }
+    );
+    assert!(service.open_admission(owner).is_ok());
+    drop(old);
+    drop(service);
+    Ok(())
+}
+
 #[test]
 fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     let temp = tempfile::tempdir()?;

@@ -40,7 +40,7 @@ impl<'a> Reservation<'a> {
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
         self.client
-            .control("admit", &(self.ticket()?, trace, spec, mode, declared))
+            .admission_control("admit", &(self.ticket()?, trace, spec, mode, declared))
     }
 
     pub(in crate::dist) fn reserve_recompute(

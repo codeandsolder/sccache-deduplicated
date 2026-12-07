@@ -9,6 +9,7 @@ use std::{
 use crate::remote_ingress::RemoteInputOffer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     ActionKey, BlobRef, ContentId, NativeStore, OwnerCompilePermit, OwnerMissEvidence,
@@ -106,6 +107,7 @@ impl SessionLimits {
         );
         ensure!(
             self.max_sessions > 0
+                && self.max_sessions <= Semaphore::MAX_PERMITS
                 && self.max_result_blobs > 0
                 && self.max_result_bytes > 0
                 && self.max_tree_blobs > 0
@@ -393,6 +395,7 @@ pub struct DeliveryReceipt {
 struct Session {
     /// A hit ticket is bound to the exact admitted action, never an arbitrary spec.
     hit_action: Option<ActionKey>,
+    capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
     recompute_identity: Option<ContentId>,
     allocating: Option<Arc<AllocationIntent>>,
@@ -533,6 +536,8 @@ pub struct NativeSessions {
     admission_counters: telemetry::AdmissionCounters,
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
+    admission_slots: Arc<Semaphore>,
+    session_slots: Arc<Semaphore>,
     retained: retention::RetentionGroups,
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
@@ -640,6 +645,8 @@ impl NativeSessions {
             admission_counters: telemetry::AdmissionCounters::default(),
             limits,
             sessions: Mutex::new(HashMap::new()),
+            admission_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            session_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             retained: retention::RetentionGroups::default(),
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
@@ -709,8 +716,15 @@ impl NativeSessions {
         hit_action: Option<ActionKey>,
         admission_owner: Option<crate::PeerId>,
     ) -> Result<Ticket> {
+        let slots = if admission_owner.is_some() {
+            &self.admission_slots
+        } else {
+            &self.session_slots
+        };
+        let capacity = Arc::clone(slots)
+            .try_acquire_owned()
+            .map_err(|_| NativeServiceBusy)?;
         let mut sessions = self.sessions()?;
-        ensure!(sessions.len() < self.limits.max_sessions, NativeServiceBusy);
         let ticket = loop {
             let candidate = Ticket(rand::random());
             if !sessions.contains_key(&candidate) {
@@ -721,6 +735,7 @@ impl NativeSessions {
             ticket,
             Arc::new(Mutex::new(Session {
                 hit_action,
+                capacity: Some(capacity),
                 admission_owner,
                 recompute_identity: None,
                 allocating: None,
@@ -790,6 +805,7 @@ impl NativeSessions {
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
                     {
+                        state.capacity.take();
                         expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
                         false
                     } else {
@@ -798,10 +814,9 @@ impl NativeSessions {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => true,
                 Err(std::sync::TryLockError::Poisoned(error)) => {
-                    expired.push(std::mem::replace(
-                        &mut error.into_inner().phase,
-                        Phase::Failed,
-                    ));
+                    let mut state = error.into_inner();
+                    state.capacity.take();
+                    expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
                     false
                 }
             });
@@ -2205,6 +2220,7 @@ impl NativeSessions {
             );
             state.expires = Instant::now();
             state.allocating = None;
+            state.capacity.take();
             std::mem::replace(&mut state.phase, Phase::Failed)
         };
         let removed = self.sessions()?.remove(&ticket);

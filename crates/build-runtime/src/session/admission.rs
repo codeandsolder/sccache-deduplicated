@@ -3,17 +3,31 @@
 //! publish the final session; cancellation or expiry destroys that claim's
 //! authority even if a blocking preparation job is still unwinding.
 
-use super::*;
-use crate::{
-    ActionMode, OwnerAdmission,
-    wire::{RecomputeReserveReply, RecomputeReserveRequest},
+use super::{
+    AdmissionDecision, AdmissionReason, Kind, NativeLeaseRejected, NativeServiceBusy,
+    NativeSessions, PendingAction, Phase, Ready, RecomputePreparation, ResolvedInputs,
+    SharedSession,
 };
-use tokio::sync::oneshot;
+use crate::{
+    ActionKey, ActionMode, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
+    wire::{
+        ActionRequest, DeliverySelection, NativeAdmission, Publisher, RecomputeConstraint,
+        RecomputeReserveReply, RecomputeReserveRequest, Ticket,
+    },
+};
+use anyhow::{Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, oneshot};
 
 struct Claim {
     session: SharedSession,
     ticket: Ticket,
     idle_timeout: Duration,
+    session_slots: Arc<Semaphore>,
 }
 
 impl Claim {
@@ -28,6 +42,13 @@ impl Claim {
             matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
             NativeLeaseRejected::Expired
         );
+        // Admission waiters must not exhaust the slots needed by an admitted
+        // producer and its transfers. Promote atomically, retaining the
+        // reservation if active capacity is temporarily unavailable.
+        let capacity = Arc::clone(&self.session_slots)
+            .try_acquire_owned()
+            .map_err(|_| NativeServiceBusy)?;
+        state.capacity = Some(capacity);
         state.hit_action = hit_action;
         state.recompute_identity = recompute_identity;
         state.expires = Instant::now() + self.idle_timeout;
@@ -111,6 +132,7 @@ impl NativeSessions {
                 session,
                 ticket,
                 idle_timeout: self.limits.idle_timeout,
+                session_slots: Arc::clone(&self.session_slots),
             },
             cancelled,
         ))
@@ -181,7 +203,8 @@ impl NativeSessions {
                 let sessions = Arc::clone(self);
                 let reason = AdmissionReason::Compile(permit.reason());
                 let prepared = tokio::task::spawn_blocking(move || {
-                    match sessions.resolve_action_inputs(&request, declared)? {
+                    let resolution = sessions.resolve_action_inputs(&request, declared)?;
+                    match resolution {
                         Ok(inputs) => Ok::<_, anyhow::Error>(Ok(pending_action(
                             request, inputs, permit, None,
                         ))),
@@ -241,6 +264,7 @@ impl NativeSessions {
             NativeLeaseRejected::Expired
         );
         self.touch(&mut state)?;
+        drop(state);
         Ok(true)
     }
 
