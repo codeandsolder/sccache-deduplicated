@@ -1160,6 +1160,12 @@ those transfers complete (counting shared content once).
 Concurrent acquisitions of an identical missing tree share one transfer and
 its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
+The staging deadline and lease cancellation apply to producers as well as
+followers, including advisory source discovery. An abandoned producer
+releases its known scheduler tree ticket independently of the staging deadline.
+Worker authorization, input pinning, tree acquisition and the input-ready
+acknowledgement share one staging deadline; retries do not reset it. Cleanup
+of a known worker assignment is also independent of cancellation.
 
 Every successful native result is first durably published in the executing
 worker's CAS. Captured bytes are verified and synced, the complete closure

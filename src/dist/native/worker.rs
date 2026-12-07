@@ -14,10 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{
-    LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress,
-    retryable_transport_error,
-};
+use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
     NativeStore, PackageImportLimits, PackageOffer, PackagePreparation, PackageRoute,
@@ -528,12 +525,12 @@ impl NativeCacheClient {
             self.clone(),
             ticket,
             spec,
-            policy.timeout,
+            deadline,
             delivery.renewal_interval,
             preparation.cancelled,
         )
         .await?;
-        let result = async {
+        let staging = async {
             lease.check()?;
             (preparation.on_authorized)().await?;
             lease.check()?;
@@ -585,21 +582,15 @@ impl NativeCacheClient {
             }
             // Complete tree leases now own the closure.
             drop(pins);
-            warm &= self
-                .announce_worker_inputs(
-                    ticket,
-                    deadline.saturating_duration_since(Instant::now()),
-                    check,
-                )
-                .await?;
+            warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             Ok(PreparedExecution {
                 request,
                 inputs,
                 grace: delivery.artifact_grace.clone(),
                 warm_staging: warm.then(|| started.elapsed()),
             })
-        }
-        .await;
+        };
+        let result = super::wait_for_staging((deadline, &|| lease.check()), staging).await;
         match result {
             Ok(prepared) => Ok(PreparedWorker {
                 lease,
@@ -652,27 +643,13 @@ impl NativeCacheClient {
     async fn announce_worker_inputs(
         &self,
         ticket: Ticket,
-        timeout: Duration,
+        deadline: Instant,
         check: &LeaseCheck<'_>,
     ) -> Result<bool> {
-        let mut warm = true;
-        let announced = Instant::now();
-        loop {
-            check()?;
-            match self
-                .control_with_timeout_async::<_, ()>("inputs_staged", &ticket, self.timeout)
-                .await
-            {
-                Ok(()) => return Ok(warm),
-                Err(error)
-                    if retryable_transport_error(&error) && announced.elapsed() < timeout =>
-                {
-                    warm = false;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        super::retry_staging_control((deadline, check), self.timeout, |timeout| {
+            self.control_with_timeout_async("inputs_staged", &ticket, timeout)
+        })
+        .await
     }
 
     async fn publish_execution(
@@ -866,6 +843,7 @@ struct WorkerLease {
     ticket: Ticket,
     renewals: Option<super::renewal::Renewal>,
     cancelled: Arc<AtomicBool>,
+    armed: bool,
 }
 
 impl WorkerLease {
@@ -873,7 +851,7 @@ impl WorkerLease {
         client: NativeCacheClient,
         ticket: Ticket,
         spec: &ExecutionSpec,
-        timeout: Duration,
+        deadline: Instant,
         interval: Duration,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -882,48 +860,31 @@ impl WorkerLease {
             ticket,
             renewals: None,
             cancelled,
+            armed: true,
         };
         // Verification is the delegation barrier: the scheduler cannot
         // authorize this worker until its assignment RPC has returned and
         // the session has installed the delegated publisher.
-        let result = async {
-            let started = Instant::now();
-            let mut delay = Duration::from_millis(10);
-            loop {
-                ensure!(
-                    !lease.cancelled.load(Ordering::Acquire),
-                    "native worker assignment cancelled"
-                );
-                let remaining = timeout.saturating_sub(started.elapsed());
-                ensure!(
-                    !remaining.is_zero(),
-                    "native assignment authorization timed out"
-                );
-                match lease
+        let check = || {
+            ensure!(
+                !lease.cancelled.load(Ordering::Acquire),
+                "native worker assignment cancelled"
+            );
+            Ok(())
+        };
+        let request = super::ExecutionRequest {
+            ticket,
+            spec: spec.clone(),
+        };
+        let result = super::wait_for_staging((deadline, &check), async {
+            super::retry_staging_control((deadline, &check), lease.client.timeout, |timeout| {
+                lease
                     .client
-                    .control_with_timeout_async::<_, ()>(
-                        "verify",
-                        &super::ExecutionRequest {
-                            ticket,
-                            spec: spec.clone(),
-                        },
-                        remaining,
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) if retryable_transport_error(&error) => {
-                        debug!("retrying native assignment authorization: {error:#}");
-                        tokio::time::sleep(delay.min(remaining)).await;
-                        delay = (delay * 2).min(Duration::from_millis(200));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let renewals = super::renewal::Renewal::start(lease.client.clone(), ticket, interval)?;
-
-            Ok(renewals)
-        }
+                    .control_with_timeout_async("verify", &request, timeout)
+            })
+            .await?;
+            super::renewal::Renewal::start(lease.client.clone(), ticket, interval)
+        })
         .await;
         match result {
             Ok(renewals) => {
@@ -931,10 +892,7 @@ impl WorkerLease {
                 Ok(lease)
             }
             Err(error) => {
-                let _ = lease
-                    .client
-                    .control_with_timeout_async::<_, ()>("fail", &ticket, lease.client.timeout)
-                    .await;
+                lease.fail().await;
                 Err(error)
             }
         }
@@ -952,6 +910,7 @@ impl WorkerLease {
     }
 
     async fn finish(mut self) {
+        self.armed = false;
         if let Some(renewals) = self.renewals.take()
             && let Err(error) = renewals.finish_async().await
         {
@@ -960,27 +919,24 @@ impl WorkerLease {
     }
 
     async fn fail(mut self) {
-        if let Some(renewals) = self.renewals.take() {
-            drop(renewals);
-            let _ = self
-                .client
-                .control_with_timeout_async::<_, ()>("fail", &self.ticket, self.client.timeout)
-                .await;
-        }
+        drop(self.renewals.take());
+        let _ = self
+            .client
+            .cleanup_control_async::<_, ()>("fail", &self.ticket)
+            .await;
+        self.armed = false;
     }
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(renewals) = self.renewals.take() {
-            drop(renewals);
+        drop(self.renewals.take());
+        if self.armed {
             let client = self.client.clone();
             let ticket = self.ticket;
             if let Ok(runtime) = crate::http_client::io_runtime() {
                 runtime.spawn(async move {
-                    let _ = client
-                        .control_with_timeout_async::<_, ()>("fail", &ticket, client.timeout)
-                        .await;
+                    let _ = client.cleanup_control_async::<_, ()>("fail", &ticket).await;
                 });
             }
         }

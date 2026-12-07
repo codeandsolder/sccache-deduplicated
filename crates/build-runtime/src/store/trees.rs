@@ -212,45 +212,44 @@ impl NativeStore {
             Instant::now() < deadline,
             "native tree acquisition deadline exceeded"
         );
-        if let Some(tree) = self.lookup_tree_async(id).await? {
-            return Ok((Arc::new(tree), true));
-        }
-        let flight = self.tree_flight(id);
-        let mut cancelled = std::pin::pin!(cancelled);
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "native tree acquisition deadline exceeded"
-            );
-            let mut notified = std::pin::pin!(flight.async_wake.notified());
-            notified.as_mut().enable();
-            let owner = {
-                let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
-                match &*state {
-                    FlightState::Ready(lease) => return Ok((Arc::clone(lease), true)),
-                    FlightState::Idle => {
-                        *state = FlightState::Fetching;
-                        drop(state);
-                        Some(FlightOwner(Arc::clone(&flight)))
-                    }
-                    FlightState::Fetching => None,
-                }
-            };
-            if let Some(_owner) = owner {
-                let (lease, reused) = match self.lookup_tree_async(id).await? {
-                    Some(lease) => (lease, true),
-                    None => (fetch().await?, false),
-                };
-                return Ok((self.complete_flight(id, &flight, lease)?, reused));
+        let acquire = async {
+            if let Some(tree) = self.lookup_tree_async(id).await? {
+                return Ok((Arc::new(tree), true));
             }
-            tokio::select! {
-                result = tokio::time::timeout_at(deadline.into(), notified) => {
-                    result.context("native tree acquisition deadline exceeded")?;
+            let flight = self.tree_flight(id);
+            loop {
+                let mut notified = std::pin::pin!(flight.async_wake.notified());
+                notified.as_mut().enable();
+                let owner = {
+                    let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    match &*state {
+                        FlightState::Ready(lease) => return Ok((Arc::clone(lease), true)),
+                        FlightState::Idle => {
+                            *state = FlightState::Fetching;
+                            drop(state);
+                            Some(FlightOwner(Arc::clone(&flight)))
+                        }
+                        FlightState::Fetching => None,
+                    }
+                };
+                if let Some(_owner) = owner {
+                    let (lease, reused) = match self.lookup_tree_async(id).await? {
+                        Some(lease) => (lease, true),
+                        None => (fetch().await?, false),
+                    };
+                    return Ok((self.complete_flight(id, &flight, lease)?, reused));
                 }
-                result = &mut cancelled => {
-                    result?;
-                    anyhow::bail!("native tree acquisition cancelled");
-                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = cancelled => {
+                result?;
+                anyhow::bail!("native tree acquisition cancelled");
+            }
+            result = tokio::time::timeout_at(deadline.into(), acquire) => {
+                result.context("native tree acquisition deadline exceeded")?
             }
         }
     }
