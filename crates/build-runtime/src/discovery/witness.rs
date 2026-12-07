@@ -145,6 +145,7 @@ impl WorkingDirectory {
 pub struct ProbeWitness {
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
+    cwd_sensitive: bool,
     paths: BTreeMap<OsString, Lookup>,
     path_bytes: usize,
     volatile: bool,
@@ -181,6 +182,33 @@ impl ProbeWitness {
         } else {
             self.invalidate();
         }
+    }
+
+    pub(super) fn observe_cwd(&mut self) {
+        self.cwd_sensitive = true;
+    }
+
+    /// A successful trace can omit the launch directory only when none of
+    /// its operations depended on that directory.
+    #[must_use]
+    pub fn applies_to(&self, cwd: &Path) -> bool {
+        !self.cwd_sensitive
+            || self
+                .cwd
+                .as_ref()
+                .is_some_and(|binding| binding.requested == cwd.as_os_str())
+    }
+
+    /// Validate the consumer's launch directory even for independent probes:
+    /// a failed chdir must never become a successful memo hit.
+    #[must_use]
+    pub fn is_current_in(&self, cwd: &Path) -> bool {
+        self.cwd.is_some()
+            && self.applies_to(cwd)
+            && cwd.is_absolute()
+            && cwd.is_dir()
+            && accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            && self.is_current()
     }
 
     pub(super) const fn viable(&self) -> bool {
@@ -312,7 +340,7 @@ impl ProbeWitness {
     #[must_use = "reuse requires a current filesystem witness"]
     pub fn is_current(&self) -> bool {
         !self.volatile
-            && self.cwd.as_ref().is_none_or(WorkingDirectory::is_current)
+            && (!self.cwd_sensitive || self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             && !self.paths.is_empty()
             && self.paths.len() <= MAX_PATHS
             && self.path_bytes <= MAX_PATH_BYTES

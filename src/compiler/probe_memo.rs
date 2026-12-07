@@ -73,13 +73,24 @@ impl Invocation {
     }
 
     fn key(&self) -> ProbeKey {
+        self.scoped_key(true)
+    }
+
+    fn shared_key(&self) -> ProbeKey {
+        self.scoped_key(false)
+    }
+
+    fn scoped_key(&self, include_cwd: bool) -> ProbeKey {
         fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v2");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v3");
+        hash.update(&[u8::from(include_cwd)]);
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
-        field(&mut hash, self.cwd.as_os_str().as_encoded_bytes());
+        if include_cwd {
+            field(&mut hash, self.cwd.as_os_str().as_encoded_bytes());
+        }
         hash.update(&(self.arguments.len() as u64).to_le_bytes());
         for argument in &self.arguments {
             field(&mut hash, argument.as_encoded_bytes());
@@ -107,7 +118,7 @@ impl Invocation {
                 .is_ok_and(|script| script.is_none())
     }
 
-    fn execute(self, mode: DiscoveryMode) -> Result<(Output, Option<ProbeWitness>)> {
+    fn execute(&self, mode: DiscoveryMode) -> Result<(Output, Option<ProbeWitness>)> {
         let private = tempfile::Builder::new()
             .prefix("sccache-probe-")
             .tempdir()?;
@@ -115,9 +126,9 @@ impl Invocation {
         command
             .current_dir(&self.cwd)
             .env_clear()
-            .envs(self.environment)
-            .args(self.arguments);
-        if let Some(source) = self.source {
+            .envs(&self.environment)
+            .args(&self.arguments);
+        if let Some(source) = &self.source {
             let path = private.path().join("testfile.c");
             fs_err::write(&path, source)?;
             command.arg(path);
@@ -141,9 +152,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn is_current(&self) -> bool {
+    fn is_current(&self, cwd: &Path) -> bool {
         self.stdout.len().saturating_add(self.stderr.len()) <= OUTPUT_LIMIT
-            && self.witness.is_current()
+            && self.witness.is_current_in(cwd)
     }
 
     fn output(self) -> Output {
@@ -244,21 +255,53 @@ impl ProbeMemo {
                 .execute(DiscoveryMode::CaptureOnly)
                 .map(|(output, _)| output);
         }
-        let key = invocation.key().0;
-        let work = |candidate: Option<&[u8]>| Self::query(invocation, candidate);
+        // A shared slot retains the first observed result. If it is scoped
+        // to another directory, use an independent per-directory slot. Do
+        // not replace the first observation or serialize unrelated queries.
+        let key = invocation.shared_key();
+        let result = self.transact(key, |candidate| {
+            let candidate = candidate.and_then(Record::decode);
+            if let Some(Record::Observed(entry)) = &candidate
+                && !entry.witness.applies_to(&invocation.cwd)
+            {
+                return Ok((None, Update::Keep));
+            }
+            Self::query_record(&invocation, candidate)
+                .map(|(output, update)| (Some(output), update))
+        })?;
+        if let Some(output) = result {
+            return Ok(output);
+        }
+        self.transact(invocation.key(), |candidate| {
+            Self::query(&invocation, candidate)
+        })
+    }
+
+    fn transact<T>(
+        &self,
+        key: ProbeKey,
+        work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
+    ) -> Result<T> {
         match &self.backend {
             Backend::Local(store) => {
-                store.transact(ContentId::of(b"local compiler probes"), key, work)
+                store.transact(ContentId::of(b"local compiler probes"), key.0, work)
             }
-            Backend::Shared(transport) => transport.probe(key, work),
+            Backend::Shared(transport) => transport.probe(key.0, work),
         }
     }
 
-    fn query(invocation: Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
+    fn query(invocation: &Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
+        Self::query_record(invocation, candidate.and_then(Record::decode))
+    }
+
+    fn query_record(
+        invocation: &Invocation,
+        candidate: Option<Record>,
+    ) -> Result<(Output, Update)> {
         let (_, _, cancellation) = super::preparation::discovery_limits();
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        match candidate.and_then(Record::decode) {
-            Some(Record::Observed(previous)) if previous.is_current() => {
+        match candidate {
+            Some(Record::Observed(previous)) if previous.is_current(&invocation.cwd) => {
                 ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
                 trace!("verified compiler probe memo hit");
                 return Ok((previous.output(), Update::Keep));
@@ -330,6 +373,7 @@ mod tests {
         loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(&loader)
             .context("loader selection")?;
         descriptor_name_probe(&descriptors).context("descriptor names")?;
+        cross_directory_probe_reuse(&loader, &selection).context("cross-directory reuse")?;
         Ok(())
     }
 
@@ -384,7 +428,7 @@ int main(int argc, char **argv) {
                 None,
             )
         };
-        let (first, update) = ProbeMemo::query(query(), None)?;
+        let (first, update) = ProbeMemo::query(&query(), None)?;
         assert!(first.status.success());
         assert_eq!(
             first.stdout,
@@ -394,21 +438,21 @@ int main(int argc, char **argv) {
             anyhow::bail!("descriptor query did not publish");
         };
         assert!(matches!(Record::decode(&bytes), Some(Record::Observed(_))));
-        let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+        let (hit, update) = ProbeMemo::query(&query(), Some(&bytes))?;
         assert_eq!(hit.stdout, first.stdout);
         assert!(matches!(update, Update::Keep));
         // Both hard links still have the same stat and lstat identities.
         // The returned kernel path, however, depends on the selected parent.
         fs_err::remove_file(&selected)?;
         symlink(root.join("b"), &selected)?;
-        let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        let (changed, _) = ProbeMemo::query(&query(), Some(&bytes))?;
         assert!(changed.status.success());
         assert_eq!(
             changed.stdout,
             root.join("b/input").as_os_str().as_encoded_bytes()
         );
         let (inherited, update) = ProbeMemo::query(
-            Invocation::new(&executable, root, &[], Vec::new(), None),
+            &Invocation::new(&executable, root, &[], Vec::new(), None),
             None,
         )?;
         assert!(inherited.status.success());
@@ -506,19 +550,19 @@ int main(int argc, char **argv) {
                 Some(b"#include \"selected.h\"\n".to_vec()),
             )
         };
-        let (first, update) = ProbeMemo::query(invocation(), None)?;
+        let (first, update) = ProbeMemo::query(&invocation(), None)?;
         assert!(first.status.success());
         assert!(String::from_utf8_lossy(&first.stdout).contains("FIRST_DIRECTORY"));
         let Update::Publish(bytes) = update else {
             anyhow::bail!("initial directory probe was not retained");
         };
         assert!(matches!(Record::decode(&bytes), Some(Record::Observed(_))));
-        let (hit, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        let (hit, update) = ProbeMemo::query(&invocation(), Some(&bytes))?;
         assert_eq!(hit.stdout, first.stdout);
         assert!(matches!(update, Update::Keep));
         fs_err::remove_file(&cwd)?;
         symlink(&b, &cwd)?;
-        let (changed, _) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        let (changed, _) = ProbeMemo::query(&invocation(), Some(&bytes))?;
         assert!(changed.status.success());
         assert!(String::from_utf8_lossy(&changed.stdout).contains("SECOND_DIRECTORY"));
         assert_ne!(changed.stdout, first.stdout);
@@ -542,7 +586,7 @@ int main(int argc, char **argv) {
         let bytes = crate::ipc::encode(&Record::CaptureSince(SystemTime::now()))?;
         for content in [b"first".as_slice(), b"second".as_slice()] {
             fs_err::write(&source, content)?;
-            let (output, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+            let (output, update) = ProbeMemo::query(&invocation(), Some(&bytes))?;
             assert!(output.status.success());
             assert_eq!(output.stdout, content);
             assert!(matches!(update, Update::Keep));
@@ -599,7 +643,7 @@ int main(int argc, char **argv) {
             )
         };
         assert_eq!(query("/first").key(), query("/second").key());
-        let (first, update) = ProbeMemo::query(query("/first"), None)?;
+        let (first, update) = ProbeMemo::query(&query("/first"), None)?;
         ensure!(
             first.status.success(),
             "initial loader query: {}",
@@ -613,7 +657,7 @@ int main(int argc, char **argv) {
             "loader query did not retain a complete witness"
         );
         let expected = parse_selection(&first.stdout, root)?;
-        let (hit, update) = ProbeMemo::query(query("/second"), Some(&bytes))?;
+        let (hit, update) = ProbeMemo::query(&query("/second"), Some(&bytes))?;
         assert!(matches!(update, Update::Keep));
         assert_eq!(parse_selection(&hit.stdout, root)?, expected);
         let name = b"libc.so.6".as_slice();
@@ -622,15 +666,73 @@ int main(int argc, char **argv) {
             .ok_or_else(|| anyhow::anyhow!("GCC loader did not select libc"))?;
         let candidate = preferred.join(std::ffi::OsStr::from_bytes(name));
         symlink(original, &candidate)?;
-        let (changed, _) = ProbeMemo::query(query("/first"), Some(&bytes))?;
+        let (changed, _) = ProbeMemo::query(&query("/first"), Some(&bytes))?;
         assert!(changed.status.success());
         assert_eq!(
             parse_selection(&changed.stdout, root)?.get(name),
             Some(&candidate)
         );
         fs_err::remove_file(candidate)?;
-        let (restored, _) = ProbeMemo::query(query("/first"), Some(&bytes))?;
+        let (restored, _) = ProbeMemo::query(&query("/first"), Some(&bytes))?;
         assert_eq!(parse_selection(&restored.stdout, root)?, expected);
+        Ok(())
+    }
+
+    fn cross_directory_probe_reuse(loader: &Path, selection: &Path) -> Result<()> {
+        use super::super::dynamic_dependencies::ElfLoader;
+        let executable = Path::new("/usr/bin/gcc");
+        let interpreter = ElfLoader::open(executable.to_owned(), loader)?
+            .interpreter
+            .ok_or_else(|| anyhow::anyhow!("GCC has no ELF interpreter"))?;
+        let first = tempfile::tempdir_in(loader)?;
+        let second = tempfile::tempdir_in(loader)?;
+        let environment = [
+            ("LC_ALL".into(), "C".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ];
+        let query = |cwd: &Path| {
+            Invocation::new(
+                &interpreter,
+                cwd,
+                &environment,
+                vec!["--list".into(), executable.as_os_str().to_owned()],
+                None,
+            )
+        };
+        let memo = ProbeMemo::default();
+        let original = memo.run_sync(query(first.path()))?;
+        assert!(original.status.success());
+        // The loader prints ASLR-dependent addresses. Byte equality across
+        // launches in different directories demonstrates result reuse.
+        first.close()?;
+        let hit = memo.run_sync(query(second.path()))?;
+        assert_eq!(hit.stdout, original.stdout);
+        assert_eq!(hit.stderr, original.stderr);
+        assert!(
+            memo.run_sync(query(&second.path().join("missing")))
+                .is_err()
+        );
+
+        let preprocess = |cwd: &Path| {
+            Invocation::new(
+                executable,
+                cwd,
+                &environment,
+                vec!["-E".into(), "-I.".into()],
+                Some(b"#include \"selected.h\"\n".to_vec()),
+            )
+        };
+        let a = selection.join("a");
+        let b = selection.join("b");
+        let first = memo.run_sync(preprocess(&a))?;
+        let second = memo.run_sync(preprocess(&b))?;
+        assert!(first.status.success() && second.status.success());
+        assert!(String::from_utf8_lossy(&first.stdout).contains("FIRST_DIRECTORY"));
+        assert!(String::from_utf8_lossy(&second.stdout).contains("SECOND_DIRECTORY"));
+        // The private source filename in preprocessor output varies per
+        // execution, so both directory-specific results must be retained.
+        assert_eq!(memo.run_sync(preprocess(&a))?.stdout, first.stdout);
+        assert_eq!(memo.run_sync(preprocess(&b))?.stdout, second.stdout);
         Ok(())
     }
 
@@ -665,7 +767,7 @@ int main(int argc, char **argv) {
                     )
                 };
                 let start = Instant::now();
-                let (first, update) = ProbeMemo::query(query(), None)?;
+                let (first, update) = ProbeMemo::query(&query(), None)?;
                 let cold = start.elapsed();
                 ensure!(first.status.success(), "loader query failed");
                 let Update::Publish(bytes) = update else {
@@ -684,7 +786,7 @@ int main(int argc, char **argv) {
                     let (fresh, _) = query().execute(DiscoveryMode::CaptureOnly)?;
                     capture.push(start.elapsed());
                     let start = Instant::now();
-                    let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+                    let (hit, update) = ProbeMemo::query(&query(), Some(&bytes))?;
                     memo.push(start.elapsed());
                     assert!(fresh.status.success());
                     assert!(matches!(update, Update::Keep));
