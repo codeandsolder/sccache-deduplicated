@@ -318,6 +318,26 @@ fn mounted_reference_can_execute_with_publication_descriptor_still_open() -> Res
     Ok(())
 }
 
+fn verify_retained_directory_capture(mount: &Path, content: &Content) -> Result<()> {
+    let directory =
+        crate::PreparedTree::capture_directory(&File::open(mount)?, &mut || Ok(()), |file, _| {
+            let reference = intermediate_reference(file)?.context("missing retained reference")?;
+            Ok(Some((
+                reference.blob,
+                crate::ReferenceBlobProvider::retained(reference.session, |_| {
+                    anyhow::bail!("unexpected content read")
+                }),
+            )))
+        })?;
+    assert_eq!(directory.referenced_blobs().count(), 2);
+    assert_eq!(
+        directory.manifest().entries[b"dangling-alias".as_slice()],
+        crate::TreeEntry::Hardlink(crate::TreePath::new(b"dangling".to_vec())?)
+    );
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a real /dev/fuse mount and fusermount3"]
 fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> Result<()> {
@@ -350,6 +370,7 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     verify_dangling_symlink_hardlink(&mount)?;
 
     let _metadata_guards = verify_metadata_only_access(&moved, &alias, &b, &content)?;
+    verify_retained_directory_capture(&mount, &content)?;
     let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567);
     let data = File::open(&moved)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 1);

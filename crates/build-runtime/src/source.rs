@@ -1,17 +1,14 @@
 //! Metadata and mutation detection for regular source files and snapshots.
 use anyhow::{Result, ensure};
 use rustix::fs::Stat;
-#[cfg(feature = "store")]
 use rustix::{
     fd::AsFd,
-    fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, readlinkat, statat},
+    fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, readlinkat, statat},
 };
-#[cfg(feature = "store")]
 use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 
 pub use crate::file_version::{FileVersion, version_is_mature};
-#[cfg(feature = "store")]
 use crate::{BlobRef, TreeEntry, TreeManifest, TreePath};
 use crate::{TreeMetadata, TreeTimestamp};
 
@@ -62,10 +59,27 @@ pub fn unchanged(before: &Stat, after: &Stat) -> Result<()> {
     Ok(())
 }
 
+/// Reopen the data of a pinned regular inode, not its original pathname.
+pub fn open_pinned_data(file: &File, stat: &Stat) -> Result<File> {
+    ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+        "capture source is not a regular file"
+    );
+    unchanged(stat, &fstat(file)?)?;
+    let data = File::from(openat(
+        CWD,
+        descriptor_path(file),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    unchanged(stat, &fstat(&data)?)?;
+    Ok(data)
+}
+
 /// Snapshot a quiescent directory through its descriptor. File handling is
 /// delegated to the caller; directory topology, symlinks, hardlinks, and
-/// mutation checks have a single implementation.
-#[cfg(feature = "store")]
+/// mutation checks have a single implementation. The callback receives an
+/// identity-only descriptor; it may resolve retained content without reading it.
 pub fn capture_tree(
     fd: &impl AsFd,
     check: &mut crate::Checkpoint<'_>,
@@ -73,6 +87,10 @@ pub fn capture_tree(
 ) -> Result<TreeManifest> {
     check()?;
     let stat = fstat(fd)?;
+    ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+        "capture root is not a directory"
+    );
     let mut capture = Capture {
         file_sink,
         entries: BTreeMap::new(),
@@ -89,14 +107,12 @@ pub fn capture_tree(
     Ok(manifest)
 }
 
-#[cfg(feature = "store")]
 struct Capture<F> {
     file_sink: F,
     entries: BTreeMap<TreePath, TreeEntry>,
     links: BTreeMap<(u64, u64), (TreePath, FileVersion)>,
 }
 
-#[cfg(feature = "store")]
 impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<BlobRef>> Capture<F> {
     fn directory(
         &mut self,
@@ -138,11 +154,9 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
                     unchanged(&stat, &fstat(&child)?)?;
                     TreeEntry::Directory(metadata(&stat)?)
                 }
-                FileType::RegularFile => self.regular(dir, name, &relative, &stat, check)?,
-                FileType::Symlink => TreeEntry::Symlink {
-                    target: readlinkat(dir, name, Vec::new())?.into_bytes(),
-                    modified: timestamp(&stat)?,
-                },
+                FileType::RegularFile | FileType::Symlink => {
+                    self.inode_entry(dir, name, &relative, &stat, check)?
+                }
                 _ => anyhow::bail!("unsupported entry in native snapshot"),
             };
             unchanged(&stat, &statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)?;
@@ -151,7 +165,7 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
         Ok(())
     }
 
-    fn regular(
+    fn inode_entry(
         &mut self,
         dir: &impl AsFd,
         name: &OsStr,
@@ -170,19 +184,30 @@ impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<Blob
         let file = File::from(openat(
             dir,
             name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )?);
         unchanged(stat, &fstat(&file)?)?;
-        let reference = (self.file_sink)(path, file, stat, check)?;
+        let entry = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => TreeEntry::File {
+                blob: (self.file_sink)(path, file, stat, check)?,
+                metadata: metadata(stat)?,
+            },
+            FileType::Symlink => {
+                let target = readlinkat(&file, "", Vec::new())?.into_bytes();
+                unchanged(stat, &fstat(&file)?)?;
+                TreeEntry::Symlink {
+                    target,
+                    modified: timestamp(stat)?,
+                }
+            }
+            _ => anyhow::bail!("unsupported linked inode in native snapshot"),
+        };
         if stat.st_nlink > 1 {
             self.links
                 .insert(identity, (path.clone(), FileVersion::from(stat)));
         }
-        Ok(TreeEntry::File {
-            blob: reference,
-            metadata: metadata(stat)?,
-        })
+        Ok(entry)
     }
 }
 
@@ -191,7 +216,6 @@ mod tests {
     use super::*;
     use rustix::fs::fstat;
 
-    #[cfg(feature = "store")]
     #[test]
     fn metadata_only_tree_walk_observes_cancellation() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -218,7 +242,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "store")]
     #[test]
     fn hardlink_aliases_must_match_first_captured_inode_version() -> Result<()> {
         use std::{fs, io::Read as _};
@@ -230,12 +253,9 @@ mod tests {
         let a = TreePath::new(b"a".to_vec())?;
         let b = TreePath::new(b"b".to_vec())?;
         let mut capture = Capture {
-            file_sink: |_: &TreePath,
-                        mut file: File,
-                        stat: &Stat,
-                        _: &mut crate::Checkpoint<'_>| {
+            file_sink: |_: &TreePath, file: File, stat: &Stat, _: &mut crate::Checkpoint<'_>| {
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
+                open_pinned_data(&file, stat)?.read_to_end(&mut bytes)?;
                 Ok(BlobRef {
                     id: crate::ContentId::of(&bytes),
                     size: u64::try_from(stat.st_size)?,
@@ -246,12 +266,12 @@ mod tests {
         };
         let first = statat(&dir, "a", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(matches!(
-            capture.regular(&dir, OsStr::new("a"), &a, &first, &mut || Ok(()))?,
+            capture.inode_entry(&dir, OsStr::new("a"), &a, &first, &mut || Ok(()))?,
             TreeEntry::File { .. }
         ));
         let alias = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert_eq!(
-            capture.regular(&dir, OsStr::new("b"), &b, &alias, &mut || Ok(()))?,
+            capture.inode_entry(&dir, OsStr::new("b"), &b, &alias, &mut || Ok(()))?,
             TreeEntry::Hardlink(a)
         );
         // Change the shared inode between observations. Different size
@@ -260,7 +280,7 @@ mod tests {
         let changed = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(
             capture
-                .regular(&dir, OsStr::new("b"), &b, &changed, &mut || Ok(()))
+                .inode_entry(&dir, OsStr::new("b"), &b, &changed, &mut || Ok(()))
                 .is_err()
         );
         Ok(())

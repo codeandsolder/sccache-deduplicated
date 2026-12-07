@@ -141,9 +141,13 @@ impl VirtualFs {
             let ino = *paths
                 .get(target.as_bytes())
                 .context("missing FUSE hardlink target")?;
-            let Kind::File(_) = nodes[usize::try_from(ino.0 - 1)?].kind else {
-                anyhow::bail!("hardlink targets must be regular files");
-            };
+            ensure!(
+                matches!(
+                    nodes[usize::try_from(ino.0 - 1)?].kind,
+                    Kind::File(_) | Kind::Symlink(_)
+                ),
+                "hardlink target must be a regular file or symlink"
+            );
             let target = &mut nodes[usize::try_from(ino.0 - 1)?];
             target.nlink = target
                 .nlink
@@ -1109,6 +1113,7 @@ mod tests {
         )?;
         fs::hard_link(input.join("bin/compiler"), input.join("bin/alias"))?;
         symlink("compiler", input.join("bin/link"))?;
+        fs::hard_link(input.join("bin/link"), input.join("bin/link-alias"))?;
         fs::write(input.join("out/original"), b"untouched")?;
         let store = NativeStore::open(&temp.path().join("store"))?;
         let lease = store.capture_tree(&input)?;
@@ -1133,6 +1138,18 @@ mod tests {
         );
         assert_eq!(metadata.stx_nlink, 2);
         assert_eq!(fs::read_link(root.join("bin/link"))?, Path::new("compiler"));
+        assert_eq!(
+            fs::read_link(root.join("bin/link-alias"))?,
+            Path::new("compiler")
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("bin/link"))?.ino(),
+            fs::symlink_metadata(root.join("bin/link-alias"))?.ino()
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("bin/link-alias"))?.nlink(),
+            2
+        );
         assert_eq!(
             fs::metadata(root.join("bin/compiler"))?.mode() & 0o777,
             0o755

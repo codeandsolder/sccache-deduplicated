@@ -154,7 +154,7 @@ impl TreeLease {
                 }
             }
         }
-        // Hardlink target may sort after its aliases; create all regular files
+        // Hardlink target may sort after its aliases; create all target inodes
         // first, preserving one inode and st_nlink across the entire group.
         for (target, alias) in links {
             check()?;

@@ -145,7 +145,7 @@ impl TreeMetadata {
 }
 
 /// Every parent directory must be declared explicitly. A hardlink names an
-/// actual regular-file entry, not another hardlink or a symlink.
+/// actual regular-file or symlink inode, not another hardlink or a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeEntry {
     Directory(TreeMetadata),
@@ -228,8 +228,11 @@ impl TreeManifest {
                 TreeEntry::Hardlink(target) => {
                     target.validate()?;
                     ensure!(
-                        matches!(self.entries.get(target), Some(TreeEntry::File { .. })),
-                        "hardlink must refer directly to a regular-file entry"
+                        matches!(
+                            self.entries.get(target),
+                            Some(TreeEntry::File { .. } | TreeEntry::Symlink { .. })
+                        ),
+                        "hardlink must refer directly to a regular file or symlink"
                     );
                 }
             }
@@ -314,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_directory_parents_and_non_file_hardlink_targets() -> Result<()> {
+    fn rejects_non_directory_parents_and_invalid_hardlink_targets() -> Result<()> {
         let a = TreePath::new(b"a".to_vec())?;
         let child = TreePath::new(b"a/b".to_vec())?;
         let mut tree = TreeManifest {
@@ -332,8 +335,14 @@ mod tests {
         };
         assert!(tree.id().is_err());
         tree.entries.remove(&child);
+        let alias = TreePath::new(b"alias".to_vec())?;
         tree.entries
-            .insert(TreePath::new(b"alias".to_vec())?, TreeEntry::Hardlink(a));
+            .insert(alias.clone(), TreeEntry::Hardlink(a.clone()));
+        tree.validate()?;
+        tree.entries
+            .insert(a.clone(), TreeEntry::Directory(metadata()));
+        assert!(tree.id().is_err());
+        tree.entries.insert(a, TreeEntry::Hardlink(alias));
         assert!(tree.id().is_err());
         Ok(())
     }

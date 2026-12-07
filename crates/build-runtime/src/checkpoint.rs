@@ -5,20 +5,17 @@ use anyhow::Result;
 /// callers must never retry a checkpoint failure as an interrupted syscall.
 pub type Checkpoint<'a> = dyn FnMut() -> Result<()> + 'a;
 
-#[cfg(feature = "store")]
 pub struct CheckedReader<'a, 'b, R> {
     inner: R,
     check: &'a mut Checkpoint<'b>,
 }
 
-#[cfg(feature = "store")]
 impl<'a, 'b, R> CheckedReader<'a, 'b, R> {
     pub const fn new(inner: R, check: &'a mut Checkpoint<'b>) -> Self {
         Self { inner, check }
     }
 }
 
-#[cfg(feature = "store")]
 impl<R: std::io::Read> std::io::Read for CheckedReader<'_, '_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         (self.check)().map_err(std::io::Error::other)?;

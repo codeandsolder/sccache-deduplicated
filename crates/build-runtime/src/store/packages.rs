@@ -944,9 +944,11 @@ impl ImportedTree {
                     .get(&current)
                     .context("missing archive hardlink target")?
                 {
-                    TreeEntry::File { .. } => break,
+                    TreeEntry::File { .. } | TreeEntry::Symlink { .. } => break,
                     TreeEntry::Hardlink(target) => current = target.clone(),
-                    _ => bail!("archive hardlink target is not a regular file"),
+                    TreeEntry::Directory(_) => {
+                        bail!("archive hardlink target is not a regular file or symlink")
+                    }
                 }
             }
             for link in visited {
@@ -1313,6 +1315,49 @@ mod tests {
             super::super::Eviction::Pinned
         );
         assert!(store.lookup_package(source.identity, policy())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_hardlinks_to_symlinks_preserve_inode_topology() -> Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (kind, path, target) in [
+            (tar::EntryType::Symlink, "component/link", "missing"),
+            (tar::EntryType::Link, "component/alias", "component/link"),
+            (tar::EntryType::Link, "component/second", "component/alias"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(0o777);
+            header.set_size(0);
+            archive.append_link(&mut header, path, target)?;
+        }
+        let bytes = archive.into_inner()?;
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let src = source(&bytes, PackageCompression::Tar);
+        let package = store.import_package(
+            src.identity,
+            ArchiveLength::Exact(src.size),
+            policy(),
+            &bytes[..],
+            PackageDecoder::InProcess,
+        )?;
+        let manifest = package.tree().manifest();
+        let target = TreePath::new(b"component/link".to_vec())?;
+        assert!(
+            matches!(manifest.entries.get(&target), Some(TreeEntry::Symlink { target, .. }) if target == b"missing")
+        );
+        for alias in [
+            b"component/alias".as_slice(),
+            b"component/second".as_slice(),
+        ] {
+            assert_eq!(
+                manifest.entries.get(&TreePath::new(alias.to_vec())?),
+                Some(&TreeEntry::Hardlink(target.clone()))
+            );
+        }
+        assert_eq!(store.stats()?.blobs, 0);
         Ok(())
     }
 

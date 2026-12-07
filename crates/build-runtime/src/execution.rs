@@ -1050,9 +1050,12 @@ impl Capture {
 
     fn file(&mut self, mut file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
         check()?;
-        let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "native output is not a regular file");
-        let size = metadata.len();
+        let stat = rustix::fs::fstat(&file)?;
+        ensure!(
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile,
+            "native output is not a regular file"
+        );
+        let size = u64::try_from(stat.st_size)?;
         ensure!(size <= self.remaining, "native result byte limit exceeded");
         file.seek(SeekFrom::Start(0))?;
         let stage = self
@@ -1081,11 +1084,10 @@ impl Capture {
             (reference, Arc::new(physical))
         };
         ensure!(
-            reference.size == size
-                && file.stream_position()? == size
-                && file.metadata()?.len() == size,
+            reference.size == size && file.stream_position()? == size,
             "native output changed during compression and hashing"
         );
+        crate::source::unchanged(&stat, &rustix::fs::fstat(&file)?)?;
         check()?;
         self.remaining -= size;
         self.files.entry(reference.id).or_insert(physical);
@@ -1119,7 +1121,7 @@ impl Capture {
                 );
                 *blob
             } else {
-                self.file(file.try_clone()?, check)?
+                self.file(crate::source::open_pinned_data(&file, stat)?, check)?
             };
             crate::source::unchanged(stat, &rustix::fs::fstat(&file)?)?;
             Ok(reference)
