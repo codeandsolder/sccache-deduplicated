@@ -675,11 +675,11 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     Ok(rules)
 }
 
-fn next_wait() -> Result<WaitStatus> {
+fn next_wait() -> nix::Result<WaitStatus> {
     loop {
         match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Err(Errno::EINTR) => {}
-            result => return Ok(result?),
+            result => return result,
         }
     }
 }
@@ -735,7 +735,8 @@ impl QueryMonitor {
         // SIGKILL is process-wide. The ptrace-stopped thread pins its
         // thread group while we open a process handle, even if its group
         // leader has already exited. No thread-pidfd ABI is required.
-        let status = fs::read(format!("/proc/{pid}/status"))?;
+        let status = fs::read(format!("/proc/{pid}/status"))
+            .with_context(|| format!("register tracee {pid}: read status"))?;
         let tgid = status
             .split(|&byte| byte == b'\n')
             .find_map(|line| line.strip_prefix(b"Tgid:"))
@@ -744,7 +745,8 @@ impl QueryMonitor {
         let fd = pidfd_open(
             rustix::process::Pid::from_raw(tgid).context("invalid tracee thread group")?,
             PidfdFlags::empty(),
-        )?;
+        )
+        .with_context(|| format!("register tracee {pid}: open group pidfd {tgid}"))?;
         let mut live = self
             .live
             .lock()
@@ -796,6 +798,9 @@ struct Tracees<'a> {
     monitor: &'a QueryMonitor,
     live: BTreeSet<Pid>,
     newborn: BTreeSet<Pid>,
+    // A tracee can be killed by a sibling or exit_group even while stopped.
+    // ESRCH from resume is not a terminal wait event or permission to forget it.
+    awaiting_exit: BTreeSet<Pid>,
     pending: BTreeMap<Pid, Pending>,
     completed: bool,
 }
@@ -806,6 +811,7 @@ impl<'a> Tracees<'a> {
             monitor,
             live: BTreeSet::new(),
             newborn: BTreeSet::new(),
+            awaiting_exit: BTreeSet::new(),
             pending: BTreeMap::new(),
             completed: false,
         }
@@ -825,10 +831,71 @@ impl<'a> Tracees<'a> {
         self.monitor.remove(pid);
         self.pending.remove(&pid);
         self.newborn.remove(&pid);
+        self.awaiting_exit.remove(&pid);
+    }
+
+    fn stopped_operation<T>(
+        &mut self,
+        pid: Pid,
+        result: nix::Result<T>,
+        operation: &'static str,
+    ) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Errno::ESRCH) => {
+                // A stopped tracee can be killed before its event is read or
+                // its execution resumed. Keep ownership until the terminal
+                // wait or a nonleader exec replaces its PID.
+                self.awaiting_exit.insert(pid);
+                Ok(None)
+            }
+            Err(error) => Err(error).with_context(|| format!("{operation} for tracee {pid}")),
+        }
+    }
+
+    fn resume(&mut self, pid: Pid, signal: Option<Signal>, syscall: bool) -> Result<()> {
+        let result = if syscall {
+            ptrace::syscall(pid, signal)
+        } else {
+            ptrace::cont(pid, signal)
+        };
+        self.stopped_operation(pid, result, "resume")?;
+        Ok(())
+    }
+
+    fn event(&mut self, pid: Pid) -> Result<Option<Pid>> {
+        self.stopped_operation(pid, ptrace::getevent(pid), "read ptrace event")?
+            .map(|event| Ok(Pid::from_raw(i32::try_from(event)?)))
+            .transpose()
+    }
+
+    fn resume_mode(&mut self, pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
+        self.resume(pid, signal, mode == DiscoveryMode::Witness)
+    }
+
+    fn validate_wait(&self, status: WaitStatus) -> Result<()> {
+        // A failed resume cannot legitimately produce another ordinary stop.
+        // Exec is the exception: a different thread can take over the leader's
+        // PID, which executed() reconciles using the kernel's former TID.
+        if let Some(pid) = status.pid()
+            && self.awaiting_exit.contains(&pid)
+        {
+            ensure!(
+                matches!(
+                    status,
+                    WaitStatus::Exited(..)
+                        | WaitStatus::Signaled(..)
+                        | WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXEC)
+                ),
+                "tracee {pid} reported a nonterminal stop after a failed resume: {status:?}"
+            );
+        }
+        Ok(())
     }
 
     fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
-        let info = ptrace::syscall_info(pid)?;
+        let info =
+            ptrace::syscall_info(pid).with_context(|| format!("read syscall stop for {pid}"))?;
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
             "unexpected discovery syscall ABI"
@@ -843,7 +910,7 @@ impl<'a> Tracees<'a> {
         {
             // Read-only opens cannot change the normalization exclusions.
             // No path resolution or syscall-exit stop is needed.
-            ptrace::cont(pid, None)?;
+            self.resume(pid, None, false)?;
             return Ok(());
         }
         let path = operation.path().resolve(pid);
@@ -858,7 +925,7 @@ impl<'a> Tracees<'a> {
             // paths (or descriptors without a filesystem path) can affect
             // observations. Exec operands and unresolved errors still need
             // their normal event handling.
-            ptrace::cont(pid, None)?;
+            self.resume(pid, None, false)?;
             return Ok(());
         }
         // Invalid user pointers are a normal failing syscall. Defer
@@ -871,7 +938,7 @@ impl<'a> Tracees<'a> {
                 flags,
             },
         );
-        ptrace::syscall(pid, None)?;
+        self.resume(pid, None, true)?;
         Ok(())
     }
 
@@ -882,10 +949,15 @@ impl<'a> Tracees<'a> {
     fn witness_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         if observations.resume_mode() != DiscoveryMode::Witness {
             self.pending.clear();
-            ptrace::cont(pid, None)?;
+            self.resume(pid, None, false)?;
             return Ok(());
         }
-        let info = ptrace::syscall_info(pid)?;
+        let Some(info) =
+            self.stopped_operation(pid, ptrace::syscall_info(pid), "read witness syscall")?
+        else {
+            observations.invalidate_witness();
+            return Ok(());
+        };
         ensure!(info.arch == AUDIT_ARCH, "unexpected witness syscall ABI");
         match info.op {
             libc::PTRACE_SYSCALL_INFO_ENTRY => {
@@ -929,12 +1001,17 @@ impl<'a> Tracees<'a> {
         if observations.resume_mode() != DiscoveryMode::Witness {
             self.pending.clear();
         }
-        resume_tracee(pid, None, observations.resume_mode())?;
+        self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
     }
 
     fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
-        let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
+        // A killed task cannot execute userspace after an exec stop. If
+        // the kernel no longer exposes the former TID, drain through
+        // ECHILD rather than guessing which thread disappeared.
+        let Some(old) = self.event(pid)? else {
+            return Ok(());
+        };
         let operand = match self.pending.remove(&old) {
             Some(Pending {
                 operation: Operation::Execute(_),
@@ -944,6 +1021,10 @@ impl<'a> Tracees<'a> {
             None => None,
             Some(_) => anyhow::bail!("exec replaced an unrelated pending syscall"),
         };
+        ensure!(
+            old != pid || !self.awaiting_exit.contains(&pid),
+            "tracee {pid} reported exec after a failed resume"
+        );
         if old != pid {
             self.remove(old);
             self.remove(pid);
@@ -954,12 +1035,13 @@ impl<'a> Tracees<'a> {
         {
             observations.executed(pid, operand)?;
         }
-        resume_tracee(pid, None, observations.resume_mode())?;
+        self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
     }
 
     fn leave_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
-        let info = ptrace::syscall_info(pid)?;
+        let info =
+            ptrace::syscall_info(pid).with_context(|| format!("read syscall stop for {pid}"))?;
         if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
             let Pending {
                 operation,
@@ -974,9 +1056,9 @@ impl<'a> Tracees<'a> {
             if exit.is_error == 0 {
                 observations.successful(pid, operation, path?, flags?)?;
             }
-            ptrace::cont(pid, None)?;
+            self.resume(pid, None, false)?;
         } else {
-            ptrace::syscall(pid, None)?;
+            self.resume(pid, None, true)?;
         }
         Ok(())
     }
@@ -1373,20 +1455,11 @@ impl Observations<'_> {
     }
 }
 
-fn resume_tracee(pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
-    if mode == DiscoveryMode::Witness {
-        ptrace::syscall(pid, signal)?;
-    } else {
-        ptrace::cont(pid, signal)?;
-    }
-    Ok(())
-}
-
-fn trace(
+fn start_trace(
     root: Pid,
     observations: &mut Observations<'_>,
     tracees: &mut Tracees<'_>,
-) -> Result<std::process::ExitStatus> {
+) -> Result<()> {
     let initial = next_wait()?;
     if let WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _) = initial {
         tracees.remove(pid);
@@ -1414,11 +1487,29 @@ fn trace(
     if observations.resume_mode().observes() {
         observations.executed(root, None)?;
     }
-    resume_tracee(root, None, observations.resume_mode())?;
+    tracees.resume_mode(root, None, observations.resume_mode())?;
+    if !tracees.awaiting_exit.is_empty() {
+        observations.invalidate_witness();
+    }
+    Ok(())
+}
+
+fn trace(
+    root: Pid,
+    observations: &mut Observations<'_>,
+    tracees: &mut Tracees<'_>,
+) -> Result<std::process::ExitStatus> {
+    start_trace(root, observations, tracees)?;
     let mut root_status = None;
-    while !tracees.live.is_empty() {
+    loop {
         tracees.monitor.check()?;
-        match next_wait()? {
+        let status = match next_wait() {
+            Ok(status) => status,
+            Err(Errno::ECHILD) => break,
+            Err(error) => return Err(error).context("wait for discovery tracees"),
+        };
+        tracees.validate_wait(status)?;
+        match status {
             WaitStatus::Exited(pid, code) => {
                 tracees.remove(pid);
                 if pid == root {
@@ -1438,11 +1529,12 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
-                let child = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
-                if tracees.insert(child)? {
-                    tracees.newborn.insert(child);
+                if let Some(child) = tracees.event(pid)? {
+                    if tracees.insert(child)? {
+                        tracees.newborn.insert(child);
+                    }
+                    tracees.resume_mode(pid, None, observations.resume_mode())?;
                 }
-                resume_tracee(pid, None, observations.resume_mode())?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 tracees.executed(pid, observations)?;
@@ -1465,16 +1557,25 @@ fn trace(
                     Some(signal)
                 };
                 if tracees.pending.contains_key(&pid) {
-                    ptrace::syscall(pid, deliver)?;
+                    tracees.resume(pid, deliver, true)?;
                 } else {
-                    resume_tracee(pid, deliver, observations.resume_mode())?;
+                    tracees.resume_mode(pid, deliver, observations.resume_mode())?;
                 }
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
         }
+        if !tracees.awaiting_exit.is_empty() {
+            observations.invalidate_witness();
+        }
     }
     tracees.monitor.check()?;
     let status = root_status.context("missing discovery process exit")?;
+    // ECHILD proves that all tracer-owned children have been reaped. A
+    // lost nonleader-exec event may leave a formerly valid numeric TID
+    // in the map; it is no longer a live process or cancellation target.
+    for pid in std::mem::take(&mut tracees.live) {
+        tracees.remove(pid);
+    }
     tracees.completed = true;
     Ok(status)
 }
@@ -2475,6 +2576,103 @@ int main(int argc, char **argv) {
         assert!(selected.directories.is_empty());
         assert!(selected.executed_files.is_empty());
         assert!(selected.interpreter_files.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn concurrent_probe_stress(
+    workers: usize,
+    repetitions: usize,
+    probe: impl Fn() -> Result<()> + Sync,
+) -> Result<()> {
+    let start = Instant::now();
+    let failed = std::thread::scope(|scope| -> Result<Vec<String>> {
+        let probe = &probe;
+        let handles = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    (0..repetitions)
+                        .filter_map(|_| probe().err().map(|error| format!("{error:#}")))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut failed = Vec::new();
+        for handle in handles {
+            failed.extend(
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("probe stress thread panicked"))?,
+            );
+        }
+        Ok(failed)
+    })?;
+    eprintln!(
+        "{} probes in {:?}, {} errors: {failed:?}",
+        workers * repetitions,
+        start.elapsed(),
+        failed.len()
+    );
+    ensure!(failed.is_empty(), "concurrent probe errors");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Rust compiler and Linux ptrace"]
+fn concurrent_rustc_version_probe_stress() -> Result<()> {
+    let compiler = Command::new("rustup").args(["which", "rustc"]).output()?;
+    ensure!(compiler.status.success(), "rustup could not locate rustc");
+    let compiler = PathBuf::from(String::from_utf8(compiler.stdout)?.trim());
+    let cwd = std::env::current_dir()?;
+    let expected = Command::new(&compiler).arg("-vV").output()?;
+    ensure!(expected.status.success(), "reference rustc -vV failed");
+    concurrent_probe_stress(8, 64, || {
+        let private = tempfile::tempdir()?;
+        let mut command = Command::new(&compiler);
+        command.current_dir(&cwd).arg("-vV");
+        let (output, _) = test_query(
+            command,
+            private.path(),
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::Witness,
+        )?;
+        ensure!(
+            output.status == expected.status
+                && output.stdout == expected.stdout
+                && output.stderr == expected.stderr,
+            "compiler output changed"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and concurrent descendant execution"]
+fn concurrent_child_exit_probe_stress() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    for mode in [DiscoveryMode::CaptureOnly, DiscoveryMode::Witness] {
+        concurrent_probe_stress(8, 16, || {
+            let private = tempfile::tempdir()?;
+            let mut command = Command::new("/bin/sh");
+            // A parent is allowed to kill a child before or during a ptrace
+            // stop. The original process must still produce its exact result.
+            command.current_dir(&cwd).args([
+                "-c",
+                concat!(
+                    "i=0; while [ \"$i\" -lt 64 ]; do ",
+                    "/bin/true & p=$!; kill -KILL \"$p\" 2>/dev/null || :; ",
+                    "wait \"$p\" 2>/dev/null || :; i=$((i+1)); done; printf done",
+                ),
+            ]);
+            let (output, _) = test_query(command, private.path(), &BTreeSet::new(), None, mode)?;
+            ensure!(
+                output.status.success() && output.stdout == b"done",
+                "child-exit output changed"
+            );
+            Ok(())
+        })?;
     }
     Ok(())
 }
