@@ -263,6 +263,58 @@ impl KeyEvidence {
 }
 
 const MAX_NATIVE_STAGES: usize = 8;
+const MAX_WORKER_NAMES: usize = 128;
+
+pub(super) fn valid_worker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct CompilerDetails {
+    version: String,
+    host: String,
+    target: String,
+}
+
+impl CompilerDetails {
+    fn valid(&self) -> bool {
+        [&self.version, &self.host, &self.target]
+            .iter()
+            .all(|value| value.len() <= 1024 && !value.contains('\0'))
+    }
+
+    fn append_attributes(&self, attributes: &mut Vec<(&'static str, String)>) {
+        for (prefix, key) in [
+            ("release: ", "sccache.compiler.release"),
+            ("commit-hash: ", "sccache.compiler.commit"),
+            ("LLVM version: ", "sccache.compiler.llvm"),
+        ] {
+            if let Some(value) = self
+                .version
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+            {
+                attributes.push((key, value.to_owned()));
+            }
+        }
+        let version = self.version.lines().next().unwrap_or_default();
+        if !version.is_empty() {
+            attributes.push(("sccache.compiler.version", version.to_owned()));
+        }
+        for (key, value) in [
+            ("sccache.compiler.host", &self.host),
+            ("sccache.compiler.target", &self.target),
+        ] {
+            if !value.is_empty() {
+                attributes.push((key, value.clone()));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct StageEvidence {
@@ -278,6 +330,7 @@ impl StageEvidence {
         start: u64,
         end: u64,
         spans: &mut Vec<LatencySpan>,
+        worker_names: &BTreeMap<crate::build_runtime::PeerId, String>,
     ) {
         use crate::build_runtime::ActionMode;
         let report = self.report;
@@ -299,7 +352,15 @@ impl StageEvidence {
         let outcome = match report.source {
             NativeBuildSource::Hit => "hit",
             NativeBuildSource::Worker(peer) => {
-                span.attributes.push(("sccache.worker", peer.to_string()));
+                span.attributes
+                    .push(("sccache.worker_id", peer.to_string()));
+                span.attributes.push((
+                    "sccache.worker",
+                    worker_names
+                        .get(&peer)
+                        .map_or("unknown", String::as_str)
+                        .to_owned(),
+                ));
                 "worker"
             }
         };
@@ -331,6 +392,9 @@ pub struct TraceHistory {
     action: Option<crate::build_runtime::ActionKey>,
     key_evidence: Vec<KeyEvidence>,
     native_stages: Vec<StageEvidence>,
+    worker_names: BTreeMap<crate::build_runtime::PeerId, String>,
+    compiler_details: Option<CompilerDetails>,
+    compiler_libraries: Vec<(String, String)>,
 }
 
 impl TraceHistory {
@@ -350,6 +414,9 @@ impl TraceHistory {
             action: None,
             key_evidence: Vec::new(),
             native_stages: Vec::new(),
+            worker_names: BTreeMap::new(),
+            compiler_details: None,
+            compiler_libraries: Vec::new(),
         }
     }
 
@@ -376,6 +443,22 @@ impl TraceHistory {
     fn valid(&self) -> bool {
         self.transitions.len() <= MAX_TRACE_INTERVALS
             && self.intervals.len() <= MAX_TRACE_INTERVALS
+            && self.worker_names.len() <= MAX_WORKER_NAMES
+            && self
+                .worker_names
+                .values()
+                .all(|name| valid_worker_name(name))
+            && self
+                .compiler_details
+                .as_ref()
+                .is_none_or(CompilerDetails::valid)
+            && self.compiler_libraries.len() <= 128
+            && self.compiler_libraries.iter().all(|(name, digest)| {
+                name.len() <= 253
+                    && !name.chars().any(char::is_control)
+                    && digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             && self.native_stages.len() <= MAX_NATIVE_STAGES
             && self
                 .native_stages
@@ -460,7 +543,12 @@ impl TraceHistory {
             spans.push(span);
         }
         for stage in &self.native_stages {
-            stage.append_span(parent, self.start, start, end, spans);
+            stage.append_span(parent, self.start, start, end, spans, &self.worker_names);
+            if let Some(details) = &self.compiler_details
+                && let Some(span) = spans.last_mut()
+            {
+                details.append_attributes(&mut span.attributes);
+            }
         }
         for evidence in &self.key_evidence {
             let at = self.start.saturating_add(evidence.offset).clamp(start, end);
@@ -475,6 +563,15 @@ impl TraceHistory {
                 .push(("sccache.key.kind", evidence.kind.clone()));
             span.attributes
                 .push(("sccache.key.digest", evidence.digest.clone()));
+            if let Some(details) = &self.compiler_details {
+                details.append_attributes(&mut span.attributes);
+            }
+            if !self.compiler_libraries.is_empty()
+                && let Ok(libraries) = serde_json::to_string(&self.compiler_libraries)
+            {
+                span.attributes
+                    .push(("sccache.compiler.libraries", libraries));
+            }
             if let Ok(fields) = serde_json::to_string(&evidence.fields) {
                 span.attributes.push(("sccache.key.components", fields));
             }
@@ -504,6 +601,7 @@ pub struct CompileActivity {
     pub compiler_children: usize,
     pub distributed_job: Option<u64>,
     pub worker: Option<String>,
+    pub worker_id: Option<crate::build_runtime::PeerId>,
     pub trace: TraceHistory,
 }
 
@@ -518,6 +616,7 @@ struct State {
     compiler_children: usize,
     distributed_job: Option<u64>,
     worker: Option<String>,
+    worker_id: Option<crate::build_runtime::PeerId>,
     history: TraceHistory,
     remote_history: Option<TraceHistory>,
 }
@@ -569,6 +668,7 @@ impl Activity {
                 compiler_children: 0,
                 distributed_job: None,
                 worker: None,
+                worker_id: None,
                 history: TraceHistory::new(),
                 remote_history: None,
             }),
@@ -620,6 +720,7 @@ impl Activity {
             compiler_children: state.compiler_children,
             distributed_job: state.distributed_job,
             worker: state.worker.clone(),
+            worker_id: state.worker_id,
             trace: history,
         }
     }
@@ -662,6 +763,19 @@ impl Activity {
                     && sample.trace.elapsed >= previous.elapsed
                     && sample.trace.transitions.starts_with(&previous.transitions)
                     && sample.trace.intervals.starts_with(&previous.intervals)
+                    && previous.worker_names.iter().all(|(peer, name)| sample
+                        .trace
+                        .worker_names
+                        .get(peer)
+                        == Some(name))
+                    && previous
+                        .compiler_details
+                        .as_ref()
+                        .is_none_or(
+                            |details| sample.trace.compiler_details.as_ref() == Some(details)
+                        )
+                    && (previous.compiler_libraries.is_empty()
+                        || sample.trace.compiler_libraries == previous.compiler_libraries)
                     && sample
                         .trace
                         .native_stages
@@ -694,6 +808,7 @@ impl Activity {
         state.compiler_children = sample.compiler_children;
         state.distributed_job = sample.distributed_job;
         state.worker = sample.worker;
+        state.worker_id = sample.worker_id;
         state.remote_history = Some(sample.trace);
         drop(state);
         Ok(())
@@ -756,11 +871,21 @@ impl Activity {
             ("sccache.compiler", self.compiler.clone()),
             ("sccache.outcome", outcome.name().into()),
         ];
+        if let Some(details) = history.compiler_details.as_ref().or_else(|| {
+            remote
+                .as_ref()
+                .and_then(|history| history.compiler_details.as_ref())
+        }) {
+            details.append_attributes(&mut attributes);
+        }
         if let Some(output) = &state.output {
             attributes.push(("sccache.output", output.clone()));
         }
         if let Some(worker) = &state.worker {
             attributes.push(("sccache.worker", worker.clone()));
+        }
+        if let Some(worker_id) = state.worker_id {
+            attributes.push(("sccache.worker_id", worker_id.to_string()));
         }
         if let Some(job) = state.distributed_job {
             attributes.push(("sccache.job_id", job.to_string()));
@@ -1123,6 +1248,64 @@ pub fn wait_for_producer(producer: Option<TraceContext>) {
     });
 }
 
+/// Record compiler-reported metadata independently of semantic key bytes.
+pub(crate) fn compiler_details(version: &str, host: &str, target: &str) {
+    let details = CompilerDetails {
+        version: version.into(),
+        host: host.into(),
+        target: target.into(),
+    };
+    if details.valid()
+        && let Some(activity) = current()
+    {
+        lock(&activity.state).history.compiler_details = Some(details);
+    }
+}
+
+/// File names and exact content IDs of the selected compiler implementation.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn compiler_libraries(
+    files: &[std::path::PathBuf],
+    digests: &[crate::build_runtime::ContentId],
+) {
+    if let Some(activity) = current() {
+        let libraries = files
+            .iter()
+            .zip(digests)
+            .filter_map(|(path, digest)| {
+                let name = path.file_name()?.to_str()?;
+                (name.len() <= 253 && !name.chars().any(char::is_control))
+                    .then(|| (name.to_owned(), digest.to_hex()))
+            })
+            .take(128)
+            .collect();
+        lock(&activity.state).history.compiler_libraries = libraries;
+    }
+}
+
+pub(super) fn worker_name(peer: crate::build_runtime::PeerId) -> String {
+    current()
+        .and_then(|activity| {
+            let state = lock(&activity.state);
+            state
+                .history
+                .worker_names
+                .get(&peer)
+                .or_else(|| {
+                    state
+                        .remote_history
+                        .as_ref()
+                        .and_then(|history| history.worker_names.get(&peer))
+                })
+                .cloned()
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// Record independently comparable input digests, not the original values.
 /// The bounded observation travels back to the daemon with the request trace.
 pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<String>, String)>) {
@@ -1283,12 +1466,23 @@ impl Drop for ChildActivity {
 }
 
 #[cfg(feature = "dist-client")]
-pub fn job(id: u64, worker: String) {
+pub fn job(id: u64, peer: crate::build_runtime::PeerId, worker_name: Option<String>) {
     let _ = CURRENT.try_with(|current| {
         if let Some(activity) = current {
             let mut state = lock(&activity.state);
             state.distributed_job = Some(id);
-            state.worker = Some(worker);
+            state.worker_id = Some(peer);
+            let name = worker_name.filter(|name| valid_worker_name(name));
+            if let Some(name) = name.as_ref()
+                && state.history.worker_names.len() < MAX_WORKER_NAMES
+            {
+                state
+                    .history
+                    .worker_names
+                    .entry(peer)
+                    .or_insert_with(|| name.clone());
+            }
+            state.worker = Some(name.unwrap_or_else(|| "unknown".into()));
         }
     });
 }
@@ -1368,7 +1562,10 @@ mod tests {
         };
         scope(&child, async {
             tokio::time::advance(Duration::from_secs(2)).await;
+            job(1, PeerId::from_digest([3; 32]), Some("acer".into()));
             assert_eq!(native_stage(codegen), codegen);
+            assert_eq!(worker_name(PeerId::from_digest([3; 32])), "acer");
+            job(2, PeerId::from_digest([4; 32]), Some("asus".into()));
             parent.observe_executor(child.snapshot())?;
             tokio::time::advance(Duration::from_secs(4)).await;
             assert_eq!(native_stage(link), link);
@@ -1389,6 +1586,21 @@ mod tests {
             .filter(|span| span.name == "native_stage")
             .collect::<Vec<_>>();
         assert_eq!(stages.len(), 2);
+        assert!(
+            stages[0]
+                .attributes
+                .contains(&("sccache.worker", "acer".into()))
+        );
+        assert!(stages[0].attributes.contains(&(
+            "sccache.worker_id",
+            PeerId::from_digest([3; 32]).to_string()
+        )));
+        assert!(
+            !stages[1]
+                .attributes
+                .iter()
+                .any(|(key, _)| *key == "sccache.worker")
+        );
         for (span, report, outcome) in [(stages[0], codegen, "worker"), (stages[1], link, "hit")] {
             assert_eq!(span.end - span.start, nanos(report.duration));
             assert!(span.attributes.contains(&(
@@ -1432,6 +1644,7 @@ mod tests {
         ));
         let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
         let key = scope(&child, async {
+            compiler_details("rustc 1.102.0-nightly (abc 2026-12-02)\ncommit-hash: abc\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu");
             let mut digest = crate::util::CompilerKeyHasher::audited("test-key");
             digest.audit_field("first");
             digest.update(b"one");
@@ -1460,7 +1673,26 @@ mod tests {
             history.start + history.elapsed,
             &mut spans,
         );
-        assert!(spans.iter().any(|span| span.name == "cache_key_components"));
+        let span = spans
+            .iter()
+            .find(|span| span.name == "cache_key_components")
+            .unwrap();
+        assert!(
+            span.attributes
+                .contains(&("sccache.compiler.commit", "abc".into()))
+        );
+        assert!(
+            span.attributes
+                .contains(&("sccache.compiler.release", "1.102.0-nightly".into()))
+        );
+        assert!(
+            span.attributes
+                .contains(&("sccache.compiler.host", "x86_64-unknown-linux-gnu".into()))
+        );
+        assert!(span.attributes.contains(&(
+            "sccache.compiler.target",
+            "aarch64-unknown-linux-gnu".into()
+        )));
         Ok(())
     }
 
@@ -1560,7 +1792,11 @@ mod tests {
         scope(&child, async {
             tokio::task::spawn_blocking(inherit_blocking(|| {
                 phase(Phase::AllocateWorker);
-                job(123, "worker-a".into());
+                job(
+                    123,
+                    crate::build_runtime::PeerId::from_digest([3; 32]),
+                    Some("worker-a".into()),
+                );
                 phase(Phase::StageInputs);
             }))
             .await
@@ -1571,6 +1807,10 @@ mod tests {
         assert_eq!(snapshot.phase, Phase::StageInputs);
         assert_eq!(snapshot.distributed_job, Some(123));
         assert_eq!(snapshot.worker.as_deref(), Some("worker-a"));
+        assert_eq!(
+            snapshot.worker_id,
+            Some(crate::build_runtime::PeerId::from_digest([3; 32]))
+        );
         Ok(())
     }
 

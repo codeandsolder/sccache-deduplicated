@@ -172,13 +172,14 @@ impl Read for InputBlob {
     }
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) enum NativeProgress {
     Phase(Phase),
     WaitForProducer(Option<TraceContext>),
     Assigned {
         job: u64,
         worker: crate::build_runtime::PeerId,
+        worker_name: Option<String>,
     },
 }
 
@@ -187,8 +188,12 @@ impl NativeProgress {
         match self {
             Self::Phase(phase) => activity::phase(phase),
             Self::WaitForProducer(producer) => activity::wait_for_producer(producer),
-            Self::Assigned { job, worker } => {
-                activity::job(job, worker.to_string());
+            Self::Assigned {
+                job,
+                worker,
+                worker_name,
+            } => {
+                activity::job(job, worker, worker_name);
                 activity::phase(Phase::StageInputs);
             }
         }
@@ -1089,6 +1094,7 @@ impl NativeCacheClient {
         inputs.progress(NativeProgress::Assigned {
             job: allocation.job,
             worker: allocation.peer,
+            worker_name: allocation.worker_name.clone(),
         })?;
         let source = NativeBuildSource::Worker(allocation.peer);
         spec.validate()?;
