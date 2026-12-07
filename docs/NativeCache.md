@@ -1776,3 +1776,56 @@ network replay; verify the exact deployment workload before enabling a
 profile in production.
 
 For traced new-key publications that match an existing catalog receipt, the scheduler emits a `native_duplicate_publication` span. It records the new action and result, output class (payload, zero-byte artifacts or no artifacts), producer, and representative prior action/producer for matching output and exact-result identities. The prior receipt's generation is compared against the admission watermark. A match published before admission is a candidate for investigating avoidable recompilation, not proof of reusable inputs or current worker residency. A representative published later does not rule out an earlier matching receipt. Refreshes and same-key repetitions do not generate new-key duplicate evidence. Evidence is derived in the publication transaction, exported only after commit, and can be joined to the original request's execution stages by trace ID.
+
+## Explicit reproducible command actions
+
+On a Linux client connected to the managed native daemon, run
+`sccache --native-action path/to/action.json`. This is an exact action, not a
+compiler-semantic fingerprint or an automatic shell cache. For example:
+
+```json
+{
+  "reproducible": true,
+  "platform_contract": "your-configured-native-platform",
+  "executable": "/usr/bin/sh",
+  "arguments": ["/src/generate.sh"],
+  "cwd": "/src",
+  "environment": {"LC_ALL": "C", "PATH": "/usr/bin"},
+  "umask": 18,
+  "mounts": {
+    "/usr": "toolchain/usr",
+    "/lib": "toolchain/lib",
+    "/lib64": "toolchain/lib64",
+    "/src": "source"
+  },
+  "directories": ["/out"],
+  "scratch": ["/scratch"],
+  "stdin": null,
+  "outputs": {
+    "generated": {"path": "/out/generated", "destination": "generated", "kind": "Tree", "required": true}
+  },
+  "receipt": "receipt.json"
+}
+```
+
+Include the interpreter and every dependency, including dynamic loader and
+libraries, in the declared input directories; the example mount layout is
+illustrative and must match the selected toolchain. All physical paths are
+relative to the manifest's parent unless absolute. The logical mount paths,
+tree contents, permissions, timestamps, symlinks, environment, executable,
+arguments, cwd, stdin, umask, platform and output contract identify the action.
+Identical snapshots can be relocated without changing the action key; checkout
+metadata changes are deliberately observable. Output paths and the receipt
+destination are delivery coordinates, not action inputs. Create destination
+parents first; tree outputs and receipts require absent destination paths.
+A verified successful result produces a receipt with action and result digest
+and cache-hit status. Failed commands return their exit status and diagnostics
+without a success receipt. No host environment is implicitly inherited.
+
+Use ordinary CI commands for external mutation, hardware access, live network,
+uncontrolled time or randomness, and any undeclared dependencies. The explicit
+reproducibility declaration is the caller's semantic contract; sandbox isolation
+alone does not make arbitrary scripts deterministic. Acquire remote immutable
+assets by verifying their expected content digest before capturing inputs.
+The platform string must match the managed native configuration. No fallback
+daemon or local execution is attempted.
