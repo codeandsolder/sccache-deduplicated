@@ -20,9 +20,6 @@ pub(super) fn normalize_metadata_options(
     args: &mut ParsedArguments,
     environment: &[(OsString, OsString)],
 ) {
-    use super::args::{ArgsIter, Argument};
-    use super::{clang, gcc};
-
     let Some(major) = version.and_then(|version| {
         version
             .trim_start_matches(|c: char| !c.is_ascii_digit())
@@ -71,16 +68,52 @@ pub(super) fn normalize_metadata_options(
         return;
     }
 
+    let Some((lowered, incremental)) =
+        lower_metadata_flags(kind, &args.common_args, source, integrated_object)
+    else {
+        return;
+    };
+
+    // Only the disabled effective recording policy is canonicalized.
+    // The usual invocation-sensitive checks still cover plugins, specs,
+    // wrappers and diagnostic policies, including options in other groups.
+    let previous = std::mem::replace(&mut args.common_args, lowered);
+    if super::canonical_native::observes_invocation(args) {
+        args.common_args = previous;
+        return;
+    }
+    if source {
+        args.common_args.extend([
+            "-gno-record-gcc-switches".into(),
+            "-fno-record-gcc-switches".into(),
+        ]);
+    }
+    if integrated_object {
+        args.common_args.push(if incremental {
+            "-mincremental-linker-compatible".into()
+        } else {
+            "-mno-incremental-linker-compatible".into()
+        });
+    }
+}
+
+fn lower_metadata_flags(
+    kind: CCompilerKind,
+    arguments: &[OsString],
+    source: bool,
+    integrated_object: bool,
+) -> Option<(Vec<OsString>, bool)> {
+    use super::args::{ArgsIter, Argument};
+    use super::{clang, gcc};
+
     // Work on parsed options, not raw token spellings. In particular a
     // value of -Xclang, -mllvm or -Xassembler is not a driver flag.
     let mut recording = [false; 2];
     let mut incremental = false;
-    let mut lowered = Vec::with_capacity(args.common_args.len() + 3);
-    let mut reconstructed = Vec::with_capacity(args.common_args.len());
-    for argument in ArgsIter::new(args.common_args.iter().cloned(), (gcc::ARGS, clang::ARGS)) {
-        let Ok(argument) = argument else {
-            return;
-        };
+    let mut lowered = Vec::with_capacity(arguments.len() + 3);
+    let mut reconstructed = Vec::with_capacity(arguments.len());
+    for argument in ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)) {
+        let argument = argument.ok()?;
         let tokens = argument.iter_os_strings().collect::<Vec<_>>();
         reconstructed.extend(tokens.iter().cloned());
         let flag = match &argument {
@@ -115,36 +148,16 @@ pub(super) fn normalize_metadata_options(
                         b"-mincremental-linker-compatible" | b"-mno-incremental-linker-compatible"
                     )
             }) {
-                return;
+                return None;
             }
             lowered.extend(tokens);
         }
     }
-    if reconstructed != args.common_args || recording.into_iter().any(|enabled| enabled) {
-        return;
+    if reconstructed != arguments || recording.into_iter().any(|enabled| enabled) {
+        return None;
     }
 
-    // Only the disabled effective recording policy is canonicalized.
-    // The usual invocation-sensitive checks still cover plugins, specs,
-    // wrappers and diagnostic policies, including options in other groups.
-    let previous = std::mem::replace(&mut args.common_args, lowered);
-    if super::canonical_native::observes_invocation(args) {
-        args.common_args = previous;
-        return;
-    }
-    if source {
-        args.common_args.extend([
-            "-gno-record-gcc-switches".into(),
-            "-fno-record-gcc-switches".into(),
-        ]);
-    }
-    if integrated_object {
-        args.common_args.push(if incremental {
-            "-mincremental-linker-compatible".into()
-        } else {
-            "-mno-incremental-linker-compatible".into()
-        });
-    }
+    Some((lowered, incremental))
 }
 
 fn recording_switch(kind: CCompilerKind, flag: &[u8]) -> Option<(usize, bool)> {
