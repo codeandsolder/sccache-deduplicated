@@ -1000,7 +1000,8 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
         let names = std::collections::BTreeSet::from([name.to_owned()]);
-        self.control_with_timeout_async("retain_early", &(group, action, names), timeout)
+        let deadline = transport::RequestDeadline::new(self.action_timeout(timeout)?)?;
+        self.control_until("retain_early", &(group, action, names), deadline)
             .await
     }
 

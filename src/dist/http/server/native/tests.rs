@@ -2537,13 +2537,8 @@ fn http_early_receipt_retains_bytes_independently_of_action() -> Result<()> {
                 .publish_early_artifact(ticket, receipt.clone())
                 .is_err()
         );
-        assert!(worker.publish_early_artifact(ticket, receipt.clone())?);
-        let observed = crate::http_client::io_runtime()?.block_on(client.retain_early_artifact(
-            group,
-            ticket,
-            "obj",
-            Duration::from_secs(5),
-        ))?;
+        let observed =
+            observe_delayed_early_receipt(endpoint, &worker, ticket, group, receipt.clone())?;
         assert_eq!(observed, Some(receipt));
         assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
         drop(lease);
@@ -2557,6 +2552,37 @@ fn http_early_receipt_retains_bytes_independently_of_action() -> Result<()> {
         client.close_retention(group)?;
         client.close_tree(offered)?;
         Ok(())
+    })
+}
+
+// A passive watch has the action's lifetime, not the short RPC deadline.
+fn observe_delayed_early_receipt(
+    endpoint: &TestEndpoint,
+    worker: &NativeCacheClient,
+    ticket: Ticket,
+    group: Ticket,
+    receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
+) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+    let watcher = NativeCacheClient::new(
+        &endpoint.url,
+        Arc::clone(&endpoint.client),
+        Duration::from_millis(25),
+        1024 * 1024,
+    )?;
+    let worker = worker.clone();
+    crate::http_client::io_runtime()?.block_on(async {
+        let (observed, published) = tokio::join!(
+            watcher.retain_early_artifact(group, ticket, "obj", Duration::from_secs(5)),
+            async move {
+                // Deliberately exceed the ordinary RPC budget while the
+                // action is still live, then publish through the worker API.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::task::spawn_blocking(move || worker.publish_early_artifact(ticket, receipt))
+                    .await?
+            }
+        );
+        assert!(published?);
+        observed
     })
 }
 
