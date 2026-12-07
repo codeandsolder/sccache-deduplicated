@@ -554,6 +554,7 @@ printf 'EXPECTED_ROLLOUT_EPOCH=7\n' > /etc/sccache/release-update.conf
 # An operator must name the actual installed and candidate wire versions;
 # cache-format transitions require a different explicit migration.
 reset_generation
+touch "$root/services/sccache-dist-worker.service"
 for transition in 4:6 5:7; do
     if "$updater" --fleet-participant scheduler "$(cat /proc/sys/kernel/random/uuid)" "$tag" "$transition" > "$root/wire-refusal.log" 2>&1; then exit 1; fi
     rg -q 'protocol transition requires exact old/new wire versions' "$root/wire-refusal.log"
