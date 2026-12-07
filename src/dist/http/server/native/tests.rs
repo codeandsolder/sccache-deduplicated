@@ -549,6 +549,13 @@ fn fixture_worker_state(
 fn with_native_service(
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
+    with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
+}
+
+fn with_native_service_timeout(
+    allocation_timeout: Duration,
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let FixtureIdentity {
         authority,
@@ -577,7 +584,14 @@ fn with_native_service(
         tls,
         ListenerRole::Scheduler(enrollment),
         4,
-        fixture_native_router(&sessions, &network, &observations, &sources, &worker_state),
+        fixture_native_router(
+            &sessions,
+            &network,
+            &observations,
+            &sources,
+            &worker_state,
+            allocation_timeout,
+        ),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -661,6 +675,7 @@ fn fixture_native_router(
     observations: &Arc<Observations>,
     sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_state: &FixtureWorkerState,
+    allocation_timeout: Duration,
 ) -> Router {
     let worker = worker_state.id;
     let worker_route = Arc::clone(&worker_state.route);
@@ -741,6 +756,7 @@ fn fixture_native_router(
                     }
                 }),
                 1024 * 1024,
+                allocation_timeout,
             )
         },
         move |request| {
@@ -1559,6 +1575,37 @@ fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()
                 .action,
             0
         );
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service_timeout(Duration::from_millis(250), |endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("expected compile admission");
+        };
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(true, Ordering::Release);
+        assert!(client.schedule(ticket, spec.clone()).is_err());
+        assert!(endpoint.pause_schedule.entered.load(Ordering::Acquire));
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(false, Ordering::Release);
+        assert!(client.schedule(ticket, spec).is_ok());
+        client.close(ticket)?;
         Ok(())
     })
 }

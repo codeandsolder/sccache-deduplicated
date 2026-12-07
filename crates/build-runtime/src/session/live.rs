@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crate::{
@@ -137,6 +137,7 @@ impl LiveTraceBatch {
 mod tests {
     use super::*;
     use crate::wire::LiveTraceRequest;
+    use std::time::Duration;
 
     #[test]
     fn report_replaces_expires_and_clears_without_fabricated_completion() -> Result<()> {

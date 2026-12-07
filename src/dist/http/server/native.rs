@@ -438,6 +438,7 @@ where
                     Arc::clone(&schedule_network),
                     Arc::clone(&allocate),
                     metadata_limit,
+                    sccache_timing::timeouts().scheduler_allocation(),
                 )
             },
             move |request| {
@@ -1475,6 +1476,7 @@ async fn schedule_response<A, Fut>(
     network: Arc<NetworkMeter>,
     allocate: Arc<A>,
     limit: usize,
+    allocation_timeout: Duration,
 ) -> Response
 where
     A: Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
@@ -1508,7 +1510,7 @@ where
             .map(|parent| {
                 crate::latency_trace::SpanGuard::new(parent, "sccache-scheduler", "allocate_worker")
             });
-        let result = async {
+        let result = tokio::time::timeout(allocation_timeout, async {
             let placement_sessions = Arc::clone(&sessions);
             let prepared = tokio::task::spawn_blocking(move || {
                 prepare_schedule(&sessions, &network, requester, schedule)
@@ -1529,8 +1531,10 @@ where
                 }
                 Err(replay) => Ok(replay),
             }
-        }
-        .await;
+        })
+        .await
+        .map_err(|error| anyhow::Error::new(error).context(NativeServiceBusy))
+        .and_then(std::convert::identity);
         if let Some(trace) = &mut trace
             && result.is_ok()
             && !matches!(&result, Ok(ScheduleReply::Unavailable { .. }))

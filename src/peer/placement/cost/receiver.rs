@@ -5,10 +5,7 @@ use sccache::{
     build_runtime::{ContentId, DeliveryReceipt},
     dist::ServerId,
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Instant};
 
 pub(super) const SCALE: u64 = 1_000_000;
 pub(super) const LIMIT: usize = 4096;
@@ -116,6 +113,7 @@ impl CostBook {
 mod tests {
     use super::*;
     use sccache::build_runtime::wire::ClientDeliveryObservation;
+    use std::time::Duration;
 
     #[test]
     fn selection_and_reuse_are_receiver_specific_and_expire() {

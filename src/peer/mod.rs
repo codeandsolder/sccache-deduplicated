@@ -338,14 +338,14 @@ unsafe fn run(command: Command) -> Result<i32> {
             max_entries,
             max_expanded_bytes,
             max_tar_bytes,
+            decoder_timeout_secs,
             manifest_output,
         } => import_rust_package(
             &store,
             archive,
             source,
-            max_entries,
-            max_expanded_bytes,
-            max_tar_bytes,
+            (max_entries, max_expanded_bytes, max_tar_bytes),
+            Duration::from_secs(decoder_timeout_secs),
             manifest_output,
         ),
         #[cfg(target_os = "linux")]
@@ -518,9 +518,8 @@ fn import_rust_package(
     store: &Path,
     archive: Option<PathBuf>,
     source: sccache::build_runtime::PackageSource,
-    max_entries: usize,
-    max_expanded_bytes: u64,
-    max_tar_bytes: u64,
+    (max_entries, max_expanded_bytes, max_tar_bytes): (usize, u64, u64),
+    decoder_timeout: Duration,
     manifest_output: Option<PathBuf>,
 ) -> Result<i32> {
     use sccache::build_runtime::{ArchiveLength, NativeStore, PackagePolicy};
@@ -549,7 +548,7 @@ fn import_rust_package(
                 sccache::build_runtime::PackageDecoder::Isolated {
                     executable: &std::env::current_exe()?,
                     memory_bytes: 512 * 1024 * 1024,
-                    timeout: Duration::from_secs(600),
+                    timeout: decoder_timeout,
                 },
             )?,
             false,

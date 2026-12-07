@@ -1907,3 +1907,37 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
     }
     Ok(())
 }
+
+#[test]
+fn configured_ipc_connection_deadline_bounds_real_cli() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket_path = directory.path().join("saturated.sock");
+    let config_path = directory.path().join("config.toml");
+    fs::write(&config_path, "[timeouts]\nipc_connect_ms = 50\n")?;
+    let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    listener.bind(&socket2::SockAddr::unix(&socket_path)?)?;
+    listener.listen(0)?;
+    let _queued = std::os::unix::net::UnixStream::connect(&socket_path)?;
+    let mut child = sccache_command()
+        .arg("--active-compiles")
+        .env("SCCACHE_CONF", config_path)
+        .env("SCCACHE_SERVER_UDS", socket_path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if child.try_wait()?.is_some() {
+            let output = child.wait_with_output()?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.to_lowercase().contains("timed out"), "{stderr}");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("client ignored configured connection deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

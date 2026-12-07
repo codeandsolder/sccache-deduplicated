@@ -85,6 +85,7 @@ pub enum Command {
         max_entries: usize,
         max_expanded_bytes: u64,
         max_tar_bytes: u64,
+        decoder_timeout_secs: u64,
         manifest_output: Option<std::path::PathBuf>,
     },
     #[cfg(target_os = "linux")]
@@ -138,5 +139,8 @@ pub enum NodeCommand {
         submission: bool,
         worker: bool,
     },
-    Status(Box<config::DistConfig>),
+    Status(
+        Box<config::DistConfig>,
+        Option<Box<sccache_timing::Timeouts>>,
+    ),
 }

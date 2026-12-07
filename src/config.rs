@@ -2394,3 +2394,25 @@ mod credential_cache_tests {
         Ok(())
     }
 }
+
+#[test]
+fn timeout_overrides_are_validated_and_preserved() -> Result<()> {
+    let input = "[timeouts]\nipc_connect_ms = 25\ndaemon_idle_ms = 0\n";
+    let parsed: FileConfig = toml::from_str(input)?;
+    let config = Config::from_env_and_file_configs(EnvConfig::default(), parsed.clone())?;
+    let policy = config.timeouts.context("missing timeout overrides")?;
+    assert_eq!(policy.ipc_connect(), std::time::Duration::from_millis(25));
+    assert!(policy.daemon_idle().is_zero());
+    assert_eq!(
+        policy.cluster_control(),
+        sccache_timing::Timeouts::default().cluster_control()
+    );
+    assert_eq!(
+        toml::from_str::<FileConfig>(&toml::to_string(&parsed)?)?,
+        parsed
+    );
+    assert!(toml::from_str::<FileConfig>("[timeouts]\nipc_conect_ms = 10").is_err());
+    let invalid = toml::from_str("[timeouts]\nipc_connect_ms = 0")?;
+    assert!(Config::from_env_and_file_configs(EnvConfig::default(), invalid).is_err());
+    Ok(())
+}
