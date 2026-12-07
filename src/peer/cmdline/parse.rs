@@ -112,13 +112,10 @@ fn get_clap_command() -> ClapCommand {
     #[cfg(feature = "scheduler-dashboard")]
     let command = command.subcommand(
         ClapCommand::new("verify-dashboard")
-            .about("Verify matching dashboard asset generation and optional source checkout")
-            .arg(
-                flag_infer_long("assets")
-                    .value_parser(clap::value_parser!(PathBuf))
-                    .required(true),
-            )
-            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf))),
+            .about("Verify embedded dashboard generation or explicit build inputs")
+            .arg(flag_infer_long("assets").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("manifest").action(clap::ArgAction::SetTrue)),
     );
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     let command = node_commands(command, &config_with_help_message);
@@ -362,10 +359,8 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
     Ok(match matches.subcommand() {
         #[cfg(feature = "scheduler-dashboard")]
         Some(("verify-dashboard", matches)) => Command::VerifyDashboard {
-            assets: matches
-                .get_one::<PathBuf>("assets")
-                .context("missing dashboard assets")?
-                .clone(),
+            assets: matches.get_one::<PathBuf>("assets").cloned(),
+            manifest: matches.get_flag("manifest"),
             source: matches.get_one::<PathBuf>("source").cloned(),
         },
         Some(("cluster-init", matches)) => Command::ClusterInit {

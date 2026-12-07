@@ -15,23 +15,24 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow verifies the required routine push gates for the selected
-immutable main revision. A single Ubuntu 24.04 build runner compiles the full
-optimized test graph in the shared release profile with embedded bitcode,
-archives the test binaries, and builds the two production targets with
-final-target fat LTO using the retained dependency intermediates. Dashboard
-WASM is built only once. The Ubuntu 26.04 execution runner runs the archived
-test graph against the same production browser assets without recompiling
-the application. The same extracted harness then smoke-tests both final LTO
-executables, checking CLI identity, one real distributed assembler execution
-and verified cache replay. The full assembler contract is executed once in
-the archived integration suite, not repeated for each final executable.
+immutable main revision. Three independent Ubuntu 24.04 jobs compile the optimized test archive,
+link the native executable with final-target fat LTO, and compile the browser
+WASM, JS and CSS. All compiler jobs use mandatory managed sccache. The package
+job attaches the verified browser generation to a non-loadable ELF resource
+section without relinking. Every fleet role receives that same portable
+executable. Core integration tests start as soon as the test archive is ready;
+the dashboard tests and final-executable smoke wait only for the assembled
+binary and test archive. The final smoke uses the published bytes and checks
+CLI identity, real distributed execution and verified cache replay.
 Publication requires both the build and execution jobs to
 pass and verifies the embedded source revision, ABI, capabilities and asset
 generation before publishing an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
 current main revision is promoted automatically; historical candidates are
 explicit-tag prereleases. Multiple candidates can qualify and build concurrently;
-only immutable publication is queued. A verified build bundle is retained for
-two days so publication can be retried without rebuilding. The workspace is
+only immutable publication is queued. Successful exact-source build artifacts are retained for two days. Resume
+qualification and publication without recompiling using `-f resume_run=RUN_ID`
+with the same verified source SHA. The workflow validates the original run
+and artifact identities before reusing them. The workspace is
 not published to crates.io.
 
 For a fresh full-suite timing or integration qualification without publishing
@@ -49,6 +50,23 @@ the exact source SHA. It retains the optimized test archive and verified
 build bundle as short-lived workflow artifacts, but skips release tag checks
 and the publication job. The Actions run records the actual qualified source
 and both build and integration execution times.
+
+For a targeted integration change, run only its test target and an explicit
+Nextest selection on a branch (including a PR branch), without the production
+build, archive or release gates:
+
+```sh
+gh workflow run linux-tests.yml \
+  --repo codeandsolder/sccache-deduplicated \
+  --ref <branch> -f test_binary=system \
+  -f 'test_filter=test(=test_sccache_command)'
+```
+
+This manual-only job checks the exact dispatched revision, compiles the chosen
+integration target once with mandatory sccache, and executes the filter in the
+isolated Linux namespace harness. It does not replace routine or complete
+release qualification. Dashboard browser tests still require the verified
+production assets and use the release workflow.
 
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and

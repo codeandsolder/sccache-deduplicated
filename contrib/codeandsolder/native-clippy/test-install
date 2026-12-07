@@ -8,7 +8,16 @@ trap 'rm -rf -- "$root"' EXIT
 sysroot="$root/selected toolchain"
 bundle="$root/bundle"
 mkdir -p "$sysroot/bin" "$bundle"
-revision=$(cat "$here/upstream-revision")
+revision=$(printf 'native Clippy transaction fixture' | git hash-object --stdin)
+# Rustup is the authority for the dated pin; a distinct fixture compiler
+# simulates that source without installing a compiler merely for this test.
+mkdir "$root/bin"
+cat > "$root/bin/rustup" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' 'commit-hash: $revision'
+STUB
+chmod +x "$root/bin/rustup"
+export PATH="$root/bin:$PATH"
 cat > "$sysroot/bin/rustc" <<EOF
 #!/usr/bin/env bash
 case \$1 in
