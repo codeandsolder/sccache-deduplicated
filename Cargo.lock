@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=61d6a91f6e8031568a7e44f1bf51ae71456ee9d3#61d6a91f6e8031568a7e44f1bf51ae71456ee9d3"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -356,7 +356,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=61d6a91f6e8031568a7e44f1bf51ae71456ee9d3#61d6a91f6e8031568a7e44f1bf51ae71456ee9d3"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1864,7 +1864,7 @@ dependencies = [
 [[package]]
 name = "jsonwebtoken-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=61d6a91f6e8031568a7e44f1bf51ae71456ee9d3#61d6a91f6e8031568a7e44f1bf51ae71456ee9d3"
 dependencies = [
  "btls",
  "jsonwebtoken",
@@ -2207,7 +2207,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=1df6f039a2eb962a9e315c7640fde307e2802d68#1df6f039a2eb962a9e315c7640fde307e2802d68"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=b67e9f206e0fd8bab6d632e5e3ee620b41beae0f#b67e9f206e0fd8bab6d632e5e3ee620b41beae0f"
 dependencies = [
  "bytes",
  "flate2",
@@ -2346,6 +2346,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "tokio-util",
+ "tower-service",
  "want",
 ]
 
@@ -4023,7 +4024,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=61d6a91f6e8031568a7e44f1bf51ae71456ee9d3#61d6a91f6e8031568a7e44f1bf51ae71456ee9d3"
 dependencies = [
  "btls",
  "btls-sys",
@@ -4711,7 +4712,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=041b02ba8134c4ef0d9b453e880025374703e465#041b02ba8134c4ef0d9b453e880025374703e465"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=efb1f229074e69c2e601693b85bc0e57e6717237#efb1f229074e69c2e601693b85bc0e57e6717237"
 dependencies = [
  "base64 0.23.1",
  "btls",
@@ -4722,7 +4723,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "http2",
- "httparse",
  "ipnet",
  "libc",
  "lru",

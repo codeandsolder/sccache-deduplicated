@@ -599,10 +599,10 @@ fn trace_eviction(event: sccache::build_runtime::EvictionObservation) {
         event.unreferenced_logical_bytes.to_string(),
     )];
     let name = match event.target {
-        EvictionTarget::Action(action, result) => {
-            attributes.push(("sccache.action_key", ContentId(action.0).to_hex()));
+        EvictionTarget::Result(result) => {
             attributes.push(("sccache.result_id", ContentId(result.0).to_hex()));
-            "native_action_evicted"
+            attributes.push(("sccache.action_aliases", event.action_aliases.to_string()));
+            "native_result_evicted"
         }
         EvictionTarget::Tree(tree) => {
             attributes.push(("sccache.tree_id", ContentId(tree.0).to_hex()));

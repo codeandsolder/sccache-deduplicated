@@ -21,8 +21,19 @@ read -ra args <<< "$2"
 state=$TEST_ROOT/state
 mode=$(<"$TEST_ROOT/mode")
 case "${args[1]}" in
+    --fleet-quiesce)
+        [[ "${args[3]}" == abort ]]
+        if [[ "$mode" == quiesce-failure && "$host" == origin-b ]]; then exit 1; fi
+        rm -f "$state/activated-$host"
+        touch "$state/quiesced-$host"
+        exit 0 ;;
     --fleet-recover)
         if [[ "$mode" == recovery-failure && "$host" == origin-b ]]; then exit 1; fi
+        if [[ -e "$state/transition" && "${args[3]}" == abort ]]; then
+            for h in scheduler-host origin-a origin-b; do [[ -e "$state/quiesced-$h" ]]; done
+            if [[ "$host" != scheduler-host ]]; then [[ -e "$state/recovered-scheduler-host" ]]; fi
+        fi
+        touch "$state/recovered-$host"
         if [[ "${args[3]}" == commit ]]; then
             [[ -f "$state/activated-$host" ]]
             touch "$state/committed-$host"
@@ -43,7 +54,11 @@ case "${args[1]}" in
         exit 0 ;;
     --fleet-participant)
         [[ "${args[3]}" =~ ^[0-9a-f-]{36}$ ]]
-        [[ ${args[4]:-} == sccache-ci-1111111111111111111111111111111111111111 ]] ;;
+        [[ ${args[4]:-} == sccache-ci-1111111111111111111111111111111111111111 ]]
+        if [[ -n ${args[5]:-} ]]; then
+            [[ ${args[5]} == 17:18 ]]
+            touch "$state/transition"
+        fi ;;
     *) exit 64 ;;
 esac
 sha=1111111111111111111111111111111111111111
@@ -75,11 +90,24 @@ rollback() {
     exit 1
 }
 read -r command
+if [[ -e "$state/transition" ]]; then
+    [[ $command == STOP ]]
+    for h in scheduler-host origin-a origin-b; do [[ -e "$state/locked-$h" ]]; done
+    if [[ $mode == stop-failure && $host == origin-b ]]; then exit 1; fi
+    touch "$state/stopped-$host"
+    printf 'STOPPED\n'
+    read -r command
+    for h in scheduler-host origin-a origin-b; do [[ -e "$state/stopped-$h" ]]; done
+    if [[ "$host" != scheduler-host ]]; then [[ -e "$state/activated-scheduler-host" ]]; fi
+fi
 [[ $command != ABORT ]] || rollback
 [[ $command == ACTIVATE ]]
 for h in scheduler-host origin-a origin-b; do [[ -e "$state/locked-$h" ]]; done
 touch "$state/activation-attempt-$host" "$state/activated-$host"
-if [[ $mode == failure && $host == origin-a ]]; then rollback; fi
+if [[ $mode == failure && $host == origin-a ]]; then
+    if [[ -e "$state/transition" ]]; then exit 1; fi
+    rollback
+fi
 printf 'ACTIVATED\n'
 read -r command
 [[ $command != ABORT ]] || rollback
@@ -148,4 +176,28 @@ for decision in pending commit; do
         [[ -z $(find "$root/state" \( -name 'activated-*' -o -name 'committed-*' \) -print -quit) ]]
     fi
 done
+# Cross-wire activation is gated by ALL stopped acknowledgements, then
+# scheduler readiness. On failure every candidate is stopped before rollback.
+extra=(--ssh-config "$root/ssh.conf" --protocol-transition 17:18)
+run success 0
+for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/stopped-$h" && -e "$root/state/opened-$h" ]]; done
+run stop-failure 1
+[[ -z $(find "$root/state" -name 'activation-attempt-*' -print -quit) ]]
+for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/quiesced-$h" && -e "$root/state/recovered-$h" ]]; done
+run failure 1
+for h in scheduler-host origin-a origin-b; do [[ -e "$root/state/quiesced-$h" && -e "$root/state/rolled-back-$h" ]]; done
+# A partially activated generation must remain fenced on recovery failure.
+rm -rf "$root/state" "$root/journal"; mkdir "$root/state" "$root/journal"
+printf 'quiesce-failure\n' > "$root/mode"
+jq -Rn --arg transaction "$transaction" --arg ssh_config "$root/ssh.conf" \
+    '{transaction:$transaction,tag:"sccache-ci-1111111111111111111111111111111111111111",source_sha:"1111111111111111111111111111111111111111",decision:"pending",protocol_transition:"17:18",ssh_config:$ssh_config,
+      inventory:[inputs|split(" ")|{role:.[0],host:.[1]}]}' < "$root/inventory" > "$root/journal/active.json"
+touch "$root/state/transition"
+for h in scheduler-host origin-a origin-b; do touch "$root/state/locked-$h" "$root/state/activated-$h"; done
+if "$here/update" "$root/inventory" --state-dir "$root/journal" > "$root/output" 2>&1; then exit 1; fi
+[[ -f "$root/journal/active.json" && -z $(find "$root/state" -name 'recovered-*' -print -quit) ]]
+printf 'success\n' > "$root/mode"
+"$here/update" "$root/inventory" --state-dir "$root/journal" > "$root/output" 2>&1 || { cat "$root/output" >&2; exit 1; }
+[[ ! -e "$root/journal/active.json" ]]
+echo 'Cross-wire transition and reverse stop barriers verified'
 echo 'Fleet update: all preparations precede interruption; busy hosts activate; unresolved or mismatched generations refuse; failed activation rolls back; post-commit smoke never rolls back'

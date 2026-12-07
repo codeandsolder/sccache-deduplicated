@@ -2465,6 +2465,52 @@ where
             }
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let key_args = {
+            let mut key_args = key_args;
+            if native_identity
+                && !native_source
+                && matches!(
+                    key_args.language,
+                    Language::Assembler | Language::AssemblerToPreprocess
+                )
+                && key_args
+                    .common_args
+                    .iter()
+                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-m"))
+                && native_resolution.is_none()
+                && matches!(
+                    self.compiler.kind(),
+                    CCompilerKind::Gcc | CCompilerKind::Clang
+                )
+                && known_executables.as_ref().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .all(|tool| validate_automatic_c_toolchain(tool, &env_vars).is_ok())
+                })
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && let Some(lowered) = super::c_reproducibility::normalize_assembler_target(
+                    creator,
+                    &self.executable,
+                    self.compiler.kind(),
+                    &key_args,
+                    &cwd,
+                    &env_vars,
+                    pool,
+                )
+                .await
+            {
+                // The worker has the same common arguments plus injected
+                // coordinate maps. Keep those maps and the original source
+                // preprocessing, but execute the reduced assembler command.
+                parsed_args
+                    .common_args
+                    .splice(..key_args.common_args.len(), lowered.iter().cloned());
+                key_args.common_args = lowered;
+            }
+            key_args
+        };
+
         // Hash the same remapped filename identity that the compiler uses for
         // debug information. Do not strip arbitrary source literals or flags.
         let relocate_native_object = native_identity

@@ -1165,6 +1165,70 @@ fn root_eviction_claim_excludes_only_its_target_and_releases_on_abort() -> Resul
 }
 
 #[test]
+fn result_eviction_claim_blocks_all_aliases_but_not_unrelated_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let staged = store.stage(&b"shared result"[..])?;
+    let blob = staged.reference();
+    let manifest = result(blob);
+    let id = manifest.id()?;
+    let a = store
+        .publish(&action("a"), &manifest, vec![staged], ActionMode::Reuse)?
+        .action;
+    let b = store
+        .publish(&action("b"), &manifest, vec![], ActionMode::Reuse)?
+        .action;
+    let mut other = manifest;
+    other.stderr = Some(blob);
+    let c = store
+        .publish(&action("c"), &other, vec![], ActionMode::Reuse)?
+        .action;
+
+    let claim = store
+        .inner
+        .claim_eviction(space::Root::Result(id))?
+        .context("missing result eviction claim")?;
+    thread::scope(|scope| -> Result<()> {
+        let (send, receive) = std::sync::mpsc::channel();
+        let store = &store;
+        let worker = scope.spawn(move || {
+            send.send((|| -> Result<()> {
+                assert!(store.lookup(a)?.is_none());
+                assert!(store.lookup(b)?.is_none());
+                assert!(store.lookup(c)?.is_some());
+                Ok(())
+            })())
+            .map_err(|_| anyhow!("result eviction reader disconnected"))
+        });
+        let observed = receive.recv_timeout(std::time::Duration::from_secs(2));
+        drop(claim);
+        worker
+            .join()
+            .map_err(|_| anyhow!("result eviction reader panicked"))??;
+        observed?
+    })?;
+
+    assert!(store.lookup(a)?.is_some());
+    assert!(store.lookup(b)?.is_some());
+    // The shared physical blob is still owned by C after the group is gone.
+    assert_eq!(
+        store.evict_result(id)?,
+        (
+            Eviction::Removed {
+                unreferenced_logical_bytes: 0
+            },
+            2
+        )
+    );
+    assert!(store.lookup(a)?.is_none());
+    assert!(store.lookup(b)?.is_none());
+    assert!(store.lookup(c)?.is_some());
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    assert_eq!(store.stats()?.actions, 1);
+    Ok(())
+}
+
+#[test]
 fn stale_action_snapshot_cannot_pin_content_retired_by_refresh_or_eviction() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
@@ -1622,6 +1686,39 @@ fn evicted_result_receipts_survive_restart_and_remain_bounded() -> Result<()> {
     store.enable_result_history(0)?;
     assert!(store.result_receipt(a.key()?)?.is_none());
     assert!(store.result_receipt(b.key()?)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn result_group_eviction_preserves_each_receipt_across_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = action("a");
+    let b = action("b");
+    let manifest;
+    {
+        let store = NativeStore::open(dir.path())?;
+        store.enable_result_history(1024)?;
+        let staged = store.stage(&b"object"[..])?;
+        manifest = result(staged.reference());
+        store.publish(&a, &manifest, vec![staged], ActionMode::Reuse)?;
+        store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
+        assert_eq!(
+            store.evict_result(manifest.id()?)?,
+            (
+                Eviction::Removed {
+                    unreferenced_logical_bytes: 6
+                },
+                2
+            )
+        );
+        assert_eq!(store.collect_garbage(32)?.blobs, 1);
+        assert_eq!(store.stats()?.actions, 0);
+    }
+    let store = NativeStore::open(dir.path())?;
+    for key in [a.key()?, b.key()?] {
+        assert!(store.lookup(key)?.is_none());
+        assert_eq!(store.result_receipt(key)?, Some(manifest.clone()));
+    }
     Ok(())
 }
 

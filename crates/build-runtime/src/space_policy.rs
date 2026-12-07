@@ -12,6 +12,7 @@ pub struct SpacePolicy {
     /// available-space watermarks account for compression, metadata and scratch.
     pub max_resident_bytes: Option<u64>,
     pub target_resident_bytes: Option<u64>,
+    /// Maximum number of immutable result groups or trees removed per pass.
     pub max_evictions_per_pass: usize,
     pub gc_batch: usize,
 }

@@ -1564,8 +1564,7 @@ impl CompilerPlan {
     ) -> Result<()> {
         let mut required = BTreeSet::new();
         let mut project_metadata = !self.link_metadata.is_empty();
-        let mut archives =
-            link_projection::ArchiveRoles::new(native.is_some() && !self.link_archives.is_empty());
+        let mut archives = link_projection::ArchiveRoles::new(!self.link_archives.is_empty());
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
             let prepared = inputs.prepare_captured(
@@ -1590,29 +1589,41 @@ impl CompilerPlan {
                 .any(|part| part == b"codegen-backend")
         }) {
             self.project_link_sources(&required, project_metadata)?;
-            if let Some(native) = native {
-                let paths = archives.selected(&self.link_archives, &self.inputs);
-                let replacements = link_projection::derive(
-                    &self.inputs[1],
-                    &paths,
-                    |session, originals| native.client.project_archive_batch(session, originals),
-                    |reference| native.client.reference_provider(reference),
-                )?;
-                if !replacements.is_empty() {
-                    self.archive_projections.extend(replacements.iter().map(
-                        |(path, replacement)| {
-                            (
-                                path.clone(),
-                                crate::build_runtime::provenance::ArchiveInputProjection {
-                                    original: replacement.original,
-                                    projected: replacement.projected,
-                                },
-                            )
+            let paths = archives.selected(&self.link_archives, &self.inputs);
+            let replacements = link_projection::derive(
+                &self.inputs[1],
+                &paths,
+                |session, originals| {
+                    native.map_or_else(
+                        || {
+                            Ok(vec![
+                                crate::build_runtime::OwnerProjection::Unavailable;
+                                originals.len()
+                            ])
                         },
-                    ));
-                    let projected = self.inputs[1].replace_file_references(replacements)?;
-                    self.replace_link_source(projected)?;
-                }
+                        |native| native.client.project_archive_batch(session, originals),
+                    )
+                },
+                |reference| {
+                    native
+                        .context("missing native archive owner transport")?
+                        .client
+                        .reference_provider(reference)
+                },
+            )?;
+            if !replacements.is_empty() {
+                self.archive_projections
+                    .extend(replacements.iter().map(|(path, replacement)| {
+                        (
+                            path.clone(),
+                            crate::build_runtime::provenance::ArchiveInputProjection {
+                                original: replacement.original,
+                                projected: replacement.projected,
+                            },
+                        )
+                    }));
+                let projected = self.inputs[1].replace_file_references(replacements)?;
+                self.replace_link_source(projected)?;
             }
         }
         Ok(())
@@ -2886,6 +2897,20 @@ mod tests {
                 !link_plan.inputs[1].manifest().entries.contains_key(path),
                 "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
             );
+        }
+        if cwd.join("deps/libfixture_dep.rlib").is_file() {
+            let path = TreePath::new(
+                cwd.join("deps/libfixture_dep.rlib")
+                    .strip_prefix("/")?
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            )?;
+            let projection = link_plan
+                .archive_projections
+                .get(&path)
+                .context("local Rust archive was not projected for the actual link")?;
+            assert_ne!(projection.original, projection.projected);
         }
         let linked = execute_fixture_plan(&link_plan, store, cwd)?;
         publish_fixture_trees(&link_plan, &linked)?;
