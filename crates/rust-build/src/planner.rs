@@ -2683,7 +2683,7 @@ default-run = "shared"
 
     #[test]
     fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = Path::new(".")
             .join("../../tests/fixtures/native-plan")
             .canonicalize()?;
         let temp = tempfile::tempdir()?;

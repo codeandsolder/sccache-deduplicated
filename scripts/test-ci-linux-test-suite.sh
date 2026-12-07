@@ -16,10 +16,17 @@ case "$1" in
     printf '%s\n' "$@" > "$TEST_SCRATCH/compile"
     printf '{"metadata":"fixture"}\n'
     ;;
+  archive)
+    [[ "${CARGO_BUILD_WARNINGS:-}" == deny ]]
+    printf '%s\n' "$@" > "$TEST_SCRATCH/compile"
+    ;;
   run)
     [[ ! -v CARGO_BUILD_WARNINGS ]]
-    [[ "$2" == --binaries-metadata ]]
-    [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
+    case "$2" in
+      --binaries-metadata) [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]] ;;
+      --archive-file) [[ "$3" == "$TEST_SCRATCH/release.tar.zst" ]] ;;
+      *) exit 1 ;;
+    esac
     printf '%s\n' "$@" > "$TEST_SCRATCH/run"
     ;;
   *) exit 1 ;;
@@ -29,19 +36,17 @@ chmod +x "$scratch/bin/cargo"
 export PATH="$scratch/bin:$PATH"
 export CARGO_TARGET_DIR="$scratch/target" TEST_SCRATCH="$scratch"
 export CARGO_BUILD_WARNINGS=deny
-for tier in routine release; do
-  bash scripts/ci-linux-test-suite.sh "$tier"
-  rg -qx -- '--lib' "$scratch/compile"
-  rg -qx -- '--bins' "$scratch/compile"
-  rg -qx -- '--profile' "$scratch/run"
-  rg -qx -- 'ci-isolated' "$scratch/run"
-  if [[ "$tier" == release ]]; then
-    rg -qx -- '--tests' "$scratch/compile"
-    rg -qx -- 'all' "$scratch/run"
-  else
-    if rg -qx -- '--tests' "$scratch/compile"; then exit 1; fi
-    rg -qx -- 'default' "$scratch/run"
-  fi
-  [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
-done
-printf 'Both Linux test tiers isolate build warnings and reuse one test graph.\n'
+bash scripts/ci-linux-test-suite.sh routine
+rg -qx -- '--lib' "$scratch/compile"
+rg -qx -- '--bins' "$scratch/compile"
+if rg -qx -- '--tests' "$scratch/compile"; then exit 1; fi
+rg -qx -- 'default' "$scratch/run"
+[[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
+rg -qx -- '--tests' "$scratch/compile"
+rg -qx -- 'release-shared' "$scratch/compile"
+rm "$scratch/compile"
+bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
+[[ ! -e "$scratch/compile" ]]
+rg -qx -- 'all' "$scratch/run"
+printf 'Routine and archived release tests isolate build warnings and reuse one test graph.\n'

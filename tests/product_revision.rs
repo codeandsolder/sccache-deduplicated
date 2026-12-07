@@ -21,7 +21,7 @@ fn dirty_product_revision_covers_every_production_crate_and_new_sources() -> Res
     let root = temp.path().canonicalize()?;
     // Build an independent list from the real repository's production crate
     // directory, not from the source-identity manifest being tested.
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let project = Path::new(".");
     let mut source_files = Vec::new();
     for entry in fs::read_dir(project.join("crates"))? {
         let entry = entry?;

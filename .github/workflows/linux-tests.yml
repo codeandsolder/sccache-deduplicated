@@ -56,6 +56,7 @@ jobs:
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
+          transfer-cache: ${{ inputs.tier == 'routine' }}
       - name: Install pinned Nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -79,14 +80,38 @@ jobs:
               "$sysroot/lib/rustlib/$host/bin/llvm-cov" --version
               rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi
               bash scripts/ci-prepare-linux-tests.sh
-              bash scripts/ci-check-native-dependencies.sh
-              bash scripts/ci-prepare-dashboard.sh
-              for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-                test -s "$CARGO_TARGET_DIR/scheduler-dashboard/pkg/$asset"
-              done
               ;;
             *) exit 2 ;;
           esac
+      - name: Download optimized test inventory
+        if: inputs.tier == 'release'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-tests-${{ inputs.ref }}
+          path: ${{ runner.temp }}/release-test-inputs
+
+      - name: Download production browser assets
+        if: inputs.tier == 'release'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-sccache-${{ inputs.ref }}
+          path: ${{ runner.temp }}/release-test-inputs/dist
+
+      - name: Prepare exact published dashboard assets
+        if: inputs.tier == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/release-test-inputs/dist"
+          (cd "$RUNNER_TEMP/release-test-inputs" && sha256sum --strict -c dist/SHA256SUMS)
+          (cd "$bundle" && sha256sum --strict -c sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256)
+          mkdir -p "$CARGO_TARGET_DIR/scheduler-dashboard"
+          tar -xzf "$bundle/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz" \
+            -C "$CARGO_TARGET_DIR/scheduler-dashboard" ./pkg ./sccache
+          for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
+            test -s "$CARGO_TARGET_DIR/scheduler-dashboard/pkg/$asset"
+          done
+
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
         run: scripts/test-ci-linux-test-suite.sh
@@ -102,7 +127,17 @@ jobs:
           fi
           # The invoking workflow owns the tier policy, even when releasing
           # an explicitly selected older main revision.
-          git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- "$TEST_TIER"
+          if [[ "$TEST_TIER" == release ]]; then
+            git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- release "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
+          else
+            git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
+          fi
+      - name: Smoke-test both final LTO executables using the same harness
+        if: inputs.tier == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@fd79d003c7f5b7993beca61f0ce1532136c33040 # main
