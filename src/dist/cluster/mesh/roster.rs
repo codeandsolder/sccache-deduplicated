@@ -1,5 +1,5 @@
-//! A member advertisement is owned by its authenticated connection's
-//! cancellable RPC, not by a periodically refreshed timestamp.
+//! Member advertisements survive any individual connection loss. They
+//! are withdrawn only when the last authenticated path disappears.
 use super::{ADVERTISE, Advertisement, PAGE_SIZE, Page, Query, ROSTER_WATCH, Revision};
 use anyhow::{Result, ensure};
 use sccache_cluster_identity::{
@@ -8,21 +8,15 @@ use sccache_cluster_identity::{
 };
 use sccache_peer_identity::RouteSet;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ops::Bound,
     sync::{Arc, Mutex, PoisonError},
 };
 use tokio::sync::watch;
 
-struct Member {
-    advertisement: Advertisement,
-    generation: u64,
-}
-
 struct State {
-    members: BTreeMap<PeerId, Member>,
+    members: BTreeMap<PeerId, Advertisement>,
     revision: Revision,
-    next_generation: u64,
 }
 
 pub(in crate::dist) struct Roster {
@@ -39,18 +33,11 @@ impl Roster {
         };
         Arc::new(Self {
             state: Mutex::new(State {
-                members: BTreeMap::from([(
-                    scheduler,
-                    Member {
-                        advertisement: advertisement.clone(),
-                        generation: 0,
-                    },
-                )]),
+                members: BTreeMap::from([(scheduler, advertisement.clone())]),
                 revision: Revision {
                     incarnation: rand::random(),
                     sequence: 0,
                 },
-                next_generation: 1,
             }),
             changed: watch::channel(vec![advertisement]).0,
         })
@@ -67,12 +54,9 @@ impl Roster {
             .members
             .get_mut(&scheduler)
             .ok_or_else(|| anyhow::anyhow!("scheduler missing from roster"))?;
-        ensure!(
-            member.advertisement.role == Role::Scheduler,
-            "not the scheduler"
-        );
-        if member.advertisement.routes != routes {
-            member.advertisement.routes = routes;
+        ensure!(member.role == Role::Scheduler, "not the scheduler");
+        if member.routes != routes {
+            member.routes = routes;
             self.announce(&mut state);
         }
         drop(state);
@@ -96,21 +80,28 @@ impl Roster {
             }
         })?;
         let roster = Arc::clone(self);
-        let advertise = mesh.register(ADVERTISE, move |peer, body| {
+        let connectivity = Arc::downgrade(mesh);
+        let advertise = mesh.register_control(ADVERTISE, move |peer, body| {
             let roster = Arc::clone(&roster);
+            let connectivity = connectivity.clone();
             async move {
                 ensure!(
                     peer.role == Role::Node,
-                    "only serving members may advertise endpoints"
+                    "only nodes may advertise endpoints"
                 );
                 let routes: RouteSet = sccache_cluster_identity::mesh::decode(&body)?;
-                let _lease = roster.advertise(Advertisement {
-                    peer: peer.id,
-                    role: peer.role,
-                    routes,
-                })?;
-                // Cancellation or link loss removes only this exact generation.
-                std::future::pending::<Result<Vec<u8>>>().await
+                let mesh = connectivity
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("mesh shut down"))?;
+                roster.advertise(
+                    Advertisement {
+                        peer: peer.id,
+                        role: peer.role,
+                        routes,
+                    },
+                    || mesh.best_link(peer.id, peer.role).is_some(),
+                )?;
+                sccache_cluster_identity::mesh::encode(&())
             }
         })?;
         Ok([watch, advertise])
@@ -118,46 +109,57 @@ impl Roster {
 
     fn announce(&self, state: &mut State) {
         state.revision.sequence = state.revision.sequence.wrapping_add(1);
-        self.changed.send_replace(
-            state
-                .members
-                .values()
-                .map(|member| member.advertisement.clone())
-                .collect(),
-        );
+        self.changed
+            .send_replace(state.members.values().cloned().collect());
     }
 
-    fn advertise(self: &Arc<Self>, advertisement: Advertisement) -> Result<Lease> {
+    fn advertise(
+        &self,
+        advertisement: Advertisement,
+        connected: impl FnOnce() -> bool,
+    ) -> Result<()> {
         ensure!(
             advertisement.routes.valid(),
             "invalid mesh endpoint advertisement"
         );
         let peer = advertisement.peer;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let generation = state.next_generation;
-        state.next_generation = generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("mesh advertisement generation exhausted"))?;
-        let changed = state
-            .members
-            .get(&peer)
-            .is_none_or(|old| old.advertisement != advertisement);
-        state.members.insert(
-            peer,
-            Member {
-                advertisement,
-                generation,
-            },
-        );
-        if changed {
+        // Both admission and withdrawal sample connectivity while holding the
+        // roster lock. A handler racing final disconnect cannot resurrect a
+        // disconnected member after its withdrawal has been published.
+        ensure!(connected(), "advertisement lost its authenticated path");
+        if state.members.get(&peer) != Some(&advertisement) {
+            state.members.insert(peer, advertisement);
             self.announce(&mut state);
         }
         drop(state);
-        Ok(Lease {
-            roster: Arc::clone(self),
-            peer,
-            generation,
-        })
+        Ok(())
+    }
+
+    fn retain_connected(&self, connected: impl FnOnce() -> HashSet<PeerId>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let connected = connected();
+        let before = state.members.len();
+        state
+            .members
+            .retain(|peer, member| member.role == Role::Scheduler || connected.contains(peer));
+        if state.members.len() != before {
+            self.announce(&mut state);
+        }
+        drop(state);
+    }
+
+    pub(super) async fn watch_connections(&self, mesh: &Mesh) -> Result<()> {
+        let mut changed = mesh.subscribe();
+        loop {
+            self.retain_connected(|| {
+                mesh.links()
+                    .into_iter()
+                    .map(|link| link.remote.id)
+                    .collect()
+            });
+            changed.changed().await?;
+        }
     }
 
     async fn page(&self, query: Query) -> Result<Page> {
@@ -172,7 +174,7 @@ impl Roster {
                     let entries: Vec<_> = range
                         .by_ref()
                         .take(PAGE_SIZE)
-                        .map(|(_, member)| member.advertisement.clone())
+                        .map(|(_, member)| member.clone())
                         .collect();
                     let next = range
                         .next()
@@ -191,30 +193,6 @@ impl Roster {
             }
             changed.changed().await?;
         }
-    }
-}
-
-struct Lease {
-    roster: Arc<Roster>,
-    peer: PeerId,
-    generation: u64,
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut state = self
-            .roster
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state
-            .members
-            .get(&self.peer)
-            .is_some_and(|member| member.generation == self.generation)
-        {
-            state.members.remove(&self.peer);
-            self.roster.announce(&mut state);
-        }
-        drop(state);
     }
 }
 
@@ -238,41 +216,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_advertisement_survives_old_connection_drop() -> Result<()> {
+    async fn advertisement_survives_partial_disconnect_and_is_withdrawn_after_last_path()
+    -> Result<()> {
         let scheduler = PeerId::from_digest([1; 32]);
-        let worker = PeerId::from_digest([2; 32]);
+        let node = PeerId::from_digest([2; 32]);
         let routes = RouteSet::new("127.0.0.1:10501".parse()?, []);
         let roster = Roster::new(scheduler, routes.clone());
         let advertisement = Advertisement {
-            peer: worker,
+            peer: node,
             role: Role::Node,
             routes,
         };
-        let first = roster.advertise(advertisement.clone())?;
-        let initial = roster
-            .page(Query {
-                since: None,
-                after: None,
-            })
-            .await?;
-        assert_eq!(initial.entries.len(), 2);
-        let second = roster.advertise(advertisement)?;
-        drop(first);
-        assert_eq!(roster.subscribe().borrow().len(), 2);
-        let revision = initial.revision;
-        let changed = roster.page(Query {
-            since: Some(revision),
-            after: None,
-        });
-        tokio::pin!(changed);
-        tokio::select! {
-            _ = &mut changed => anyhow::bail!("unchanged roster woke watcher"),
-            () = tokio::task::yield_now() => {}
-        }
-        drop(second);
-        let next = changed.await?;
-        assert_ne!(revision, next.revision);
-        assert_eq!(next.entries.len(), 1);
+        roster.advertise(advertisement.clone(), || true)?;
+        let mut changed = roster.subscribe();
+        // The authenticated path set can shrink without changing the member set.
+        roster.retain_connected(|| [node].into_iter().collect());
+        assert!(!changed.has_changed()?);
+        roster.advertise(advertisement.clone(), || true)?;
+        assert!(!changed.has_changed()?);
+        roster.retain_connected(HashSet::new);
+        changed.changed().await?;
+        assert_eq!(changed.borrow().len(), 1);
+        // An in-flight advertisement may not revive a disconnected node.
+        assert!(roster.advertise(advertisement.clone(), || false).is_err());
+        assert!(!changed.has_changed()?);
+        roster.advertise(advertisement, || true)?;
+        changed.changed().await?;
+        assert_eq!(changed.borrow().len(), 2);
         Ok(())
     }
 }

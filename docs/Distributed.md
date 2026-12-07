@@ -79,12 +79,14 @@ provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
 Worker state updates advertise native execution capacity. Protocol 19 includes
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
-The scheduler publishes revisioned endpoint advertisements, owned by live
-worker connections. Advertisements are hints, not reachability evidence.
+The scheduler publishes revisioned endpoint advertisements, owned by the
+node's complete authenticated connection set. Losing one interface does not
+withdraw an advertisement while another path is live. Advertisements are
+hints, not reachability evidence.
 Linux link, address and route notifications trigger immediate candidate and
 advertisement refresh; bounded rescans are used only when notifications are
-unavailable. Serving members attempt direct connections across eligible address pairs;
-submission-only clients establish outbound links. Mutual TLS authenticates
+unavailable. Every node attempts direct connections across eligible address pairs.
+Mutual TLS authenticates
 both members and the handshake binds both observed socket perspectives.
 Concurrent connections for the same peer/interface pair converge by a stable
 rank. Challenge/response heartbeats measure round-trip time and detect broken

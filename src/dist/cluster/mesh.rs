@@ -323,11 +323,14 @@ impl Membership {
         roster: Arc<Roster>,
         advertise: impl Fn() -> RouteSet + Send + Sync + 'static,
     ) -> Result<Self> {
-        let scheduler = (routes.current)()?.id()?;
+        let credential = (routes.current)()?;
+        let scheduler = credential.id()?;
+        let mesh = credential.mesh()?;
         Ok(Self {
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
                 let result = tokio::select! {
                     result = maintain(routes, roster.subscribe()) => result,
+                    result = roster.watch_connections(&mesh) => result,
                     result = async {
                         let mut interfaces = InterfaceEvents::new();
                         loop {
@@ -377,20 +380,19 @@ async fn publish(
                 )
                 .await?;
             let published = advertise();
-            let advertisement = link.call(
-                ADVERTISE,
-                sccache_cluster_identity::mesh::encode(&published)?,
-            );
-            tokio::pin!(advertisement);
+            let response = link
+                .call_control(
+                    ADVERTISE,
+                    sccache_cluster_identity::mesh::encode(&published)?,
+                )
+                .await?;
+            sccache_cluster_identity::mesh::decode::<()>(&response)?;
             loop {
                 tokio::select! {
-                    result = &mut advertisement => {
-                        result?;
-                        anyhow::bail!("mesh advertisement ended unexpectedly");
-                    }
+                    () = link.disconnected() => return Ok::<(), anyhow::Error>(()),
                     () = interfaces.changed() => {
                         if advertise() != published {
-                            return Ok::<(), anyhow::Error>(());
+                            return Ok(());
                         }
                     }
                 }
