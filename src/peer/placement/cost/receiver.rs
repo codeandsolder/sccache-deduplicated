@@ -164,9 +164,16 @@ mod tests {
                 },
                 ..receipt
             };
-            book.observe_delivery(invalid, now + TTL - Duration::from_secs(1));
+            book.observe_delivery(
+                invalid,
+                (now + TTL).checked_sub(Duration::from_secs(1)).unwrap(),
+            );
             assert_eq!(
-                book.delivery_fraction(requester, final_only, now + TTL - Duration::from_secs(1)),
+                book.delivery_fraction(
+                    requester,
+                    final_only,
+                    (now + TTL).checked_sub(Duration::from_secs(1)).unwrap()
+                ),
                 previous
             );
         }
