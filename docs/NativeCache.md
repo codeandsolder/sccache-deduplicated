@@ -391,14 +391,32 @@ eviction demand until the staged allocation is confirmed. Group transfers
 retain sealed files and retry after transaction completion; standalone
 staging waits on the pressure path only. Resident-only eviction on ZFS
 uses confirmed resident allocation and excludes unpublished reservations;
-physical free-space reclamation remains independent.
+physical free-space reclamation remains independent. The immediate-allocation
+unit contracts use an actual non-ZFS temporary filesystem when the host's
+normal temporary directory is ZFS. The simulated TXG tests independently
+exercise the deferred ledger and pressure semantics. On a writable ZFS
+working directory, run `cargo test --locked -p sccache-build --lib real_zfs_ -- --ignored --nocapture --test-threads=1`
+to verify natural settlement, group admission without retransmission, and
+restart recovery; no pool sync or policy changes are required.
 Verified staging occupies filesystem blocks already, so it is not subtracted
 from free space a second time. Complete publication groups reserve their measured or provisional
 allocation against resident capacity; incomplete transfers do not hold
 resident reservations. A compressed object can therefore fit even when its
 logical size exceeds the resident budget. The dashboard shows forecasts,
 verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
-package trees, fetching missing inputs only. Access frequency and recency are
+package trees, fetching missing inputs only.
+
+Opportunistic result retention is opt-in. Set `native_worker.replication.ephemeral`
+on short-lived compute peers and `native_worker.replication.max_replica_bytes`
+on persistent recipients (a positive logical closure-size bound). The scheduler
+must explicitly allow the recipient identity in `native_cache.replica_receivers`.
+The receiver verifies and retains a complete closure through the ordinary CAS
+without publishing a fabricated action receipt. It charges only missing bytes
+against its measured route costs and declines copies exceeding the cost of one
+observed execution or its existing resource budgets. No result body passes
+through the scheduler. Retention uses ordinary eviction utility and remains
+recoverable through exact owner discovery after the producing peer disappears.
+ Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
 hold admission reservations through publication; their releases are applied
@@ -1767,3 +1785,5 @@ Run it with CPU profile, mixed profile, input directory (files ending in
 .bin), producer count, round count, and stream or stage mode. It is not a
 network replay; verify the exact deployment workload before enabling a
 profile in production.
+
+For traced new-key publications that match an existing catalog receipt, the scheduler emits a `native_duplicate_publication` span. It records the new action and result, output class (payload, zero-byte artifacts or no artifacts), producer, and representative prior action/producer for matching output and exact-result identities. The prior receipt's generation is compared against the admission watermark. A match published before admission is a candidate for investigating avoidable recompilation, not proof of reusable inputs or current worker residency. A representative published later does not rule out an earlier matching receipt. Refreshes and same-key repetitions do not generate new-key duplicate evidence. Evidence is derived in the publication transaction, exported only after commit, and can be joined to the original request's execution stages by trace ID.

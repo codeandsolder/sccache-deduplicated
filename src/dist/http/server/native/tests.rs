@@ -78,6 +78,7 @@ struct TestEndpoint {
     scheduler: ServerId,
     client: Arc<PeerCredentials>,
     rejected_config: PeerConfig,
+    replica_config: PeerConfig,
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
@@ -565,6 +566,11 @@ fn with_native_service_timeout(
         scheduler,
         worker,
     } = fixture_identity(directory.path())?;
+    let replica_config = PeerConfig {
+        directory: worker_config.directory.with_file_name("replica"),
+        ..worker_config.clone()
+    };
+    let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
@@ -572,7 +578,10 @@ fn with_native_service_timeout(
         authority,
         move |role, id, _, token| match role {
             Role::Client => token == "client-token",
-            Role::Worker => id == worker && token == "worker-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
             Role::Scheduler => false,
         },
     ));
@@ -629,6 +638,7 @@ fn with_native_service_timeout(
             scheduler,
             client,
             rejected_config,
+            replica_config,
             worker,
             sources,
             worker_store: worker_state.store,
@@ -652,6 +662,34 @@ fn with_native_service_timeout(
         .join()
         .map_err(|_| anyhow::anyhow!("native HTTPS test server panicked"))??;
     outcome
+}
+
+fn fixture_source_plan(
+    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
+    worker_state: &FixtureWorkerState,
+) -> Arc<SourcePlanner<'static>> {
+    let worker = worker_state.id;
+    let sources = Arc::clone(sources);
+    let worker_route = Arc::clone(&worker_state.route);
+    let worker_store = worker_state.store.clone();
+    let authorizer = Arc::clone(&worker_state.authorizer);
+    Arc::new(move |blob, recipient, producer| {
+        let known = sources.lock().unwrap().get(&blob.id).cloned();
+        if let Some(sources) = known {
+            return Ok(sources);
+        }
+        if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(routes) = worker_route.lock().unwrap().clone() else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![BlobSource {
+            peer: worker,
+            routes,
+            token: authorizer.generate_blob_token(blob, recipient)?,
+        }])
+    })
 }
 
 fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
@@ -695,13 +733,9 @@ fn fixture_native_router(
     allocation_timeout: Duration,
 ) -> Router {
     let worker = worker_state.id;
-    let worker_route = Arc::clone(&worker_state.route);
-    let worker_store = worker_state.store.clone();
-    let authorizer = Arc::clone(&worker_state.authorizer);
     let sessions = Arc::clone(sessions);
     let network = Arc::clone(network);
     let observations = Arc::clone(observations);
-    let sources = Arc::clone(sources);
     let reject_schedule = Arc::clone(&worker_state.reject_schedule);
     let pause_schedule = Arc::clone(&worker_state.pause_schedule);
     let schedule_sessions = Arc::clone(&sessions);
@@ -709,27 +743,12 @@ fn fixture_native_router(
     let quote_sessions = Arc::clone(&sessions);
     let quote_network = Arc::clone(&network);
     let observe_result = fixture_result_observer(observations);
-    let source_plan: Arc<SourcePlanner<'static>> = Arc::new(move |blob, recipient, producer| {
-        let known = sources.lock().unwrap().get(&blob.id).cloned();
-        if let Some(sources) = known {
-            return Ok(sources);
-        }
-        if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
-            return Ok(Vec::new());
-        }
-        let Some(routes) = worker_route.lock().unwrap().clone() else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![BlobSource {
-            peer: worker,
-            routes,
-            token: authorizer.generate_blob_token(blob, recipient)?,
-        }])
-    });
+    let source_plan = fixture_source_plan(sources, worker_state);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
+        replicate: None,
     };
     native_router(
         move |request, role, operation| {
@@ -3190,5 +3209,177 @@ fn verify_pending_prefetch(
             .send(),
     )?;
     assert!(!pending.status().is_success());
+    Ok(())
+}
+
+fn publish_replica_fixture(
+    worker_store: &NativeStore,
+    store: &NativeStore,
+    payloads: &[(BlobRef, &[u8]); 2],
+) -> Result<()> {
+    let output = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::File {
+                blob: payloads[1].0,
+                mode: None,
+            },
+        )]),
+        stdout: Some(payloads[0].0),
+        stderr: None,
+    };
+    publish_fixture_result(worker_store, &output, payloads)?;
+    store.publish_tree(
+        &NativeStore::blob_retention_manifest(payloads[0].0)?,
+        vec![store.stage_expected(payloads[0].0, payloads[0].1)?],
+    )?;
+    Ok(())
+}
+
+// Incompressible data exposes accidental scheduler relay or storage.
+fn replica_fixture_output() -> Vec<u8> {
+    let mut output = vec![0; 2 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut output);
+    output
+}
+
+#[test]
+fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()> {
+    use crate::build_runtime::wire::{ReplicaPull, ReplicaReply};
+    use crate::dist::native::{PackageTransportTracker, ReplicaReceiver};
+    use std::num::NonZeroU64;
+
+    with_native_service(|endpoint, _, network, _| {
+        let baseline = (
+            endpoint.catalog_file_bytes()?,
+            scheduler_body_bytes(network),
+        );
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("replica");
+        let store = NativeStore::open(&path)?;
+        let output = replica_fixture_output();
+        let payloads = [b"already resident".as_slice(), output.as_slice()].map(|bytes| {
+            (
+                BlobRef {
+                    id: ContentId::of(bytes),
+                    size: bytes.len() as u64,
+                },
+                bytes,
+            )
+        });
+        publish_replica_fixture(&endpoint.worker_store, &store, &payloads)?;
+        let replica = crate::dist::cluster::open_peer(
+            endpoint.replica_config.clone(),
+            &endpoint.url,
+            Role::Worker,
+            || Ok("replica-token".into()),
+        )?;
+        let recipient = replica.current()?.id()?;
+        let producer = endpoint.worker.current()?.id()?;
+        let client =
+            NativeCacheClient::new(&endpoint.url, replica, Duration::from_secs(10), 1024 * 1024)?;
+        let receiver = ReplicaReceiver::new(
+            store.clone(),
+            client,
+            PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?,
+            NonZeroU64::new(4 * 1024 * 1024).context("replica limit")?,
+        );
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let offer = |target| -> Result<ReplicaPull> {
+            Ok(ReplicaPull {
+                plans: vec![
+                    BlobSourcePlan {
+                        blob: payloads[0].0,
+                        sources: Vec::new(),
+                    },
+                    BlobSourcePlan {
+                        blob: payloads[1].0,
+                        sources: vec![BlobSource {
+                            peer: producer,
+                            routes: endpoint.worker_routes.clone(),
+                            token: authorizer.generate_blob_token(
+                                payloads[1].0,
+                                BlobRecipient::Worker(target),
+                            )?,
+                        }],
+                    },
+                ],
+                max_cost: Duration::from_secs(10),
+            })
+        };
+        // A publication acknowledgement means durable content, not that
+        // every asynchronous drain task has dropped its store ownership.
+        // Reopening models process shutdown, so use a dedicated runtime
+        // and join its blocking tasks before reacquiring the root lock.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        assert_eq!(
+            runtime.block_on(receiver.pull(offer(producer)?))?,
+            ReplicaReply::Unavailable
+        );
+        assert!(store.open_available_physical(payloads[1].0)?.is_none());
+        let mut cheap = offer(recipient)?;
+        cheap.max_cost = Duration::from_nanos(1);
+        assert_ne!(
+            runtime.block_on(receiver.pull(cheap))?,
+            ReplicaReply::Retained
+        );
+        let valid = offer(recipient)?;
+        assert_eq!(
+            runtime.block_on(receiver.pull(valid.clone()))?,
+            ReplicaReply::Retained
+        );
+        let root = replica_fixture_root(&payloads)?;
+        assert!(store.lookup_tree(root)?.is_some());
+        // Replay succeeds without any source, and does not invent an action.
+        let mut replay = valid;
+        for plan in &mut replay.plans {
+            plan.sources.clear();
+        }
+        assert_eq!(
+            runtime.block_on(receiver.pull(replay))?,
+            ReplicaReply::Retained
+        );
+        assert_eq!(store.stats()?.actions, 0);
+        assert_eq!(store.stats()?.blobs, 2);
+        drop(receiver);
+        drop(store);
+        drop(runtime);
+        verify_reopened_replica(endpoint, network, &path, root, &payloads, baseline)
+    })
+}
+
+fn replica_fixture_root(payloads: &[(BlobRef, &[u8])]) -> Result<crate::build_runtime::TreeId> {
+    let closure = payloads
+        .iter()
+        .map(|(blob, _)| (blob.id, blob.size))
+        .collect();
+    NativeStore::replica_retention_manifest(&closure)?.id()
+}
+
+fn verify_reopened_replica(
+    endpoint: &TestEndpoint,
+    network: &NetworkMeter,
+    path: &std::path::Path,
+    root: crate::build_runtime::TreeId,
+    payloads: &[(BlobRef, &[u8]); 2],
+    baseline: (u64, u64),
+) -> Result<()> {
+    let reopened = NativeStore::open(path)?;
+    assert!(reopened.lookup_tree(root)?.is_some());
+    assert_eq!(reopened.stats()?.blobs, 2);
+    for &(reference, expected) in payloads {
+        let mut actual = Vec::new();
+        reopened
+            .open_available_blob(reference)?
+            .context("replica content missing after reopen")?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(reopened.stats()?.actions, 0);
+    assert!(endpoint.catalog_file_bytes()?.saturating_sub(baseline.0) < payloads[1].0.size / 4);
+    assert!(scheduler_body_bytes(network).saturating_sub(baseline.1) < payloads[1].0.size / 4);
     Ok(())
 }
