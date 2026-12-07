@@ -1600,6 +1600,14 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
         ),
         ("GCC effective tuning", verify_gcc_effective_tuning),
         (
+            "compiler provenance defaults",
+            verify_compiler_provenance_defaults,
+        ),
+        (
+            "Clang deterministic COFF timestamps",
+            verify_clang_coff_timestamps,
+        ),
+        (
             "relocated compiler diagnostics",
             verify_native_relocated_diagnostics,
         ),
@@ -2152,7 +2160,15 @@ fn verify_gcc_coverage_reproducibility(fixture: &mut WarmDistFixture) -> anyhow:
         sccache_command()
             .arg(&compiler)
             .current_dir(cwd)
-            .args(["-g", "-c", "native.c", "-o", "explicit.o", seed])
+            .args([
+                "-g",
+                "-grecord-gcc-switches",
+                "-c",
+                "native.c",
+                "-o",
+                "explicit.o",
+                seed,
+            ])
             .assert()
             .success();
         let object = fs::read(cwd.join("explicit.o"))?;
@@ -2297,5 +2313,127 @@ fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow
         assert_ne!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
     }
+    Ok(())
+}
+
+fn verify_compiler_provenance_defaults(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    fs::write(cwd.join("producer.c"), "int f(int x) { return x * 7; }\n")?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        zero_stats();
+        let compile = |flags: &[&str], refresh| {
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(cwd)
+                .args([
+                    "-g",
+                    "-O2",
+                    "-Werror",
+                    "-c",
+                    "producer.c",
+                    "-o",
+                    "producer.o",
+                ])
+                .args(flags);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            Ok::<_, anyhow::Error>(fs::read(cwd.join("producer.o"))?)
+        };
+        let default = compile(&[], false)?;
+        assert!(!default.windows(b"-O2".len()).any(|bytes| bytes == b"-O2"));
+        let disabled = ["-gno-record-gcc-switches", "-fno-record-gcc-switches"];
+        assert_eq!(default, compile(&disabled, false)?);
+        get_stats(|info| {
+            assert_eq!(1, info.stats.cache_misses.all());
+            assert_eq!(1, info.stats.cache_hits.all());
+        });
+        assert_eq!(default, compile(&disabled, true)?);
+        assert_eq!(
+            default,
+            compile(
+                &["-grecord-gcc-switches", "-gno-record-gcc-switches"],
+                false
+            )?
+        );
+        let recorded = compile(&["-grecord-gcc-switches"], false)?;
+        assert_ne!(default, recorded);
+        assert!(recorded.windows(b"-O2".len()).any(|bytes| bytes == b"-O2"));
+        let recorded = compile(&["-frecord-gcc-switches"], false)?;
+        assert!(recorded.windows(b"-O2".len()).any(|bytes| bytes == b"-O2"));
+        // On this leaf, frame-pointer options can change the GCC producer
+        // without changing the instructions or source-level debug data.
+        if compiler.file_name().is_some_and(|name| name == "gcc") && cfg!(target_arch = "x86_64") {
+            assert_eq!(
+                compile(&["-fomit-frame-pointer"], true)?,
+                compile(&["-fno-omit-frame-pointer"], true)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let cwd = case.root.path();
+    fs::write(cwd.join("coff.c"), "int f(int x) { return x * 7; }\n")?;
+    let compile = |flags: &[&str], refresh| {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-c",
+                "coff.c",
+                "-o",
+                "coff.obj",
+            ])
+            .args(flags);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok::<_, anyhow::Error>(fs::read(cwd.join("coff.obj"))?)
+    };
+    let timestamp = |bytes: &[u8]| u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    zero_stats();
+    let default = compile(&[], false)?;
+    assert_eq!(&default[..2], &0x8664_u16.to_le_bytes());
+    assert_eq!(timestamp(&default), 0);
+    assert_eq!(
+        default,
+        compile(&["-mno-incremental-linker-compatible"], false)?
+    );
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+    });
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(default, compile(&[], true)?);
+    // The caller can still intentionally request MS incremental-linker
+    // compatibility; its timestamp contract is distinct.
+    let incremental = compile(&["-mincremental-linker-compatible"], false)?;
+    assert_ne!(timestamp(&incremental), 0);
+    assert_ne!(default, incremental);
+    fs::write(cwd.join("coff.obj"), &default)?;
+    Command::new(which("lld-link")?)
+        .current_dir(cwd)
+        .args([
+            "/entry:f",
+            "/subsystem:console",
+            "/nodefaultlib",
+            "/out:coff.exe",
+            "coff.obj",
+        ])
+        .assert()
+        .success();
+    assert!(cwd.join("coff.exe").is_file());
     Ok(())
 }

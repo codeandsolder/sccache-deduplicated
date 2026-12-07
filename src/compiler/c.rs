@@ -1782,6 +1782,14 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        if native_identity {
+            super::c_reproducibility::normalize_metadata_options(
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &mut parsed_args,
+                &env_vars,
+            );
+        }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
             super::c_reproducibility::normalize_tuning(
