@@ -1547,15 +1547,7 @@ impl<'a> Planner<'a> {
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
-        args.extend(profile.arguments(test).into_iter().map(OsString::from));
-        if profile.incremental()
-            && (metadata || matches!(self.lto[index], LtoPolicy::Object | LtoPolicy::Off))
-        {
-            args.push(sccache_build::RUST_INCREMENTAL_ARGUMENT.into());
-        }
-        if !metadata {
-            args.extend(self.lto[index].arguments());
-        }
+        self.codegen_arguments(index, profile, test, metadata, &mut args);
         if let Some(linker) = self.settings.linker(platform)? {
             let mut arg = OsString::from("linker=");
             arg.push(linker);
@@ -1594,6 +1586,25 @@ impl<'a> Planner<'a> {
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
         })
+    }
+
+    fn codegen_arguments(
+        &self,
+        index: usize,
+        profile: &Profile,
+        test: bool,
+        metadata: bool,
+        args: &mut Vec<OsString>,
+    ) {
+        args.extend(profile.arguments(test).into_iter().map(OsString::from));
+        if profile.incremental()
+            && (metadata || matches!(self.lto[index], LtoPolicy::Object | LtoPolicy::Off))
+        {
+            args.push(sccache_build::RUST_INCREMENTAL_ARGUMENT.into());
+        }
+        if !metadata {
+            args.extend(self.lto[index].arguments());
+        }
     }
 
     fn dependency_arguments(
