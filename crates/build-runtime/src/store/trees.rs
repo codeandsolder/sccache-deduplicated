@@ -701,6 +701,32 @@ impl NativeStore {
 }
 
 /// A tree manifest with indexed root or constituent-package pins.
+///
+/// # Examples
+///
+/// A local lease prevents eviction of its exact root. An owned decoded
+/// reader can outlive that lease because it has an open file descriptor.
+///
+/// ```
+/// use sccache_build::{Eviction, NativeStore};
+/// use std::io::Read;
+/// # let directory = tempfile::tempdir()?;
+/// # let store = NativeStore::open(directory.path())?;
+/// let staged = store.stage(b"object".as_slice())?;
+/// let blob = staged.reference();
+/// let manifest = NativeStore::blob_retention_manifest(blob)?;
+/// let lease = store.publish_tree_pinned(&manifest, vec![staged])?;
+/// let id = lease.id();
+/// assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
+/// let mut reader = lease.open_decoded(blob.id)?;
+/// drop(lease);
+/// assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+/// assert!(store.lookup_tree(id)?.is_none());
+/// let mut actual = Vec::new();
+/// reader.read_to_end(&mut actual)?;
+/// assert_eq!(actual, b"object");
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub struct TreeLease {
     pub(super) inner: Arc<Inner>,
     id: TreeId,

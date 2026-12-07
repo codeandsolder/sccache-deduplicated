@@ -1,0 +1,268 @@
+//! Standalone scheduler-side metadata benchmark. No network or CAS payload I/O.
+#![cfg(all(target_os = "linux", feature = "store"))]
+
+use anyhow::{Result, bail, ensure};
+use rustix::time::{ClockId, clock_gettime};
+use sccache_build::{
+    Artifact, BlobRef, ContentId, NativeSessions, OwnerDirectory, OwnerDiscovery, OwnerLeaseFuture,
+    OwnerLeaseTransport, OwnerResults, PackageCatalogFuture, PeerId, ResultCatalog, ResultManifest,
+    SessionLimits, TreeEntry, TreeId, TreeIngressFuture, TreeIngressTransport, TreeManifest,
+    TreeMetadata, TreePath, VerifiedOwnerManifest,
+    wire::{
+        LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, TreeIngressReply, TreeIngressRequest,
+        TreeOffer,
+    },
+};
+use sccache_peer_identity::RouteSet;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+struct Allocator;
+static TRACK: AtomicBool = AtomicBool::new(false);
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn record(size: usize) {
+    if TRACK.load(Ordering::Relaxed) {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: All allocation operations forward their original layout and pointer
+// to the system allocator; instrumentation does not allocate or unwind.
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        // SAFETY: The caller guarantees the allocator contract.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        // SAFETY: The caller guarantees the allocator contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record(size);
+        // SAFETY: The caller guarantees the allocator contract.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The caller guarantees the allocator contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+fn cpu_time() -> Result<Duration> {
+    let t = clock_gettime(ClockId::ProcessCPUTime);
+    Ok(Duration::new(t.tv_sec.try_into()?, t.tv_nsec.try_into()?))
+}
+
+fn measure(
+    label: &str,
+    iterations: usize,
+    metadata: u64,
+    f: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    CALLS.store(0, Ordering::Relaxed);
+    BYTES.store(0, Ordering::Relaxed);
+    let cpu = cpu_time()?;
+    let wall = Instant::now();
+    TRACK.store(true, Ordering::Relaxed);
+    let result = f();
+    TRACK.store(false, Ordering::Relaxed);
+    let cpu = cpu_time()?.saturating_sub(cpu);
+    println!(
+        "{label}: iterations={iterations} metadata_bytes={metadata} cpu={cpu:?} wall={:?} allocations={} requested_bytes={}",
+        wall.elapsed(),
+        CALLS.load(Ordering::Relaxed),
+        BYTES.load(Ordering::Relaxed)
+    );
+    result
+}
+
+fn tree(namespace: u32, files: u32) -> Result<TreeManifest> {
+    let root = TreeMetadata::COMPILER_DIRECTORY;
+    let mut entries =
+        BTreeMap::from([(TreePath::new(b"lib".to_vec())?, TreeEntry::Directory(root))]);
+    for i in 0..files {
+        let key = if i % 4 == 3 { i - 1 } else { i };
+        let id = ContentId::of(&((u64::from(namespace) << 32) | u64::from(key)).to_le_bytes());
+        entries.insert(
+            TreePath::new(format!("lib/object-{i:05}.rlib").into_bytes())?,
+            TreeEntry::File {
+                blob: BlobRef {
+                    id,
+                    size: 1024 + u64::from(key % 4096),
+                },
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        );
+    }
+    Ok(TreeManifest { root, entries })
+}
+
+struct Transport {
+    peers: Vec<PeerId>,
+    tree: TreeId,
+    attempts: AtomicUsize,
+}
+
+impl OwnerLeaseTransport for Transport {
+    fn live_workers(&self) -> Result<Vec<PeerId>> {
+        Ok(self.peers.clone())
+    }
+    fn request(&self, worker: PeerId, request: OwnerLeaseRequest) -> OwnerLeaseFuture<'_> {
+        Box::pin(async move {
+            match request {
+                OwnerLeaseRequest::Acquire { .. } => {
+                    if worker == self.peers[0] {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(OwnerLeaseReply::Unavailable)
+                }
+                OwnerLeaseRequest::Release { .. } => Ok(OwnerLeaseReply::Released),
+                _ => bail!("unexpected owner request"),
+            }
+        })
+    }
+}
+
+impl TreeIngressTransport for Transport {
+    fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>> {
+        Ok(self
+            .peers
+            .iter()
+            .copied()
+            .map(|peer| {
+                (
+                    peer,
+                    RouteSet::new(SocketAddr::from(([127, 0, 0, 1], 12345)), []),
+                )
+            })
+            .collect())
+    }
+    fn ingress(&self, _worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_> {
+        Box::pin(async move {
+            match request {
+                TreeIngressRequest::Offer { ticket, .. } => {
+                    let n = self.attempts.fetch_add(1, Ordering::Relaxed);
+                    ensure!(
+                        n % self.peers.len() == self.peers.len() - 1,
+                        "simulated failed route"
+                    );
+                    Ok(TreeIngressReply::Offered {
+                        offer: TreeOffer {
+                            ticket,
+                            id: self.tree,
+                            missing: Vec::new(),
+                        },
+                        lease: LeaseRenewal {
+                            valid_for: Duration::from_secs(60),
+                        },
+                    })
+                }
+                TreeIngressRequest::Commit { .. } => Ok(TreeIngressReply::Committed(self.tree)),
+                TreeIngressRequest::Release { .. } => Ok(TreeIngressReply::Released),
+                TreeIngressRequest::Renew { .. } => bail!("unexpected ingress request"),
+            }
+        })
+    }
+    fn package_catalog(
+        &self,
+        _worker: PeerId,
+        _missing: Arc<[BlobRef]>,
+    ) -> PackageCatalogFuture<'_> {
+        Box::pin(async { bail!("unexpected package catalog request") })
+    }
+}
+
+#[test]
+#[ignore = "isolated synthetic performance benchmark"]
+fn benchmark_manifest_metadata() -> Result<()> {
+    const N: usize = 8;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let toolchain = tree(0, 20_000)?;
+    let result = ResultManifest {
+        outputs: (1..=4)
+            .map(|i| Ok((format!("output-{i}"), Artifact::Tree(tree(i, 5_000)?))))
+            .collect::<Result<_>>()?,
+        stdout: None,
+        stderr: None,
+    };
+    let transport = Arc::new(Transport {
+        peers: (1..=8).map(|i| PeerId::from_digest([i; 32])).collect(),
+        tree: toolchain.id()?,
+        attempts: AtomicUsize::new(0),
+    });
+    let owners = OwnerDirectory::new(transport.clone(), Duration::ZERO, 4)?;
+    let raw = vec![result.clone(); N];
+    measure(
+        "large-output verify + hedged misses",
+        N,
+        bincode::serialized_size(&result)?,
+        || {
+            runtime.block_on(async {
+        for manifest in raw {
+            let verified = VerifiedOwnerManifest::new(manifest)?;
+            ensure!(matches!(owners.discover(Some(transport.peers[0]), &verified).await?, OwnerDiscovery::Unavailable(e) if e.missing_content == 8));
+        }
+        Ok(())
+    })
+        },
+    )?;
+    let dir = tempfile::tempdir()?;
+    let results = OwnerResults::new(
+        ResultCatalog::open(dir.path(), 1, 64 * 1024 * 1024)?,
+        transport.clone(),
+        Duration::ZERO,
+        4,
+    )?;
+    let sessions = NativeSessions::new(
+        results,
+        transport.clone(),
+        SessionLimits {
+            idle_timeout: Duration::from_secs(60),
+            max_sessions: 8,
+            max_result_bytes: u64::MAX,
+            max_result_blobs: 100_000,
+            max_tree_bytes: u64::MAX,
+            max_tree_blobs: 100_000,
+            max_manifest_cache_bytes: 64 * 1024 * 1024,
+            peer_discovery_timeout: Duration::ZERO,
+        },
+    )?;
+    let raw = vec![toolchain.clone(); N];
+    let sender = PeerId::from_digest([99; 32]);
+    measure(
+        "toolchain offer + eight-route retry + commit",
+        N,
+        bincode::serialized_size(&toolchain)?,
+        || {
+            runtime.block_on(async {
+                for manifest in raw {
+                    let offer = sessions.offer_remote_tree(sender, manifest).await?;
+                    ensure!(
+                        sessions.commit_remote_tree(offer.ticket, sender).await? == transport.tree
+                    );
+                    sessions.close_remote_tree(offer.ticket, sender).await?;
+                }
+                ensure!(transport.attempts.load(Ordering::Relaxed) == N * 8);
+                Ok(())
+            })
+        },
+    )
+}

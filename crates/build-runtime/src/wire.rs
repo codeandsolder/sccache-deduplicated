@@ -560,7 +560,7 @@ pub enum TreeIngressRequest {
     Offer {
         ticket: Ticket,
         sender: crate::PeerId,
-        manifest: TreeManifest,
+        manifest: Arc<TreeManifest>,
     },
     Commit {
         ticket: Ticket,
@@ -588,7 +588,7 @@ pub enum TreeIngressReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRead {
     pub ticket: Ticket,
-    pub manifest: TreeManifest,
+    pub manifest: Arc<TreeManifest>,
 }
 
 /// Scheduler-issued capability to run exactly one native assignment over the

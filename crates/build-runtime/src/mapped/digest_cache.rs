@@ -730,10 +730,7 @@ impl InvocationDigests {
 mod tests {
     use super::*;
     use crate::mapped::open_source;
-    use std::{
-        fs,
-        io::{Seek, SeekFrom},
-    };
+    use std::{fs, io::Seek};
 
     // Prepare all independent source trees before waiting for the real inode
     // timestamp race window. Keep fresh-admission checks before that wait and
@@ -1136,46 +1133,43 @@ mod tests {
         let dir = root.join("version_invalidation");
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
+        let other = dir.join("other");
         fs::write(&path, b"version1")?;
-        // Exercise the stable fast path after the filesystem timestamp tick,
-        // then exercise immediate same-size mutations below.
+        fs::write(&other, b"other")?;
+        // Both files mature before the shared fixture runs.
         Ok(move || {
-            let cache = SourceDigestCache::new(NonZeroUsize::MIN);
-            let (mut file, version) = open_source(&path)?;
-            let initial = cache.digest(&path, &file, &version)?;
+            let calls = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&calls);
+            let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                observed.fetch_add(u64::try_from(files.len())?, Ordering::Relaxed);
+                (0..files.len()).map(resolve).collect()
+            });
+            let cache =
+                SourceDigestCache::new(NonZeroUsize::MIN).with_descriptor_provider(Some(provider));
+            let initial = cache.file_digest(&path)?;
             assert_eq!(initial.id, ContentId::of(b"version1"));
-            file.seek(SeekFrom::Start(0))?;
-            assert_eq!(cache.digest(&path, &file, &version)?, initial);
-            assert_eq!(
-                file.stream_position()?,
-                0,
-                "warm digest must not read source"
-            );
+            assert_eq!(cache.file_digest(&path)?, initial);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let other_digest = cache.file_digest(&other)?;
+            assert_eq!(other_digest.id, ContentId::of(b"other"));
+            assert_eq!(cache.file_digest(&other)?, other_digest);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            // With capacity one the previous path must be resolved again.
+            assert_eq!(cache.file_digest(&path)?, initial);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            assert_eq!(cache.file_digest(&path)?, initial);
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
             let replacement = dir.join("replacement");
             fs::write(&replacement, b"version2")?;
             fs::rename(&replacement, &path)?;
-            let (file, version) = open_source(&path)?;
-            assert_eq!(
-                cache.digest(&path, &file, &version)?.id,
-                ContentId::of(b"version2")
-            );
+            assert_eq!(cache.file_digest(&path)?.id, ContentId::of(b"version2"));
             fs::write(&path, b"version3")?;
-            let (file, version) = open_source(&path)?;
+            assert_eq!(cache.file_digest(&path)?.id, ContentId::of(b"version3"));
             assert_eq!(
-                cache.digest(&path, &file, &version)?.id,
-                ContentId::of(b"version3")
+                calls.load(Ordering::Relaxed),
+                3,
+                "fresh versions must bypass the shared provider"
             );
-            let other = dir.join("other");
-            fs::write(&other, b"other")?;
-            let (file, version) = open_source(&other)?;
-            cache.digest(&other, &file, &version)?;
-            let entries = cache
-                .entries
-                .lock()
-                .map_err(|_| anyhow::anyhow!("poisoned memo"))?;
-            assert_eq!(entries.by_path.len(), 1);
-            assert!(!entries.by_path.contains_key(&path));
-            drop(entries);
             Ok(())
         })
     }

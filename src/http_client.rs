@@ -20,15 +20,30 @@ pub(crate) fn new_http_client_builder() -> wreq::ClientBuilder {
     wreq::Client::builder().redirect(wreq::redirect::Policy::limited(10))
 }
 
+#[cfg(any(feature = "dist-server", feature = "dist-client"))]
+static IO_RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+    std::sync::OnceLock::new();
+
+// Observation must not initialize a previously unused network reactor.
+#[cfg(all(
+    feature = "direct-metrics",
+    any(feature = "dist-server", feature = "dist-client")
+))]
+pub(crate) fn io_runtime_metrics() -> Option<tokio::runtime::RuntimeMetrics> {
+    IO_RUNTIME
+        .get()?
+        .as_ref()
+        .ok()
+        .map(tokio::runtime::Runtime::metrics)
+}
+
 /// Shared asynchronous network reactor for synchronous compiler/storage callers.
 /// Use only at synchronous boundaries; async callers await requests directly.
 /// # Errors
 /// Returns an error if the shared network runtime cannot be initialized.
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
 pub fn io_runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
-        std::sync::OnceLock::new();
-    RUNTIME
+    IO_RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::util::num_cpus())

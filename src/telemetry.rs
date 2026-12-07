@@ -19,7 +19,12 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub const CAPABILITY: &str = "direct-metrics";
+mod runtime;
+#[cfg(any(feature = "dist-server", target_os = "linux"))]
+pub(crate) use runtime::{AdmissionLane, register_admission};
+pub use runtime::{Registration, RuntimeRole, register_runtime};
+
+pub(crate) const CAPABILITY: &str = "direct-metrics";
 
 const URL_ENV: &str = "SCCACHE_METRICS_URL";
 const INSTANCE_ENV: &str = "SCCACHE_METRICS_INSTANCE";
@@ -162,6 +167,69 @@ impl Publisher {
         self.update_stats(&info.stats)?;
         if let Some(dist) = dist {
             self.update_dist(dist)?;
+        }
+        Ok(())
+    }
+
+    fn update_runtime(&mut self, force_heartbeat: bool) -> Result<(), String> {
+        self.force_heartbeat = force_heartbeat;
+        let (runtimes, admission) = runtime::samples();
+        for (role, sample) in runtimes {
+            let labels = [("runtime", role.label())];
+            for (name, value) in [
+                ("sccache_tokio_workers", sample.workers),
+                ("sccache_tokio_alive_tasks", sample.alive_tasks),
+                ("sccache_tokio_global_queue_depth", sample.global_queue),
+            ] {
+                self.set_u64(name, usize_to_u64(value), labels)?;
+            }
+            #[cfg(target_has_atomic = "64")]
+            self.set(
+                "sccache_tokio_worker_busy_seconds_total",
+                sample.busy_duration.as_secs_f64(),
+                labels,
+            )?;
+        }
+        for sample in admission {
+            for (state, value) in [("capacity", sample.capacity), ("occupied", sample.occupied)] {
+                self.set_u64(
+                    "sccache_admission_permits",
+                    usize_to_u64(value),
+                    [
+                        ("service", sample.role.label()),
+                        ("class", sample.class),
+                        ("state", state),
+                    ],
+                )?;
+            }
+        }
+        #[cfg(all(unix, feature = "native-store"))]
+        if let Some(codec) = crate::build_runtime::configured_cas_codec() {
+            let credits = codec.frame_credits();
+            let stats = codec.statistics();
+            for (state, value) in [
+                ("capacity", credits.capacity),
+                ("occupied", credits.occupied),
+            ] {
+                self.set_u64(
+                    "sccache_codec_frame_credits",
+                    usize_to_u64(value),
+                    [("state", state)],
+                )?;
+            }
+            for (name, value) in [
+                ("sccache_codec_dispatcher_frames", stats.frames),
+                (
+                    "sccache_codec_read_ahead_limit_frames",
+                    credits.read_ahead_limit,
+                ),
+            ] {
+                self.set_u64(
+                    name,
+                    usize_to_u64(value),
+                    std::iter::empty::<(&str, &str)>(),
+                )?;
+            }
         }
         Ok(())
     }
@@ -316,7 +384,21 @@ impl Publisher {
     }
 }
 
-pub fn spawn<C>(handle: &Handle, service: SccacheService<C>) -> Option<JoinHandle<()>>
+pub(crate) fn spawn<C>(handle: &Handle, service: SccacheService<C>) -> Option<JoinHandle<()>>
+where
+    C: CommandCreatorSync + Clone + Send + Sync + 'static,
+{
+    spawn_sampler(handle, Some(service))
+}
+
+/// Start the existing direct-metrics publisher for a scheduler or worker-only
+/// process. A combined node with submission uses the submission publisher.
+#[must_use = "keep the sampler handle with the daemon"]
+pub fn spawn_runtime_only(handle: &Handle) -> Option<JoinHandle<()>> {
+    spawn_sampler::<crate::mock_command::ProcessCommandCreator>(handle, None)
+}
+
+fn spawn_sampler<C>(handle: &Handle, service: Option<SccacheService<C>>) -> Option<JoinHandle<()>>
 where
     C: CommandCreatorSync + Clone + Send + Sync + 'static,
 {
@@ -341,6 +423,12 @@ where
             if force_heartbeat {
                 next_heartbeat = now + heartbeat_duration;
             }
+            if let Err(error) = publisher.update_runtime(force_heartbeat) {
+                warn!("direct runtime metrics update failed: {error}");
+            }
+            let Some(service) = &service else {
+                continue;
+            };
             let info = service.lifetime_info().await;
 
             // Scheduler status is a network request. Cache it between heartbeat

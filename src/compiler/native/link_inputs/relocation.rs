@@ -85,7 +85,7 @@ fn ordinary_elf<'a, R: ReadRef<'a>>(data: R) -> bool {
 
 /// Read section headers, rather than entire archive member contents, to
 /// detect objects that can invoke another compiler during linking.
-fn ordinary_input(path: &Path) -> bool {
+pub(super) fn ordinary_input(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -206,6 +206,7 @@ pub(super) fn discover(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
+    ordinary_inputs: &dyn Fn() -> bool,
 ) -> Option<PathBuf> {
     if !driver.native_elf_linker
         || !driver.compilation.tools.is_empty()
@@ -283,14 +284,15 @@ pub(super) fn discover(
     // Built-in GCC collect2 plugins are not invoked for code generation
     // when all selected objects and archive members are native ELF. User
     // extensions were rejected before this planner is called.
-    if closure.files.iter().any(|path| {
-        !closure.paths.scripts.contains(path)
-            && !closure.opaque_files.contains(path)
-            && (!ordinary_input(path)
-                || (contains_path(path, &root)
-                    && super::elf::DynamicInfo::read(path)
-                        .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))))
-    }) {
+    if !ordinary_inputs()
+        || closure.files.iter().any(|path| {
+            !closure.paths.scripts.contains(path)
+                && !closure.opaque_files.contains(path)
+                && contains_path(path, &root)
+                && super::elf::DynamicInfo::read(path)
+                    .map_or(true, |info| info.is_some_and(|info| info.soname.is_none()))
+        })
+    {
         return None;
     }
     Some(root)

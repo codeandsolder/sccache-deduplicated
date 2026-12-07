@@ -652,7 +652,7 @@ impl NativeCacheClient {
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
-            let tree = store.publish_tree_pinned_async(manifest, Vec::new(), (acquired, packages, updated)).await?;
+            let tree = store.publish_tree_pinned_async(std::sync::Arc::unwrap_or_clone(manifest), Vec::new(), (acquired, packages, updated)).await?;
             renewals.finish_async().await?;
             Ok(tree)
         }.await;

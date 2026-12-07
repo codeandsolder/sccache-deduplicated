@@ -286,7 +286,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"27";
+const CACHE_VERSION: &[u8] = b"28";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -470,12 +470,10 @@ where
     let dep_file = temp_dir.path().join("deps.d");
     let mut spawn_arguments =
         dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
-    let prepared = if let Some(clippy) = clippy_source {
+    if let Some(clippy) = clippy_source {
         clippy.source_probe(&mut spawn_arguments);
-        super::rust_response::PreparedArguments::raw(&spawn_arguments)
-    } else {
-        super::rust_response::prepare(executable, &spawn_arguments)?
-    };
+    }
+    let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
@@ -3540,10 +3538,6 @@ where
                 }
             }
         }
-        let needs_literal_argfile = effective_arguments
-            .iter()
-            .flat_map(|arg| arg.iter_os_strings())
-            .any(|arg| arg.starts_with("@"));
         let native_target = native_target_requested(&effective_arguments);
         let native_tune = native_tune_requested(&effective_arguments);
         let native_requested = native_target || native_tune;
@@ -3588,15 +3582,7 @@ where
         } else {
             None
         };
-        // Worker argv is raw: literal @ operands require a response-file
-        // representation that the worker does not yet support.
-        let mut eligibility = if needs_literal_argfile {
-            NativeEligibility::Rejected(
-                "literal response-file operand has no native argv representation".into(),
-            )
-        } else {
-            NativeEligibility::Ready
-        };
+        let mut eligibility = NativeEligibility::Ready;
         let dlltool_result = if self.parsed_args.metadata_only_output.is_some() {
             Ok(None)
         } else {
@@ -3820,8 +3806,7 @@ where
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
-                !needs_literal_argfile
-                    && !explicit_alias
+                !explicit_alias
                     && !self.parsed_args.exact_outputs
                     && !operands::requires_physical_layout(&effective_arguments)
             })

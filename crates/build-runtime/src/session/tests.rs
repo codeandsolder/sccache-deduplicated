@@ -13,24 +13,14 @@ use std::{
 fn oversized_manifest_is_shared_while_live_without_idle_cache_ownership() -> Result<()> {
     let manifest = empty_root();
     let id = manifest.id()?;
-    let input = Arc::new(InputManifest {
-        blobs: Arc::new(manifest.blobs()?),
-        manifest,
-    });
+    let input = InputManifest::new(manifest)?;
     let mut catalog = ManifestCatalog::default();
     catalog.remember(id, Arc::clone(&input), 2, 1);
     let held = catalog.get(id).context("live manifest not shared")?;
-    assert_eq!(held.manifest, input.manifest);
-    assert_eq!(held.blobs, input.blobs);
+    assert_eq!(held.manifest(), input.manifest());
+    assert_eq!(held.blobs(), input.blobs());
     drop(input);
-    assert_eq!(
-        catalog
-            .get(id)
-            .context("second live owner lost")?
-            .manifest
-            .id()?,
-        id
-    );
+    assert_eq!(catalog.get(id).context("second live owner lost")?.id(), id);
     drop(held);
     assert!(catalog.get(id).is_none());
     Ok(())
@@ -1693,10 +1683,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
             action: Ticket([0; 32]),
             origin: test_peer(3),
             id,
-            input: Arc::new(InputManifest {
-                blobs: Arc::new(manifest.blobs()?),
-                manifest,
-            }),
+            input: InputManifest::new(manifest)?,
             packages: BTreeMap::new(),
             package_offers: BTreeMap::new(),
         }))),
