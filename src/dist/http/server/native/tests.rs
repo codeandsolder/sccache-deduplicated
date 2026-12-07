@@ -567,6 +567,26 @@ fn fixture_enrollment(
     ))
 }
 
+fn fixture_worker_listener(
+    worker: &PeerCredentials,
+    scheduler: ServerId,
+    worker_state: &FixtureWorkerState,
+) -> Result<Listener> {
+    let worker_credential = worker.current()?;
+    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+    revocations.update(Vec::new());
+    Listener::bind(
+        "127.0.0.1:0".parse()?,
+        Arc::new(ClusterListener::new(&worker_credential)?),
+        ListenerRole::Worker {
+            scheduler,
+            revocations,
+        },
+        4,
+        fixture_worker_router(worker_state),
+    )
+}
+
 fn with_native_service(
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
@@ -625,19 +645,7 @@ fn with_native_service(
         let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Worker, || {
             Ok("worker-token".into())
         })?;
-        let worker_credential = worker.current()?;
-        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-        revocations.update(Vec::new());
-        let peer = Listener::bind(
-            "127.0.0.1:0".parse()?,
-            Arc::new(ClusterListener::new(&worker_credential)?),
-            ListenerRole::Worker {
-                scheduler,
-                revocations,
-            },
-            4,
-            fixture_worker_router(&worker_state),
-        )?;
+        let peer = fixture_worker_listener(&worker, scheduler, &worker_state)?;
         let worker_routes = sccache_peer_identity::RouteSet::new(peer.local_addr()?, []);
         *worker_state.route.lock().unwrap() = Some(worker_routes.clone());
         let (stop_peer, stopped_peer) = tokio::sync::oneshot::channel();
