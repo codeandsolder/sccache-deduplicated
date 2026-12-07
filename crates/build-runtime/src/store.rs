@@ -60,6 +60,23 @@ const fn is_native_zfs(_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+// Tests asserting immediate st_blocks accounting must use a filesystem with
+// immediate allocation. ZFS settlement is exercised separately against a
+// simulated TXG clock and a real pool, not disabled in the store.
+#[cfg(test)]
+pub fn immediate_allocation_tempdir() -> Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    if is_native_zfs(&std::env::temp_dir())? {
+        let directory = tempfile::tempdir_in("/dev/shm")?;
+        ensure!(
+            !is_native_zfs(directory.path())?,
+            "immediate allocation test needs a non-ZFS filesystem"
+        );
+        return Ok(directory);
+    }
+    Ok(tempfile::tempdir()?)
+}
+
 // Linux mountinfo encodes spaces, tabs, newlines, and backslashes with octal
 // escapes. Parse as bytes so non-UTF-8 mountpoint names remain representable.
 #[cfg(target_os = "linux")]

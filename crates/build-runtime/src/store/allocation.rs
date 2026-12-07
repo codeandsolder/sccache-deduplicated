@@ -1019,6 +1019,145 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn real_zfs_group_quota(directory: &Path, payloads: &[&[u8]]) -> Result<u64> {
+        // Calibrate a small quota against the actual settled allocation on
+        // this dataset, not an assumed recordsize or compression setting.
+        let probe = super::super::NativeStore::open(&directory.join("probe"))?;
+        let probes = payloads
+            .iter()
+            .map(|bytes| probe.stage(*bytes))
+            .collect::<Result<Vec<_>>>()?;
+        let provisional = probes
+            .iter()
+            .map(crate::StagedBlob::allocated_bytes)
+            .sum::<u64>();
+        probe.inner.allocation_policy.wait_for_completion()?;
+        let settled = probes.iter().try_fold(0_u64, |sum, stage| {
+            Ok::<_, anyhow::Error>(sum + measure(&stage.path)?)
+        })?;
+        ensure!(
+            settled > 0 && provisional > settled,
+            "fixture requires provisional excess: {provisional} versus {settled}"
+        );
+        let quota = settled + (provisional - settled) / 2;
+        println!(
+            "ZFS group calibration: provisional={provisional} settled={settled} quota={quota}"
+        );
+        Ok(quota)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn real_zfs_group_manifest(payloads: &[&[u8]]) -> Result<crate::TreeManifest> {
+        use crate::{BlobRef, TreeEntry, TreeManifest, TreeMetadata, TreePath};
+        let entries = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                Ok((
+                    TreePath::new(format!("input-{index}").into_bytes())?,
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(bytes),
+                            size: bytes.len() as u64,
+                        },
+                        metadata: TreeMetadata::compiler_file(0o644),
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires actual writable Linux ZFS and natural transaction group completion"]
+    async fn real_zfs_group_pressure_retries_without_reupload() -> Result<()> {
+        use crate::{BlobRef, NativeServiceBusy, NativeStore, transfer::Transfer};
+        use std::{
+            io::Read as _,
+            time::{Duration, Instant},
+        };
+        let current = std::env::current_dir()?;
+        if !super::super::is_native_zfs(&current)? {
+            eprintln!("Skipping actual ZFS qualification: working directory is not ZFS");
+            return Ok(());
+        }
+        let directory = tempfile::tempdir_in(current)?;
+        let payloads = [
+            b"first verified input".as_slice(),
+            b"second verified input".as_slice(),
+        ];
+        let quota = real_zfs_group_quota(directory.path(), &payloads)?;
+        let root = directory.path().join("store");
+        let mut limits = policy();
+        limits.max_resident_bytes = Some(quota);
+        limits.target_resident_bytes = Some(quota);
+        let store = NativeStore::open_managed(1, &root, &root, limits)?;
+        let manifest = real_zfs_group_manifest(&payloads)?;
+        let mut transfer = Transfer::new(&store, store.reserve_blobs(&manifest.blobs()?)?)?;
+        for bytes in payloads {
+            let blob = BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            };
+            transfer.start(blob, 2)?;
+            let mut stage =
+                store.prepare_physical_reserved(blob, BlobEncoding::Raw, transfer.budget())?;
+            stage.read_from(bytes)?;
+            transfer.attach(&store, stage.finish()?)?;
+        }
+        ensure!(
+            transfer.complete(),
+            "fixture did not retain the complete upload"
+        );
+        let before = store.space_status()?;
+        assert!(before.staged_bytes.context("missing staged charge")? > quota);
+        let started = Instant::now();
+        assert!(
+            transfer
+                .admit(&store)
+                .unwrap_err()
+                .is::<NativeServiceBusy>()
+        );
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+        assert_eq!(store.stats()?.blobs, 0);
+        loop {
+            match transfer.admit(&store) {
+                Ok(()) => break,
+                Err(error) if error.is::<NativeServiceBusy>() => {
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "natural ZFS group settlement missing"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        assert_eq!(transfer.missing(), [] as [BlobRef; 0]);
+        let lease = transfer.publish_async(&store, manifest).await?;
+        let mut measured = 0;
+        for bytes in payloads {
+            let id = ContentId::of(bytes);
+            let mut decoded = Vec::new();
+            lease.open_blob(id)?.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, bytes);
+            measured += measure(&store.inner.blob_path(id))?;
+        }
+        assert_eq!(store.stats()?.allocated_bytes, measured);
+        assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
+        println!(
+            "ZFS group settlement: quota={quota} actual={measured} elapsed={:?}",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
     #[test]
     fn forecast_rounds_each_inode_and_checks_overflow() -> Result<()> {
         for quantum in [512, 4096, 131_072] {

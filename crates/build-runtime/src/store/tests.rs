@@ -362,7 +362,7 @@ fn blob_identity_is_exact_content_and_independent_of_read_chunking() -> Result<(
 
 #[test]
 fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let stage = store.stage(&b"object"[..])?;
     let object = stage.reference();
@@ -848,7 +848,7 @@ fn foreign_staged_content_is_rejected_and_keeps_owner_alive() -> Result<()> {
 
 #[test]
 fn concurrent_publishers_share_content_and_result() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let barrier = Barrier::new(4);
     thread::scope(|scope| -> Result<()> {
@@ -2055,7 +2055,7 @@ fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> R
 
 #[test]
 fn allocated_accounting_survives_aliases_pending_gc_and_restart() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let payload = vec![b'x'; 1024 * 1024];
     let id = ContentId::of(&payload);
     let expected;

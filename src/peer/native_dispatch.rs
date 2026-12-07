@@ -620,6 +620,11 @@ impl ServerIncoming for NativeDispatcher {
         self.worker().package_service()
     }
 
+    #[cfg(target_os = "linux")]
+    fn replica_receiver(&self) -> Option<Arc<sccache::dist::native::ReplicaReceiver>> {
+        self.worker().replica_receiver()
+    }
+
     fn tree_ingress(&self) -> Arc<TreeIngress> {
         self.worker().tree_ingress()
     }

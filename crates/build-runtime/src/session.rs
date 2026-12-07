@@ -411,6 +411,7 @@ struct Session {
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
     recompute_identity: Option<ContentId>,
+    replica_offered: bool,
     allocating: Option<Arc<AllocationIntent>>,
     allocation: Option<DelegatedAllocation>,
     expires: Instant,
@@ -782,6 +783,7 @@ impl NativeSessions {
                 capacity: Some(capacity),
                 admission_owner,
                 recompute_identity: None,
+                replica_offered: false,
                 allocating: None,
                 allocation: None,
                 expires: if admission_owner.is_some() {
@@ -1672,6 +1674,33 @@ impl NativeSessions {
             }
         })
         .await?
+    }
+
+    /// Claim one opportunistic replica offer from an exact committed
+    /// producer lease. Replayed commit RPCs cannot create extra copies.
+    /// The returned Arc keeps the source closure renewed independently of
+    /// the original client's session while the metadata-only pull runs.
+    /// # Errors
+    /// Invalid publication ticket or expired lease.
+    pub fn take_replica_source(
+        &self,
+        ticket: Ticket,
+        publisher: Publisher,
+    ) -> Result<Option<Arc<RemoteResult>>> {
+        let session = self.get(ticket)?;
+        let mut state = Self::lock(&session)?;
+        self.authorize(&mut state, publisher)?;
+        if state.replica_offered || !matches!(publisher, Publisher::Worker { .. }) {
+            return Ok(None);
+        }
+        let Phase::Ready(Ready::Result(lease)) = &state.phase else {
+            return Ok(None);
+        };
+        ensure!(lease.valid(), NativeLeaseRejected::Expired);
+        let lease = Arc::clone(lease);
+        state.replica_offered = true;
+        drop(state);
+        Ok(Some(lease))
     }
 
     /// Observe the result of a client-owned action ticket.
