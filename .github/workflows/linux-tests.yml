@@ -13,7 +13,7 @@ on:
   workflow_call:
     inputs:
       tier:
-        description: routine or release
+        description: routine, release-core or release-final
         required: true
         type: string
       ref:
@@ -28,7 +28,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || (inputs.tier == 'release' && 90 || 30) }}
+    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || (startsWith(inputs.tier, 'release-') && 90 || 30) }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"
@@ -41,13 +41,13 @@ jobs:
         run: |
           case "$TIER" in
             routine|focused) [[ -z "$SOURCE_REF" ]] ;;
-            release) [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] ;;
+            release-core|release-final) [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] ;;
             *) exit 2 ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: ${{ inputs.tier == 'release' && '0' || '1' }}
+          fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
         id: rust
@@ -66,7 +66,7 @@ jobs:
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
-          transfer-cache: ${{ inputs.tier != 'release' }}
+          transfer-cache: ${{ !startsWith(inputs.tier, 'release-') }}
       - name: Install pinned Nextest
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
@@ -82,7 +82,7 @@ jobs:
             routine)
               bash scripts/ci-prepare-linux-tests.sh --routine
               ;;
-            release|focused)
+            release-core|release-final|focused)
               rustup component add --toolchain "$RUST_TOOLCHAIN" llvm-tools-preview
               sysroot=$(rustc +"$RUST_TOOLCHAIN" --print sysroot)
               host=$(rustc +"$RUST_TOOLCHAIN" -vV | sed -n 's/^host: //p')
@@ -94,21 +94,21 @@ jobs:
             *) exit 2 ;;
           esac
       - name: Download optimized test inventory
-        if: inputs.tier == 'release'
+        if: startsWith(inputs.tier, 'release-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-tests-${{ inputs.ref }}
           path: ${{ runner.temp }}/release-test-inputs
 
       - name: Download production browser assets
-        if: inputs.tier == 'release'
+        if: inputs.tier == 'release-final'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: verified-sccache-${{ inputs.ref }}
           path: ${{ runner.temp }}/release-test-inputs/dist
 
       - name: Prepare exact published dashboard assets
-        if: inputs.tier == 'release'
+        if: inputs.tier == 'release-final'
         shell: bash
         run: |
           set -euo pipefail
@@ -134,14 +134,14 @@ jobs:
           TEST_FILTER: ${{ inputs.test_filter }}
         run: |
           set -euo pipefail
-          if [[ "$TEST_TIER" == release ]]; then
+          if [[ "$TEST_TIER" == release-* ]]; then
             test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           fi
           # The invoking workflow owns the tier policy, even when releasing
           # an explicitly selected older main revision.
           case "$TEST_TIER" in
-            release)
-              git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- release "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
+            release-core|release-final)
+              git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- "$TEST_TIER" "$RUNNER_TEMP/release-test-inputs/release-tests.tar.zst"
               ;;
             routine)
               git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
@@ -152,7 +152,7 @@ jobs:
               ;;
           esac
       - name: Smoke-test both final LTO executables using the same harness
-        if: inputs.tier == 'release'
+        if: inputs.tier == 'release-final'
         shell: bash
         run: |
           set -euo pipefail
