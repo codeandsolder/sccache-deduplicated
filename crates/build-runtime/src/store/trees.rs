@@ -532,7 +532,7 @@ impl NativeStore {
         self.compose_leased_recipe(recipe, &leases)
     }
 
-    pub(super) fn compose_leased_recipe(
+    pub(crate) fn compose_leased_recipe(
         &self,
         recipe: &TreeRecipe,
         inputs: &BTreeMap<TreeId, Arc<TreeLease>>,

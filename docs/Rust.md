@@ -75,6 +75,11 @@ distinguish different compiler implementations and dependencies.
   Opaque linker and LLVM argument languages retain the exact physical
   namespace rather than having embedded strings guessed to be file operands.
   Compiler result identity follows this argument contract.
+- Expanded Rust arguments remain in the action declaration. The worker lowers
+  large command lines and literal at-sign operands to deterministic private
+  response files after verifying the declared root. Incremental identities,
+  archive normalization and early artifact delivery therefore observe logical
+  compiler arguments rather than response-file names.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
   preserved. Worker service environment variables are not inherited.

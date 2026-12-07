@@ -38,6 +38,7 @@ use crate::{
 
 mod cgroup;
 mod early;
+mod response;
 pub use cgroup::CompilerCgroup;
 pub use early::{EarlyArtifact, EarlyArtifactObserver};
 use early::{EarlyCapture, MetadataEvents};
@@ -493,6 +494,7 @@ impl IncrementalWorkspace {
 }
 
 struct PreparedBuild {
+    invocation: SandboxInvocation,
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
@@ -867,6 +869,8 @@ impl PreparedBuild {
             require_directory(root, host_path(&path[1..]))?;
         }
         let incremental = IncrementalWorkspace::prepare(spec, store, scratch, root, check)?;
+        let (physical_root, invocation) = response::lower(spec, store, root, check)?;
+        leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
@@ -893,6 +897,7 @@ impl PreparedBuild {
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref(), check)?;
         check()?;
         Ok(Self {
+            invocation,
             plan,
             stdin,
             outputs,
@@ -1141,7 +1146,6 @@ pub fn execute(
     let mut check = || control.check();
     check()?;
     let build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
-    let invocation = SandboxInvocation::from_spec(&spec.command)?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -1161,7 +1165,7 @@ pub fn execute(
     let process_result = run_child(
         &build.plan,
         build.stdin,
-        &invocation,
+        &build.invocation,
         policy,
         deadline,
         &mut check,

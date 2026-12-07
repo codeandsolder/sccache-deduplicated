@@ -1524,20 +1524,8 @@ fn hash_observable_source_records(
     }
 }
 
-fn is_native_clippy_driver(executable: &Path) -> bool {
-    executable
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| name.eq_ignore_ascii_case("sccache-clippy-driver"))
-}
-
-pub(super) fn is_clippy_driver(executable: &Path) -> bool {
-    is_native_clippy_driver(executable)
-        || executable
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
-}
+pub(super) use crate::build_runtime::rust_response::is_clippy_driver;
+use crate::build_runtime::rust_response::is_native_clippy_driver;
 
 fn clippy_metadata_contract(executable: &Path, arguments: &[Argument<ArgData>]) -> bool {
     let supplied = arguments

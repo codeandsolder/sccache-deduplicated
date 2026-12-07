@@ -9353,6 +9353,7 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),

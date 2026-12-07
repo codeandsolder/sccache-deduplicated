@@ -236,6 +236,7 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
+/// #         rust_argument_offset: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
@@ -270,6 +271,8 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    /// Offset of the logical Rust argv in the command (including wrapped compilers).
+    pub rust_argument_offset: Option<usize>,
     /// Required immutable file outputs eligible for verified early delivery.
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
@@ -286,12 +289,32 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
+    pub(crate) fn rust_response_offset(&self) -> Option<usize> {
+        self.rust_argument_offset.filter(|&offset| {
+            self.command
+                .arguments
+                .get(offset..)
+                .is_some_and(|arguments| {
+                    crate::rust_response::needs_response_file(arguments.iter().map(Vec::as_slice))
+                })
+        })
+    }
+
     /// Validate the complete declaration.
     ///
     /// # Errors
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
+        if let Some(offset) = self.rust_argument_offset {
+            ensure!(
+                offset <= self.command.arguments.len(),
+                "invalid Rust argument offset"
+            );
+            if offset != 0 {
+                BuildPath::new(self.command.arguments[offset - 1].clone())?;
+            }
+        }
         ensure!(
             self.early_outputs.iter().all(|name| self
                 .outputs
@@ -502,6 +525,12 @@ impl ExecutionSpec {
         self.validate()?;
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
+        if let Some(offset) = self.rust_response_offset() {
+            components.insert(
+                "command/rust-argument-offset".into(),
+                ContentId::of(&u64::try_from(offset)?.to_le_bytes()),
+            );
+        }
         let incremental_mode = self
             .rust_incremental_enabled()
             .then(|| ContentId::of(b"rustc-incremental-v2"));
@@ -610,6 +639,7 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),

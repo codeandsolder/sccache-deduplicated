@@ -213,6 +213,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
     let spec = ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),

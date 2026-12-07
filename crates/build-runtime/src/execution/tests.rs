@@ -199,6 +199,7 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -437,6 +438,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -665,6 +667,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
@@ -724,6 +727,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
@@ -1746,6 +1750,10 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
             "--emit=link=/out/nested/object",
         ],
     )?;
+    spec.rust_argument_offset = Some(0);
+    spec.command
+        .arguments
+        .extend((0..4096).map(|i| format!("--cfg=fixture_flag_{i}").into_bytes()));
     let source_mount = BuildPath::new(b"/src".to_vec())?;
     let mut run = |value: u32| -> Result<CapturedExecution> {
         fs::write(
