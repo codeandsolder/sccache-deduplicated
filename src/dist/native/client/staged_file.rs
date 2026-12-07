@@ -98,6 +98,15 @@ pub(super) struct StageDirectories(BTreeMap<PathBuf, (Arc<Directory>, u64)>);
 
 impl StageDirectories {
     pub(super) fn create(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+        self.create_with_access(parent, OFlags::RDWR)
+    }
+
+    /// A retained result needs metadata publication, never a data writer.
+    pub(super) fn create_reference(&mut self, parent: &Path) -> Result<(StagedFile, File)> {
+        self.create_with_access(parent, OFlags::RDONLY)
+    }
+
+    fn create_with_access(&mut self, parent: &Path, access: OFlags) -> Result<(StagedFile, File)> {
         let (directory, next) = match self.0.entry(parent.to_owned()) {
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -112,7 +121,7 @@ impl StageDirectories {
         let file = File::from(openat(
             &root,
             name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
         let inode = Inode::of(&file.metadata()?);
