@@ -17,16 +17,6 @@
   },
   "packageRules": [
     {
-      "description": "bincode 2+ requires an explicit wire-format/protocol migration; bincode 3.0.0 is a compile-error placeholder",
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchDepNames": [
-        "bincode"
-      ],
-      "allowedVersions": "<2.0.0"
-    },
-    {
       "description": "The Ubuntu 24.04 publication runner is the intentional GLIBC 2.39 ABI floor",
       "matchManagers": [
         "github-actions"
@@ -53,23 +43,7 @@
       ],
       "groupName": "native transport stack",
       "groupSlug": "native-transport-stack",
-      "automerge": false
-    },
-    {
-      "description": "Wreq and BTLS git identities are selected by the pinned Lurkmoar and Wreq manifests. Advance the complete family together; do not propose independent digest updates to these direct pins.",
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchDepNames": [
-        "wreq",
-        "btls",
-        "tokio-btls",
-        "jsonwebtoken-btls"
-      ],
-      "matchUpdateTypes": [
-        "digest"
-      ],
-      "enabled": false
+      "automerge": true
     }
   ]
 }

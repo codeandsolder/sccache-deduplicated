@@ -2788,7 +2788,6 @@ mod tests {
     #[test]
     fn test_write_length_prefixed_bincode_single_write() {
         use super::write_length_prefixed_bincode;
-        use byteorder::{BigEndian, ByteOrder};
         use std::io::Write;
 
         #[derive(Default)]
@@ -2810,7 +2809,10 @@ mod tests {
         assert_eq!(writes.0.len(), 1);
         let frame = &writes.0[0];
         let body = bincode::serialize(&data).unwrap();
-        assert_eq!(BigEndian::read_u32(&frame[..4]) as usize, body.len());
+        assert_eq!(
+            u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+            body.len()
+        );
         assert_eq!(&frame[4..], &body[..]);
     }
 }

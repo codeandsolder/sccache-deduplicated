@@ -106,10 +106,13 @@ bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
 rm "$scratch/compile"
-bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
+bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 [[ ! -e "$scratch/compile" && ! -e "$scratch/doctests" ]]
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
+rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
+bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
+rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"
 mkdir -p "$scratch/target/nextest-release/target/nextest" \
   "$scratch/target/nextest-release/target/debug" "$scratch/target/scheduler-dashboard"
 printf '{"rust-build-meta":{"non-test-binaries":{"fixture":[{"name":"sccache","kind":"bin-exe","path":"debug/sccache"}]}}}\n' \
