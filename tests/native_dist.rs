@@ -4370,6 +4370,10 @@ fn native_staged_source_provenance() -> Result<()> {
             native_gcc_relative_source_replay_identity,
         ),
         (
+            "GCC implicit macro value equivalence",
+            native_gcc_implicit_macro_value_equivalence,
+        ),
+        (
             "GCC fallthrough diagnostics",
             native_gcc_fallthrough_source_contract,
         ),
@@ -6551,6 +6555,62 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+    Ok(())
+}
+
+fn native_gcc_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cc = Path::new("/usr/bin/gcc");
+    fs::write(
+        fixture.cwd.join("macro.c"),
+        "#ifndef FEATURE\n#error missing FEATURE\n#endif\nint probe(void) { return FEATURE; }\n",
+    )?;
+    let run = |definition: &str, refresh: bool| {
+        fixture.run_configured(
+            cc,
+            &[
+                "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", "macro.o",
+            ],
+            None,
+            |command| {
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )
+    };
+    let (key, origin) = action_report(&run("-DFEATURE", false)?)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(fixture.cwd.join("macro.o"))?;
+    assert_eq!(
+        action_report(&run("-DFEATURE=1", false)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    assert_eq!(
+        action_report(&run("-DFEATURE=1", true)?)?,
+        (key.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    let (changed, origin) = action_report(&run("-DFEATURE=2", false)?)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    let failure = fixture.run_raw(
+        cc,
+        &[
+            "-Werror",
+            "-DFEATURE=0",
+            "-DFEATURE=1",
+            "-c",
+            "macro.c",
+            "-o",
+            "macro.o",
+        ],
+        None,
+        |_| {},
+    )?;
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("redefined"));
     Ok(())
 }
 

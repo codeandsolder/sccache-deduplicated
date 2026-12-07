@@ -1982,6 +1982,26 @@ where
                 || arguments
                     .iter()
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
+            // The original preprocessing and executable closure have already
+            // been observed. GCC defines a bare object-like -DNAME as -DNAME=1.
+            // Normalize only this spelling in both the replay argv and key;
+            // different macro values, ordering and other flags stay distinct.
+            if kind == CCompilerKind::Gcc
+                && known_executables.is_some()
+                && !opaque
+                && !opaque_executable
+                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
+                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+                && !arguments.iter().any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    matches!(bytes, b"-v" | b"--verbose" | b"-###")
+                        || bytes.starts_with(b"-frecord-")
+                        || bytes.starts_with(b"-grecord-")
+                })
+            {
+                parsed_args.preprocessor_args =
+                    super::gcc::canonical_object_macro_definitions(&parsed_args.preprocessor_args)?;
+            }
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = CompilerKeyHasher::audited("c-source-preprocessor-v2");

@@ -195,6 +195,33 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
     )
 }
 
+/// GCC's documented implicit value for a bare object-like definition is 1.
+/// Work on parsed options so a flag-like operand to another option is never
+/// rewritten. Do not remove definitions or reorder them: redefinition
+/// diagnostics and intervening undefinitions are observable.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn canonical_object_macro_definitions(arguments: &[OsString]) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    for argument in
+        ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes()
+    {
+        let argument = argument?;
+        if let Argument::WithValue("-D", PreprocessorArgument(value), _) = &argument
+            && let Some(name) = value.to_str()
+            && let Some((first, rest)) = name.as_bytes().split_first()
+            && (first.is_ascii_alphabetic() || *first == b'_')
+            && rest
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            result.push(format!("-D{name}=1").into());
+        } else {
+            result.extend(argument.iter_os_strings());
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn dist_common_args(
     parsed_args: &ParsedArguments,
     worker_reprocesses: bool,
