@@ -89,7 +89,7 @@ struct Sample {
     observations: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ActionCosts {
     overhead: OverheadHistory,
     entries: BTreeMap<ActionClass, Sample>,

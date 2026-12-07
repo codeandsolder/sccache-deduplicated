@@ -208,7 +208,7 @@ impl Snapshot {
                     book.workers
                         .insert(
                             worker.scope,
-                            ActionCosts {
+                            Arc::new(ActionCosts {
                                 entries,
                                 overhead: OverheadHistory {
                                     staging: worker
@@ -221,7 +221,7 @@ impl Snapshot {
                                         .commit
                                         .and_then(|sample| sample.restore(now, elapsed)),
                                 }
-                            }
+                            })
                         )
                         .is_none(),
                     "duplicate worker history"
@@ -248,7 +248,10 @@ impl Snapshot {
             };
             if sample.valid() {
                 ensure!(
-                    book.receivers.samples.insert(saved.key, sample).is_none(),
+                    Arc::make_mut(&mut book.receivers)
+                        .samples
+                        .insert(saved.key, sample)
+                        .is_none(),
                     "duplicate receiver history in checkpoint"
                 );
             }
@@ -320,13 +323,13 @@ pub fn start(book: &Arc<Mutex<CostBook>>, path: PathBuf, listener: SocketAddr) -
                     if book.revision == saved_revision {
                         None
                     } else {
-                        Some((
-                            book.revision,
-                            Snapshot::capture(&book, listener, Instant::now(), wall),
-                        ))
+                        Some(book.clone())
                     }
                 };
-                if let Some((revision, snapshot)) = snapshot {
+                if let Some(book) = snapshot {
+                    let snapshot = Snapshot::capture(&book, listener, Instant::now(), wall);
+                    let revision = book.revision;
+                    drop(book);
                     match save(&path, &snapshot) {
                         Ok(()) => saved_revision = revision,
                         Err(error) => warn!("Native action cost checkpoint failed: {error:#}"),
