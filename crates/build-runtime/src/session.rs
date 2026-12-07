@@ -240,6 +240,7 @@ impl PendingAction {
 }
 
 struct TreeDelivery {
+    incremental: Option<RemoteTree>,
     action: Ticket,
     origin: crate::PeerId,
     id: TreeId,
@@ -1426,6 +1427,7 @@ impl NativeSessions {
             Kind::Tree,
             reader,
             Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                incremental: None,
                 action: action_ticket,
                 origin,
                 id,
@@ -1437,6 +1439,79 @@ impl NativeSessions {
             None,
         )?;
         Ok(TreeRead { ticket, manifest })
+    }
+
+    /// Open an optional incremental snapshot for the assigned action.
+    /// The authenticated owner lease lasts for the delivery; only its exact
+    /// closure is authorized. Unavailable advisory state is a cold compile.
+    /// # Errors
+    /// Invalid assignment or manifest limits.
+    pub async fn open_incremental(
+        &self,
+        action_ticket: Ticket,
+        reader: Publisher,
+    ) -> Result<Option<TreeRead>> {
+        let Publisher::Worker { peer, .. } = reader else {
+            bail!("incremental delivery requires a worker");
+        };
+        let action = self.get(action_ticket)?;
+        let identity = {
+            let mut state = Self::lock(&action)?;
+            self.authorize(&mut state, reader)?;
+            let Phase::Pending(pending) = &state.phase else {
+                bail!("native executor action no longer pending");
+            };
+            ensure!(
+                pending.inputs_staged,
+                "incremental discovery before required input staging"
+            );
+            pending.request.incremental
+        };
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        let Some(seed) = self
+            .tree_offers
+            .incremental_seed(
+                peer,
+                identity,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let input = self.remember_input_manifest(seed.verified_manifest())?;
+        let id = seed.id();
+        let manifest = input.shared_manifest();
+        // Recheck the assignment after the asynchronous owner acquisition.
+        let mut state = Self::lock(&action)?;
+        self.authorize(&mut state, reader)?;
+        let Phase::Pending(pending) = &state.phase else {
+            bail!("native executor action no longer pending");
+        };
+        ensure!(
+            pending.inputs_staged,
+            "incremental discovery before required input staging"
+        );
+        drop(state);
+        let origin = seed.worker();
+        let ticket = self.register(
+            Kind::Tree,
+            reader,
+            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+                incremental: Some(seed),
+                action: action_ticket,
+                origin,
+                id,
+                input,
+                packages: BTreeMap::new(),
+                package_offers: BTreeMap::new(),
+            }))),
+            None,
+            None,
+        )?;
+        Ok(Some(TreeRead { ticket, manifest }))
     }
 
     async fn collect_package_catalog(
@@ -1785,6 +1860,10 @@ impl NativeSessions {
                 let Publisher::Worker { peer, .. } = reader else {
                     bail!("input source requires a delegated worker");
                 };
+                if let Some(seed) = &delivery.incremental {
+                    ensure!(seed.valid(), NativeLeaseRejected::Expired);
+                    return Ok(vec![Some(seed.worker()); blobs.len()]);
+                }
                 let origin = delivery.origin;
                 drop(state);
                 self.retained.input_sources(origin, peer, blobs)
@@ -1821,6 +1900,10 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("input prefetch requires a tree delivery");
             };
+            ensure!(
+                delivery.incremental.is_none(),
+                "advisory snapshot has no client backfill"
+            );
             let result = (delivery.action, delivery.id, Arc::clone(&delivery.input));
             drop(state);
             result

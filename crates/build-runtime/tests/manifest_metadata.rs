@@ -175,7 +175,9 @@ impl TreeIngressTransport for Transport {
                 }
                 TreeIngressRequest::Commit { .. } => Ok(TreeIngressReply::Committed(self.tree)),
                 TreeIngressRequest::Release { .. } => Ok(TreeIngressReply::Released),
-                TreeIngressRequest::Renew { .. } => bail!("unexpected ingress request"),
+                TreeIngressRequest::Renew { .. } | TreeIngressRequest::IncrementalHead(_) => {
+                    bail!("unexpected ingress request")
+                }
             }
         })
     }

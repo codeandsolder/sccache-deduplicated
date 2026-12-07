@@ -382,6 +382,7 @@ fn request() -> Result<ActionRequest> {
     let root = empty_root();
     let id = root.id()?;
     Ok(ActionRequest {
+        incremental: None,
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
             schema: "test-native-v1".into(),
@@ -1680,6 +1681,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         Kind::Tree,
         receiver,
         Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+            incremental: None,
             action: Ticket([0; 32]),
             origin: test_peer(3),
             id,
@@ -3162,5 +3164,111 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     service.close(read, worker)?;
     service.close(ticket, Publisher::Client)?;
     drop(service);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let sender = &service.worker;
+    let receiver = NativeStore::open(&directory.path().join("receiver"))?;
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"compatible rustc"),
+    };
+    let root = directory.path().join("snapshot");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"verified seed")?;
+    let tree = sender.capture_tree(&root)?;
+    let id = tree.id();
+    let blob = BlobRef {
+        id: ContentId::of(b"verified seed"),
+        size: 13,
+    };
+    sender.remember_incremental(identity, sender.begin_incremental()?, tree)?;
+
+    let worker = Publisher::Worker {
+        peer: test_peer(2),
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected native compilation")
+    };
+    assert!(run(service.open_incremental(ticket, worker)).is_err());
+    service.inputs_staged(ticket, worker)?;
+    assert!(run(service.open_incremental(ticket, Publisher::Client)).is_err());
+    let read = run(service.open_incremental(ticket, worker))?.context("missing remote seed")?;
+    assert_eq!(read.manifest.id()?, id);
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
+        vec![Some(test_peer(1))]
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, Publisher::Client, &[blob])
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, worker, &[BlobRef { size: 14, ..blob }])
+            .is_err()
+    );
+    assert!(
+        service
+            .request_inputs(read.ticket, worker, vec![blob])
+            .is_err()
+    );
+    // Replacing a remote head cannot invalidate an active source lease.
+    std::fs::write(root.join("query-cache"), b"new seed")?;
+    let replacement = sender.capture_tree(&root)?;
+    let replacement_id = replacement.id();
+    sender.remember_incremental(identity, sender.begin_incremental()?, replacement)?;
+    assert!(sender.lookup_tree(id)?.is_none());
+    sender.collect_garbage(32)?;
+    // Owner leases pin the content closure, not the advisory index root.
+    let source = sender
+        .open_available_blob(blob)?
+        .context("leased seed missing")?;
+    let received = receiver.stage_expected(blob, source)?;
+    let imported = receiver.publish_tree_pinned(&read.manifest, vec![received])?;
+    receiver.remember_incremental(identity, receiver.begin_incremental()?, imported)?;
+    assert_eq!(
+        receiver
+            .incremental_seed(identity)?
+            .context("missing imported head")?
+            .id(),
+        id
+    );
+
+    service.close(read.ticket, worker)?;
+    // The next discovery sees the new remote head, not the superseded one.
+    let read = run(service.open_incremental(ticket, worker))?.context("missing successor")?;
+    assert_eq!(read.manifest.id()?, replacement_id);
+    service.close(read.ticket, worker)?;
+    service.fail(ticket, worker)?;
+    let mut incompatible = self::request()?;
+    incompatible.incremental = Some(crate::IncrementalIdentity {
+        disambiguator: ContentId::of(b"other rustc"),
+        ..identity
+    });
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        incompatible,
+        worker,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected native compilation")
+    };
+    service.inputs_staged(ticket, worker)?;
+    assert!(run(service.open_incremental(ticket, worker))?.is_none());
+    service.fail(ticket, worker)?;
     Ok(())
 }

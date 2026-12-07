@@ -1621,6 +1621,7 @@ fn link_incremental_archive_consumer(
     policy: &ExecutionPolicy,
     source: &Path,
 ) -> Result<()> {
+    use object::{Object, ObjectSymbol, read::archive::ArchiveFile};
     let blob = result
         .successful_result()
         .context("missing archive")?
@@ -1657,7 +1658,6 @@ pub extern "C" fn invoke() -> u32 { incremental_probe::value() }
     .map(|arg| arg.as_bytes().to_vec())
     .to_vec();
     let linked = execute_rustc_test(spec, store, policy)?;
-    use object::{Object, ObjectSymbol, read::archive::ArchiveFile};
     let artifact = linked
         .successful_result()
         .context("missing linked archive")?

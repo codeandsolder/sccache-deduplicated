@@ -460,6 +460,19 @@ impl TreeIngress {
             request => {
                 let service = Arc::clone(self);
                 tokio::task::spawn_blocking(move || match request {
+                    TreeIngressRequest::IncrementalHead(identity) => {
+                        #[cfg(target_os = "linux")]
+                        let manifest = service
+                            .store
+                            .incremental_seed(identity)?
+                            .map(|lease| Arc::new(lease.manifest().clone()));
+                        #[cfg(not(target_os = "linux"))]
+                        let manifest = {
+                            let _ = identity;
+                            None
+                        };
+                        Ok(TreeIngressReply::IncrementalHead(manifest))
+                    }
                     TreeIngressRequest::Offer {
                         ticket,
                         sender,

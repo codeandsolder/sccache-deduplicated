@@ -312,6 +312,50 @@ impl RemoteTreeOffers {
         catalogs
     }
 
+    /// Discover a compatible, currently leased advisory tree on another worker.
+    /// No scheduler-owned body cache or enduring residency claim.
+    pub(crate) async fn incremental_seed(
+        &self,
+        requester: PeerId,
+        identity: crate::IncrementalIdentity,
+        budget: Duration,
+    ) -> Option<RemoteTree> {
+        let mut workers = self
+            .workers()
+            .ok()?
+            .into_keys()
+            .filter(|worker| *worker != requester);
+        let mut active = tokio::task::JoinSet::new();
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while active.len() < 4 {
+                let Some(worker) = workers.next() else { break };
+                let transport = Arc::clone(&self.transport);
+                let owners = self.owners.clone();
+                active.spawn(async move {
+                    let TreeIngressReply::IncrementalHead(Some(manifest)) = transport
+                        .ingress(worker, TreeIngressRequest::IncrementalHead(identity))
+                        .await?
+                    else {
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    let verified = VerifiedOwnerManifest::new(Arc::unwrap_or_clone(manifest))?;
+                    owners.acquire_on(worker, verified).await
+                });
+            }
+            if active.is_empty() {
+                return None;
+            }
+            match tokio::time::timeout_at(deadline, active.join_next()).await {
+                Ok(Some(Ok(Ok(Some(seed))))) => return Some(seed),
+                Ok(Some(Ok(Err(error)))) => log::debug!("incremental owner unavailable: {error:#}"),
+                Ok(Some(Err(error))) => log::debug!("incremental owner task failed: {error:#}"),
+                Ok(Some(Ok(Ok(None)))) => {}
+                _ => return None,
+            }
+        }
+    }
+
     pub(crate) async fn pin_archive(
         &self,
         worker: PeerId,

@@ -221,6 +221,7 @@ pub enum Publisher {
 /// The output contract is a mandatory component of either result identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
+    pub incremental: Option<crate::IncrementalIdentity>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
     pub(crate) root: ExecutionRoot,
@@ -557,6 +558,8 @@ pub struct RoutedTreeOffer {
 /// Scheduler-only control for direct, sender-bound worker tree ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressRequest {
+    /// Locate an advisory snapshot on this worker; no content is transferred.
+    IncrementalHead(crate::IncrementalIdentity),
     Offer {
         ticket: Ticket,
         sender: crate::PeerId,
@@ -575,6 +578,7 @@ pub enum TreeIngressRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressReply {
+    IncrementalHead(Option<Arc<TreeManifest>>),
     Offered {
         offer: TreeOffer,
         lease: LeaseRenewal,

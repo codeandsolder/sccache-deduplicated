@@ -11,7 +11,7 @@ pub const RUST_INCREMENTAL_ARGUMENT: &str = "-Cincremental=/tmp/sccache-rust-inc
 
 /// Retention identity is independent of artifact revision. Rustc's own
 /// stable crate ID and toolchain must still match before restoring a previous session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalIdentity {
     pub(crate) family: ContentId,
     pub(crate) disambiguator: ContentId,

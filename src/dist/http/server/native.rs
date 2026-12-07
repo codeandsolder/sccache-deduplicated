@@ -726,6 +726,17 @@ fn native_worker_metadata_routes<F: Send + Sync + 'static>(
             },
         ),
     );
+    let incremental = Arc::clone(&commits.sessions);
+    router = router.route(
+        "/api/v5/native/worker/incremental_open",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                incremental_open_response(request, Arc::clone(&incremental), metadata_limit)
+            },
+        ),
+    );
     let pin = commits.clone();
     router = router.route(
         "/api/v5/native/worker/package_pin",
@@ -1138,6 +1149,26 @@ pub(super) async fn worker_ingress_upload(
         ),
         result => native_response("tree_upload", result),
     }
+}
+
+async fn incremental_open_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    let publisher = match request_publisher(&request, "worker") {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request
+            .read_bounded(SMALL_CONTROL_BODY_LIMIT.min(limit))
+            .await?;
+        let ticket = decode_metadata(&data, limit)?;
+        encode(&sessions.open_incremental(ticket, publisher).await?, limit)
+    }
+    .await;
+    native_response("incremental_open", result)
 }
 
 async fn package_discover_response(

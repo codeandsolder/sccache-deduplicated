@@ -100,7 +100,10 @@ pub(super) fn still_retired(write: &WriteTransaction, tree: TreeId) -> Result<bo
 }
 
 impl NativeStore {
-    pub(crate) fn begin_incremental(&self) -> Result<u64> {
+    /// Reserve a node-local generation before execution or remote seed acquisition.
+    /// # Errors
+    /// The local generation counter is exhausted.
+    pub fn begin_incremental(&self) -> Result<u64> {
         self.inner
             .incremental_generation
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
@@ -110,10 +113,10 @@ impl NativeStore {
             .map_err(|_| anyhow::anyhow!("incremental generation overflow"))
     }
 
-    pub(crate) fn incremental_seed(
-        &self,
-        identity: IncrementalIdentity,
-    ) -> Result<Option<TreeLease>> {
+    /// Acquire a lease on the current compatible advisory session.
+    /// # Errors
+    /// Local metadata or lease acquisition failed.
+    pub fn incremental_seed(&self, identity: IncrementalIdentity) -> Result<Option<TreeLease>> {
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
         let families = read.open_table(FAMILIES)?;
@@ -131,7 +134,10 @@ impl NativeStore {
         self.lookup_tree_in(head.tree, &read, pins)
     }
 
-    pub(crate) fn remember_incremental(
+    /// Commit a verified replacement session and retire obsolete roots.
+    /// # Errors
+    /// The tree is not a verified indexed local tree or storage failed.
+    pub fn remember_incremental(
         &self,
         identity: IncrementalIdentity,
         generation: u64,

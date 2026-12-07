@@ -472,6 +472,18 @@ impl ExecutionSpec {
         selected.map_or_else(|| result.blobs(), |names| result.validated_selection(names))
     }
 
+    fn generated_metadata_identity(&self) -> Option<ContentId> {
+        self.outputs
+            .values()
+            .any(|output| {
+                matches!(
+                    output.kind,
+                    OutputKind::GeneratedTree | OutputKind::GeneratedFiles
+                )
+            })
+            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"))
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -533,16 +545,7 @@ impl ExecutionSpec {
         // A generated stage now publishes deterministic metadata, unlike
         // earlier exact inode captures. Scope the changed contract to stages
         // that actually return generated trees; ordinary cached files survive.
-        let generated_metadata = self
-            .outputs
-            .values()
-            .any(|output| {
-                matches!(
-                    output.kind,
-                    OutputKind::GeneratedTree | OutputKind::GeneratedFiles
-                )
-            })
-            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"));
+        let generated_metadata = self.generated_metadata_identity();
         if let Some(metadata) = generated_metadata {
             components.insert("output/generated-metadata".into(), metadata);
         }
@@ -574,6 +577,7 @@ impl ExecutionSpec {
             }
         });
         Ok(ActionRequest {
+            incremental: self.rust_incremental_identity()?,
             result_fingerprint,
             fingerprint: ActionFingerprint {
                 schema: "native-linux-bwrap-v4".into(),

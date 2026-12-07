@@ -597,6 +597,37 @@ impl NativeCacheClient {
                     check,
                 )
                 .await?;
+            // Advisory transfer has its own cost-derived budget after required
+            // input staging. Exhausting it must never fail the compilation.
+            if let Some(identity) = request.incremental {
+                let budget =
+                    Duration::from_nanos(delivery.transport.snapshot().execution_estimate())
+                        .min(policy.timeout);
+                let optional_deadline = Instant::now()
+                    .checked_add(budget)
+                    .context("incremental budget overflow")?;
+                let optional_check = &|| {
+                    lease.check()?;
+                    ensure!(
+                        Instant::now() < optional_deadline,
+                        "advisory incremental budget exhausted"
+                    );
+                    Ok(())
+                };
+                if let Err(error) = self
+                    .prepare_incremental_seed(
+                        ticket,
+                        identity,
+                        store,
+                        delivery,
+                        (optional_deadline, optional_check),
+                    )
+                    .await
+                {
+                    log::debug!("optional incremental delivery unavailable: {error:#}");
+                }
+                lease.check()?;
+            }
             Ok(PreparedExecution {
                 request,
                 inputs,
@@ -616,6 +647,38 @@ impl NativeCacheClient {
                 Err(error)
             }
         }
+    }
+
+    async fn prepare_incremental_seed(
+        &self,
+        ticket: Ticket,
+        identity: crate::build_runtime::IncrementalIdentity,
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
+    ) -> Result<()> {
+        let generation = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                if store.incremental_seed(identity)?.is_some() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                Ok(Some(store.begin_incremental()?))
+            })
+            .await??
+        };
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        let Some(seed) = self
+            .fetch_incremental_seed(ticket, store, delivery, staging)
+            .await?
+        else {
+            return Ok(());
+        };
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.remember_incremental(identity, generation, seed))
+            .await?
     }
 
     async fn acquire_worker_input(
