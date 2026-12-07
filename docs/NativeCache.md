@@ -391,7 +391,13 @@ eviction demand until the staged allocation is confirmed. Group transfers
 retain sealed files and retry after transaction completion; standalone
 staging waits on the pressure path only. Resident-only eviction on ZFS
 uses confirmed resident allocation and excludes unpublished reservations;
-physical free-space reclamation remains independent.
+physical free-space reclamation remains independent. The immediate-allocation
+unit contracts use an actual non-ZFS temporary filesystem when the host's
+normal temporary directory is ZFS. The simulated TXG tests independently
+exercise the deferred ledger and pressure semantics. On a writable ZFS
+working directory, run `cargo test --locked -p sccache-build --lib real_zfs_ -- --ignored --nocapture --test-threads=1`
+to verify natural settlement, group admission without retransmission, and
+restart recovery; no pool sync or policy changes are required.
 Verified staging occupies filesystem blocks already, so it is not subtracted
 from free space a second time. Complete publication groups reserve their measured or provisional
 allocation against resident capacity; incomplete transfers do not hold
