@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
