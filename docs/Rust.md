@@ -39,7 +39,9 @@ requests; the active graph resolves those requests after source acquisition.
   A frontend-only probe separates these roles for non-opaque compilations:
   Cargo receives the original dep-info, while result identity uses effective
   lint arguments, driver mode and selected policy files. Disabled lint passes
-  do not consume policy or workspace metadata. Clippy's nearest policy directory
+  do not consume policy or workspace metadata. Explicit `clippy-driver --rustc`
+  passthrough does not consume driver-only arguments or synthetic environment
+  tracking; real Rust source environment observations are retained. Clippy's nearest policy directory
   is discovered starting from
   `CLIPPY_CONF_DIR`, then `CARGO_MANIFEST_DIR`, then the working directory.
   The nearest configuration and competing filename at that directory are

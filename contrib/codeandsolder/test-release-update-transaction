@@ -265,7 +265,7 @@ run_update() (
     local channel
     channel=$(mktemp -d "$root/channel.XXXXXXXX")
     mkfifo "$channel/in" "$channel/out"
-    "$updater" --fleet-participant "$role" <"$channel/in" >"$channel/out" &
+    "$updater" --fleet-participant "$role" "$(cat /proc/sys/kernel/random/uuid)" <"$channel/in" >"$channel/out" &
     pid=$!
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
