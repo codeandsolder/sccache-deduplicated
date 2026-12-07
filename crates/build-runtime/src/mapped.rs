@@ -703,6 +703,28 @@ impl OpenedBlob {
 
 /// A validated mapped manifest and direct readers for its unique content.
 /// No local CAS, temporary archive, or persistent staging is needed.
+///
+/// # Examples
+///
+/// Prepare generated input without a temporary file or CAS publication.
+/// Only its declared content can be opened through the resulting mapping.
+///
+/// ```
+/// use sccache_build::{ContentId, MappedTree, TreeMetadata, TreePath};
+/// use std::io::Read;
+///
+/// let mut mapped = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+/// let bytes = b"int x;";
+/// mapped.add_bytes(TreePath::new(b"src/input.c".to_vec())?, bytes.to_vec(),
+///     TreeMetadata::compiler_file(0o644))?;
+/// let prepared = mapped.prepare()?;
+/// assert_eq!(prepared.id(), prepared.manifest().id()?);
+/// let mut actual = Vec::new();
+/// prepared.open_blob(ContentId::of(bytes))?.read_to_end(&mut actual)?;
+/// assert_eq!(actual, bytes);
+/// assert!(prepared.open_blob(ContentId::of(b"other content")).is_err());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Clone)]
 pub struct PreparedTree {
     id: TreeId,

@@ -1,0 +1,7 @@
+recipe::tests::prepared_composition_benchmark
+spec::tests::result_delivery_validation_benchmark
+store::trees::tests::benchmark_cas_group_commit
+store::trees::tests::benchmark_cas_mixed_group_commit
+store::trees::tests::benchmark_cas_metadata_contention
+store::packages::tests::benchmark_package_lookup_contention
+store::trees::mount::tests::benchmark_directory_page_traversal

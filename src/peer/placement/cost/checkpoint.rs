@@ -347,6 +347,29 @@ mod tests {
         dist::NativePlacement,
     };
 
+    fn assert_same_advice(
+        actual: &CostBook,
+        expected: &CostBook,
+        scope: WorkerScope,
+        class: ActionClass,
+        profile: ContentId,
+        at: Instant,
+    ) {
+        let placement = NativePlacement::default();
+        assert_eq!(
+            actual.predict(scope, class, &placement, at),
+            expected.predict(scope, class, &placement, at)
+        );
+        assert_eq!(
+            actual.result_reservation(scope.platform, class, at),
+            expected.result_reservation(scope.platform, class, at)
+        );
+        assert_eq!(
+            actual.delivery_fraction(scope.peer, profile, at),
+            expected.delivery_fraction(scope.peer, profile, at)
+        );
+    }
+
     #[test]
     fn native_action_cost_checkpoint_restores_fresh_history_and_rejects_wrong_route() -> Result<()>
     {
@@ -361,7 +384,7 @@ mod tests {
         let now = Instant::now();
         let wall = 1_000_000_000;
         let mut book = CostBook::default();
-        for _ in 0..4 {
+        for _ in 0..3 {
             book.observe(
                 scope,
                 class,
@@ -391,47 +414,55 @@ mod tests {
                 staging_nanoseconds: 0,
             },
         };
-        for _ in 0..4 {
+        for _ in 0..3 {
             book.observe_delivery(receipt, now);
         }
+        let placement = NativePlacement::default();
+        let baseline = ActionCost::baseline(&placement);
+        let predicted = book.predict(scope, class, &placement, now);
+        let reserved = book.result_reservation(scope.platform, class, now);
+        let delivery = book.delivery_fraction(scope.peer, profile, now);
+        assert_ne!(predicted, baseline);
+        assert!(reserved.is_some_and(|bytes| bytes >= 752));
+        assert!(delivery < super::super::receiver::SCALE);
         save(&path, &Snapshot::capture(&book, listener, now, wall))?;
+        let fresh = now + Duration::from_secs(60);
+        let mut restored = load(&path, listener, fresh, wall + 60_000)?;
+        assert_same_advice(&restored, &book, scope, class, profile, fresh);
+        // Restore must preserve the partial confidence as well as predictions:
+        // a new observation should have exactly the same influence.
+        let observation = ActionObservation {
+            execution_nanoseconds: 222_000_000,
+            worker_timing: None,
+            warm_staging_nanoseconds: None,
+            publication_setup_nanoseconds: None,
+        };
+        for history in [&mut book, &mut restored] {
+            history.observe(scope, class, observation, 1000, fresh);
+            history.observe_delivery(receipt, fresh);
+        }
+        assert_same_advice(&restored, &book, scope, class, profile, fresh);
+        let delivery_ttl = super::super::receiver::TTL;
+        let after_delivery = now + delivery_ttl;
         let restored = load(
             &path,
             listener,
-            now + Duration::from_secs(60),
-            wall + 60_000,
+            after_delivery,
+            wall + u64::try_from(delivery_ttl.as_millis())?,
         )?;
-        let placement = NativePlacement::default();
         assert_eq!(
-            restored
-                .predict(scope, class, &placement, now + Duration::from_secs(60))
-                .execution_nanoseconds,
-            123_000_000
-        );
-        let restored_cost =
-            restored.predict(scope, class, &placement, now + Duration::from_secs(60));
-        assert_eq!(restored_cost.result_bytes, 752);
-        assert_eq!(
-            restored.delivery_fraction(scope.peer, profile, now + Duration::from_secs(60)),
-            100_000
+            restored.predict(scope, class, &placement, after_delivery),
+            predicted
         );
         assert_eq!(
-            restored
-                .predict(scope, class, &placement, now + Duration::from_secs(60))
-                .phase,
-            super::super::PhaseCost {
-                staging: 10_000_000,
-                publication: 5_000_000,
-                commit: 3_000_000,
-            }
+            restored.delivery_fraction(scope.peer, profile, after_delivery),
+            super::super::receiver::SCALE
         );
         let expired_wall = wall + u64::try_from(MAX_AGE.as_millis())?;
-        assert!(
-            load(&path, listener, now + MAX_AGE, expired_wall)?
-                .workers
-                .is_empty()
-        );
-        assert!(load(&path, listener, now, wall - 1)?.workers.is_empty());
+        for (time, timestamp) in [(now + MAX_AGE, expired_wall), (now, wall - 1)] {
+            let expired = load(&path, listener, time, timestamp)?;
+            assert_same_advice(&expired, &CostBook::default(), scope, class, profile, time);
+        }
         assert!(load(&path, SocketAddr::from(([127, 0, 0, 1], 1002)), now, wall).is_err());
         fs::write(&path, b"invalid data")?;
         assert!(load(&path, listener, now, wall).is_err());

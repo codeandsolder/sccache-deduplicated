@@ -118,7 +118,6 @@ tokio = { version = "1", features = ["test-util"] }
 assert_cmd = "2.0.13"
 cc = "1.0"
 chrono = "0.4.42"
-divan = { package = "codspeed-divan-compat", version = "6" }
 predicates = "=3.1.4"
 serial_test = "4.0"
 temp-env = "0.3.6"
@@ -214,11 +213,11 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6943e7b1e4ce3714750d7f1e389c3af2106fce55" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "1df6f039a2eb962a9e315c7640fde307e2802d68" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "253bc74c96d8820149d5de1ec529962c1192c83c", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "041b02ba8134c4ef0d9b453e880025374703e465", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]
