@@ -5985,16 +5985,8 @@ asm(".incbin \"payload.bin\"");
 
         let merged = [OsString::from_vec(b"-DVALUE=a\xff-DOTHER=b".to_vec())];
         let split = [OsString::from("-DVALUE=a"), OsString::from("-DOTHER=b")];
-        let old_hash = |args: &[OsString]| {
-            let mut digest = CompilerKeyHasher::new();
-            for arg in args {
-                digest.update(arg.as_encoded_bytes());
-                digest.update(&[0xff]);
-            }
-            digest.finish()
-        };
-        assert_eq!(old_hash(&merged), old_hash(&split));
-
+        // A non-UTF8 byte inside an argument cannot be interpreted as a
+        // separator between two distinct arguments.
         let key = |args: &[OsString]| {
             HashKeyParams::new(
                 ContentId::of(b"compiler"),
@@ -6012,14 +6004,7 @@ asm(".incbin \"payload.bin\"");
         let compiler_args = [OsString::from("-c")];
         let digest = ContentId::of(b"shared digest");
         let hashes = [digest];
-        // The former raw-concatenation scheme cannot tell these apart:
-        // a single extra input and the same digest for the assembler.
-        let mut old_extra = CompilerKeyHasher::new();
-        old_extra.update(digest.as_bytes());
-        let mut old_assembler = CompilerKeyHasher::new();
-        old_assembler.update(digest.as_bytes());
-        assert_eq!(old_extra.finish(), old_assembler.finish());
-
+        // Identical contents in different semantic roles must not alias.
         let extra = HashKeyParams::new(
             ContentId::of(b"compiler"),
             Language::C,
