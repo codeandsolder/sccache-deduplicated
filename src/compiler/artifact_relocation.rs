@@ -1,10 +1,10 @@
 //! Caller-side relocation of typed companion references in verified artifacts.
 
 mod elf;
-pub(crate) mod gcov;
+pub mod gcov;
 
 #[derive(Debug)]
-pub(crate) struct RelocationFailure;
+pub struct RelocationFailure;
 
 impl std::fmt::Display for RelocationFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -164,9 +164,9 @@ impl<'b> Scan<'_, 'b> {
     }
 }
 
-/// Relocate only the DW_AT_dwo_name (including GNU DWARF4) attributes.
+/// Relocate only the `DW_AT_dwo_name` (including GNU DWARF4) attributes.
 /// A string referenced by unrelated attributes is never overwritten.
-pub(crate) fn split_dwarf(
+pub fn split_dwarf(
     bytes: &[u8],
     companion: bool,
     expected: &[u8],

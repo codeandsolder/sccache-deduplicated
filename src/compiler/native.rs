@@ -943,22 +943,7 @@ impl NativeCompilerClient {
             }
         });
         let plan = self.prepare_worker_arguments(plan, pool).await?;
-        let fingerprint = plan.spec.action_request()?.action_fingerprint()?;
-        let key = fingerprint.key()?;
-        crate::server::activity::key_evidence(
-            &fingerprint.schema,
-            blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
-            fingerprint
-                .components
-                .iter()
-                .map(|(name, digest)| {
-                    (
-                        name.as_str(),
-                        blake3::Hash::from_bytes(digest.0).to_hex().to_string(),
-                    )
-                })
-                .collect(),
-        );
+        let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
             fingerprint.components,
@@ -2586,6 +2571,27 @@ async fn execute_split_link(
     }
 }
 
+fn split_dwarf_replay_key(key: ContentId, cwd: &Path, replay: &dyn Compilation) -> ContentId {
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"split-dwarf-exact-replay-v1");
+    digest.delimiter(key.as_bytes());
+    digest.delimiter(cwd.as_os_str().as_encoded_bytes());
+    let mut outputs = replay.outputs().collect::<Vec<_>>();
+    outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    for output in outputs {
+        digest.delimiter(output.key.as_bytes());
+        digest.delimiter(output.path.as_os_str().as_encoded_bytes());
+    }
+    digest.finish()
+}
+
+fn report_source_reuse(invocation: &NativePreparation) {
+    let (files, bytes) = invocation.observed.catalog_reuse();
+    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
+    let (files, bytes) = invocation.observed.reuse();
+    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2660,29 +2666,11 @@ pub(super) async fn compile(
                 Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
             }
         {
-            if relocate_split_dwarf {
-                let mut digest = crate::util::CompilerKeyHasher::new();
-                digest.delimiter(b"split-dwarf-exact-replay-v1");
-                digest.delimiter(key.as_bytes());
-                digest.delimiter(cwd.as_os_str().as_encoded_bytes());
-                let mut outputs = replay.outputs().collect::<Vec<_>>();
-                outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-                for output in outputs {
-                    digest.delimiter(output.key.as_bytes());
-                    digest.delimiter(output.path.as_os_str().as_encoded_bytes());
-                }
-                let key = digest.finish();
-                let admission = client.acquire_preparation().await?;
-                return Box::pin(compile(
-                    invocation,
-                    admission,
-                    cwd,
-                    replay,
-                    (mode, &key),
-                    pool,
-                ))
-                .await;
-            }
+            let key = if relocate_split_dwarf {
+                split_dwarf_replay_key(key, &cwd, replay.as_ref())
+            } else {
+                key
+            };
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
                 invocation,
@@ -2709,10 +2697,7 @@ pub(super) async fn compile(
         }));
         result
     };
-    let (files, bytes) = invocation.observed.catalog_reuse();
-    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
-    let (files, bytes) = invocation.observed.reuse();
-    debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
+    report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }

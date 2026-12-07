@@ -514,14 +514,14 @@ where
                     };
                 }
             };
-            super::native::compile(
+            Box::pin(super::native::compile(
                 invocation,
                 preparation,
                 cwd,
                 compilation,
                 (mode, &key),
                 &pool,
-            )
+            ))
             .await
         }
     }

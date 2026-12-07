@@ -29,10 +29,9 @@ impl CoverageDelivery {
                 Some((logical.len(), [physical.as_slice(), suffix].concat()))
             })
             .max_by_key(|(length, _)| *length)
-            .map_or_else(
-                || std::borrow::Cow::Borrowed(name),
-                |(_, path)| std::borrow::Cow::Owned(path),
-            )
+            .map_or(std::borrow::Cow::Borrowed(name), |(_, path)| {
+                std::borrow::Cow::Owned(path)
+            })
     }
 }
 
@@ -202,7 +201,7 @@ fn relocate_record(
 
 /// Retain the compiler-emitted stamp, function IDs and checksums, and
 /// restore only the notes' typed cwd and source-name fields.
-pub(crate) fn notes(bytes: &[u8], delivery: &CoverageDelivery) -> Result<Vec<u8>> {
+pub fn notes(bytes: &[u8], delivery: &CoverageDelivery) -> Result<Vec<u8>> {
     let format = notes_format(bytes)?;
     let header = if format.major >= 12 { 16 } else { 12 };
     let mut input = bytes.get(header..).context("truncated gcov notes header")?;
@@ -326,7 +325,7 @@ fn filename_reference(
 /// Retarget the filename pointer reached from each compiler-generated
 /// `gcov_fn_info` key. Appending a new string leaves any identical string
 /// used by the program untouched, even when GCC pooled string constants.
-pub(crate) fn object(
+pub fn object(
     bytes: &[u8],
     note: Option<&[u8]>,
     delivery: &CoverageDelivery,

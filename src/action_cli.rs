@@ -150,6 +150,31 @@ fn prepare_stdin(
     Ok(stdin)
 }
 
+fn prepare_outputs(
+    base: &Path,
+    declared: BTreeMap<String, DeclaredOutput>,
+) -> Result<(BTreeMap<String, OutputSpec>, BTreeMap<String, PathBuf>)> {
+    let mut outputs = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    for (name, output) in declared {
+        ensure!(
+            matches!(output.kind, OutputKind::File | OutputKind::Tree),
+            "command actions require complete file or tree outputs"
+        );
+        let path = sandbox_path(output.path)?;
+        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
+        outputs.insert(
+            name,
+            OutputSpec {
+                path,
+                required: output.required,
+                kind: output.kind,
+            },
+        );
+    }
+    Ok((outputs, destinations))
+}
+
 fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, Option<PathBuf>)> {
     ensure!(
         declaration.reproducible && !declaration.platform_contract.is_empty(),
@@ -190,24 +215,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
         mounts.insert(target, tree.id());
         inputs.push(tree);
     }
-    let mut outputs = BTreeMap::new();
-    let mut destinations = BTreeMap::new();
-    for (name, output) in declaration.outputs {
-        ensure!(
-            matches!(output.kind, OutputKind::File | OutputKind::Tree),
-            "command actions require complete file or tree outputs"
-        );
-        let path = sandbox_path(output.path)?;
-        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
-        outputs.insert(
-            name,
-            OutputSpec {
-                path,
-                required: output.required,
-                kind: output.kind,
-            },
-        );
-    }
+    let (outputs, destinations) = prepare_outputs(base, declaration.outputs)?;
     let stdin = prepare_stdin(base, declaration.stdin, &mut inputs, &mut physical_inputs)?;
     let root = skeleton.prepare()?;
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
@@ -262,8 +270,6 @@ fn run(path: &Path) -> Result<i32> {
         declaration,
         path.parent().context("missing manifest parent")?,
     )?;
-    let fingerprint = submission.spec.action_request()?.action_fingerprint()?;
-    let key = fingerprint.key()?;
     let identity = CompileIdentity {
         client_pid: std::process::id(),
         exe: std::ffi::OsStr::from_bytes(submission.spec.command.executable.as_bytes()).to_owned(),
@@ -272,22 +278,9 @@ fn run(path: &Path) -> Result<i32> {
     let address = crate::commands::get_addr();
     let connection = connect_to_server(&address).context("managed native daemon required")?;
     let observer = CompileObserver::connect(&address, &identity)?;
-    let result = crate::http_client::io_runtime()?.block_on(observer.run(async {
+    let (result, key) = crate::http_client::io_runtime()?.block_on(observer.run(async {
         let session = IpcSession::connect(connection).await?;
-        crate::server::activity::key_evidence(
-            &fingerprint.schema,
-            blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
-            fingerprint
-                .components
-                .iter()
-                .map(|(name, digest)| {
-                    (
-                        name.as_str(),
-                        blake3::Hash::from_bytes(digest.0).to_hex().to_string(),
-                    )
-                })
-                .collect(),
-        );
+        let (_, key) = crate::server::activity::record_action_fingerprint(&submission.spec)?;
         let started = std::time::Instant::now();
         let result = session.run_declared_action(submission).await?;
         let report = crate::server::activity::native_stage(NativeCompileReport {
@@ -304,7 +297,7 @@ fn run(path: &Path) -> Result<i32> {
             result.output.status.signal(),
             &result.output.stderr,
         );
-        Ok(result)
+        Ok((result, key))
     }))?;
     std::io::stdout().lock().write_all(&result.output.stdout)?;
     std::io::stderr().lock().write_all(&result.output.stderr)?;

@@ -48,13 +48,16 @@ pub struct NativeBuildPolicy {
 
 impl NativeBuildPolicy {
     pub(super) fn artifact_delivery(&self) -> result_staging::ArtifactDelivery<'_> {
-        if let Some(gcov) = &self.gcov_delivery {
-            result_staging::ArtifactDelivery::Gcov(gcov)
-        } else if self.relocate_split_dwarf {
-            result_staging::ArtifactDelivery::SplitDwarf
-        } else {
-            result_staging::ArtifactDelivery::Exact
-        }
+        self.gcov_delivery.as_ref().map_or_else(
+            || {
+                if self.relocate_split_dwarf {
+                    result_staging::ArtifactDelivery::SplitDwarf
+                } else {
+                    result_staging::ArtifactDelivery::Exact
+                }
+            },
+            |gcov| result_staging::ArtifactDelivery::Gcov(gcov),
+        )
     }
 }
 
@@ -187,6 +190,21 @@ impl NativeProgress {
 }
 
 pub(super) type EarlyGroups = BTreeMap<String, Arc<super::result_session::NativeResultSession>>;
+
+fn report_waiting_producer(
+    inputs: &mut impl InputProvider,
+    trace: Option<TraceContext>,
+    waiting: &mut Option<Option<TraceContext>>,
+    producer: Option<TraceContext>,
+) -> Result<()> {
+    let producer =
+        producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
+    if *waiting != Some(producer) {
+        inputs.progress(NativeProgress::WaitForProducer(producer))?;
+        *waiting = Some(producer);
+    }
+    Ok(())
+}
 
 pub(super) trait InputProvider {
     fn trace_context(&self) -> Option<TraceContext> {
@@ -966,13 +984,7 @@ impl NativeCacheClient {
                 }
                 NativeAdmission::InFlight { producer } => {
                     self.check_action()?;
-                    let producer = producer.filter(|producer| {
-                        trace.is_none_or(|own| own.trace_id != producer.trace_id)
-                    });
-                    if waiting != Some(producer) {
-                        inputs.progress(NativeProgress::WaitForProducer(producer))?;
-                        waiting = Some(producer);
-                    }
+                    report_waiting_producer(inputs, trace, &mut waiting, producer)?;
                     // No speculative duplicate compilation.
                     self.action_sleep(
                         Duration::from_millis(50)
