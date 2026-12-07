@@ -27,7 +27,7 @@ use crate::{
     },
     client::{SharedConnection, connection_task},
     compiler::FileObjectSource,
-    config::{DistAuth, HTTPUrl, NativeClientConfig},
+    config::{HTTPUrl, NativeClientConfig},
     dist::{
         self,
         native::{NativeBuildResult, NativeCacheClient, broker},
@@ -45,11 +45,10 @@ use super::{Compilation, CompileResult, NativePackaging};
 mod provenance_capture;
 
 struct DirectEndpoint {
+    #[cfg(feature = "dist-server")]
     config: NativeClientConfig,
     scheduler: Option<HTTPUrl>,
-    cluster: Option<sccache_peer_identity::PeerConfig>,
-    client: std::sync::Mutex<Option<NativeCacheClient>>,
-    auth: DistAuth,
+    client: Option<NativeCacheClient>,
     intermediates: crate::dist::native::result_session::Registry,
 }
 
@@ -322,8 +321,6 @@ impl NativeCompilerClient {
     pub fn new(
         config: NativeClientConfig,
         scheduler: Option<HTTPUrl>,
-        cluster: Option<sccache_peer_identity::PeerConfig>,
-        auth: DistAuth,
         catalogs: &[PathBuf],
         aliases: crate::config::CompilerAliases,
     ) -> Self {
@@ -336,11 +333,10 @@ impl NativeCompilerClient {
         };
         Self {
             endpoint: Endpoint::Direct(Box::new(DirectEndpoint {
+                #[cfg(feature = "dist-server")]
                 config,
                 scheduler,
-                cluster,
-                client: std::sync::Mutex::new(None),
-                auth,
+                client: None,
                 intermediates: crate::dist::native::result_session::Registry::default(),
             })),
             policy,
@@ -373,10 +369,7 @@ impl NativeCompilerClient {
             endpoint.config.max_metadata_bytes,
         )?
         .with_local_content(Some(content));
-        *endpoint
-            .client
-            .get_mut()
-            .map_err(|_| anyhow::anyhow!("native client credentials poisoned"))? = Some(client);
+        endpoint.client = Some(client);
         Ok(self)
     }
 
@@ -771,7 +764,7 @@ impl NativeCompilerClient {
                 let scheduler = &endpoint.scheduler;
                 let client = Arc::clone(self);
                 let result = async {
-                    // Enrollment and credential refresh use the synchronous
+                    // Credential refresh uses the synchronous
                     // cluster runtime bridge; do not block the async IPC task.
                     let transport =
                         tokio::task::spawn_blocking(move || client.connect_http()).await??;
@@ -802,39 +795,11 @@ impl NativeCompilerClient {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
         };
-        let DirectEndpoint { config, auth, .. } = endpoint.as_ref();
-        let mut saved = endpoint
+        let client = endpoint
             .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native client credentials poisoned"))?;
-        if let Some(client) = saved.as_ref().cloned() {
-            drop(saved);
-            client.refresh_credentials();
-            return Ok(client);
-        }
-        let cluster = endpoint
-            .cluster
             .clone()
-            .context("native client cluster trust required")?;
-        let scheduler = endpoint
-            .scheduler
-            .as_ref()
-            .context("native client scheduler endpoint required")?;
-        let auth = auth.clone();
-        let peer = crate::dist::cluster::open_peer(
-            cluster,
-            &scheduler.to_url(),
-            sccache_cluster_identity::Role::Node,
-            move || auth.enrollment_token(),
-        )?;
-        let client = NativeCacheClient::new(
-            &config.endpoint.to_url(),
-            peer,
-            Duration::from_secs(config.request_timeout_secs),
-            config.max_metadata_bytes,
-        )?;
-        *saved = Some(client.clone());
-        drop(saved);
+            .context("native submission requires a managed node")?;
+        client.refresh_credentials();
         Ok(client)
     }
 
@@ -2529,8 +2494,6 @@ mod tests {
                 .clone()
                 .context("missing native fixture configuration")?,
             config.dist.scheduler_url.clone(),
-            None,
-            config.dist.auth.clone(),
             &[],
             config.compiler_aliases.clone(),
         ))))

@@ -22,8 +22,8 @@ use sccache::{
         wire::{NativeAdmission, NativeRunResult, NativeStatus, ScheduleReply},
     },
     config::{
-        CompilerAlias, CompilerAliases, Config, DistAuth, HTTPUrl, NativeClientConfig, scheduler,
-        server,
+        CompilerAlias, CompilerAliases, DistAuth, FileConfig, HTTPUrl, NativeClientConfig,
+        scheduler, server,
     },
     dist::{
         SchedulerStatusResult,
@@ -1685,7 +1685,8 @@ struct LocalService {
     socket: PathBuf,
     caller_config: PathBuf,
     cached_config: PathBuf,
-    thread: Option<thread::JoinHandle<Result<()>>>,
+    process: Option<Process>,
+    _storage: seed::FixtureStorage,
 }
 
 impl LocalService {
@@ -1716,7 +1717,7 @@ impl LocalService {
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
         let cached_config = root.join("caller-cached.toml");
-        let mut config = Config {
+        let mut config = FileConfig {
             traces,
             compiler_aliases,
             connection_limits,
@@ -1743,11 +1744,7 @@ impl LocalService {
         }
         fs::write(&caller_config, caller)?;
         config.dist.native_provenance_directory = provenance;
-        config.dist.cluster = Some(fleet.cluster.clone());
         config.dist.scheduler_url = Some(HTTPUrl::from_url(fleet.scheduler_url.clone()));
-        config.dist.auth = DistAuth::Token {
-            token: CLIENT_TOKEN.into(),
-        };
         config.dist.native = Some(NativeClientConfig {
             endpoint: HTTPUrl::from_url(fleet.cache_url.clone()),
             platform_contract: PLATFORM.into(),
@@ -1758,30 +1755,39 @@ impl LocalService {
             max_result_bytes: 64 * 1024 * 1024,
         });
 
-        let address = sccache::server::SocketAddr::parse_uds(
-            socket
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF8 socket path"))?,
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut cluster = fleet.cluster.clone();
+        cluster.directory = cluster.directory.with_file_name("origin-identity");
+        let mut storage = seed::fixture_storage()?;
+        let node = seed::zero_core_node(
+            config,
+            socket.clone(),
+            cluster,
+            WORKER_TOKEN,
+            listener.local_addr()?,
+            &mut storage,
+            space(),
         )?;
-        let thread = thread::spawn(move || sccache::server::start_server(&config, &address));
+        let process = Process::start(root, "node", &node, std::slice::from_ref(&listener))?;
+        drop(listener);
         let mut service = Self {
             socket,
             caller_config,
             cached_config,
-            thread: Some(thread),
+            process: Some(process),
+            _storage: storage,
         };
         wait_for(|| {
-            if service
-                .thread
-                .as_ref()
-                .is_some_and(thread::JoinHandle::is_finished)
-            {
-                service.join()?;
-                anyhow::bail!("test sccache service exited during start");
-            }
-            Ok(std::os::unix::net::UnixStream::connect(&service.socket)
-                .ok()
-                .map(|_| ()))
+            service
+                .process
+                .as_mut()
+                .context("origin process")?
+                .check()?;
+            Ok(
+                (std::os::unix::net::UnixStream::connect(&service.socket).is_ok()
+                    && fleet.status().is_ok_and(|status| status.num_servers >= 2))
+                .then_some(()),
+            )
         })?;
         Ok(service)
     }
@@ -1821,16 +1827,15 @@ impl LocalService {
     }
 
     fn join(&mut self) -> Result<()> {
-        if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("test sccache service panicked"))??;
+        if let Some(mut process) = self.process.take() {
+            let status = wait_for(|| Ok(process.child.try_wait()?))?;
+            ensure!(status.success(), "origin node exited {status}");
         }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
-        if self.thread.is_some() {
+        if self.process.is_some() {
             let output = self
                 .command(executable::sccache())
                 .arg("--stop-server")
@@ -9869,7 +9874,7 @@ fn verify_scheduler_cli_status(service: &LocalService) -> Result<()> {
     let sccache::server::DistInfo::SchedulerStatus(_, status) = status else {
         anyhow::bail!("native scheduler status did not authenticate: {status:?}");
     };
-    assert_eq!(status.num_servers, 1);
+    assert_eq!(status.num_servers, 2);
     Ok(())
 }
 

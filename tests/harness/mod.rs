@@ -77,11 +77,106 @@ fn loopback_listener() -> net::TcpListener {
 #[cfg(feature = "dist-server")]
 pub const TEST_PLATFORM: &str = "native-distributed-regression";
 
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+thread_local! {
+    static FIXTURE_ORIGIN: std::cell::RefCell<Option<FixtureOrigin>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+struct FixtureOrigin {
+    process: FixtureProcess,
+    _storage: seed::FixtureStorage,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+impl FixtureOrigin {
+    fn start(config: sccache::config::FileConfig, cfg_path: &Path) -> Self {
+        let socket = DIST_DAEMON_SOCKET
+            .with(|socket| socket.borrow().clone().expect("fixture origin socket"));
+        let mut cluster = config.dist.cluster.clone().expect("fixture origin trust");
+        cluster.directory = cluster.directory.with_file_name("origin-identity");
+        let listener = loopback_listener();
+        let mut storage = seed::fixture_storage().expect("fixture origin storage");
+        let root = tempfile::tempdir().expect("fixture origin configuration");
+        let node = seed::zero_core_node(
+            config,
+            socket,
+            cluster,
+            DIST_SERVER_TOKEN,
+            listener.local_addr().unwrap(),
+            &mut storage,
+            test_space(),
+        )
+        .expect("fixture origin config");
+        let path = root.path().join("node.json");
+        fs::write(&path, serde_json::to_vec(&node).unwrap()).unwrap();
+        let ready_path = root.path().join("ready.sock");
+        let notification = std::os::unix::net::UnixDatagram::bind(&ready_path).unwrap();
+        notification
+            .set_read_timeout(Some(MAX_STARTUP_WAIT))
+            .unwrap();
+        let mut command = seed::service_command(sccache_path());
+        command
+            .args(["--peer", "node", "--config"])
+            .arg(path)
+            .env("NOTIFY_SOCKET", ready_path)
+            .env("SCCACHE_LOG", "warn,sccache::compiler::rust=debug");
+        seed::listener_args(&mut command, std::slice::from_ref(&listener));
+        let process =
+            FixtureProcess::start(command, cfg_path.with_extension("log"), vec![listener]);
+        let origin = Self {
+            process,
+            _storage: storage,
+            _root: root,
+        };
+        let mut message = [0; 128];
+        let count = notification
+            .recv(&mut message)
+            .expect("origin node readiness");
+        assert!(
+            std::str::from_utf8(&message[..count])
+                .unwrap()
+                .lines()
+                .any(|line| line == "READY=1")
+        );
+        origin
+    }
+
+    fn wait(&mut self) -> bool {
+        let deadline = Instant::now() + MAX_STARTUP_WAIT;
+        while Instant::now() < deadline {
+            match self.process.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
 /// Start the fixture-owned daemon.
 ///
 /// # Panics
 /// Panics if the command cannot be started or exits unsuccessfully.
 pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    {
+        let config: sccache::config::FileConfig = sccache::config::try_read_config_file(cfg_path)
+            .expect("read fixture config")
+            .expect("fixture config exists");
+        if config.dist.native.is_some() {
+            FIXTURE_ORIGIN.with(|origin| {
+                assert!(
+                    origin.borrow().is_none(),
+                    "stop previous origin before starting another"
+                );
+                origin.replace(Some(FixtureOrigin::start(config, cfg_path)));
+            });
+            return;
+        }
+    }
     // Don't run this with run() because on Windows `wait_with_output`
     // will hang because the internal server process is not detached.
     if !sccache_command()
@@ -101,12 +196,17 @@ pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
 #[must_use = "the result indicates whether daemon shutdown succeeded"]
 pub fn stop_local_daemon() -> bool {
     trace!("sccache --stop-server");
-    sccache_command()
+    let stopped = sccache_command()
         .arg("--stop-server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|status| status.success());
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    if let Some(mut origin) = FIXTURE_ORIGIN.with(|origin| origin.take()) {
+        return stopped && origin.wait();
+    }
+    stopped
 }
 
 /// Read a real client statistics snapshot.
@@ -760,7 +860,7 @@ impl DistSystem {
         wait_for(
             || {
                 let status = self.scheduler_status()?;
-                if status.num_servers == self.servers.len() && status.in_progress == 0 {
+                if status.num_servers >= self.servers.len() && status.in_progress == 0 {
                     Ok(())
                 } else {
                     Err(format!("{status:?}"))

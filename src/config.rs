@@ -156,20 +156,6 @@ redacted_auth_debug!(
 
 #[cfg(feature = "dist-client")]
 impl DistAuth {
-    /// Resolve the current enrollment credential, including refreshed OAuth
-    /// credentials persisted by the explicit authentication command.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn enrollment_token(&self) -> Result<String> {
-        match self {
-            Self::Token { token } => Ok(token.clone()),
-            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
-                CredentialCache::configured()
-                    .and_then(|cache| cache.token(auth_url))
-                    .context("could not load enrollment token, run |sccache --dist-auth|")
-            }
-        }
-    }
-
     pub(crate) fn save_enrollment_token(&self, token: String) -> Result<()> {
         let auth_url = match self {
             Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
@@ -867,7 +853,7 @@ impl CredentialCache {
         Ok(try_read_config_file(&self.path)?.unwrap_or_default())
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     fn token(&self, auth_url: &str) -> Result<String> {
         self.read()?
             .dist

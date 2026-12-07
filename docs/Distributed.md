@@ -426,7 +426,9 @@ binary, not a running older scheduler:
 
 A host without a prior worker needs a normal node configuration and identity,
 including a local CAS, listener and `execution_cores = 0`. There is no separate
-client-only membership or legacy wire compatibility.
+client-only membership or legacy wire compatibility. Native submission
+must be hosted by `--peer node`; `--start-server` does not independently
+enroll a submission daemon.
 
 Use matching fleet releases for incompatible transport upgrades. The scheduler
 requires the metadata listener; dashboard-enabled releases also require

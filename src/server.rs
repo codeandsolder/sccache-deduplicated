@@ -235,6 +235,7 @@ pub struct NativeClient {
 }
 
 impl NativeClient {
+    #[cfg(test)]
     fn from_config(config: &Config) -> Self {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(client) = Self::configured_compiler(config) {
@@ -244,15 +245,17 @@ impl NativeClient {
         Self::default()
     }
 
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        any(feature = "dist-server", test)
+    ))]
     fn configured_compiler(config: &Config) -> Option<crate::compiler::NativeCompilerClient> {
         let native = config.dist.native.as_ref()?;
         Some(
             crate::compiler::NativeCompilerClient::new(
                 native.clone(),
                 config.dist.scheduler_url.clone(),
-                config.dist.cluster.clone(),
-                config.dist.auth.clone(),
                 &config.dist.native_installation_catalogs,
                 config.compiler_aliases.clone(),
             )
@@ -551,6 +554,10 @@ pub fn prepare_managed_submission(
 /// Returns an error if session initialization, listener setup, or the
 /// server runtime fails.
 pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
+    anyhow::ensure!(
+        config.dist.native.is_none(),
+        "native submission requires a unified node (--peer node)"
+    );
     info!("start_server: {addr}");
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
     crate::latency_trace::configure(config.traces.as_ref())?;
@@ -571,7 +578,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         &runtime,
         Duration::from_secs(get_idle_timeout()),
         notify.as_ref(),
-        NativeClient::from_config(config),
+        NativeClient::default(),
     )?;
     info!("server started, listening on {}", service.bound_addr());
     notify_server_startup(
@@ -3264,7 +3271,7 @@ mod tests {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[tokio::test]
-    async fn configured_native_client_clone_survives_original_drop() -> Result<()> {
+    async fn configured_native_client_requires_managed_node_authority() -> Result<()> {
         let endpoint = config::HTTPUrl::from_url(url::Url::parse("https://127.0.0.1:1")?);
         let mut config = Config::default();
         config.dist.native = Some(config::NativeClientConfig {
@@ -3281,8 +3288,17 @@ mod tests {
         drop(client);
         assert!(matches!(
             cloned.status().await,
-            DistInfo::NotConnected(_, _)
+            DistInfo::NotConnected(_, reason) if reason.contains("managed node")
         ));
+        let error = tokio::task::spawn_blocking(move || {
+            // Occupy the endpoint so a regression cannot leave a daemon running.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = crate::net::SocketAddr::with_port(listener.local_addr()?.port());
+            start_server(&config, &addr)
+        })
+        .await?
+        .expect_err("native standalone daemon must be rejected");
+        assert!(error.to_string().contains("unified node"));
         Ok(())
     }
 
