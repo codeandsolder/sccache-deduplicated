@@ -1999,7 +1999,7 @@ mod tests {
         );
         assert_eq!(
             paths.normalize_os_value(OsStr::new(&embedded)),
-            format!("x={}/value;y=/target/other", generated.display())
+            OsString::from(format!("x={}/value;y=/target/other", generated.display()))
         );
         let mut transformer = dist::PathTransformer::new();
         paths.add_to_transformer(&mut transformer);

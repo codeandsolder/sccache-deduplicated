@@ -4725,8 +4725,8 @@ where
         // the independently relocated namespace.
         if canonical_paths.as_ref().is_some_and(|paths| {
             let mapped = paths.to_canonical(canonical_output_dir.as_deref().unwrap_or(&output_dir));
-            !mapped.starts_with("/target")
-                && !(paths.intermediate_root.is_some() && mapped.starts_with("/intermediate"))
+            !(mapped.starts_with("/target")
+                || paths.intermediate_root.is_some() && mapped.starts_with("/intermediate"))
         }) {
             canonical_paths = None;
         }
