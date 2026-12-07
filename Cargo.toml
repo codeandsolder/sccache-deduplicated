@@ -62,7 +62,7 @@ log = "0.4"
 lurkmoar = { workspace = true, optional = true }
 memchr = "2"
 mime = "0.3"
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"], optional = true }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["trace-messages"], optional = true }
 prost = { version = "0.14", optional = true }
 object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
 wreq = { workspace = true, optional = true }
@@ -240,3 +240,5 @@ unnecessary_semicolon = "warn"
 # One source identity for direct streams and all Flate2 consumers.
 [patch.crates-io]
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "98f76b3a242099f2229b048360eeb4707246a68f" }
+opentelemetry-proto = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/otlp-wire" }
+fuser = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
