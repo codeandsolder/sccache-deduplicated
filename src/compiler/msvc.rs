@@ -75,6 +75,15 @@ impl CCompilerImpl for Msvc {
         self.is_clang.then_some(&self.includes_prefix)
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_toolchain_kind(&self) -> CCompilerKind {
+        if self.is_clang {
+            CCompilerKind::Clang
+        } else {
+            CCompilerKind::Msvc
+        }
+    }
+
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
     where
         T: CommandCreatorSync,

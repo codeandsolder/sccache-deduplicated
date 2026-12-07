@@ -997,17 +997,16 @@ mod tests {
         ]
         .map(OsString::from);
         let compiler = Path::new("/usr/bin/clang");
-        let stages = [
-            (
-                compiler.to_path_buf(),
-                vec!["-cc1".into(), "universal.c".into()],
-            ),
-            (
-                PathBuf::from("lipo"),
-                vec!["-create".into(), "-output".into(), "universal.o".into()],
-            ),
-        ];
         let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let (output, _) = crate::compiler::driver_plan::query_driver(
+            compiler,
+            &args,
+            root,
+            &environment,
+            &private,
+        )?;
+        let (link, stages) = crate::compiler::driver_plan::dry_commands(&output.stderr)?;
+        assert!(link.is_none());
         let graph =
             CompileGraph::discover(compiler, &stages, &args, root, &environment, &private, None)?;
         assert!(graph.inputs.contains(&root.join("arm.h")));

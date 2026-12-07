@@ -1268,6 +1268,11 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn clang_cl_includes_prefix(&self) -> Option<&str> {
         None
     }
+    /// Native executable packaging follows the implementation, not driver syntax.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_toolchain_kind(&self) -> CCompilerKind {
+        self.kind()
+    }
     /// Run the C preprocessor with the specified set of arguments.
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
     where
@@ -1922,12 +1927,12 @@ where
         ))]
         let native_toolchain = if let Some(preparation) = native
             && matches!(
-                self.compiler.kind(),
+                self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             ) {
             let packager = CToolchainPackager {
                 executable: self.executable.clone(),
-                kind: self.compiler.kind(),
+                kind: self.compiler.native_toolchain_kind(),
                 cwd: cwd.clone(),
                 env_vars: env_vars.clone(),
                 known_executables: None,
@@ -2189,7 +2194,17 @@ where
                 hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
             }
             extra_hashes.push(digest.finish());
-            (Some(output), Some((false, paths, true)), env_vars)
+            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
+                paths.executed_files.iter().any(|path| {
+                    path.canonicalize()
+                        .map_or(true, |path| !known.contains(&path))
+                })
+            });
+            (
+                Some(output),
+                Some((opaque_executable, paths, true)),
+                env_vars,
+            )
         } else if native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language.needs_c_preprocessing()
@@ -3609,7 +3624,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             .collect();
         let toolchain_packager = CToolchainPackager {
             executable,
-            kind: compiler.kind(),
+            kind: compiler.native_toolchain_kind(),
             cwd,
             env_vars,
             driver_args,
