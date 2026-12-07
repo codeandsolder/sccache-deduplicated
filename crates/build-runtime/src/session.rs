@@ -32,7 +32,7 @@ pub struct AdmissionDecision {
     action: ActionKey,
     reply: NativeAdmission,
     reason: AdmissionReason,
-    owner_miss: Option<OwnerMissEvidence>,
+    owner_miss: Option<(crate::ResultId, OwnerMissEvidence)>,
 }
 
 impl AdmissionDecision {
@@ -47,7 +47,7 @@ impl AdmissionDecision {
     }
 
     #[must_use = "Classifies the negative owner discovery observations"]
-    pub const fn owner_miss(&self) -> Option<OwnerMissEvidence> {
+    pub const fn owner_miss(&self) -> Option<(crate::ResultId, OwnerMissEvidence)> {
         self.owner_miss
     }
 
