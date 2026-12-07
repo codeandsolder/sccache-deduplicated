@@ -14,7 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     ActionKey, BlobRef, ContentId, NativeStore, OwnerCompilePermit, OwnerMissEvidence,
     OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest,
-    TreeId, TreeIngressTransport, TreeManifest,
+    TreeId, TreeIngressTransport, TreeManifest, VerifiedOwnerManifest,
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
@@ -153,10 +153,7 @@ impl SessionLimits {
 
 type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
-struct InputManifest {
-    manifest: TreeManifest,
-    blobs: TreeBlobClosure,
-}
+type InputManifest = VerifiedOwnerManifest<TreeManifest>;
 
 struct CachedManifest {
     input: Arc<InputManifest>,
@@ -495,10 +492,7 @@ impl ScheduleReservation {
     pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
         (
             std::mem::take(&mut self.blobs),
-            self.trees
-                .iter()
-                .map(|tree| Arc::clone(&tree.blobs))
-                .collect(),
+            self.trees.iter().map(|tree| tree.shared_blobs()).collect(),
         )
     }
 
@@ -885,25 +879,47 @@ impl NativeSessions {
             ensure!(
                 declared
                     .as_ref()
-                    .is_none_or(|manifest| manifest == &input.manifest),
+                    .is_none_or(|manifest| manifest == input.manifest()),
                 "input manifest differs from validated declaration"
             );
             return Ok(Some(input));
         }
-        let manifest = if let Some(manifest) = declared {
-            ensure!(manifest.id()? == id, "input manifest identity mismatch");
-            manifest
-        } else if let Some(manifest) = self.tree_offers.manifest(id)? {
-            manifest
+        let input = if let Some(manifest) = declared {
+            let input = InputManifest::new(manifest)?;
+            ensure!(input.id() == id, "input manifest identity mismatch");
+            input
+        } else if let Some(input) = self.tree_offers.manifest(id)? {
+            input
         } else {
             return Ok(None);
         };
-        let blobs = manifest.blobs()?;
-        self.limits.check_blobs(Kind::Tree, &blobs)?;
+        Ok(Some(self.remember_input_manifest(input)?))
+    }
+
+    fn remember_input_manifest(&self, input: Arc<InputManifest>) -> Result<Arc<InputManifest>> {
+        let id = input.id();
+        let manifest = input.manifest();
+        let existing = self
+            .manifests
+            .lock()
+            .map_err(|_| anyhow!("native manifest catalog poisoned"))?
+            .get(id);
+        if let Some(existing) = existing {
+            ensure!(
+                Arc::ptr_eq(&existing, &input) || existing.manifest() == manifest,
+                "input manifest differs from validated declaration"
+            );
+            return Ok(existing);
+        }
+        let blobs = input.blobs();
+        self.limits.check_blobs(Kind::Tree, blobs)?;
         let serialized =
-            usize::try_from(bincode::DefaultOptions::new().serialized_size(&manifest)?)?;
+            usize::try_from(bincode::DefaultOptions::new().serialized_size(manifest)?)?;
         let bytes = serialized
             .saturating_add(size_of::<InputManifest>())
+            .saturating_add(size_of::<TreeManifest>())
+            .saturating_add(size_of::<BTreeMap<ContentId, u64>>())
+            .saturating_add(6 * size_of::<usize>())
             .saturating_add(
                 manifest
                     .entries
@@ -917,10 +933,6 @@ impl NativeSessions {
                     .saturating_mul(size_of::<(ContentId, u64)>())
                     .saturating_mul(2),
             );
-        let input = Arc::new(InputManifest {
-            manifest,
-            blobs: Arc::new(blobs),
-        });
         let mut catalog = self
             .manifests
             .lock()
@@ -929,10 +941,10 @@ impl NativeSessions {
         // Share the first live entry instead of replacing its Arc.
         if let Some(existing) = catalog.get(id) {
             ensure!(
-                existing.manifest == input.manifest,
+                Arc::ptr_eq(&existing, &input) || existing.manifest() == input.manifest(),
                 "input manifest differs from validated declaration"
             );
-            return Ok(Some(existing));
+            return Ok(existing);
         }
         catalog.remember(
             id,
@@ -941,7 +953,7 @@ impl NativeSessions {
             self.limits.max_manifest_cache_bytes,
         );
         drop(catalog);
-        Ok(Some(input))
+        Ok(input)
     }
 
     fn resolve_action_inputs(
@@ -967,11 +979,12 @@ impl NativeSessions {
         }
         let packages = inputs
             .iter()
-            .map(|(&id, input)| (id, &input.manifest))
+            .map(|(&id, input)| (id, input.manifest()))
             .collect();
-        let composed = request.root.recipe.compose(&packages)?;
-        request.root.verify(composed.id()?)?;
-        self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
+        let composed = request.root.recipe.compose_verified(&packages)?;
+        let (root_id, blobs) = composed.identity_and_blobs()?;
+        request.root.verify(root_id)?;
+        self.limits.check_blobs(Kind::Tree, &blobs)?;
         Ok(Ok(inputs))
     }
 
@@ -1042,7 +1055,7 @@ impl NativeSessions {
             };
             let mut blobs = BTreeMap::new();
             for tree in inputs.values() {
-                for (&id, &size) in tree.blobs.iter() {
+                for (&id, &size) in tree.blobs().iter() {
                     ensure!(
                         blobs
                             .insert(id, size)
@@ -1051,10 +1064,7 @@ impl NativeSessions {
                     );
                 }
             }
-            let trees = inputs
-                .values()
-                .map(|tree| Arc::clone(&tree.blobs))
-                .collect();
+            let trees = inputs.values().map(|tree| tree.shared_blobs()).collect();
             Ok(RecomputePreparation::Ready(PreparedRecompute {
                 witness,
                 blobs,
@@ -1161,7 +1171,7 @@ impl NativeSessions {
         };
         let mut blobs = BTreeMap::new();
         for tree in inputs.values() {
-            for (&id, &size) in tree.blobs.iter() {
+            for (&id, &size) in tree.blobs().iter() {
                 ensure!(
                     blobs
                         .insert(id, size)
@@ -1304,8 +1314,9 @@ impl NativeSessions {
         sender: crate::PeerId,
         manifest: TreeManifest,
     ) -> Result<crate::wire::RoutedTreeOffer> {
-        self.limits.check_blobs(Kind::Tree, &manifest.blobs()?)?;
-        self.tree_offers.offer(sender, manifest).await
+        let verified = InputManifest::new(manifest)?;
+        self.limits.check_blobs(Kind::Tree, verified.blobs())?;
+        self.tree_offers.offer(sender, verified).await
     }
 
     /// # Errors
@@ -1316,9 +1327,7 @@ impl NativeSessions {
         sender: crate::PeerId,
     ) -> Result<TreeId> {
         let manifest = self.tree_offers.commit(ticket, sender).await?;
-        let id = manifest.id()?;
-        self.input_manifest(id, Some(manifest))?;
-        Ok(id)
+        Ok(self.remember_input_manifest(manifest)?.id())
     }
 
     /// # Errors
@@ -1375,7 +1384,7 @@ impl NativeSessions {
             .as_ref()
             .context("missing delegated action allocation")?
             .requester;
-        let manifest = input.manifest.clone();
+        let manifest = input.shared_manifest();
         drop(state);
         let ticket = self.register(
             Kind::Tree,
@@ -1455,7 +1464,7 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("package delivery requires a tree ticket")
             };
-            let blobs = &delivery.input.blobs;
+            let blobs = delivery.input.blobs();
             let mut seen = BTreeSet::new();
             ensure!(
                 missing.len() <= blobs.len() && missing.iter().all(|blob|
@@ -1709,7 +1718,7 @@ impl NativeSessions {
                 Ok(vec![Some(producer); blobs.len()])
             }
             Phase::Ready(Ready::Tree(delivery)) => {
-                ensure!(declared(&delivery.input.blobs), "undeclared input source");
+                ensure!(declared(delivery.input.blobs()), "undeclared input source");
                 let Publisher::Worker { peer, .. } = reader else {
                     bail!("input source requires a delegated worker");
                 };
@@ -1756,7 +1765,7 @@ impl NativeSessions {
         let mut blobs = BTreeSet::new();
         for blob in &missing {
             ensure!(
-                input.blobs.get(&blob.id) == Some(&blob.size) && blobs.insert(blob.id),
+                input.blobs().get(&blob.id) == Some(&blob.size) && blobs.insert(blob.id),
                 "undeclared or duplicate input prefetch"
             );
         }
@@ -1824,7 +1833,7 @@ impl NativeSessions {
                 bail!("input receipt requires a tree delivery");
             };
             ensure!(
-                delivery.input.blobs.get(&blob.id) == Some(&blob.size),
+                delivery.input.blobs().get(&blob.id) == Some(&blob.size),
                 "undeclared received input"
             );
             let result = (delivery.action, blob.id);
@@ -2122,7 +2131,7 @@ impl NativeSessions {
             action
                 .inputs
                 .get(&declined)
-                .is_some_and(|input| input.blobs.get(&blob.id) == Some(&blob.size)),
+                .is_some_and(|input| input.blobs().get(&blob.id) == Some(&blob.size)),
             "undeclared unavailable input"
         );
         // Replayed declines must not consume the claim for an alternate
@@ -2150,7 +2159,7 @@ impl NativeSessions {
         }
         action.unavailable.insert((declined, blob.id));
         if let Some((&alternate, _)) = action.inputs.iter().find(|(id, input)| {
-            input.blobs.get(&blob.id) == Some(&blob.size)
+            input.blobs().get(&blob.id) == Some(&blob.size)
                 && !action.unavailable.contains(&(**id, blob.id))
         }) {
             *tree = alternate;
