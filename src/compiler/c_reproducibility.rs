@@ -593,11 +593,152 @@ mod target {
         Ok(())
     }
 
-    /// The original preprocessing has already succeeded. Reduce only the
-    /// worker's post-preprocessing driver command, using its actual selected
-    /// assembler plan. Try the entire group first (common for GNU as), then
-    /// individual option families if any selector genuinely changes the stage.
-    pub(in crate::compiler) async fn normalize_assembler_target<T: CommandCreatorSync>(
+    #[derive(PartialEq, Eq)]
+    struct TargetPlan {
+        stdout: Vec<u8>,
+        diagnostics: Vec<Vec<u8>>,
+        stages: Vec<super::super::driver_plan::DriverCommand>,
+    }
+
+    fn target_plan(
+        output: std::process::Output,
+        arguments: &[OsString],
+        kind: super::CCompilerKind,
+        assembler: bool,
+    ) -> Option<TargetPlan> {
+        if !output.status.success() {
+            return None;
+        }
+        if kind == super::CCompilerKind::Gcc {
+            let diagnostics = assembler_plan(&output)?
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect();
+            return Some(TargetPlan {
+                stdout: output.stdout,
+                diagnostics,
+                stages: Vec::new(),
+            });
+        }
+        if assembler {
+            assembler_plan(&output)?;
+        }
+        let (link, mut stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()?;
+        if link.is_some()
+            || (!assembler
+                && stages
+                    .first()
+                    .is_none_or(|(_, args)| args.first().is_none_or(|arg| arg != "-cc1")))
+        {
+            return None;
+        }
+        // Clang's driver puts its original argv in these two metadata operands.
+        // Ignore only a generated description of this exact query, not an
+        // arbitrary forwarded metadata value. The real reduced invocation
+        // will record its own canonical command line.
+        for (program, stage) in &mut stages {
+            let mut record = false;
+            for token in stage {
+                if record
+                    && super::super::response_files::gnu_response_words(token.as_encoded_bytes())
+                        .is_ok_and(|words| {
+                            words
+                                .first()
+                                .is_some_and(|word| Path::new(word) == program.as_path())
+                                && words.get(1..) == Some(arguments)
+                        })
+                {
+                    *token = "canonical driver description".into();
+                }
+                record = matches!(
+                    token.to_str(),
+                    Some("-record-command-line" | "-dwarf-debug-flags")
+                );
+            }
+        }
+        let diagnostics = output
+            .stderr
+            .split(|byte| *byte == b'\n')
+            .filter(|line| {
+                !line.first().is_some_and(u8::is_ascii_whitespace)
+                    || line.trim_ascii() == b"(in-process)"
+            })
+            .map(<[u8]>::to_vec)
+            .collect();
+        Some(TargetPlan {
+            stdout: output.stdout,
+            diagnostics,
+            stages,
+        })
+    }
+
+    struct TargetQuery<'a, T> {
+        creator: &'a T,
+        executable: &'a Path,
+        kind: super::CCompilerKind,
+        args: &'a ParsedArguments,
+        cwd: &'a Path,
+        environment: &'a [(OsString, OsString)],
+        pool: &'a tokio::runtime::Handle,
+        source: bool,
+    }
+
+    impl<T: CommandCreatorSync> TargetQuery<'_, T> {
+        async fn plan(&self, common: Vec<OsString>, preprocess: bool) -> Option<TargetPlan> {
+            // Fixed operands let the witnessed query be reused across source
+            // files with the same compiler options. No stage is executed.
+            let mut probe = self.args.clone();
+            probe.common_args = common;
+            probe.input = "/dev/null".into();
+            probe.outputs.get_mut("obj")?.path = "/out/object.o".into();
+            let arguments = if preprocess {
+                super::super::gcc::preprocess_arguments(
+                    &probe,
+                    super::super::c::PreprocessMode::PreserveSourceLocations,
+                    super::super::gcc::GccPreprocessConfig {
+                        ignorable_whitespace_flags: Vec::new(),
+                        language_to_arg: super::super::clang::language_to_clang_arg,
+                    },
+                )
+            } else {
+                let command = super::super::gcc::generate_native_command(
+                    super::super::c::CCompileContext {
+                        path_transformer: &mut crate::dist::PathTransformer::new(),
+                        executable: self.executable,
+                        parsed_args: &probe,
+                        cwd: self.cwd,
+                        env_vars: self.environment,
+                        native_resolution: None,
+                        native_source: self.source,
+                    },
+                    self.kind,
+                    super::Language::to_gcc_arg,
+                )
+                .ok()?;
+                command.arguments.into_iter().map(OsString::from).collect()
+            };
+            let arguments = std::iter::once(OsString::from("-###"))
+                .chain(arguments)
+                .collect::<Vec<_>>();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                arguments.clone(),
+                self.pool,
+            )
+            .await
+            .ok()?;
+            target_plan(output, &arguments, self.kind, !self.source)
+        }
+    }
+
+    /// Reduce direct target option families only when the compiler selects
+    /// identical effective stages and emits the same driver diagnostics. For
+    /// assembly this is the post-preprocessing worker command; for Clang
+    /// source compilation also prove equivalence of the caller preprocessor.
+    pub(in crate::compiler) async fn normalize_driver_target<T: CommandCreatorSync>(
         creator: &T,
         executable: &Path,
         kind: super::CCompilerKind,
@@ -607,18 +748,31 @@ mod target {
         pool: &tokio::runtime::Handle,
     ) -> Option<Vec<OsString>> {
         use std::collections::BTreeSet;
-        if !matches!(
+        let assembler = matches!(
             args.language,
             super::Language::Assembler | super::Language::AssemblerToPreprocess
-        ) || args.compilation_flag != "-c"
+        );
+        let source = kind == super::CCompilerKind::Clang
+            && matches!(
+                args.language,
+                super::Language::C
+                    | super::Language::Cxx
+                    | super::Language::ObjectiveC
+                    | super::Language::ObjectiveCxx
+            );
+        if !(assembler || source)
+            || args.compilation_flag != "-c"
             || super::super::canonical_native::observes_invocation(args)
             || args
                 .common_args
                 .iter()
                 .any(|arg| super::super::c::is_native_codegen_arg(arg))
-            || environment
-                .iter()
-                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+            || environment.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
+                ) && !value.is_empty()
+            })
         {
             return None;
         }
@@ -642,47 +796,42 @@ mod target {
                 .flat_map(|argument| argument.tokens.iter().cloned())
                 .collect::<Vec<_>>()
         };
-        let query = |common: Vec<OsString>| async move {
-            // Use the ordinary worker command builder, with inert fixed
-            // input/output operands so the witness can be reused by other
-            // translation units. No compiler or assembler stage is run.
-            let mut probe = args.clone();
-            probe.common_args = common;
-            probe.input = "/dev/null".into();
-            probe
-                .outputs
-                .get_mut("obj")
-                .ok_or_else(|| anyhow::anyhow!("missing assembler output"))?
-                .path = "/out/object.o".into();
-            let command = super::super::gcc::generate_native_command(
-                super::super::c::CCompileContext {
-                    path_transformer: &mut crate::dist::PathTransformer::new(),
-                    executable,
-                    parsed_args: &probe,
-                    cwd,
-                    env_vars: environment,
-                    native_resolution: None,
-                    native_source: false,
-                },
-                kind,
-                super::Language::to_gcc_arg,
-            )?;
-            let arguments = std::iter::once(OsString::from("-###"))
-                .chain(command.arguments.into_iter().map(OsString::from))
-                .collect();
-            run_query(creator, executable, cwd, environment, arguments, pool).await
+        let query = TargetQuery {
+            creator,
+            executable,
+            kind,
+            args,
+            cwd,
+            environment,
+            pool,
+            source,
         };
-        let original = query(args.common_args.clone()).await.ok()?;
-        let plan = assembler_plan(&original)?;
-        let matches = |output: &std::process::Output| {
-            output.stdout == original.stdout
-                && assembler_plan(output).is_some_and(|candidate| candidate == plan)
+        let original = query.plan(args.common_args.clone(), false).await?;
+        // Most target selectors are meaningful. Only query preprocessing if
+        // a proposed reduction has already matched the compilation plan.
+        let original_preprocess = tokio::sync::OnceCell::new();
+        let matches = |common: Vec<OsString>| {
+            let query = &query;
+            let original = &original;
+            let original_preprocess = &original_preprocess;
+            async move {
+                if query.plan(common.clone(), false).await.as_ref() != Some(original) {
+                    return false;
+                }
+                if source {
+                    let baseline = original_preprocess
+                        .get_or_init(|| query.plan(args.common_args.clone(), true))
+                        .await;
+                    if let Some(plan) = baseline {
+                        return query.plan(common, true).await.as_ref() == Some(plan);
+                    }
+                    return false;
+                }
+                true
+            }
         };
         let reduced = without(&families);
-        if query(reduced.clone())
-            .await
-            .is_ok_and(|output| matches(&output))
-        {
+        if matches(reduced.clone()).await {
             return Some(reduced);
         }
         if families.len() == 1 {
@@ -691,10 +840,7 @@ mod target {
         let mut removed = BTreeSet::new();
         for family in families {
             removed.insert(family.clone());
-            if !query(without(&removed))
-                .await
-                .is_ok_and(|output| matches(&output))
-            {
+            if !matches(without(&removed)).await {
                 removed.remove(&family);
             }
         }
@@ -793,4 +939,4 @@ mod target {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) use target::{normalize_assembler_target, normalize_tuning};
+pub(super) use target::{normalize_driver_target, normalize_tuning};

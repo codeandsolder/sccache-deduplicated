@@ -1115,7 +1115,7 @@ pub struct GccPreprocessConfig<F> {
     pub language_to_arg: F,
 }
 
-fn preprocess_arguments<F>(
+pub(super) fn preprocess_arguments<F>(
     parsed_args: &ParsedArguments,
     mode: PreprocessMode,
     config: GccPreprocessConfig<F>,

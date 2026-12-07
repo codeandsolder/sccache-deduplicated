@@ -3456,6 +3456,10 @@ fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<
     clippy::too_many_lines,
     reason = "the same durable outbox and worker stores span offline delivery and scheduler restart"
 )]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "into_restart_transport consumes the fixture and drops its scheduler before reopening the database"
+)]
 fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Result<()> {
     use crate::IncrementalIdentity;
     let directory = tempfile::tempdir()?;
