@@ -1,0 +1,16 @@
+[Unit]
+Description=SCCache fleet origin outbound SSH tunnel
+After=network-online.target sccache-fleet-origin-sshd.service
+Wants=network-online.target
+Requires=sccache-fleet-origin-sshd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -F /etc/sccache/fleet-transport/tunnel.conf -NT fleet-controller
+Restart=always
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -8,6 +8,184 @@ use crate::util::CompilerKeyHasher;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+/// The compiler's default producer string is provenance, not source-level
+/// debug information. Preserve an explicit recording request, but use the
+/// reproducible compiler policy otherwise. Clang also emits wall-clock COFF
+/// timestamps unless its integrated assembler is told that MS incremental
+/// linking is not required. This is the managed build default; users can
+/// explicitly request incremental-linker compatibility.
+pub(super) fn normalize_metadata_options(
+    kind: CCompilerKind,
+    version: Option<&str>,
+    args: &mut ParsedArguments,
+    environment: &[(OsString, OsString)],
+) {
+    let Some(major) = version.and_then(|version| {
+        version
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u32>()
+            .ok()
+    }) else {
+        return;
+    };
+    if !matches!(
+        kind,
+        CCompilerKind::Gcc if major >= 8
+    ) && !matches!(kind, CCompilerKind::Clang if major >= 14)
+    {
+        return;
+    }
+    if environment.iter().any(|(name, value)| {
+        matches!(
+            name.to_str(),
+            Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS" | "RC_DEBUG_OPTIONS")
+        ) && !value.is_empty()
+    }) {
+        return;
+    }
+    let source = matches!(
+        args.language,
+        Language::C
+            | Language::Cxx
+            | Language::ObjectiveC
+            | Language::ObjectiveCxx
+            | Language::CPreprocessed
+            | Language::CxxPreprocessed
+            | Language::ObjectiveCPreprocessed
+            | Language::ObjectiveCxxPreprocessed
+    );
+    let integrated_object = kind == CCompilerKind::Clang
+        && !args.uses_external_assembler
+        && args.compilation_flag == "-c"
+        && (source
+            || matches!(
+                args.language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            ));
+    if !(source || integrated_object) {
+        return;
+    }
+
+    let Some((lowered, incremental)) =
+        lower_metadata_flags(kind, &args.common_args, source, integrated_object)
+    else {
+        return;
+    };
+
+    // Only the disabled effective recording policy is canonicalized.
+    // The usual invocation-sensitive checks still cover plugins, specs,
+    // wrappers and diagnostic policies, including options in other groups.
+    let previous = std::mem::replace(&mut args.common_args, lowered);
+    if super::canonical_native::observes_invocation(args) {
+        args.common_args = previous;
+        return;
+    }
+    if source {
+        args.common_args.extend([
+            "-gno-record-gcc-switches".into(),
+            "-fno-record-gcc-switches".into(),
+        ]);
+    }
+    if integrated_object {
+        args.common_args.push(if incremental {
+            "-mincremental-linker-compatible".into()
+        } else {
+            "-mno-incremental-linker-compatible".into()
+        });
+    }
+}
+
+fn lower_metadata_flags(
+    kind: CCompilerKind,
+    arguments: &[OsString],
+    source: bool,
+    integrated_object: bool,
+) -> Option<(Vec<OsString>, bool)> {
+    use super::args::{ArgsIter, Argument};
+    use super::{clang, gcc};
+
+    // Work on parsed options, not raw token spellings. In particular a
+    // value of -Xclang, -mllvm or -Xassembler is not a driver flag.
+    let mut recording = [false; 2];
+    let mut incremental = false;
+    let mut lowered = Vec::with_capacity(arguments.len() + 3);
+    let mut reconstructed = Vec::with_capacity(arguments.len());
+    for argument in ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)) {
+        let argument = argument.ok()?;
+        let tokens = argument.iter_os_strings().collect::<Vec<_>>();
+        reconstructed.extend(tokens.iter().cloned());
+        let flag = match &argument {
+            Argument::Flag(..) | Argument::UnknownFlag(_) => {
+                argument.flag_or_raw().as_encoded_bytes()
+            }
+            _ => b"",
+        };
+        let record = if source {
+            recording_switch(kind, flag)
+        } else {
+            None
+        };
+        if let Some((field, enabled)) = record {
+            recording[field] = enabled;
+        } else if integrated_object
+            && matches!(
+                flag,
+                b"-mincremental-linker-compatible" | b"-mno-incremental-linker-compatible"
+            )
+        {
+            incremental = flag == b"-mincremental-linker-compatible";
+        } else {
+            // Direct frontend / assembler option forwarding can select its
+            // own recording or timestamp policy. Leave such an invocation
+            // alone rather than rewriting the driver's effective policy.
+            if tokens.iter().skip(1).any(|token| {
+                let bytes = token.as_encoded_bytes();
+                recording_switch(kind, bytes).is_some()
+                    || matches!(
+                        bytes,
+                        b"-mincremental-linker-compatible" | b"-mno-incremental-linker-compatible"
+                    )
+            }) {
+                return None;
+            }
+            lowered.extend(tokens);
+        }
+    }
+    if reconstructed != arguments || recording.into_iter().any(|enabled| enabled) {
+        return None;
+    }
+
+    Some((lowered, incremental))
+}
+
+fn recording_switch(kind: CCompilerKind, flag: &[u8]) -> Option<(usize, bool)> {
+    match flag {
+        b"-grecord-gcc-switches" => Some((0, true)),
+        b"-gno-record-gcc-switches" => Some((0, false)),
+        b"-frecord-gcc-switches" => Some((1, true)),
+        b"-fno-record-gcc-switches" => Some((1, false)),
+        b"-grecord-command-line" if kind == CCompilerKind::Clang => Some((0, true)),
+        b"-gno-record-command-line" if kind == CCompilerKind::Clang => Some((0, false)),
+        b"-frecord-command-line" if kind == CCompilerKind::Clang => Some((1, true)),
+        b"-fno-record-command-line" if kind == CCompilerKind::Clang => Some((1, false)),
+        _ => None,
+    }
+}
+
+/// DWO lookup includes directory components. Never represent this relationship
+/// with a synthetic preprocessor macro: the source can observe macro names.
+pub(super) fn split_dwarf_identity(args: &ParsedArguments) -> Option<ContentId> {
+    let dwo = args.outputs.get("dwo")?;
+    let object = args.outputs.get("obj")?;
+    let mut digest = CompilerKeyHasher::new();
+    digest.delimiter(b"native-split-dwarf-output-relationship-v1");
+    hash_length_prefixed(&mut digest, object.path.as_os_str().as_encoded_bytes());
+    hash_length_prefixed(&mut digest, dwo.path.as_os_str().as_encoded_bytes());
+    Some(digest.finish())
+}
+
 fn random_seed_option(argument: &OsStr) -> bool {
     let bytes = argument.as_encoded_bytes();
     bytes.starts_with(b"-frandom-seed=") || matches!(bytes, b"-frandom-seed" | b"-fno-random-seed")
