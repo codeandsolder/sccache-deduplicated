@@ -638,16 +638,15 @@ mod tests {
         for &id in &ids {
             queue.mark(id, 100);
         }
-        assert!(
-            queue
-                .observe(
-                    TxgSnapshot {
-                        latest: 100,
-                        committed: 99
-                    },
-                    3
-                )?
-                .is_empty()
+        assert_eq!(
+            queue.observe(
+                TxgSnapshot {
+                    latest: 100,
+                    committed: 99
+                },
+                3
+            )?,
+            Vec::<ContentId>::new()
         );
         queue.mark(ids[0], 200); // repaired inode; old batch may no longer measure it
         queue.remove(ids[1]); // evicted and unlinked
