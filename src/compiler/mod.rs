@@ -27,6 +27,8 @@ mod clang;
 mod clippy_policy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod discovery;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod driver_plan;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",

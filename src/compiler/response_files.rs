@@ -80,3 +80,50 @@ impl ResponseFileExpansion {
         true
     }
 }
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+// GNU response files support backslash quoting and either quote style.
+// Unlike a shell, '#' is not a comment delimiter and there is no expansion.
+pub(super) fn gnu_response_words(bytes: &[u8]) -> anyhow::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut result = Vec::new();
+    let mut word = Vec::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut escaped = false;
+    for &byte in bytes {
+        if escaped {
+            word.push(byte);
+            escaped = false;
+            started = true;
+        } else if byte == b'\\' {
+            escaped = true;
+            started = true;
+        } else if let Some(delimiter) = quote {
+            if byte == delimiter {
+                quote = None;
+            } else {
+                word.push(byte);
+            }
+        } else if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+            started = true;
+        } else if byte.is_ascii_whitespace() {
+            if started {
+                result.push(OsString::from_vec(std::mem::take(&mut word)));
+                started = false;
+            }
+        } else {
+            word.push(byte);
+            started = true;
+        }
+    }
+    anyhow::ensure!(
+        !escaped && quote.is_none(),
+        "unterminated GNU response-file quoting"
+    );
+    if started {
+        result.push(OsString::from_vec(word));
+    }
+    Ok(result)
+}

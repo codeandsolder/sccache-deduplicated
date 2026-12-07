@@ -394,9 +394,22 @@ pub(super) fn selected_compiler_libraries(
     cwd: &Path,
     private_root: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    compiler_code_paths(
+        &selected_libraries(executable, environment, cwd)?,
+        private_root,
+    )
+}
+
+/// Project the verified runtime closure onto compiler implementation code,
+/// excluding only the fixed platform's ordinary system runtime.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn compiler_code_paths(
+    libraries: &[PathBuf],
+    private_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
-    for path in selected_libraries(executable, environment, cwd)? {
+    for path in libraries {
         let path = path.canonicalize()?;
         if is_compiler_code_library(&path, private_root) && seen.insert(path.clone()) {
             selected.push(path);
@@ -422,6 +435,7 @@ fn executable_loader_probes(
     builder: &mut ToolchainPackageBuilder,
     executables: &[PathBuf],
     cwd: &Path,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
 ) -> Result<Vec<LoaderProbe>> {
     let mut requested = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -432,6 +446,7 @@ fn executable_loader_probes(
         }
         let (scripts, loader) = ElfLoader::chain(executable, cwd)?;
         for script in scripts {
+            observe(&script, &[])?;
             builder.add_file(script)?;
         }
         if seen.insert(loader.executable.clone()) {
@@ -455,13 +470,33 @@ pub(super) fn prepare_loader_search_with(
     plugins: Option<LinkerPlugins>,
     compatible: &dyn Fn(Option<&OsStr>) -> bool,
 ) -> Result<Option<Vec<u8>>> {
+    prepare_loader_search_observed(
+        builder,
+        executables,
+        environment,
+        cwd,
+        plugins,
+        compatible,
+        &mut |_, _| Ok(()),
+    )
+}
+
+fn prepare_loader_search_observed(
+    builder: &mut ToolchainPackageBuilder,
+    executables: &[PathBuf],
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+    plugins: Option<LinkerPlugins>,
+    compatible: &dyn Fn(Option<&OsStr>) -> bool,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
     ensure!(
         !environment.iter().any(|(name, value)| {
             matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
         }),
         "arbitrary loader extensions require an explicit executable closure"
     );
-    let mut probes = executable_loader_probes(builder, executables, cwd)?;
+    let mut probes = executable_loader_probes(builder, executables, cwd, observe)?;
     if let Some(plugins) = plugins {
         let probe = probes
             .iter_mut()
@@ -479,6 +514,7 @@ pub(super) fn prepare_loader_search_with(
             builder.add_file(config)?;
         }
         let libraries = selection_files(closure)?;
+        observe(&probe.loader.executable, &libraries)?;
         builder.add_resolved_executable(&probe.loader.executable, &libraries)?;
     }
     Ok(libraries)
@@ -491,8 +527,17 @@ pub(super) fn prepare_search(
     helpers: &[(OsString, PathBuf)],
     environment: &[(OsString, OsString)],
     cwd: &Path,
+    observe: &mut dyn FnMut(&Path, &[PathBuf]) -> Result<()>,
 ) -> Result<()> {
-    let libraries = prepare_loader_search(builder, executables, environment, cwd)?;
+    let libraries = prepare_loader_search_observed(
+        builder,
+        executables,
+        environment,
+        cwd,
+        None,
+        &|_| true,
+        observe,
+    )?;
     for (name, path) in helpers {
         builder.add_native_helper(name, path)?;
         builder.add_native_helper(path.file_name().context("helper has no basename")?, path)?;
