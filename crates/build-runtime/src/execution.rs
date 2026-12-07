@@ -988,8 +988,73 @@ fn run_child(
     execution.finish(status, check)
 }
 
+/// Execute the real linker with the compiler's live writable mounts.
+/// The worker, not the compiler or origin, controls the sandbox and deadline.
+pub struct LinkExecution<'a> {
+    plan: &'a SandboxPlan,
+    policy: &'a ExecutionPolicy,
+    deadline: Instant,
+    diagnostic_limit: u64,
+}
+
+impl LinkExecution<'_> {
+    /// The original execution plan, including live private writable mounts.
+    #[must_use]
+    pub const fn plan(&self) -> &SandboxPlan {
+        self.plan
+    }
+
+    /// Run a resolved linker in the original prepared namespace. The
+    /// caller must have verified the complete immutable input closure.
+    ///
+    /// # Errors
+    /// Sandbox, cancellation, deadline, or diagnostic capture failure.
+    pub fn run(
+        &self,
+        command: &crate::CommandSpec,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        ensure!(
+            command.stdin.is_none(),
+            "linker continuation stdin is not supported"
+        );
+        let invocation = SandboxInvocation::from_spec(command)?;
+        let mut result = run_child(
+            self.plan,
+            Stdio::null(),
+            &invocation,
+            self.policy,
+            self.deadline,
+            check,
+        )?;
+        let mut remaining = self.diagnostic_limit;
+        let mut read = |file: &mut File| -> Result<Vec<u8>> {
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            CheckedReader::new(file.take(remaining.saturating_add(1)), check)
+                .read_to_end(&mut bytes)?;
+            let length = u64::try_from(bytes.len())?;
+            ensure!(length <= remaining, "linker diagnostics exceed budget");
+            remaining -= length;
+            Ok(bytes)
+        };
+        let status = if let Some(code) = result.status.code() {
+            LinkExit::Code(u8::try_from(code)?)
+        } else {
+            LinkExit::Signal(u8::try_from(
+                result.status.signal().context("missing linker status")?,
+            )?)
+        };
+        Ok(LinkReply {
+            status,
+            stdout: read(&mut result.stdout)?,
+            stderr: read(&mut result.stderr)?,
+        })
+    }
+}
+
 type LinkResolver<'a> =
-    dyn FnMut(&LinkRequest, &SandboxPlan, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
+    dyn FnMut(&LinkRequest, &LinkExecution<'_>, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
 
 /// A live compiler/linker handoff. The resolver may execute the captured
 /// command against the compiler's existing writable mounts and a separately
@@ -1018,8 +1083,14 @@ fn run_live_child(
     let mut relay =
         link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
     let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
+    let context = LinkExecution {
+        plan: &build.plan,
+        policy,
+        deadline,
+        diagnostic_limit: linker.metadata_limit,
+    };
     let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
-        (linker.resolve)(request, &build.plan, check)
+        (linker.resolve)(request, &context, check)
     };
     let status = execution
         .child

@@ -1417,41 +1417,22 @@ printf 'post-link\n' >> /out/nested/object
     spec.scratch.insert(control.clone());
     let inputs = acquire_execution_inputs(&spec, &store)?;
     let mut count = 0;
-    let mut resolve = |request: &LinkRequest, plan: &SandboxPlan, check: &mut Checkpoint<'_>| {
+    let mut resolve = |request: &LinkRequest,
+                       execution: &LinkExecution<'_>,
+                       check: &mut Checkpoint<'_>| {
         count += 1;
         assert_eq!(
             request.arguments,
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
         );
-        let invocation = SandboxInvocation::from_spec(&CommandSpec {
+        execution.run(&CommandSpec {
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
             cwd: request.cwd.clone(),
             environment: request.environment.clone(),
             stdin: None,
             umask: 0o022,
-        })?;
-        let mut result = run_child(
-            plan,
-            Stdio::null(),
-            &invocation,
-            &policy,
-            Instant::now() + Duration::from_secs(10),
-            check,
-        )?;
-        result.stdout.rewind()?;
-        result.stderr.rewind()?;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        result.stdout.read_to_end(&mut stdout)?;
-        result.stderr.read_to_end(&mut stderr)?;
-        Ok(LinkReply {
-            status: LinkExit::Code(u8::try_from(
-                result.status.code().context("linker signal")?,
-            )?),
-            stdout,
-            stderr,
-        })
+        }, check)
     };
     let execution = execute_with_linker(
         &spec,
@@ -1477,5 +1458,16 @@ printf 'post-link\n' >> /out/nested/object
         .open_blob(result.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"codegen\npost-link\n");
+    let (stdout, stderr) = execution.diagnostics();
+    for (diagnostic, expected) in [
+        (stdout, b"linked".as_slice()),
+        (stderr, b"diagnostic".as_slice()),
+    ] {
+        let mut actual = Vec::new();
+        execution
+            .open_blob(diagnostic.context("missing linker diagnostic")?.id)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
