@@ -2527,15 +2527,8 @@ fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow:
     )?;
     let system = cwd.join("system/system.h");
     let user = cwd.join("user.h");
-    let fixed = SystemTime::UNIX_EPOCH + Duration::from_secs(12345678);
-    let write = |path: &Path, contents: &str| -> anyhow::Result<()> {
-        fs::write(path, contents)?;
-        File::options()
-            .write(true)
-            .open(path)?
-            .set_times(std::fs::FileTimes::new().set_modified(fixed))?;
-        Ok(())
-    };
+    let fixed = SystemTime::UNIX_EPOCH + Duration::from_secs(12_345_678);
+    let write = |path: &Path, contents: &str| write_pch_header(path, contents, fixed);
     write(
         &system,
         "static inline int system_value(void) { return 20; }\n",
@@ -2620,5 +2613,14 @@ fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow:
         .stderr(predicate::str::contains("content changed"));
     produce(false)?;
     run_consumer(44)?;
+    Ok(())
+}
+
+fn write_pch_header(path: &Path, contents: &str, modified: SystemTime) -> anyhow::Result<()> {
+    fs::write(path, contents)?;
+    File::options()
+        .write(true)
+        .open(path)?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))?;
     Ok(())
 }
