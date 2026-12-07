@@ -284,41 +284,41 @@ fn identity_commands(
                 .about("Validate worker configuration and print a replacement only when migration is required")
                 .arg(flag_infer_long("config").value_parser(clap::value_parser!(PathBuf)).required(true)),
         )
+        .subcommand(auth_commands(config_with_help_message))
+}
+
+fn auth_commands(config_with_help_message: &impl Fn(&'static str) -> Arg) -> ClapCommand {
+    ClapCommand::new("auth")
+        .about("Helper commands to generate authentication tokens")
+        .subcommand_required(true)
+        .subcommand(ClapCommand::new("generate-jwt-hs256-key"))
         .subcommand(
-            ClapCommand::new("auth")
-                .about("Helper commands to generate authentication tokens")
-                .subcommand_required(true)
-                .subcommand(ClapCommand::new("generate-jwt-hs256-key"))
-                .subcommand(
-                    ClapCommand::new("generate-jwt-hs256-server-token")
-                        .args(&[
-                            flag_infer_long("server")
-                                .help("Generate a key for the specified server")
-                                .value_name("PEER_ID")
-                                .value_parser(clap::value_parser!(ServerId))
-                                .required(true),
-                            flag_infer_long("secret-key")
-                                .help("Use specified key to create the token")
-                                .value_name("KEY"),
-                            config_with_help_message(
-                                "Use the key from the scheduler config file at PATH",
-                            ),
-                        ])
-                        .group(
-                            ArgGroup::new("key_source_mutual_exclusion")
-                                .args(["config", "secret-key"])
-                                .required(true),
-                        ),
-                )
-                .subcommand(
-                    ClapCommand::new("generate-shared-token").arg(
-                        flag_infer_long("bits")
-                            .help("Use the specified number of bits of randomness")
-                            .value_name("BITS")
-                            .default_value("256")
-                            .value_parser(TokenLength::from_bits),
-                    ),
+            ClapCommand::new("generate-jwt-hs256-server-token")
+                .args(&[
+                    flag_infer_long("server")
+                        .help("Generate a key for the specified server")
+                        .value_name("PEER_ID")
+                        .value_parser(clap::value_parser!(ServerId))
+                        .required(true),
+                    flag_infer_long("secret-key")
+                        .help("Use specified key to create the token")
+                        .value_name("KEY"),
+                    config_with_help_message("Use the key from the scheduler config file at PATH"),
+                ])
+                .group(
+                    ArgGroup::new("key_source_mutual_exclusion")
+                        .args(["config", "secret-key"])
+                        .required(true),
                 ),
+        )
+        .subcommand(
+            ClapCommand::new("generate-shared-token").arg(
+                flag_infer_long("bits")
+                    .help("Use the specified number of bits of randomness")
+                    .value_name("BITS")
+                    .default_value("256")
+                    .value_parser(TokenLength::from_bits),
+            ),
         )
 }
 

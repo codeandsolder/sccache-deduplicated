@@ -39,6 +39,7 @@ fn claims(shared: &Shared, index: usize) -> Vec<Claims> {
             groups.push((Arc::clone(&receipt.owner), vec![claim]));
         }
     }
+    drop(reservations);
     groups
 }
 

@@ -402,16 +402,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
-        Command::ClusterMigrateRegistry { directory } => {
-            anyhow::ensure!(
-                directory.is_absolute(),
-                "cluster directory must be absolute"
-            );
-            let migrated =
-                sccache_cluster_identity::Registry::migrate(&directory.join("registry.bin"))?;
-            println!("migrated={migrated}");
-            Ok(0)
-        }
+        Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus {
             client_config,
@@ -432,6 +423,16 @@ unsafe fn run(command: Command) -> Result<i32> {
         // SAFETY: fresh executable startup transfers the inherited descriptors.
         Command::Node(command) => unsafe { node::run(command) },
     }
+}
+
+fn migrate_registry(directory: &Path) -> Result<i32> {
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "cluster directory must be absolute"
+    );
+    let migrated = sccache_cluster_identity::Registry::migrate(&directory.join("registry.bin"))?;
+    println!("migrated={migrated}");
+    Ok(0)
 }
 
 fn migrate_config(config: &Path, role: PeerConfigRole) -> Result<i32> {
