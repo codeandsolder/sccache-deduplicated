@@ -166,8 +166,6 @@ fn append_noncacheable_record(
 }
 
 /// If the server is idle for this many seconds, shut down.
-const DEFAULT_IDLE_TIMEOUT: u64 = 600;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
@@ -182,13 +180,16 @@ pub enum ServerStartup {
     Err { reason: String },
 }
 
-/// Get the time the server should idle for before shutting down, in seconds.
-fn get_idle_timeout() -> u64 {
+/// Get the duration the server should idle for before shutting down.
+fn get_idle_timeout() -> Duration {
     // A value of 0 disables idle shutdown entirely.
     env::var("SCCACHE_IDLE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_IDLE_TIMEOUT)
+        .map_or_else(
+            || sccache_timing::timeouts().daemon_idle(),
+            Duration::from_secs,
+        )
 }
 
 fn notify_server_startup_internal<W: Write>(mut w: W, status: ServerStartup) -> Result<()> {
@@ -563,7 +564,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         config,
         addr,
         &runtime,
-        Duration::from_secs(get_idle_timeout()),
+        get_idle_timeout(),
         notify.as_ref(),
         NativeClient::from_config(config),
     )?;
@@ -653,7 +654,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             listener,
             rx,
             service,
-            timeout: Duration::from_secs(get_idle_timeout()),
+            timeout: get_idle_timeout(),
             wait,
             connection_capacity: ConnectionLimits::default().capacity(client.capacity()),
             #[cfg(target_os = "linux")]
@@ -803,7 +804,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         info!(
             "moving into the shutdown phase now, waiting at most {} seconds \
              for all client requests to complete",
-            SHUTDOWN_TIMEOUT.as_secs()
+            sccache_timing::timeouts().daemon_shutdown().as_secs()
         );
 
         // Once our server has shut down either due to inactivity or a manual
@@ -813,7 +814,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         //
         // Note that we cap the amount of time this can take, however, as we
         // don't want to wait *too* long.
-        let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
+        let drained = time::timeout(sccache_timing::timeouts().daemon_shutdown(), async {
             connections.drain().await;
             wait.await;
         })
@@ -1285,7 +1286,7 @@ where
         )
         .await?;
         while let Some(request) =
-            time::timeout(activity::IPC_INACTIVITY_TIMEOUT, requests.recv()).await?
+            time::timeout(sccache_timing::timeouts().ipc_inactivity(), requests.recv()).await?
         {
             drop(self.tx.clone().start_send(ServerMessage::Request));
             let Message::WithoutBody(Request::ObservePhase(sample)) = request else {
@@ -1450,8 +1451,8 @@ where
         S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
     {
         let mut ticker = time::interval_at(
-            time::Instant::now() + activity::HEARTBEAT_INTERVAL,
-            activity::HEARTBEAT_INTERVAL,
+            time::Instant::now() + sccache_timing::timeouts().ipc_heartbeat(),
+            sccache_timing::timeouts().ipc_heartbeat(),
         );
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let deadline = time::sleep(budget);
@@ -1485,8 +1486,8 @@ where
         S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
     {
         let mut ticker = time::interval_at(
-            time::Instant::now() + activity::HEARTBEAT_INTERVAL,
-            activity::HEARTBEAT_INTERVAL,
+            time::Instant::now() + sccache_timing::timeouts().ipc_heartbeat(),
+            sccache_timing::timeouts().ipc_heartbeat(),
         );
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         tokio::pin!(work);
@@ -2436,10 +2437,13 @@ async fn send_ipc_frame<S>(sink: &mut S, frame: Frame<Response, Response>) -> Re
 where
     S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
 {
-    time::timeout(activity::IPC_INACTIVITY_TIMEOUT, sink.send(frame))
-        .await
-        .context(IpcSendFailure)?
-        .context(IpcSendFailure)
+    time::timeout(
+        sccache_timing::timeouts().ipc_inactivity(),
+        sink.send(frame),
+    )
+    .await
+    .context(IpcSendFailure)?
+    .context(IpcSendFailure)
 }
 
 async fn send_compile_output<S>(

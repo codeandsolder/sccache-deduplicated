@@ -1142,6 +1142,7 @@ pub unsafe fn run_command(cmd: Command) -> Result<i32> {
     }
 
     let config = &Config::load()?;
+    crate::config::configure_timeouts(config.timeouts.as_ref())?;
     let startup_timeout = config.server_startup_timeout;
 
     match cmd {

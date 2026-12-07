@@ -22,7 +22,7 @@ impl Default for Admission {
     fn default() -> Self {
         Self {
             _permit: None,
-            timeout: Duration::from_secs(7200),
+            timeout: sccache_timing::timeouts().compiler_discovery(),
             output_limit: 1 << 30,
             #[cfg(all(
                 target_env = "gnu",

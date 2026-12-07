@@ -297,7 +297,8 @@ fn direct_input_forecasts(
     for (&receiver, details) in servers {
         let placement = &details.capabilities.native_placement;
         if placement.peer_download_rates.is_empty()
-            || now.duration_since(details.last_seen) >= Duration::from_secs(20)
+            || now.duration_since(details.last_seen)
+                >= sccache_timing::timeouts().scheduler_placement_freshness()
         {
             continue;
         }
@@ -319,7 +320,8 @@ fn direct_input_forecasts(
             };
             if rate.peer == receiver
                 || source.last_error.is_some()
-                || now.duration_since(source.last_seen) >= Duration::from_secs(20)
+                || now.duration_since(source.last_seen)
+                    >= sccache_timing::timeouts().scheduler_placement_freshness()
             {
                 continue;
             }
@@ -493,8 +495,9 @@ fn worker_interfaces(
         .iter()
         .filter_map(|(&id, details)| {
             let placement = &details.capabilities.native_placement;
-            (details.last_seen.elapsed() < Duration::from_secs(20))
-                .then(|| (Peer::Worker(id), placement.interfaces.clone()))
+            (details.last_seen.elapsed()
+                < sccache_timing::timeouts().scheduler_placement_freshness())
+            .then(|| (Peer::Worker(id), placement.interfaces.clone()))
         })
         .collect()
 }

@@ -9,8 +9,6 @@ use std::{
 
 const MAX_BLOBS: usize = 8192;
 const MAX_INPUT_BLOBS: usize = 65_536;
-const INPUT_LIFETIME: Duration = Duration::from_secs(20);
-const MAX_LIFETIME: Duration = Duration::from_mins(30);
 
 #[derive(Default)]
 struct ExpiringBlobs {
@@ -98,7 +96,9 @@ impl RecentResidency {
         retained_after_begin: Duration,
         now: Instant,
     ) -> anyhow::Result<()> {
-        if let Some(expires) = anchor.checked_add(retained_after_begin.min(MAX_LIFETIME)) {
+        if let Some(expires) = anchor.checked_add(
+            retained_after_begin.min(sccache_timing::timeouts().scheduler_result_hint_lifetime()),
+        ) {
             self.retained
                 .record(manifest.blobs()?, expires, now, MAX_BLOBS);
         }
@@ -110,7 +110,9 @@ impl RecentResidency {
         inputs: impl IntoIterator<Item = (&'a ContentId, &'a u64)>,
         now: Instant,
     ) {
-        if let Some(expires) = now.checked_add(INPUT_LIFETIME) {
+        if let Some(expires) =
+            now.checked_add(sccache_timing::timeouts().scheduler_input_hint_lifetime())
+        {
             self.acquired.record(
                 inputs.into_iter().map(|(&id, &size)| (id, size)),
                 expires,
@@ -153,7 +155,7 @@ mod tests {
         assert!(recent.contains(blob, 5, now));
         assert!(!recent.retained(blob, 5, now));
         assert!(!recent.contains(blob, 6, now));
-        let later = now + INPUT_LIFETIME;
+        let later = now + sccache_timing::timeouts().scheduler_input_hint_lifetime();
         assert!(!recent.contains(blob, 5, later));
         recent.reap(later);
         assert!(!recent.contains(blob, 5, later));

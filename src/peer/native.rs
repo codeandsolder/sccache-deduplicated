@@ -417,7 +417,8 @@ impl PlacementSample {
         self.0
             .as_ref()
             .filter(|(created, _)| {
-                now.saturating_duration_since(*created) < sccache::dist::http::HEARTBEAT_TIMEOUT
+                now.saturating_duration_since(*created)
+                    < sccache_timing::timeouts().cluster_peer_expiry()
             })
             .map_or_else(PlacementObservation::default, |(_, placement)| {
                 placement.clone()
@@ -614,7 +615,7 @@ mod tests {
             .current(now)
             .into_placement(queue.clone(), timing, None);
         let expired = sample
-            .current(Instant::now() + sccache::dist::http::HEARTBEAT_TIMEOUT)
+            .current(Instant::now() + sccache_timing::timeouts().cluster_peer_expiry())
             .into_placement(queue.clone(), timing, None);
         assert!(fresh.residency.is_some());
         assert!(expired.residency.is_none());

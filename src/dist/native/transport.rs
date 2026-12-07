@@ -18,10 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const ADVERTISEMENT_LIFETIME: Duration = Duration::from_secs(90);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
-
 fn request_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
 }
@@ -86,7 +82,8 @@ pub(super) struct RouteDiscoveryState {
 impl RouteDiscoveryState {
     fn refresh_due(&self, now: Instant) -> bool {
         self.last_attempt.is_none_or(|attempted| {
-            now.saturating_duration_since(attempted) >= DISCOVERY_RETRY_INTERVAL
+            now.saturating_duration_since(attempted)
+                >= sccache_timing::timeouts().native_route_refresh()
         })
     }
 
@@ -105,7 +102,10 @@ impl RouteDiscoveryState {
     fn usable_routes(&self, now: Instant) -> Option<&RouteSet> {
         self.advertisement
             .as_ref()
-            .filter(|ad| now.saturating_duration_since(ad.received_at) < ADVERTISEMENT_LIFETIME)
+            .filter(|ad| {
+                now.saturating_duration_since(ad.received_at)
+                    < sccache_timing::timeouts().native_route_lifetime()
+            })
             .map(|ad| &ad.routes)
     }
 
@@ -206,24 +206,25 @@ impl NativeCacheClient {
         struct Reply {
             routes: RouteSet,
         }
-        let fetched = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let client = self.routes.endpoint(
-                self.peer.scheduler_id(),
-                Role::Scheduler,
-                crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-            )?;
-            let response = client
-                .request(http::Method::GET, "/api/v1/scheduler/native_routes")?
-                .header(http::header::ACCEPT, "application/octet-stream")
-                .timeout(DISCOVERY_TIMEOUT)
-                .send()
-                .await?
-                .error_for_status()?;
-            let reply: Reply = decode_response_async(response, 4096).await?;
-            ensure!(reply.routes.valid(), "invalid scheduler routes");
-            Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
-        })
-        .await;
+        let fetched =
+            tokio::time::timeout(sccache_timing::timeouts().native_route_discovery(), async {
+                let client = self.routes.endpoint(
+                    self.peer.scheduler_id(),
+                    Role::Scheduler,
+                    crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
+                )?;
+                let response = client
+                    .request(http::Method::GET, "/api/v1/scheduler/native_routes")?
+                    .header(http::header::ACCEPT, "application/octet-stream")
+                    .timeout(sccache_timing::timeouts().native_route_discovery())
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let reply: Reply = decode_response_async(response, 4096).await?;
+                ensure!(reply.routes.valid(), "invalid scheduler routes");
+                Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
+            })
+            .await;
         let fetched = match fetched {
             Ok(Ok(routes)) => Some(routes),
             Ok(Err(error)) => {
@@ -259,7 +260,7 @@ impl NativeCacheClient {
             .and_then(|cached| cached.pending.clone());
         if let Some(mut pending) = pending {
             let _ = deadline
-                .capped(DISCOVERY_TIMEOUT)
+                .capped(sccache_timing::timeouts().native_route_discovery())
                 .run(async {
                     // The sender is dropped on every task exit, including failure.
                     let _ = pending.changed().await;
@@ -536,10 +537,10 @@ mod tests {
         assert!(state.claim(failed_at));
         state.finish(failed_at, failed_at, None);
         assert_eq!(state.usable_routes(failed_at), Some(&routes));
-        let expired_at = start + ADVERTISEMENT_LIFETIME;
+        let expired_at = start + sccache_timing::timeouts().native_route_lifetime();
         assert!(!state.refresh_due(expired_at));
         assert!(state.usable_routes(expired_at).is_none());
-        let retry_at = failed_at + DISCOVERY_RETRY_INTERVAL;
+        let retry_at = failed_at + sccache_timing::timeouts().native_route_refresh();
         assert!(state.refresh_due(retry_at));
         assert!(state.claim(retry_at));
         state.finish(retry_at, retry_at, None);
@@ -555,18 +556,18 @@ mod tests {
         state.finish(start, start, None);
         assert!(!state.refresh_due(start));
         assert!(state.usable_routes(start).is_none());
-        let refreshed_at = start + DISCOVERY_RETRY_INTERVAL;
+        let refreshed_at = start + sccache_timing::timeouts().native_route_refresh();
         assert!(state.refresh_due(refreshed_at));
         assert!(state.claim(refreshed_at));
         state.finish(refreshed_at, refreshed_at, Some(routes.clone()));
         assert!(!state.refresh_due(refreshed_at));
         assert_eq!(
-            state.usable_routes(start + ADVERTISEMENT_LIFETIME),
+            state.usable_routes(start + sccache_timing::timeouts().native_route_lifetime()),
             Some(&routes)
         );
         assert!(
             state
-                .usable_routes(refreshed_at + ADVERTISEMENT_LIFETIME)
+                .usable_routes(refreshed_at + sccache_timing::timeouts().native_route_lifetime())
                 .is_none()
         );
     }
@@ -577,7 +578,7 @@ mod tests {
         let mut state = RouteDiscoveryState::default();
         assert!(state.claim(start));
         assert!(!state.claim(start + Duration::from_secs(1)));
-        let next = start + DISCOVERY_RETRY_INTERVAL;
+        let next = start + sccache_timing::timeouts().native_route_refresh();
         assert!(state.claim(next));
         let routes = advertisement();
         state.finish(next, next, Some(routes.clone()));

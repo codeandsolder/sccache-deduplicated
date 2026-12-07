@@ -53,7 +53,9 @@ impl Renewal {
         remote: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        let timeout = client.timeout.min(Duration::from_secs(10));
+        let timeout = client
+            .timeout
+            .min(sccache_timing::timeouts().native_renewal_request());
         Self::spawn(interval, timeout, move |timeout| {
             let client = client.clone();
             async move {
@@ -70,7 +72,9 @@ impl Renewal {
         interval: Duration,
         operation: &'static str,
     ) -> Result<Self> {
-        let timeout = client.timeout.min(Duration::from_secs(10));
+        let timeout = client
+            .timeout
+            .min(sccache_timing::timeouts().native_renewal_request());
         Self::spawn(interval, timeout, move |timeout| {
             let client = client.clone();
             async move {

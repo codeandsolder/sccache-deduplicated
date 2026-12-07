@@ -15,7 +15,6 @@ use anyhow::{Result, anyhow, ensure};
 
 const MAX_REPORTERS: usize = 128;
 const MAX_VISIBLE: usize = 2048;
-const TTL: Duration = Duration::from_secs(10);
 
 struct Report {
     received: Instant,
@@ -34,7 +33,10 @@ impl LiveTraces {
             .reports
             .lock()
             .map_err(|_| anyhow!("live trace registry poisoned"))?;
-        reports.retain(|_, report| now.saturating_duration_since(report.received) < TTL);
+        reports.retain(|_, report| {
+            now.saturating_duration_since(report.received)
+                < sccache_timing::timeouts().scheduler_live_trace_lifetime()
+        });
         let key = (peer, batch.generation);
         if batch.active == 0 {
             reports.remove(&key);
@@ -60,7 +62,10 @@ impl LiveTraces {
             .reports
             .lock()
             .map_err(|_| anyhow!("live trace registry poisoned"))?;
-        reports.retain(|_, report| now.saturating_duration_since(report.received) < TTL);
+        reports.retain(|_, report| {
+            now.saturating_duration_since(report.received)
+                < sccache_timing::timeouts().scheduler_live_trace_lifetime()
+        });
         let current = reports
             .iter()
             .map(|(&(peer, _), report)| (peer, report.received, Arc::clone(&report.batch)))

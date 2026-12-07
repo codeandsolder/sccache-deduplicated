@@ -590,9 +590,12 @@ impl NativeCacheClient {
                 warm_staging: warm.then(|| started.elapsed()),
             })
         };
-        let result =
-            super::wait_for_worker_phase((deadline, &|| lease.check()), "input staging", staging)
-                .await;
+        let result = super::wait_for_worker_phase(
+            (deadline, &|| lease.check()),
+            "input staging",
+            Box::pin(staging),
+        )
+        .await;
         match result {
             Ok(prepared) => Ok(PreparedWorker {
                 lease,
@@ -674,69 +677,75 @@ impl NativeCacheClient {
         let deadline = publication_started
             .checked_add(context.policy.timeout)
             .context("native publication deadline overflow")?;
-        super::wait_for_worker_phase((deadline, check), "result publication", async {
-            // Compilation has finished. Publication needs the result descriptors,
-            // not leases over the compiler's input closure.
-            prepared.inputs.clear();
-            prepared.request.validate_result(&manifest)?;
-            let mut captured = captured;
-            let retained = prepared
-                .grace
-                .publish(
-                    context.store.clone(),
-                    prepared.request.action_fingerprint()?,
-                    &mut captured,
-                    deadline,
-                    check,
-                )
-                .await?;
-            let publication_setup = publication_started.elapsed();
-            let result_bytes = manifest
-                .blobs()?
-                .values()
-                .copied()
-                .try_fold(0_u64, u64::checked_add)
-                .context("result size overflow")?;
-            check()?;
-            super::retry_publication(deadline, || async {
+        super::wait_for_worker_phase(
+            (deadline, check),
+            "result publication",
+            Box::pin(async {
+                // Compilation has finished. Publication needs the result descriptors,
+                // not leases over the compiler's input closure.
+                prepared.inputs.clear();
+                prepared.request.validate_result(&manifest)?;
+                let mut captured = captured;
+                let retained = prepared
+                    .grace
+                    .publish(
+                        context.store.clone(),
+                        prepared.request.action_fingerprint()?,
+                        &mut captured,
+                        deadline,
+                        check,
+                    )
+                    .await?;
+                let publication_setup = publication_started.elapsed();
+                let result_bytes = manifest
+                    .blobs()?
+                    .values()
+                    .copied()
+                    .try_fold(0_u64, u64::checked_add)
+                    .context("result size overflow")?;
                 check()?;
-                self.begin_result(ticket, manifest.clone()).await
-            })
-            .await?;
-            let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            let worker_timing = transport.map(|tracker| {
-                tracker.observe_publication(publication_setup, result_bytes);
-                tracker.snapshot()
-            });
-            let request = super::CommitRequest {
-                ticket,
-                retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
-                    .unwrap_or(u64::MAX),
-                observation: Some(ActionObservation {
-                    worker_timing,
-                    warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
-                    publication_setup_nanoseconds: service_nanoseconds(publication_setup),
-                    execution_nanoseconds: u64::try_from(duration.as_nanos())
-                        .unwrap_or(u64::MAX)
-                        .max(1),
-                }),
-            };
-            let committed: crate::build_runtime::ResultManifest =
                 super::retry_publication(deadline, || async {
                     check()?;
-                    self.control_with_timeout_async("commit", &request, self.timeout)
-                        .await
+                    self.begin_result(ticket, manifest.clone()).await
                 })
                 .await?;
-            ensure!(
-                committed == manifest,
-                "native publication manifest mismatch"
-            );
-            drop(retained.lease);
-            Ok(captured)
-        })
+                let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                let worker_timing = transport.map(|tracker| {
+                    tracker.observe_publication(publication_setup, result_bytes);
+                    tracker.snapshot()
+                });
+                let request = super::CommitRequest {
+                    ticket,
+                    retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
+                        .unwrap_or(u64::MAX),
+                    observation: Some(ActionObservation {
+                        worker_timing,
+                        warm_staging_nanoseconds: prepared
+                            .warm_staging
+                            .and_then(service_nanoseconds),
+                        publication_setup_nanoseconds: service_nanoseconds(publication_setup),
+                        execution_nanoseconds: u64::try_from(duration.as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .max(1),
+                    }),
+                };
+                let committed: crate::build_runtime::ResultManifest =
+                    super::retry_publication(deadline, || async {
+                        check()?;
+                        self.control_with_timeout_async("commit", &request, self.timeout)
+                            .await
+                    })
+                    .await?;
+                ensure!(
+                    committed == manifest,
+                    "native publication manifest mismatch"
+                );
+                drop(retained.lease);
+                Ok(captured)
+            }),
+        )
         .await
     }
 }
@@ -881,8 +890,10 @@ impl WorkerLease {
             ticket,
             spec: spec.clone(),
         };
-        let result =
-            super::wait_for_worker_phase((deadline, &check), "assignment authorization", async {
+        let result = super::wait_for_worker_phase(
+            (deadline, &check),
+            "assignment authorization",
+            Box::pin(async {
                 super::retry_staging_control((deadline, &check), lease.client.timeout, |timeout| {
                     lease
                         .client
@@ -890,8 +901,9 @@ impl WorkerLease {
                 })
                 .await?;
                 super::renewal::Renewal::start(lease.client.clone(), ticket, interval)
-            })
-            .await;
+            }),
+        )
+        .await;
         match result {
             Ok(renewals) => {
                 lease.renewals = Some(renewals);

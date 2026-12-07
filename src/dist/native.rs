@@ -85,7 +85,7 @@ type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 async fn wait_for_worker_phase<T>(
     (deadline, check): (Instant, &LeaseCheck<'_>),
     phase: &str,
-    work: impl std::future::Future<Output = Result<T>>,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + '_>>,
 ) -> Result<T> {
     check()?;
     ensure!(
@@ -363,7 +363,8 @@ impl NativeCacheClient {
         value: &T,
     ) -> Result<R> {
         let timeout = if self.action.is_some() {
-            self.timeout.min(Duration::from_secs(5))
+            self.timeout
+                .min(sccache_timing::timeouts().native_cleanup())
         } else {
             self.timeout
         };
@@ -378,7 +379,12 @@ impl NativeCacheClient {
         value: &T,
     ) -> Result<R> {
         self.unscoped()
-            .control_with_timeout_async(operation, value, self.timeout.min(Duration::from_secs(5)))
+            .control_with_timeout_async(
+                operation,
+                value,
+                self.timeout
+                    .min(sccache_timing::timeouts().native_cleanup()),
+            )
             .await
     }
 
@@ -434,8 +440,12 @@ impl NativeCacheClient {
         &self,
         report: &crate::build_runtime::wire::LiveTraceBatch,
     ) -> Result<()> {
-        self.control_with_timeout_async("trace_live", report, Duration::from_secs(2))
-            .await
+        self.control_with_timeout_async(
+            "trace_live",
+            report,
+            sccache_timing::timeouts().native_trace_report(),
+        )
+        .await
     }
 
     pub(super) fn poll_input(&self, ticket: Ticket) -> Result<InputPoll> {
@@ -1406,7 +1416,7 @@ async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<
         let work = wait_for_worker_phase::<()>(
             (Instant::now() + Duration::from_secs(30), &check),
             phase,
-            std::future::pending(),
+            Box::pin(std::future::pending()),
         );
         let cancel = async {
             tokio::task::yield_now().await;
@@ -1420,7 +1430,7 @@ async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<
     let result = wait_for_worker_phase::<()>(
         (Instant::now() + Duration::from_millis(20), &|| Ok(())),
         "result publication",
-        std::future::pending(),
+        Box::pin(std::future::pending()),
     )
     .await;
     assert!(

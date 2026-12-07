@@ -35,7 +35,7 @@ pub struct ServerConnection {
 impl ServerConnection {
     /// Create a new connection using `stream`.
     pub fn new(conn: Box<dyn Connection>) -> io::Result<Self> {
-        conn.set_io_timeout(crate::server::activity::IPC_INACTIVITY_TIMEOUT)?;
+        conn.set_io_timeout(sccache_timing::timeouts().ipc_inactivity())?;
         let write_conn = conn.try_clone()?;
         Ok(Self {
             reader: BufReader::new(conn),
@@ -243,7 +243,7 @@ impl CompileObserver {
                     self.activity.outcome(crate::server::activity::TraceOutcome::Failed);
                 }
                 let _ = finish.send(());
-                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), report).await, Ok(Ok(()))) {
+                if !matches!(tokio::time::timeout(sccache_timing::timeouts().ipc_observer_report(), report).await, Ok(Ok(()))) {
                     log::warn!("final namespace compile observation unavailable");
                 }
                 result
@@ -252,7 +252,7 @@ impl CompileObserver {
     }
 
     async fn report(&self, mut finished: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
-        let interval = crate::server::activity::HEARTBEAT_INTERVAL;
+        let interval = sccache_timing::timeouts().ipc_heartbeat();
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -277,14 +277,13 @@ impl CompileObserver {
 }
 
 // Keep the previous five-second retry budget, now including connection time.
-const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Establish a bounded connection to an sccache server.
 /// # Errors
 /// The server could not be contacted or the connection could not be initialized.
 pub fn connect_to_server(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
     trace!("connect_to_server({addr})");
-    connect_with_timeout(addr, IPC_CONNECT_TIMEOUT)
+    connect_with_timeout(addr, sccache_timing::timeouts().ipc_connect())
 }
 
 fn connect_with_timeout(
@@ -299,7 +298,7 @@ fn connect_with_timeout(
 /// The server was not ready before the deadline, or a terminal error occurred.
 pub fn connect_with_retry(addr: &crate::net::SocketAddr) -> io::Result<ServerConnection> {
     trace!("connect_with_retry({addr})");
-    let deadline = Instant::now() + IPC_CONNECT_TIMEOUT;
+    let deadline = Instant::now() + sccache_timing::timeouts().ipc_connect();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match connect_with_timeout(addr, remaining) {

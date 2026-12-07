@@ -210,6 +210,7 @@ pub fn sccache_command() -> Command {
 #[must_use = "the returned configuration must be used to configure the test client"]
 pub fn sccache_client_cfg() -> sccache::config::FileConfig {
     sccache::config::FileConfig {
+        timeouts: None,
         dist: sccache::config::DistConfig {
             cluster: None,
             auth: sccache::config::DistAuth::default(), // dangerously_insecure
@@ -249,6 +250,7 @@ fn sccache_scheduler_cfg(
     cache_addr: SocketAddr,
 ) -> sccache::config::scheduler::Config {
     sccache::config::scheduler::Config {
+        timeouts: None,
         cas_codec: None,
         cluster_directory: root.join("cluster"),
         maintenance_drain_file: None,
@@ -292,6 +294,7 @@ fn sccache_server_cfg(
         .unwrap();
 
     sccache::config::server::Config {
+        timeouts: None,
         cas_codec: None,
         cluster: sccache_peer_identity::PeerConfig {
             directory: tmpdir.join(format!("worker-{}", server_addr.port())),
@@ -550,6 +553,7 @@ impl DistSystem {
         let handle = self.add_peer(&[], |worker, path| {
             use sccache::config::node::{NodeConfig, Submission};
             let node = NodeConfig {
+                timeouts: None,
                 submission: Some(Submission {
                     socket: socket.clone(),
                     config,

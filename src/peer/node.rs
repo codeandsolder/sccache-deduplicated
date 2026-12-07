@@ -55,6 +55,7 @@ fn compose_config(
 
 fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
+        timeouts,
         submission,
         worker,
         cas_codec,
@@ -65,6 +66,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         .as_ref()
         .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
     activation.finish()?;
+    sccache::config::configure_timeouts(timeouts.as_ref())?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     let stop = CancellationToken::new();

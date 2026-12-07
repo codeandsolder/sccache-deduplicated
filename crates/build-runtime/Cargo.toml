@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
 sccache-peer-identity = { path = "../peer-identity" }
+sccache-timing = { path = "../timing" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"

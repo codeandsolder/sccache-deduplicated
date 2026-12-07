@@ -36,6 +36,8 @@ impl Submission {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub submission: Option<Submission>,
     pub worker: Option<server::Config>,
     pub cas_codec: Option<PathBuf>,
@@ -58,6 +60,14 @@ impl NodeConfig {
         mut worker: server::Config,
         trace_source: Option<TraceSource>,
     ) -> Result<Self> {
+        let client_timeouts = submission.config.timeouts.take();
+        let worker_timeouts = worker.timeouts.take();
+        anyhow::ensure!(
+            client_timeouts.is_none()
+                || worker_timeouts.is_none()
+                || client_timeouts == worker_timeouts,
+            "submission and worker specify different process timeout policies; set them at node scope"
+        );
         let client_codec = submission.config.dist.cas_codec.take();
         let worker_codec = worker.cas_codec.take();
         anyhow::ensure!(
@@ -84,6 +94,7 @@ impl NodeConfig {
             }
         };
         let node = Self {
+            timeouts: client_timeouts.or(worker_timeouts),
             submission: Some(submission),
             worker: Some(worker),
             cas_codec: client_codec.or(worker_codec),
@@ -108,6 +119,7 @@ impl NodeConfig {
     /// # Errors
     /// Invalid or incompatible capability settings.
     pub fn validate(&self) -> Result<()> {
+        super::validate_timeouts(self.timeouts.as_ref())?;
         anyhow::ensure!(
             self.submission.is_some() || self.worker.is_some(),
             "node must enable submission or worker capability"
@@ -115,15 +127,17 @@ impl NodeConfig {
         if let Some(submission) = &self.submission {
             submission.clone().into_config()?;
             anyhow::ensure!(
-                submission.config.traces.is_none() && submission.config.dist.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not submission scope"
+                submission.config.traces.is_none()
+                    && submission.config.dist.cas_codec.is_none()
+                    && submission.config.timeouts.is_none(),
+                "configure traces, CAS codec and timeouts at node scope, not submission scope"
             );
         }
         if let Some(worker) = &self.worker {
             worker.validate_native_store()?;
             anyhow::ensure!(
-                worker.traces.is_none() && worker.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not worker scope"
+                worker.traces.is_none() && worker.cas_codec.is_none() && worker.timeouts.is_none(),
+                "configure traces, CAS codec and timeouts at node scope, not worker scope"
             );
         }
         if let (Some(submission), Some(worker)) = (&self.submission, &self.worker) {

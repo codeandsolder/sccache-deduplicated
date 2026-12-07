@@ -12,7 +12,6 @@ use std::{
 
 pub(super) const SCALE: u64 = 1_000_000;
 pub(super) const LIMIT: usize = 4096;
-pub(super) const TTL: Duration = Duration::from_hours(1);
 
 pub(super) type Key = (ServerId, ContentId);
 
@@ -56,7 +55,9 @@ impl DeliveryHistory {
             seen: now,
         };
         if let Some(sample) = self.samples.get_mut(&key) {
-            *sample = if now.saturating_duration_since(sample.seen) >= TTL {
+            *sample = if now.saturating_duration_since(sample.seen)
+                >= sccache_timing::timeouts().scheduler_delivery_sample_lifetime()
+            {
                 measured
             } else {
                 Sample {
@@ -84,7 +85,10 @@ impl DeliveryHistory {
     fn predict(&self, key: Key, now: Instant) -> u64 {
         self.samples
             .get(&key)
-            .filter(|sample| now.saturating_duration_since(sample.seen) < TTL)
+            .filter(|sample| {
+                now.saturating_duration_since(sample.seen)
+                    < sccache_timing::timeouts().scheduler_delivery_sample_lifetime()
+            })
             .map_or(SCALE, |sample| {
                 blend(SCALE, sample.remote, sample.count.min(4))
             })
@@ -145,7 +149,11 @@ mod tests {
         assert_eq!(book.delivery_fraction(requester, all, now), SCALE);
         assert_eq!(book.delivery_fraction(other, final_only, now), SCALE);
         assert_eq!(
-            book.delivery_fraction(requester, final_only, now + TTL),
+            book.delivery_fraction(
+                requester,
+                final_only,
+                now + sccache_timing::timeouts().scheduler_delivery_sample_lifetime()
+            ),
             SCALE
         );
         assert_eq!(

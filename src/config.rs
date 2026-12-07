@@ -489,6 +489,7 @@ pub struct SharedDaemonConfig {
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub dist: DistConfig,
     pub server_startup_timeout_ms: Option<u64>,
     /// Base directories to strip from paths for cache key computation.
@@ -666,8 +667,26 @@ fn config_file_with_environment(
     Ok(dirs.config_dir().join(leaf))
 }
 
+/// Validate explicit process-wide timeout overrides.
+fn validate_timeouts(policy: Option<&sccache_timing::Timeouts>) -> Result<()> {
+    if let Some(policy) = policy {
+        policy
+            .validate()
+            .map_err(|key| anyhow::anyhow!("invalid timeout configuration: {key}"))?;
+    }
+    Ok(())
+}
+
+/// Install this process's timeout configuration before constructing services.
+/// # Errors
+/// Invalid or conflicting timeout policies are rejected.
+pub fn configure_timeouts(policy: Option<&sccache_timing::Timeouts>) -> Result<()> {
+    sccache_timing::install(policy.cloned().unwrap_or_default()).map_err(anyhow::Error::msg)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub dist: DistConfig,
     pub server_startup_timeout: Option<std::time::Duration>,
     /// Base directory (or directories) to strip from paths for cache key computation.
@@ -712,6 +731,7 @@ impl Config {
 
     fn from_env_and_file_configs(env_conf: EnvConfig, file_conf: FileConfig) -> Result<Self> {
         let FileConfig {
+            timeouts,
             dist,
             server_startup_timeout_ms,
             basedirs: file_basedirs,
@@ -722,6 +742,7 @@ impl Config {
             connection_limits,
             traces,
         } = file_conf;
+        validate_timeouts(timeouts.as_ref())?;
         compile_limits.validate()?;
         compiler_aliases.validate()?;
 
@@ -813,6 +834,7 @@ impl Config {
         }
 
         Ok(Self {
+            timeouts,
             dist,
             server_startup_timeout,
             basedirs,
@@ -1075,7 +1097,8 @@ pub mod scheduler {
                 max_tree_bytes: self.max_tree_bytes,
                 max_tree_blobs: self.max_tree_blobs,
                 max_manifest_cache_bytes: self.max_metadata_bytes,
-                peer_discovery_timeout: std::time::Duration::from_millis(25)
+                peer_discovery_timeout: sccache_timing::timeouts()
+                    .scheduler_peer_discovery()
                     .min(std::time::Duration::from_secs(self.idle_timeout_secs)),
             };
             limits.validate()?;
@@ -1096,6 +1119,8 @@ pub mod scheduler {
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Config {
+        #[serde(default)]
+        pub timeouts: Option<sccache_timing::Timeouts>,
         pub cluster_directory: PathBuf,
         pub dashboard: Option<DashboardConfig>,
         pub public_addr: SocketAddr,
@@ -1122,6 +1147,7 @@ pub mod scheduler {
     }
 
     fn validate(config: &Config) -> Result<()> {
+        super::validate_timeouts(config.timeouts.as_ref())?;
         if config
             .maintenance_drain_file
             .as_deref()
@@ -1400,6 +1426,8 @@ pub mod server {
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct Config {
+        #[serde(default)]
+        pub timeouts: Option<sccache_timing::Timeouts>,
         pub cluster: sccache_peer_identity::PeerConfig,
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
@@ -1414,6 +1442,7 @@ pub mod server {
 
     impl Config {
         pub(super) fn validate_native_store(&self) -> Result<()> {
+            super::validate_timeouts(self.timeouts.as_ref())?;
             super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             let native = &self.native_worker;
             native.validate_execution()?;
@@ -1803,6 +1832,7 @@ token = "secrettoken"
     assert_eq!(
         file_config,
         FileConfig {
+            timeouts: None,
             dist: DistConfig {
                 cluster: None,
                 auth: DistAuth::Token {
