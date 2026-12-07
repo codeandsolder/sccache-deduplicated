@@ -1184,7 +1184,14 @@ async fn admit_response(
                             .to_string(),
                     );
                     span.attribute("sccache.admission_reason", decision.reason().name().into());
-                    if let Some(evidence) = decision.owner_miss() {
+                    if let Some((result, evidence)) = decision.owner_miss() {
+                        span.attribute(
+                            "sccache.previous_result_id",
+                            crate::build_runtime::ContentId(result.0).to_hex(),
+                        );
+                        if let Some(worker) = evidence.preferred_worker {
+                            span.attribute("sccache.owner_preferred_worker", worker.to_string());
+                        }
                         for (name, count) in [
                             ("sccache.owner_live_workers", evidence.live_workers),
                             ("sccache.owner_missing_content", evidence.missing_content),

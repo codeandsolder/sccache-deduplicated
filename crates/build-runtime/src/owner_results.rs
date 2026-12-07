@@ -83,8 +83,9 @@ impl OwnerCompilePermit {
     }
 
     #[must_use = "owner miss evidence distinguishes unavailable content from failed probes"]
-    pub fn take_owner_miss(&mut self) -> Option<OwnerMissEvidence> {
-        self.owner_miss.take().map(|evidence| *evidence)
+    pub fn take_owner_miss(&mut self) -> Option<(ResultId, OwnerMissEvidence)> {
+        self.previous
+            .zip(self.owner_miss.take().map(|evidence| *evidence))
     }
 
     /// Adaptive recomputation is restricted to the worker in the comparison.
@@ -423,6 +424,8 @@ mod tests {
     async fn assert_disconnected_owner_miss(
         results: &OwnerResults,
         fingerprint: ActionFingerprint,
+        previous: ResultId,
+        preferred: PeerId,
     ) -> Result<()> {
         let OwnerAdmission::Compile(mut permit) =
             results.admit(None, fingerprint, ActionMode::Reuse).await?
@@ -432,10 +435,14 @@ mod tests {
         assert_eq!(permit.reason(), CompileReason::OwnerUnavailable);
         assert_eq!(
             permit.take_owner_miss(),
-            Some(OwnerMissEvidence {
-                preferred_live: Some(false),
-                ..OwnerMissEvidence::default()
-            })
+            Some((
+                previous,
+                OwnerMissEvidence {
+                    preferred_worker: Some(preferred),
+                    preferred_live: Some(false),
+                    ..OwnerMissEvidence::default()
+                }
+            ))
         );
         drop(permit);
         Ok(())
@@ -532,7 +539,7 @@ mod tests {
         assert!(
             matches!(results.lookup(key).await?, OwnerLookup::Unavailable { previous: id, .. } if id == replacement.id()?)
         );
-        assert_disconnected_owner_miss(&results, fingerprint).await?;
+        assert_disconnected_owner_miss(&results, fingerprint, replacement.id()?, b).await?;
         assert_eq!(results.stats()?.entries, 1);
         assert_eq!(std::fs::read_dir(scheduler)?.count(), 1);
         Ok(())

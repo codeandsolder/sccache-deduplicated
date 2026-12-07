@@ -95,6 +95,12 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
         },
         vec![],
     )?;
+    let result = store
+        .lookup(newer)?
+        .context("missing newer result")?
+        .manifest()
+        .id()?;
+    let mut evictions = Vec::new();
     // Simulate physical pressure which is relieved by reclaiming the newer
     // action, not by assuming its logical length equals reclaimed disk space.
     let report = store.reclaim(
@@ -108,9 +114,17 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
                 250
             })
         },
+        |event| evictions.push(event),
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(report.minimum_satisfied);
+    assert_eq!(
+        evictions,
+        vec![EvictionObservation {
+            target: EvictionTarget::Action(newer, result),
+            unreferenced_logical_bytes: 5,
+        }]
+    );
     assert!(store.lookup(newer)?.is_none());
     assert!(store.lookup(old)?.is_some());
     assert!(store.lookup_tree(root)?.is_some());
@@ -126,7 +140,13 @@ fn unreclaimable_space_rejects_admission_and_work_is_bounded() -> Result<()> {
     let new = publish(&store, "new")?;
     let mut p = policy();
     p.max_evictions_per_pass = 1;
-    let report = store.reclaim(p, || Ok(forecast(50)), incoming_forecast(50), || Ok(10))?;
+    let report = store.reclaim(
+        p,
+        || Ok(forecast(50)),
+        incoming_forecast(50),
+        || Ok(10),
+        |_| {},
+    )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(!report.minimum_satisfied);
     assert!(store.lookup(old)?.is_none());
@@ -183,6 +203,7 @@ fn reuse_favors_a_hot_root_over_a_newer_cold_root() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(store.lookup(hot)?.is_some());
@@ -296,6 +317,7 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 1);
     assert!(store.lookup(hot)?.is_some());
@@ -331,6 +353,7 @@ fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
@@ -358,6 +381,7 @@ fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 0);
     assert!(!report.minimum_satisfied);
@@ -367,6 +391,7 @@ fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.resident_bytes, 0);
@@ -1025,6 +1050,7 @@ fn maintenance_replenishes_headroom_before_admission_pressure() -> Result<()> {
         || Ok(forecast(0)),
         incoming_forecast(1),
         || Ok(100_000),
+        |_| {},
     )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
@@ -1044,25 +1070,49 @@ fn productive_reclamation_accelerates_as_the_buffer_fills_and_stalls_back_off() 
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
 
-    let moderate = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(160))?;
+    let moderate = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(160),
+        |_| {},
+    )?;
     assert_eq!(moderate.evicted_roots, 1);
     assert!(moderate.minimum_satisfied);
     assert!(!moderate.target_satisfied);
     assert_eq!(moderate.next_pass_after, Duration::from_millis(525));
 
-    let urgent = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(110))?;
+    let urgent = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(110),
+        |_| {},
+    )?;
     assert_eq!(urgent.evicted_roots, 1);
     assert!(urgent.minimum_satisfied);
     assert!(!urgent.target_satisfied);
     assert_eq!(urgent.next_pass_after, URGENT_MAINTENANCE);
 
-    let stalled = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(90))?;
+    let stalled = store.reclaim(
+        limit,
+        || Ok(forecast(10)),
+        incoming_forecast(0),
+        || Ok(90),
+        |_| {},
+    )?;
     assert_eq!(stalled.evicted_roots, 0);
     assert!(!stalled.minimum_satisfied);
     assert_eq!(stalled.next_pass_after, IDLE_MAINTENANCE);
     assert!(store.lookup(pinned)?.is_some());
 
-    let healthy = store.reclaim(limit, || Ok(forecast(0)), incoming_forecast(0), || Ok(200))?;
+    let healthy = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(200),
+        |_| {},
+    )?;
     assert!(healthy.target_satisfied);
     assert_eq!(healthy.next_pass_after, IDLE_MAINTENANCE);
     Ok(())
@@ -1161,6 +1211,7 @@ fn quota_only_policy_retains_logical_content_until_physical_pressure() -> Result
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
+        |_| {},
     )?;
     assert_eq!(report.evicted_roots, 0);
     assert_eq!(store.stats()?.actions, 3);

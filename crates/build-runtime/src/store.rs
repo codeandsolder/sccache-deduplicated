@@ -2888,8 +2888,8 @@ mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
 pub use space::{
-    CacheAnalyticsSampler, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
-    StageSpaceTooLarge,
+    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, SpaceReport, SpaceStatus,
+    StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
 };
 mod audit;
 mod seed;

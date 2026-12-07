@@ -58,10 +58,18 @@ impl Root {
     }
 }
 
+/// Identity of a root removed by committed space reclamation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EvictionTarget {
+pub enum EvictionTarget {
     Action(ActionKey, ResultId),
     Tree(TreeId),
+}
+
+/// A committed root removal, not a claim that every referenced blob was deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictionObservation {
+    pub target: EvictionTarget,
+    pub unreferenced_logical_bytes: u64,
 }
 
 impl EvictionTarget {
@@ -372,6 +380,19 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for filesystem, index or synchronization failure.
     pub fn maintain_space(&self) -> Result<Option<SpaceReport>> {
+        self.maintain_space_observed(|_| {})
+    }
+
+    /// Observe committed root removals before garbage collection. The callback
+    /// runs with the maintenance pass reserved, but without the mutation lock.
+    /// Keep it nonblocking and do not call maintenance recursively.
+    ///
+    /// # Errors
+    /// Returns an error for filesystem, index or synchronization failure.
+    pub fn maintain_space_observed(
+        &self,
+        observe_eviction: impl FnMut(EvictionObservation),
+    ) -> Result<Option<SpaceReport>> {
         let _maintenance = match self.inner.space_maintenance.try_lock() {
             Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -408,6 +429,7 @@ impl NativeStore {
             },
             incoming,
             || self.available_bytes(),
+            observe_eviction,
         )
         .map(Some)
     }
@@ -418,6 +440,7 @@ impl NativeStore {
         mut reservations: impl FnMut() -> Result<SpaceCharges>,
         incoming: SpaceDemand,
         mut available: impl FnMut() -> Result<u64>,
+        mut observe_eviction: impl FnMut(EvictionObservation),
     ) -> Result<SpaceReport> {
         // A forecast consumes filesystem headroom only. A verified,
         // admitted publication consumes resident headroom only: its staging
@@ -462,7 +485,14 @@ impl NativeStore {
                 if !needs_reclaim(free, resident, charges)? {
                     break;
                 }
-                if matches!(candidate.evict(self)?, Eviction::Removed { .. }) {
+                if let Eviction::Removed {
+                    unreferenced_logical_bytes,
+                } = candidate.evict(self)?
+                {
+                    observe_eviction(EvictionObservation {
+                        target: candidate,
+                        unreferenced_logical_bytes,
+                    });
                     evicted_roots += 1;
                     progress = true;
                     self.collect_garbage(policy.gc_batch)?;
