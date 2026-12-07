@@ -118,18 +118,38 @@ mod tests {
 
     #[test]
     fn typed_crate_and_extern_roles_are_not_filename_guesses() -> Result<()> {
-        let ordinary = provenance_roles(&spec(&[
+        let mut declaration = spec(&[
             "--crate-type=rlib",
             "--emit=link,metadata",
             "--extern",
             "dep=/target/dep.rlib",
+            "--extern=relative=deps/relative.rmeta",
+            "--extern",
+            "pathless",
             "src/lib.rs",
-        ])?);
-        assert_eq!(ordinary.outputs.len(), 2);
-        assert!(
-            ordinary
-                .externs
-                .contains(&BuildPath::new(b"/target/dep.rlib".to_vec())?)
+        ])?;
+        declaration.outputs.insert(
+            "not-a-library.rlib".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/target/generated".to_vec())?,
+                required: true,
+                kind: OutputKind::GeneratedFiles,
+            },
+        );
+        let ordinary = provenance_roles(&declaration);
+        assert_eq!(
+            ordinary.outputs,
+            BTreeMap::from([
+                ("libfixture.rlib".into(), ArtifactRole::OrdinaryRustLibrary),
+                ("libfixture.rmeta".into(), ArtifactRole::OrdinaryRustLibrary),
+            ])
+        );
+        assert_eq!(
+            ordinary.externs,
+            BTreeSet::from([
+                BuildPath::new(b"/target/dep.rlib".to_vec())?,
+                BuildPath::new(b"/build/deps/relative.rmeta".to_vec())?,
+            ])
         );
         for args in [
             &["--crate-type=proc-macro", "src/lib.rs"][..],

@@ -21,15 +21,30 @@ pub(crate) fn new_http_client_builder() -> wreq::ClientBuilder {
 }
 
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
-struct IoRuntime {
-    handle: tokio::runtime::Handle,
-    // Short-lived CLI and standalone role processes lazily own their network
-    // runtime here. A composed node owns its runtime in its supervisor.
-    _owner: Option<tokio::runtime::Runtime>,
+enum IoRuntime {
+    // Standalone processes own their reactor; combined nodes borrow theirs
+    // from the supervisor, which remains responsible for shutdown.
+    Owned(tokio::runtime::Runtime),
+    #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+    Shared(tokio::runtime::Handle),
 }
 
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
 static IO_RUNTIME: std::sync::OnceLock<std::io::Result<IoRuntime>> = std::sync::OnceLock::new();
+
+// Observation must neither start an unused reactor nor report the node's
+// shared runtime a second time: the supervisor already registers it.
+#[cfg(all(
+    feature = "direct-metrics",
+    any(feature = "dist-server", feature = "dist-client")
+))]
+pub(crate) fn io_runtime_metrics() -> Option<tokio::runtime::RuntimeMetrics> {
+    match IO_RUNTIME.get()?.as_ref().ok()? {
+        IoRuntime::Owned(runtime) => Some(runtime.metrics()),
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        IoRuntime::Shared(_) => None,
+    }
+}
 
 /// Shared asynchronous network reactor for synchronous compiler/storage callers.
 /// Use only at synchronous boundaries; async callers await requests directly.
@@ -44,13 +59,14 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
                 .thread_name("sccache-http-io")
                 .enable_all()
                 .build()?;
-            Ok(IoRuntime {
-                handle: runtime.handle().clone(),
-                _owner: Some(runtime),
-            })
+            Ok(IoRuntime::Owned(runtime))
         })
         .as_ref()
-        .map(|runtime| &runtime.handle)
+        .map(|runtime| match runtime {
+            IoRuntime::Owned(runtime) => runtime.handle(),
+            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+            IoRuntime::Shared(handle) => handle,
+        })
         .map_err(|error| anyhow!("initialize HTTP runtime: {error}"))
 }
 
@@ -77,10 +93,7 @@ pub fn initialize_node_runtime(
         .enable_all()
         .build()?;
     IO_RUNTIME
-        .set(Ok(IoRuntime {
-            handle: runtime.handle().clone(),
-            _owner: None,
-        }))
+        .set(Ok(IoRuntime::Shared(runtime.handle().clone())))
         .map_err(|_| anyhow!("node runtime already initialized"))?;
     Ok(runtime)
 }

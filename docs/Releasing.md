@@ -1,9 +1,11 @@
 # Native release process
 
 Ordinary main commits and pull requests run strict lint, host/Windows checks,
-duplicate-code checks and the uninstrumented routine Linux unit-test gate.
-Real distributed compiler, ignored, browser and expensive integration tests
-run only during explicit release qualification. Neither gate collects coverage.
+duplicate-code checks and the uninstrumented routine Linux test gate. A small
+allowlist of real compiler, process-discovery, sandbox, FUSE and authenticated
+worker-execution contracts also runs from the same routine test binaries. Full distributed compiler, browser and
+expensive integration tests run during explicit release qualification. Neither
+gate collects coverage.
 Publish an exact CI-verified main revision using the repository's workflow:
 
 ```sh
@@ -20,7 +22,9 @@ final-target fat LTO using the retained dependency intermediates. Dashboard
 WASM is built only once. The Ubuntu 26.04 execution runner runs the archived
 test graph against the same production browser assets without recompiling
 the application. The same extracted harness then smoke-tests both final LTO
-executables, including real distributed assembler execution and cache reuse.
+executables, checking CLI identity, one real distributed assembler execution
+and verified cache replay. The full assembler contract is executed once in
+the archived integration suite, not repeated for each final executable.
 Publication requires both the build and execution jobs to
 pass and verifies the embedded source revision, ABI, capabilities and asset
 generation before publishing an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
@@ -94,3 +98,31 @@ qualify the same split service as root first. Do not change scheduler-owned
 directories or guess paths from a different host. The activation script
 rejects a non-root split worker instead of performing a recursive chown.
 Submission-only hosts do not require this dual-role migration.
+
+## Native performance contracts
+
+The [native performance workflow](../.github/workflows/benchmarks.yml) is
+independent of release publication and routine PR qualification. It runs
+weekly on main and can also compare the selected workflow revision against
+an explicitly supplied full baseline SHA. Both revisions must use the same
+pinned Rust toolchain and release profile. The scheduled run compares the
+previous first-parent commit; on a toolchain transition it measures the same
+revision twice as a noise control.
+
+Only the `sccache-build` library test binary is built per revision, using
+managed sccache and the existing optimized `release-shared` profile. The
+explicit workload inventory in `scripts/native-performance-cases.txt`
+includes prepared tree composition, result validation, CAS publication and
+metadata contention, package lookup, and directory pagination. The driver
+requires every case to exist in both binaries and to pass its correctness
+assertions, then executes them serially with alternating revision order.
+
+The workflow summary contains the median of three process wall/CPU samples
+per workload and revision. The retained artifact includes exact commits,
+toolchain, target, runner CPU/filesystem, profile, per-sample TSV and the
+workload-specific native metrics. Process timings include fixture setup;
+use the inner workload measurements when attributing a regression. Timing
+noise is not a CI failure threshold, and the synthetic workloads are not a
+substitute for fleet measurements. Workloads requiring a real ZFS pool,
+FUSE or an external compiler fleet remain separately qualified on suitable
+hosts. No CodSpeed service or additional profiling dependency is required.

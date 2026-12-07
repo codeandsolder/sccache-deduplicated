@@ -1311,6 +1311,47 @@ fn assembler_package_fixtures(
     Ok(packages)
 }
 
+// The full assembler contract also covers reconstruction, transport recipes,
+// refresh, selective delivery and failure. Final-link qualification needs
+// only an actual worker execution and verified replay through each binary.
+#[test]
+#[ignore = "final executable smoke; requires Linux Bubblewrap, GNU assembler and ldd"]
+fn native_final_binary_smoke() -> Result<()> {
+    unified_peer_cli_has_matching_identity_and_commands()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let (source, input, include) = native_test_assembler_inputs(root)?;
+    let reference = root.join("reference.o");
+    let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let inputs = [root_tree, source_tree];
+    let delivered = root.join("delivered.o");
+    let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let expected = fs::read(reference)?;
+    let first = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
+    assert!(first.output.status.success());
+    assert_eq!(fs::read(&delivered)?, expected);
+    let manifest = first.manifest.context("missing successful worker result")?;
+    fs::remove_file(&delivered)?;
+    let hit = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(hit.source, NativeBuildSource::Hit);
+    assert!(hit.output.status.success());
+    assert_eq!(hit.manifest.as_ref(), Some(&manifest));
+    assert_eq!(fs::read(&delivered)?, expected);
+    drop(client);
+    fleet.finish()?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()> {
@@ -4264,6 +4305,10 @@ fn native_staged_linker_runtime() -> Result<()> {
             "linker plugin transitive runtime closure",
             native_linker_plugin_transitive_runtime_closure,
         ),
+        (
+            "GCC LTO subprocess closure",
+            native_gcc_lto_subprocess_closure,
+        ),
     ])
 }
 
@@ -4676,6 +4721,128 @@ fn native_linker_plugin_transitive_runtime_closure(
     Ok(())
 }
 
+/// GCC's linker plugin must discover its late compiler subprocesses even
+/// when only the archive contents (not the link flags) request LTO.
+fn gcc_lto_link_and_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    executable: &str,
+) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let path = cwd.join(executable);
+    let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
+    assert_eq!(origin, "worker");
+    assert!(Command::new(&path).status()?.success());
+    let bytes = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(fs::read(&path)?, bytes);
+    assert!(Command::new(&path).status()?.success());
+    Ok(())
+}
+
+fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("main.c"),
+        b"extern int answer(void); int main(void) { return answer() == 42 ? 0 : 1; }\n",
+    )?;
+    fs::write(cwd.join("value.c"), b"int answer(void) { return 42; }\n")?;
+    for (source, object) in [("main.c", "main.o"), ("value.c", "value.o")] {
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                source,
+                "-o",
+                object,
+            ],
+            None,
+        )?;
+    }
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-flto=auto",
+            "main.o",
+            "value.o",
+            "-o",
+            "object-link",
+        ],
+        "object-link",
+    )?;
+    // Only the archive member contains IR; the main object must not mask
+    // missing archive-member discovery.
+    fixture.run(gcc, &["-O2", "-c", "main.c", "-o", "native-main.o"], None)?;
+    for (mode, archive, executable) in [
+        ("rcs", "libvalue.a", "archive-link"),
+        ("rcsT", "libthin.a", "thin-link"),
+    ] {
+        ensure!(
+            Command::new("gcc-ar")
+                .args([mode, archive, "value.o"])
+                .current_dir(cwd)
+                .status()?
+                .success(),
+            "create GCC LTO archive"
+        );
+        gcc_lto_link_and_replay(
+            fixture,
+            &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
+            executable,
+        )?;
+    }
+    // A selected assembler is an execution dependency even though it
+    // appears only after the linker begins LTRANS, not in the link dry run.
+    fs::create_dir(cwd.join("helpers"))?;
+    std::os::unix::fs::symlink("/usr/bin/as", cwd.join("helpers/as"))?;
+    let args = [
+        "-Bhelpers/",
+        "-fuse-ld=bfd",
+        "-flto=2",
+        "-flto-partition=1to1",
+        "main.o",
+        "value.o",
+        "-o",
+        "selected-assembler",
+    ];
+    gcc_lto_link_and_replay(fixture, &args, "selected-assembler")?;
+    fs::remove_file(cwd.join("selected-assembler"))?;
+    fs::remove_file(cwd.join("helpers/as"))?;
+    std::os::unix::fs::symlink("/usr/bin/false", cwd.join("helpers/as"))?;
+    let rejected = fixture.run_raw(gcc, &args, None, |_| {})?;
+    assert!(
+        !rejected.status.success(),
+        "replaced LTRANS assembler was ignored"
+    );
+    assert!(!cwd.join("selected-assembler").exists());
+
+    // Source-to-executable jobs generate the IR inside the action.
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-O2",
+            "-flto",
+            "main.c",
+            "value.c",
+            "-o",
+            "compound",
+        ],
+        "compound",
+    )?;
+    Ok(())
+}
+
 /// The remote-only compiler contract must cover real build-script probes
 /// and driver link actions; silently treating them as local queries is invalid.
 /// Kbuild supplies explicit, independent output destinations and deliberately
@@ -4732,7 +4899,8 @@ fn verify_kbuild_output_replay(
 fn write_kbuild_macros(cwd: &Path) -> Result<()> {
     fs::write(
         cwd.join("macros.rs"),
-        r#"extern crate proc_macro;
+        r#"#[cfg(not(CONFIG_RUST = "y"))] compile_error!("missing final response-file configuration");
+        extern crate proc_macro;
         #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
         #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             proc_macro::TokenTree::Literal(proc_macro::Literal::string(
@@ -4744,12 +4912,19 @@ fn write_kbuild_macros(cwd: &Path) -> Result<()> {
 }
 
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::fmt::Write as _;
+
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
-    fs::write(
-        cwd.join("rustc_cfg"),
-        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-    )?;
+    // A real Kbuild config has tens of thousands of arguments. Keep
+    // the selected flag at the end so dropping/truncating the file cannot
+    // accidentally satisfy the compiler contract.
+    let mut config = String::new();
+    for index in 0..19_093 {
+        writeln!(&mut config, "--cfg=CONFIG_UNUSED_{index}")?;
+    }
+    config.push_str("--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n");
+    fs::write(cwd.join("rustc_cfg"), config)?;
     fs::write(
         cwd.join("core.rs"),
         "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
@@ -4950,6 +5125,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
         fs::create_dir_all(directory)?;
     }
     fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    fs::copy(fixture.cwd.join("rustc_cfg"), cwd.join("rustc_cfg"))?;
     let linker = format!(
         "-Clinker={}",
         fixture.root.join("linker-launchers/cc").display()
@@ -4973,6 +5149,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
             "--out-dir=../codegen",
             "--emit=dep-info=../artifacts/macros.d",
             "--emit=link=../artifacts/libmacros.so",
+            "@rustc_cfg",
             "macros.rs",
         ],
         &["../artifacts/macros.d", "../artifacts/libmacros.so"],

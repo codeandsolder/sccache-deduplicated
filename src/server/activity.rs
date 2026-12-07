@@ -1633,8 +1633,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn phase_context_survives_spawn_and_registration_cancels() -> anyhow::Result<()> {
+    #[tokio::test(start_paused = true)]
+    async fn phase_context_survives_spawn_and_registration_lifecycle() -> anyhow::Result<()> {
         let registry = Registry::default();
         let request = Compile {
             client_pid: std::process::id(),
@@ -1663,13 +1663,21 @@ mod tests {
             assert_eq!(first.activity.snapshot().compiler_children, 0);
         })
         .await;
-        let changed = lock(&first.activity.state).changed;
+        let before = first.activity.snapshot();
+        tokio::time::advance(Duration::from_secs(3)).await;
         scope(&first.activity, async { phase(Phase::CacheLookup) }).await;
-        assert_eq!(lock(&first.activity.state).changed, changed);
+        let after = first.activity.snapshot();
+        assert_eq!(after.phase_sequence, before.phase_sequence);
+        assert_eq!(after.phase_age_ms, before.phase_age_ms + 3000);
+        assert_eq!(after.trace.transitions, before.trace.transitions);
+        assert!(registry.cancel(&after.id));
+        assert!(first.activity.snapshot().cancellation_requested);
+        assert!(!second.activity.snapshot().cancellation_requested);
         let json = serde_json::to_string(&registry.snapshots())?;
         assert!(!json.contains("private argument") && !json.contains("secret"));
         drop(first);
-        assert_eq!(registry.snapshots().len(), 1);
+        assert_eq!(registry.snapshots(), [second.activity.snapshot()]);
+        assert!(!registry.cancel(&after.id));
         drop(second);
         assert_eq!(
             registry.snapshots(),

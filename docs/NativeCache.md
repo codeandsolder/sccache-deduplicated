@@ -196,6 +196,9 @@ exclusive action permit authorizes remote compilation. During refresh, readers
 may acquire the previous complete result until the new receipt commits.
 Input and package payloads also remain on peers. The scheduler retains
 only bounded manifests, references, receipts, and lease state.
+Verified tree metadata and its exact content closure are shared across local
+owner probes, ingress offers, input admission, placement and delivery. A
+receiving worker verifies the decoded manifest independently.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.
@@ -663,6 +666,14 @@ Changing Cargo output directories or irrelevant PATH/LD_LIBRARY_PATH entries
 does not change that contract. Actual changes in selected helpers or shared
 libraries remain inputs. Opaque compiler extensions retain exact execution
 identity; arbitrary loader injection is not automatically distributed.
+
+GCC driver links include the selected LTO wrapper and its deferred LTRANS
+compiler and assembler runtime when the linker can claim IR inputs, including
+ordinary and thin archives or IR generated in a compound compiler action.
+The actual driver search context determines these helpers and their ELF
+dependencies. Parallel LTRANS also retains its selected make and recipe
+runtime. Ordinary ELF inputs can prove the deferred compilation stage inactive
+without reading entire archive members.
 
 The dashboard's Cache hits tab includes durable counters of successful new-key
 reuse-mode publications whose artifacts match another known action, and the
