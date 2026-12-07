@@ -5611,14 +5611,18 @@ fn native_inline_assembler_literal_file_dependencies(
         cwd.join("literal.c"),
         br#"
 #define PART "." "incbin " "\"payload.bin\""
-asm(".section .rodata\n" PART "\n.text");
+#define ASSEMBLE(template) asm(template)
+#define UNUSED ASSEMBLE(".incbin \"missing.bin\"")
+ASSEMBLE(".section .rodata\n" PART "\n.text");
 int value;
 "#,
     )?;
     fs::write(
         cwd.join("literal.cc"),
         br#"
-asm(R"raw(.section .rodata
+#define ASSEMBLE(template) asm(template)
+#define UNUSED ASSEMBLE(".incbin \"missing.bin\"")
+ASSEMBLE(R"raw(.section .rodata
 .incbin "payload.bin"
 .text)raw");
 int value;
@@ -5632,7 +5636,7 @@ int value;
             for verbose in [false, true] {
                 let mut args = vec!["-c", source, "-o", "literal.o"];
                 if verbose {
-                    args.push("-v");
+                    args.extend(["-v", "-g3"]);
                 }
                 verify_inline_payload(fixture, compiler, &args)?;
             }

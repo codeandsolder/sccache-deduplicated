@@ -2816,6 +2816,67 @@ fn contains_assembler_file_directive(bytes: &[u8]) -> bool {
     !assembler_dependencies_in(bytes).is_empty()
 }
 
+// Preprocessing output may retain directives (notably macro definitions
+// with GCC -g3 or -dD). Their replacement lists are not executable C tokens.
+// Keep the original bytes for hashing and replay; skip them only for the
+// inline-assembly dependency scan.
+fn preprocessing_directive(bytes: &[u8], pos: usize) -> bool {
+    bytes.get(pos) == Some(&b'#')
+        && bytes[memchr::memrchr(b'\n', &bytes[..pos]).map_or(0, |end| end + 1)..pos]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+}
+
+fn skip_directive_literal(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+    if quote == b'"'
+        && let Some((_, _, end)) = c_raw_string(bytes, pos)
+    {
+        return end;
+    }
+    pos += 1;
+    while let Some(&byte) = bytes.get(pos) {
+        match byte {
+            b'\n' => return pos,
+            b'\\' => pos = (pos + 2).min(bytes.len()),
+            value if value == quote => return pos + 1,
+            _ => pos += 1,
+        }
+    }
+    pos
+}
+
+fn directive_line_continues(bytes: &[u8], newline: usize) -> bool {
+    let line = memchr::memrchr(b'\n', &bytes[..newline]).map_or(0, |end| end + 1);
+    bytes[line..newline].trim_ascii_end().ends_with(b"\\")
+}
+
+fn skip_preprocessing_directive(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start + 1;
+    while let Some(&byte) = bytes.get(pos) {
+        match byte {
+            b'\n' if directive_line_continues(bytes, pos) => pos += 1,
+            b'\n' => return pos + 1,
+            b'"' | b'\'' => pos = skip_directive_literal(bytes, pos, byte),
+            b'/' if bytes.get(pos + 1) == Some(&b'*') => {
+                pos = memchr::memmem::find(&bytes[pos + 2..], b"*/")
+                    .map_or(bytes.len(), |end| pos + end + 4);
+            }
+            b'/' if bytes.get(pos + 1) == Some(&b'/') => {
+                while let Some(end) = memchr::memchr(b'\n', &bytes[pos..]) {
+                    pos += end;
+                    if !directive_line_continues(bytes, pos) {
+                        return pos + 1;
+                    }
+                    pos += 1;
+                }
+                return bytes.len();
+            }
+            _ => pos += word_len(&bytes[pos..]).max(1),
+        }
+    }
+    pos
+}
+
 fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
@@ -2826,6 +2887,8 @@ fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
                 .map_or(bytes.len(), |end| pos + end + 4);
         } else if bytes.get(pos..pos + 2) == Some(b"//") {
             pos = memchr::memchr(b'\n', &bytes[pos + 2..]).map_or(bytes.len(), |end| pos + end + 2);
+        } else if preprocessing_directive(bytes, pos) {
+            pos = skip_preprocessing_directive(bytes, pos);
         } else {
             return pos;
         }
@@ -2889,6 +2952,9 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
             b'"' | b'\'' => pos = skip_c_quoted(bytes, pos, bytes[pos]),
             b'/' if bytes.get(pos + 1) == Some(&b'*') || bytes.get(pos + 1) == Some(&b'/') => {
                 pos = skip_c_space_and_comments(bytes, pos);
+            }
+            b'#' if preprocessing_directive(bytes, pos) => {
+                pos = skip_preprocessing_directive(bytes, pos);
             }
             b'(' => {
                 depth += 1;
@@ -3067,17 +3133,32 @@ fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, u
 /// Skip comments and literals before a potential assembly keyword.
 /// Return the first unexamined byte, which can be past the candidate.
 fn inline_assembly_code_before(bytes: &[u8], mut pos: usize, candidate: usize) -> usize {
+    let mut lexical = pos;
+    let mut directive = pos;
     while pos < candidate {
-        let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate]) else {
+        // Keep the next event of each kind rather than repeatedly scanning
+        // the remaining source for a distant (or absent) delimiter.
+        if lexical <= pos {
+            lexical = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate])
+                .map_or(candidate, |offset| pos + offset);
+        }
+        if directive <= pos {
+            directive = memchr::memchr(b'#', &bytes[pos..candidate])
+                .map_or(candidate, |offset| pos + offset);
+        }
+        let event = lexical.min(directive);
+        if event == candidate {
             return pos;
-        };
-        let event = pos + next;
+        }
         pos = match bytes[event] {
             b'\'' => word_at(bytes, pos, event)
                 .map_or_else(|| skip_c_quoted(bytes, event, b'\''), |word| word.end),
             b'"' => skip_c_quoted(bytes, event, b'"'),
             b'/' if matches!(bytes.get(event + 1), Some(b'*' | b'/')) => {
                 skip_c_space_and_comments(bytes, event)
+            }
+            b'#' if preprocessing_directive(bytes, event) => {
+                skip_preprocessing_directive(bytes, event)
             }
             _ => event + 1,
         };
@@ -5131,6 +5212,9 @@ mod test {
                 b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
                     pos = skip_c_space_and_comments(bytes, pos);
                 }
+                b'#' if preprocessing_directive(bytes, pos) => {
+                    pos = skip_preprocessing_directive(bytes, pos);
+                }
                 _ => {
                     let start = pos;
                     pos += word_len(&bytes[pos..]).max(1);
@@ -5285,6 +5369,68 @@ asm(".incbin \"payload.bin\"");
             inline_assembler_file_dependencies(&output.stdout, directory.path(), &[])?,
             vec![dependency],
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preprocessor_debug_macro_records_are_not_inline_assembly() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let dependency = directory.path().join("payload.bin");
+        fs::write(&dependency, b"external assembler data")?;
+        let included = directory.path().join("included.bin");
+        fs::write(&included, b"included assembler data")?;
+        fs::write(
+            directory.path().join("template.inc"),
+            b"\".incbin \\\"included.bin\\\"\"\n",
+        )?;
+        let source = directory.path().join("input.cc");
+        fs::write(
+            &source,
+            br#"
+#define REDIRECT(name, alias) name __asm__(#alias)
+#define ASSEMBLE(template) __asm__(template)
+#define UNUSED ASSEMBLE(".incbin \"absent.bin\"")
+#define MULTILINE(template) /* macro comment
+asm(not_code) */ ASSEMBLE(template)
+#define RAW R"raw(
+asm(not_code)
+)raw"
+extern int REDIRECT(function(), alias);
+const char *unused = RAW;
+#if ACTIVE
+MULTILINE(".incbin \"payload.bin\"");
+asm(
+#include "template.inc"
+);
+#else
+ASSEMBLE("nop");
+#endif
+"#,
+        )?;
+        for active in ["0", "1"] {
+            let output = process::Command::new("c++")
+                .args(["-std=c++17", "-E", "-g3", "-dD", "-CC"])
+                .arg(format!("-DACTIVE={active}"))
+                .arg(&source)
+                .output()?;
+            ensure!(output.status.success(), "C++ preprocessing failed");
+            assert!(
+                output
+                    .stdout
+                    .windows(b"#define ASSEMBLE".len())
+                    .any(|part| part == b"#define ASSEMBLE")
+            );
+            let dependencies =
+                inline_assembler_file_dependencies(&output.stdout, directory.path(), &[])?;
+            if active == "1" {
+                assert!(contains_inline_assembler_file_directive(&output.stdout));
+                assert_eq!(dependencies, [included.clone(), dependency.clone()]);
+            } else {
+                assert!(!contains_inline_assembler_file_directive(&output.stdout));
+                assert!(dependencies.is_empty());
+            }
+        }
         Ok(())
     }
 
