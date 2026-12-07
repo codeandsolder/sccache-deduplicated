@@ -117,6 +117,9 @@ pub struct RustBuildArgs {
     locked: bool,
     #[arg(short = 'j', long = "jobs", default_value = "64")]
     max_in_flight: NonZeroUsize,
+    /// Wait for complete libraries instead of pipelining immutable metadata.
+    #[arg(long)]
+    no_metadata_pipelining: bool,
     #[arg(long, default_value = "16")]
     source_jobs: NonZeroUsize,
     #[arg(last = true)]
@@ -151,6 +154,7 @@ impl RustBuildArgs {
             (self.doc, PlanFlag::DocOnly),
             (self.no_doc, PlanFlag::NoDoc),
             (self.no_deps, PlanFlag::NoDependencies),
+            (self.no_metadata_pipelining, PlanFlag::NoMetadataPipelining),
         ]
         .into_iter()
         .filter_map(|(enabled, flag)| enabled.then_some(flag))
@@ -930,15 +934,15 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index, artifact_ready| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        let completion =
-            build_plan::execute_node(&session, &node).with_context(|| node.label.clone())?;
+        let completion = build_plan::execute_node(&session, &node, artifact_ready)
+            .with_context(|| node.label.clone())?;
         planner.complete(index, completion)
     })?;
     Ok(0)

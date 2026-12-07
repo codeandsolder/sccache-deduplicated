@@ -413,5 +413,6 @@ fn pending_action(
         unavailable: BTreeSet::new(),
         origin: Arc::new(()),
         result: None,
+        early: super::early::EarlyPublications::default(),
     }))
 }
