@@ -34,7 +34,9 @@ sccache_wrapper_main() {
     local readiness_seconds=300
     local drain='/dev/shm/sccache-maintenance-drain'
     local fleet_guard='/etc/systemd/system/sccache-fleet-rollout-drain'
-    local drain_mtime now
+    local update_state=/etc/sccache/update-state/state
+    local resume_helper=/usr/local/libexec/sccache-resume
+    local generation build_work=0 whole_build=0
 
     if [[ "$mode" == compiler ]]; then
         # A strict compiler wrapper invoked by sccache itself is already
@@ -57,6 +59,8 @@ sccache_wrapper_main() {
                 user_service) user_service="$value" ;;
                 root_service) root_service="$value" ;;
                 readiness_seconds) readiness_seconds="$value" ;;
+                update_state) update_state="$value" ;;
+                rustup) rustup="$value" ;;
                 *) printf 'sccache: unknown wrapper setting %s\n' "$key" >&2; return 78 ;;
             esac
         done <"$configuration"
@@ -67,23 +71,33 @@ sccache_wrapper_main() {
     fi
     readiness_seconds=$((10#$readiness_seconds))
 
-    if [[ "$mode" == compiler || ${1:-} == --cargo-final || ${1:-} == --cargo-primary || ${1:-} == --native-rust || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
+    case "${1:-}" in
+        --cargo-final|--cargo-primary|--cargo-all|--native-rust) whole_build=1 ;;
+    esac
+    if (( whole_build )) || [[ "$mode" == compiler || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
+        build_work=1
+    fi
+    if (( build_work )); then
+        # Container attempts pin the binary inode and are restarted by the
+        # host supervisor. Never retry against that stale binary in-place.
+        if [[ -e /run/sccache-runtime-session ]]; then
+            [[ $(<"$update_state") == ready\ * ]] || return 75
+        else
+            local router_dir
+            router_dir=$(dirname -- "${BASH_SOURCE[0]}")
+            if [[ -x "$router_dir/sccache-resume" ]]; then resume_helper="$router_dir/sccache-resume"; fi
+            IFS= read -r generation < "$update_state" || return 78
+            if [[ $generation != ready\ * ]]; then
+                generation=$("$resume_helper" wait "$update_state") || return
+            fi
+        fi
         local deadline=$((SECONDS + readiness_seconds))
         while [[ -e "$drain" || -e "$fleet_guard" ]]; do
-            if [[ -e "$fleet_guard" ]]; then
-                if (( SECONDS >= deadline )); then
-                    printf 'sccache: coordinated fleet rollout in progress\n' >&2
-                    return 75
-                fi
-                sleep 0.1
-                continue
+            if (( SECONDS >= deadline )); then
+                printf 'sccache: coordinated fleet rollout in progress\n' >&2
+                return 75
             fi
-            drain_mtime="$(stat -c %Y "$drain" 2>/dev/null || printf '0')"
-            now="$(date +%s)"
-            if (( drain_mtime <= 0 || now - drain_mtime >= 900 )); then
-                break
-            fi
-            sleep 0.1
+            sleep .05
         done
     fi
 
@@ -114,8 +128,11 @@ sccache_wrapper_main() {
             *) printf 'sccache: invalid managed endpoint %s\n' "$endpoint" >&2; return 78 ;;
         esac
         # Do not wait for an explicitly requested administrative command.
-        if [[ "$mode" == compiler || ${1:-} == --cargo-final || ${1:-} == --cargo-primary || ${1:-} == --native-rust || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
-            sccache_wait_endpoint "$endpoint" "$service" "$readiness_seconds" || return "$?"
+        if (( build_work )); then
+            while ! sccache_wait_endpoint "$endpoint" "$service" "$readiness_seconds"; do
+                [[ ! -e /run/sccache-runtime-session && $(<"$update_state") != "$generation" ]] || return 75
+                generation=$("$resume_helper" wait "$update_state") || return
+            done
         fi
     fi
 
@@ -145,6 +162,11 @@ sccache_wrapper_main() {
                     ;;
             esac
         fi
+    fi
+    if (( build_work )) && [[ ! -e /run/sccache-runtime-session ]]; then
+        local policy=retry
+        if (( whole_build )); then policy=interrupt; fi
+        exec "$resume_helper" "$policy" "$update_state" -- "$binary" "${args[@]}"
     fi
     exec "$binary" "${args[@]}"
 }

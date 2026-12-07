@@ -14,11 +14,12 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - Canonical Rust inside sccache is fail-open: if the discovered cwd, output, source, extern, staticlib, or target-JSON path cannot be represented safely by the canonical map, that compilation uses ordinary sccache instead of failing the build.
 - The core compiler owns assembler dependency discovery, including literal `.incbin`/`.include`; there is no separate public-router regexp-based compiler policy. Unresolvable assembly inputs use the core safe fallback.
 - `sccache-cmake-launcher` avoids double wrapping strict launchers; explicit compiler aliases must be attested in the daemon configuration using the installed wrapper digest.
-- The maintenance-drain marker remains `/dev/shm/sccache-maintenance-drain`; a marker older than 15 minutes is ignored.
-- `sccache-release-update` validates release metadata against `sccache --capabilities` and requires `direct-metrics` by default, so a canonical rollout cannot silently remove production telemetry again.
-- The updater connects to the primary managed daemon over the default `SCCACHE_AUTOUPDATE_CLIENT_UDS` or, for TCP-managed nodes, `SCCACHE_AUTOUPDATE_CLIENT_PORT`; the selected endpoint is used consistently for restart readiness, stats, and smoke tests.
-- Verified same-protocol releases are applied immediately, including when local compiler clients or remote jobs are active. Existing requests may be interrupted and restarted. The local admission marker covers the client replacement only; once endpoints are ready it is removed before telemetry and distributed smoke checks. Worker-only updates do not gate clients. A stopped worker stays stopped.
-- Scheduler socket activation is stopped before the scheduler and restored afterward, including on rollback. The updater does not query distributed queue occupancy before restarting. A different or unknown installed protocol requires a coordinated migration even when the queue is empty. `sccache-release-update --plan-only` verifies the candidate and displays the restart decision without changing services.
+- Planned updates are deliberately disruptive. No compiler queue, retention group, host load or whole build lifetime is drained. The updater prepares and verifies the candidate, migrated configurations, assets, rollback snapshot and release receipt before changing the generation.
+- The root-owned file `/etc/sccache/update-state/state` contains `ready GENERATION` or `updating GENERATION`. Every cutover publishes a fresh generation atomically on every build origin. Managed runtime and direct Cargo/native-build supervisors terminate their old attempt, remove its container if applicable, and wait for the ready generation. Standalone compiler wrappers retry failed invocations only when the generation changed. Unrelated failures are propagated normally.
+- Restart reuses materialized target outputs and persistent worker CAS results. Build-scoped ephemeral intermediates and unpublished actions are reconstructed. An arbitrary command executed within a managed build runtime can be replayed; do not use that runtime for non-repeatable interactive operations. Processes started before the supervisor was installed, or outside managed entrypoints, cannot be transparently replayed.
+- The updater validates release capabilities, toolchain, ABI and checksums, requires the accepted rollout epoch, queues systemd stop before forcibly interrupting affected service cgroups, and replaces the binary and prepared configurations. It reopens admission immediately after readiness and durable receipt publication. Telemetry, dashboard HTTP verification and forced compilation smoke are post-commit diagnostics and cannot roll back a generation once unrelated work has resumed.
+- Distributed replacement is a coordinated fleet transaction. Every origin prepares the same release before any interruption, even if its own binary is already current. All generation markers close before service replacement; activation proceeds concurrently and all participants commit before origins reopen concurrently. An unfinished transaction or incompatible protocol is an explicit recovery/migration condition, never a reason to drain active builds.
+- The scheduler's optional quiescence endpoint is diagnostic/manual maintenance infrastructure, not an update prerequisite. The updater never waits for it.
 - The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v2` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
 - Peer logging uses the existing stderr/journal logger, with an explicit optional `--log-filter FILTER` argument. The ineffective `--syslog` flag is removed. Before installing a candidate advertising `peer-log-filter-v1`, remove `--syslog info` from managed peer ExecStart arguments and reload the unit definitions. This can be done without restarting the old process; it never successfully installed a second logger. The updater refuses obsolete arguments before stopping services.
 - Canonical bundles also carry a `rollout_epoch`. The updater requires it to match `SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH` (default `2`) before touching live binaries. Increment the release epoch for any change that needs coordinated host-side migration; old hosts then refuse the release until the migration is performed and their expected epoch is advanced. The separate `cache_epoch` records the persistent storage/identity generation and changes only for incompatible stored data; wire-only upgrades preserve the CAS and result catalog.
@@ -67,6 +68,53 @@ The live paths are:
 ```
 
 Install atomically as root after validating these repository copies. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
+
+## Generation-aware update provisioning
+
+Before enabling the new updater, provision the root-owned directory
+`/etc/sccache/update-state` (0755) and a regular root-owned state file (0644)
+containing `ready bootstrap` if no generation state exists. Never overwrite
+an existing updating state to force recovery. Install the matching
+`sccache-resume` as `/usr/local/libexec/sccache-resume` before installing the
+reviewed `sccache-client` router and `runtime/run` launcher. Install the
+router at both managed entrypoints, the runtime launcher as
+`/usr/local/bin/sccache-runtime`, `fleet/update` as
+`/usr/local/libexec/sccache-fleet-update`, and the matching
+`sccache-release-update` and `host-native-metadata` beside it. Preserve
+host-specific endpoint settings; the wrapper configuration accepts
+`rustup=/absolute/path/to/rustup` for the host toolchain selector.
+The immutable container bind-mounts the generation **directory**, not the
+state file or its old inode.
+
+Each participant needs a root-owned regular
+`/etc/sccache/release-update.conf` (0600 or 0644). Values are literal,
+not shell syntax. Populate the current authorized host settings, for example:
+
+```text
+EXPECTED_ROLLOUT_EPOCH=18
+EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-26
+NATIVE_BUNDLE_ROOT=/var/lib/sccache-native-bundles
+LIVE=/usr/local/libexec/sccache-bin/sccache
+CLIENT_UDS=/run/sccache-shared/sccache.sock
+CLIENT_PORT=
+SMOKE_RUSTC=/absolute/path/to/qualified/rustc
+VERIFY_DIST_SMOKE=1
+```
+
+This example is not a permanent epoch/toolchain prescription. Use the
+actual qualified release and the host's supported compiler. The file
+overrides existing service environment defaults and is read identically by
+the local and remote participant.
+
+On the designated controller only, install a root-owned inventory
+`/etc/sccache/fleet-update.conf` with exactly one scheduler and every build
+origin, one `scheduler HOST` or `origin HOST` per line. Use `local` for
+the controller itself, or root SSH aliases with noninteractive
+authentication. The existing update service then invokes the coordinator;
+do not enable independent release timers on the remaining nodes. Review
+and install the tooling on **all** origins before the first transaction.
+The initial installation cannot retroactively supervise builds already
+running under the old launcher.
 
 ## Service provisioning
 
