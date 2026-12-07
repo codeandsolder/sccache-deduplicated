@@ -735,11 +735,40 @@ mod tests {
         io::{Seek, SeekFrom},
     };
 
+    // Prepare all independent source trees before waiting for the real inode
+    // timestamp race window. Keep fresh-admission checks before that wait and
+    // mutation checks after it; no clock override or synthetic stat is needed.
     #[test]
-    fn shared_descriptor_memo_checks_scope_version_and_capacity() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
-        let other = dir.path().join("other");
+    fn mature_source_digest_contracts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope_version_capacity =
+            prepare_scope_version_capacity(root.path().join("scope_version_capacity"))?;
+        let batch_isolation = prepare_batch_isolation(root.path().join("batch_isolation"))?;
+        let provider_mutation = prepare_provider_mutation(root.path().join("provider_mutation"))?;
+        let invocation_observations =
+            prepare_invocation_observations(root.path().join("invocation_observations"))?;
+        let ordered_batches = prepare_ordered_batches(root.path().join("ordered_batches"))?;
+        let shared_observations =
+            prepare_shared_observations(root.path().join("shared_observations"))?;
+        let private_namespace = prepare_private_namespace(root.path().join("private_namespace"))?;
+        let version_invalidation =
+            prepare_version_invalidation(root.path().join("version_invalidation"))?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        scope_version_capacity().context("scope version capacity")?;
+        batch_isolation().context("batch isolation")?;
+        provider_mutation().context("provider mutation")?;
+        invocation_observations().context("invocation observations")?;
+        ordered_batches().context("ordered batches")?;
+        shared_observations().context("shared observations")?;
+        private_namespace().context("private namespace")?;
+        version_invalidation().context("version invalidation")?;
+        Ok(())
+    }
+
+    fn prepare_scope_version_capacity(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        let other = dir.join("other");
         fs::write(&path, b"version1")?;
         fs::write(&other, b"version2")?;
         let memo = DescriptorMemo::new(NonZeroUsize::MIN);
@@ -749,92 +778,92 @@ mod tests {
         let (probe, hit) = memo.probe(scope, &fresh)?;
         assert!(hit.is_none());
         memo.remember(&probe, &fresh, hash_descriptor(&fresh)?)?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let (file, _) = open_source(&path)?;
-        let (probe, hit) = memo.probe(scope, &file)?;
-        assert!(hit.is_none(), "fresh versions never seed later hits");
-        let expected = hash_descriptor(&file)?;
-        memo.remember(&probe, &file, expected)?;
-        let (second, _) = open_source(&path)?;
-        assert_eq!(memo.probe(scope, &second)?.1, Some(expected));
-        assert!(memo.probe(unrelated, &second)?.1.is_none());
-        let (other, _) = open_source(&other)?;
-        let (probe, hit) = memo.probe(scope, &other)?;
-        assert!(hit.is_none());
-        memo.remember(&probe, &other, hash_descriptor(&other)?)?;
-        assert!(memo.probe(scope, &second)?.1.is_none());
-        let (probe, _) = memo.probe(scope, &second)?;
-        fs::write(&path, b"modified")?;
-        assert!(memo.remember(&probe, &second, expected).is_err());
-        assert!(memo.probe(scope, &second)?.1.is_none());
-        Ok(())
+        Ok(move || {
+            let (file, _) = open_source(&path)?;
+            let (probe, hit) = memo.probe(scope, &file)?;
+            assert!(hit.is_none(), "fresh versions never seed later hits");
+            let expected = hash_descriptor(&file)?;
+            memo.remember(&probe, &file, expected)?;
+            let (second, _) = open_source(&path)?;
+            assert_eq!(memo.probe(scope, &second)?.1, Some(expected));
+            assert!(memo.probe(unrelated, &second)?.1.is_none());
+            let (other, _) = open_source(&other)?;
+            let (probe, hit) = memo.probe(scope, &other)?;
+            assert!(hit.is_none());
+            memo.remember(&probe, &other, hash_descriptor(&other)?)?;
+            assert!(memo.probe(scope, &second)?.1.is_none());
+            let (probe, _) = memo.probe(scope, &second)?;
+            fs::write(&path, b"modified")?;
+            assert!(memo.remember(&probe, &second, expected).is_err());
+            assert!(memo.probe(scope, &second)?.1.is_none());
+            Ok(())
+        })
     }
 
-    #[test]
-    fn descriptor_batch_isolates_invalid_files_and_preserves_scoped_hits() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
+    fn prepare_batch_isolation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"installed")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let fresh = dir.path().join("fresh");
-        fs::write(&fresh, b"new")?;
-        let memo = DescriptorMemo::default();
-        let scope = ContentId::of(b"scope");
-        let (file, _) = open_source(&path)?;
-        let (probe, _) = memo.probe(scope, &file)?;
-        let expected = hash_descriptor(&file)?;
-        memo.remember(&probe, &file, expected)?;
-        let files = [
-            File::open(&path)?,
-            File::open(dir.path())?,
-            File::open(&fresh)?,
-            File::open(&path)?,
-        ];
-        let mut batch = memo.probe_batch(scope, &files)?.into_iter();
-        assert_eq!(batch.next().context("missing hit")??.1, Some(expected));
-        assert!(batch.next().context("missing invalid descriptor")?.is_err());
-        assert_eq!(batch.next().context("missing fresh descriptor")??.1, None);
-        assert_eq!(
-            batch.next().context("missing repeated descriptor")??.1,
-            Some(expected)
-        );
-        assert!(batch.next().is_none());
-        let other = memo.probe_batch(ContentId::of(b"other"), &files[..1])?;
-        assert!(
-            other
-                .into_iter()
-                .next()
-                .context("missing scoped result")??
-                .1
-                .is_none()
-        );
-        Ok(())
+        Ok(move || {
+            let fresh = dir.join("fresh");
+            fs::write(&fresh, b"new")?;
+            let memo = DescriptorMemo::default();
+            let scope = ContentId::of(b"scope");
+            let (file, _) = open_source(&path)?;
+            let (probe, _) = memo.probe(scope, &file)?;
+            let expected = hash_descriptor(&file)?;
+            memo.remember(&probe, &file, expected)?;
+            let files = [
+                File::open(&path)?,
+                File::open(dir)?,
+                File::open(&fresh)?,
+                File::open(&path)?,
+            ];
+            let mut batch = memo.probe_batch(scope, &files)?.into_iter();
+            assert_eq!(batch.next().context("missing hit")??.1, Some(expected));
+            assert!(batch.next().context("missing invalid descriptor")?.is_err());
+            assert_eq!(batch.next().context("missing fresh descriptor")??.1, None);
+            assert_eq!(
+                batch.next().context("missing repeated descriptor")??.1,
+                Some(expected)
+            );
+            assert!(batch.next().is_none());
+            let other = memo.probe_batch(ContentId::of(b"other"), &files[..1])?;
+            assert!(
+                other
+                    .into_iter()
+                    .next()
+                    .context("missing scoped result")??
+                    .1
+                    .is_none()
+            );
+            Ok(())
+        })
     }
 
-    #[test]
-    fn installed_digest_rejects_mutation_during_provider_lookup() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
+    fn prepare_provider_mutation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"before")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let changed = path.clone();
-        let provider: DescriptorDigestProvider = Arc::new(move |_, _| {
-            fs::write(&changed, b"after!")?;
-            Ok(vec![BlobRef {
-                id: ContentId::of(b"before"),
-                size: 6,
-            }])
-        });
-        let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
-        assert!(cache.file_digest(&path).is_err());
-        Ok(())
+        Ok(move || {
+            let changed = path.clone();
+            let provider: DescriptorDigestProvider = Arc::new(move |_, _| {
+                fs::write(&changed, b"after!")?;
+                Ok(vec![BlobRef {
+                    id: ContentId::of(b"before"),
+                    size: 6,
+                }])
+            });
+            let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            assert!(cache.file_digest(&path).is_err());
+            Ok(())
+        })
     }
 
-    #[test]
-    fn invocation_observations_reuse_only_mature_unchanged_sources() -> Result<()> {
+    fn prepare_invocation_observations(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("source.rs");
+        fs::create_dir(&dir)?;
+        let path = dir.join("source.rs");
         fs::write(&path, b"before")?;
         let memo = InvocationDigests::default();
         let scope = InvocationDigests::SCOPE;
@@ -842,313 +871,313 @@ mod tests {
         let before = memo.digest_input(&identity)?;
         assert_eq!(before.id, ContentId::of(b"before"));
         assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        // A digest observed in the racy window cannot age into a valid hit.
-        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
-        let identity = PinnedInput::open(&path, true)?;
-        assert_eq!(memo.digest_input(&identity)?, before);
-        assert_eq!(memo.memo.probe(scope, identity.file())?.1, Some(before));
+        Ok(move || {
+            // A digest observed in the racy window cannot age into a valid hit.
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            let identity = PinnedInput::open(&path, true)?;
+            assert_eq!(memo.digest_input(&identity)?, before);
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, Some(before));
 
-        let map = || -> Result<MappedTree> {
-            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-            mapping.add_file(
-                TreePath::new(b"source.rs".to_vec())?,
-                path.clone(),
-                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
-            )?;
-            Ok(mapping)
-        };
-        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-        assert_eq!(observed.id(), map()?.prepare()?.id());
-        assert_eq!(memo.reuse(), (1, before.size));
-        let next = InvocationDigests::default();
-        assert_eq!(next.memo.probe(scope, identity.file())?.1, None);
-        let installed = SourceDigestCache::default();
-        assert_eq!(
-            installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
-            [before]
-        );
-        assert_eq!(next.memo.probe(scope, identity.file())?.1, Some(before));
-        assert_eq!(next.reuse(), (0, 0));
-        assert_eq!(
-            map()?
-                .prepare_with_references(&|_, _| Ok(None), Some(&next))?
-                .id(),
-            observed.id()
-        );
-        assert_eq!(next.reuse(), (1, before.size));
-        fs::write(&path, b"after!")?;
-        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
-        assert!(memo.digest_input(&identity).is_err());
-        let identity = PinnedInput::open(&path, true)?;
-        let after = memo.digest_input(&identity)?;
-        assert_eq!(after.id, ContentId::of(b"after!"));
-        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-        assert_eq!(observed.id(), map()?.prepare()?.id());
-        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
-        assert_eq!(memo.reuse(), (1, before.size));
-        Ok(())
+            let map = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+                mapping.add_file(
+                    TreePath::new(b"source.rs".to_vec())?,
+                    path.clone(),
+                    MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+                )?;
+                Ok(mapping)
+            };
+            let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+            assert_eq!(observed.id(), map()?.prepare()?.id());
+            assert_eq!(memo.reuse(), (1, before.size));
+            let next = InvocationDigests::default();
+            assert_eq!(next.memo.probe(scope, identity.file())?.1, None);
+            let installed = SourceDigestCache::default();
+            assert_eq!(
+                installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
+                [before]
+            );
+            assert_eq!(next.memo.probe(scope, identity.file())?.1, Some(before));
+            assert_eq!(next.reuse(), (0, 0));
+            assert_eq!(
+                map()?
+                    .prepare_with_references(&|_, _| Ok(None), Some(&next))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(next.reuse(), (1, before.size));
+            fs::write(&path, b"after!")?;
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            assert!(memo.digest_input(&identity).is_err());
+            let identity = PinnedInput::open(&path, true)?;
+            let after = memo.digest_input(&identity)?;
+            assert_eq!(after.id, ContentId::of(b"after!"));
+            let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+            assert_eq!(observed.id(), map()?.prepare()?.id());
+            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+            assert_eq!(memo.reuse(), (1, before.size));
+            Ok(())
+        })
     }
 
-    #[test]
-    fn installed_digest_batches_preserve_order_and_mapping_identity() -> Result<()> {
+    fn prepare_ordered_batches(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp};
-        let dir = tempfile::tempdir()?;
+        fs::create_dir(&dir)?;
         let paths = (0_u8..70)
             .map(|index| {
-                let path = dir.path().join(format!("tool-{index:03}"));
+                let path = dir.join(format!("tool-{index:03}"));
                 fs::write(&path, [index])?;
                 Ok(path)
             })
             .collect::<Result<Vec<_>>>()?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&batches);
-        let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
-            observed
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
-                .push(files.len());
-            (0..files.len()).map(resolve).collect()
-        });
-        let cache =
-            SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
-        let actual = cache.file_digests(&paths, None)?;
-        let expected = (0_u8..70)
-            .map(|index| BlobRef {
-                id: ContentId::of(&[index]),
-                size: 1,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(actual, expected);
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6]
-        );
-        assert_eq!(
-            cache.file_digests(
-                &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
-                None
-            )?,
-            [expected[69], expected[0], expected[69]]
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6]
-        );
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-        };
-        let mapping = || -> Result<MappedTree> {
-            let mut mapping = MappedTree::new(metadata);
-            for (index, path) in paths.iter().enumerate() {
-                mapping.add_file(
-                    TreePath::new(format!("tool-{index:03}").into_bytes())?,
-                    path.clone(),
-                    MappedMetadata::Normalize(metadata.modified),
-                )?;
-            }
-            Ok(mapping)
-        };
-        let fresh = SourceDigestCache::default().with_descriptor_provider(Some(provider));
-        assert_eq!(
-            mapping()?.prepare_with_cache(&fresh, None)?.id(),
-            mapping()?.prepare()?.id()
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6, 64, 6]
-        );
-        // Freshly rewritten, same-length bytes must be hashed instead of
-        // entering the mature descriptor memo or reusing the old digest.
-        fs::write(&paths[0], [255])?;
-        assert_eq!(
-            cache.file_digests(&paths[..2], None)?[0].id,
-            ContentId::of(&[255])
-        );
-        assert_eq!(
-            *batches
-                .lock()
-                .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
-            [64, 6, 64, 6]
-        );
-        Ok(())
+        Ok(move || {
+            let batches = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&batches);
+            let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                observed
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
+                    .push(files.len());
+                (0..files.len()).map(resolve).collect()
+            });
+            let cache =
+                SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
+            let actual = cache.file_digests(&paths, None)?;
+            let expected = (0_u8..70)
+                .map(|index| BlobRef {
+                    id: ContentId::of(&[index]),
+                    size: 1,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6]
+            );
+            assert_eq!(
+                cache.file_digests(
+                    &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
+                    None
+                )?,
+                [expected[69], expected[0], expected[69]]
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6]
+            );
+            let metadata = TreeMetadata {
+                mode: 0o755,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            };
+            let mapping = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(metadata);
+                for (index, path) in paths.iter().enumerate() {
+                    mapping.add_file(
+                        TreePath::new(format!("tool-{index:03}").into_bytes())?,
+                        path.clone(),
+                        MappedMetadata::Normalize(metadata.modified),
+                    )?;
+                }
+                Ok(mapping)
+            };
+            let fresh = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            assert_eq!(
+                mapping()?.prepare_with_cache(&fresh, None)?.id(),
+                mapping()?.prepare()?.id()
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6, 64, 6]
+            );
+            // Freshly rewritten, same-length bytes must be hashed instead of
+            // entering the mature descriptor memo or reusing the old digest.
+            fs::write(&paths[0], [255])?;
+            assert_eq!(
+                cache.file_digests(&paths[..2], None)?[0].id,
+                ContentId::of(&[255])
+            );
+            assert_eq!(
+                *batches
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
+                [64, 6, 64, 6]
+            );
+            Ok(())
+        })
     }
 
-    #[test]
-    fn installed_identity_and_mapping_share_verified_invocation_observations() -> Result<()> {
+    fn prepare_shared_observations(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
-        let alias = dir.path().join("alias");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
+        let alias = dir.join("alias");
         fs::write(&path, b"initial")?;
         fs::hard_link(&path, &alias)?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        Ok(move || {
+            let calls = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&calls);
+            let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+                counted.fetch_add(u64::try_from(files.len())?, Ordering::Relaxed);
+                (0..files.len()).map(resolve).collect()
+            });
+            let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+            let invocation = InvocationDigests::default();
+            let initial = cache.file_digests(std::slice::from_ref(&path), Some(&invocation))?[0];
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        let calls = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&calls);
-        let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
-            counted.fetch_add(u64::try_from(files.len())?, Ordering::Relaxed);
-            (0..files.len()).map(resolve).collect()
-        });
-        let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
-        let invocation = InvocationDigests::default();
-        let initial = cache.file_digests(std::slice::from_ref(&path), Some(&invocation))?[0];
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let metadata = TreeMetadata::COMPILER_DIRECTORY;
+            let mapping = || -> Result<MappedTree> {
+                let mut mapping = MappedTree::new(metadata);
+                mapping.add_file(
+                    TreePath::new(b"tool".to_vec())?,
+                    alias.clone(),
+                    MappedMetadata::Normalize(metadata.modified),
+                )?;
+                Ok(mapping)
+            };
+            let observed = mapping()?.prepare_with_cache(&cache, Some(&invocation))?;
+            assert_eq!(observed.id(), mapping()?.prepare()?.id());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(invocation.reuse(), (1, initial.size));
 
-        let metadata = TreeMetadata::COMPILER_DIRECTORY;
-        let mapping = || -> Result<MappedTree> {
-            let mut mapping = MappedTree::new(metadata);
-            mapping.add_file(
-                TreePath::new(b"tool".to_vec())?,
-                alias.clone(),
-                MappedMetadata::Normalize(metadata.modified),
-            )?;
-            Ok(mapping)
-        };
-        let observed = mapping()?.prepare_with_cache(&cache, Some(&invocation))?;
-        assert_eq!(observed.id(), mapping()?.prepare()?.id());
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(invocation.reuse(), (1, initial.size));
+            let independent = InvocationDigests::default();
+            assert_eq!(
+                mapping()?
+                    .prepare_with_cache(&cache, Some(&independent))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(independent.reuse(), (0, 0));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-        let independent = InvocationDigests::default();
-        assert_eq!(
-            mapping()?
-                .prepare_with_cache(&cache, Some(&independent))?
-                .id(),
-            observed.id()
-        );
-        assert_eq!(independent.reuse(), (0, 0));
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        fs::write(&alias, b"changed")?;
-        assert_ne!(
-            mapping()?
-                .prepare_with_cache(&cache, Some(&invocation))?
-                .id(),
-            observed.id()
-        );
-        assert_eq!(invocation.reuse(), (1, initial.size));
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        Ok(())
+            fs::write(&alias, b"changed")?;
+            assert_ne!(
+                mapping()?
+                    .prepare_with_cache(&cache, Some(&invocation))?
+                    .id(),
+                observed.id()
+            );
+            assert_eq!(invocation.reuse(), (1, initial.size));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            Ok(())
+        })
     }
 
-    #[test]
-    fn private_descriptor_provider_never_reads_namespace_catalogs() -> Result<()> {
+    fn prepare_private_namespace(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
         use crate::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
         };
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"original")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-        };
-        let mut mapping = MappedTree::new(metadata);
-        mapping.add_file(
-            TreePath::new(b"tool".to_vec())?,
-            path.clone(),
-            MappedMetadata::Normalize(metadata.modified),
-        )?;
-        let prepared = mapping.prepare()?;
-        let (catalog, report) = InstallationCatalog::from_prepared(&prepared)?;
-        assert_eq!(report.verified_files, 1);
-        let catalog_path = dir.path().join("installation.catalog");
-        catalog.write(File::create(&catalog_path)?)?;
-        let expected = BlobRef {
-            id: ContentId::of(b"original"),
-            size: 8,
-        };
-        let warm: DescriptorDigestProvider =
-            Arc::new(move |files, _| Ok(vec![expected; files.len()]));
-        let warm_cache = SourceDigestCache::default()
-            .with_catalogs(vec![catalog_path.clone()])
-            .with_descriptor_provider(Some(warm));
-        assert_eq!(warm_cache.file_digest(&path)?, expected);
-        assert!(warm_cache.attested.get().is_none());
-        assert_eq!(warm_cache.catalog_hits(), (0, 0));
-        let cold: DescriptorDigestProvider =
-            Arc::new(|files, resolve| (0..files.len()).map(resolve).collect());
-        let cold_cache = SourceDigestCache::default()
-            .with_catalogs(vec![catalog_path])
-            .with_descriptor_provider(Some(cold));
-        let (mut file, version) = open_source(&path)?;
-        assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
-        assert_eq!(
-            file.stream_position()?,
-            8,
-            "provider misses must read bytes, not namespace catalog paths"
-        );
-        assert!(cold_cache.attested.get().is_none());
-        assert_eq!(cold_cache.catalog_hits(), (0, 0));
-        fs::write(&path, b"changed!")?;
-        assert_eq!(
-            cold_cache.file_digest(&path)?.id,
-            ContentId::of(b"changed!")
-        );
-        assert_eq!(cold_cache.catalog_hits(), (0, 0));
-        Ok(())
+        Ok(move || {
+            let metadata = TreeMetadata {
+                mode: 0o755,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            };
+            let mut mapping = MappedTree::new(metadata);
+            mapping.add_file(
+                TreePath::new(b"tool".to_vec())?,
+                path.clone(),
+                MappedMetadata::Normalize(metadata.modified),
+            )?;
+            let prepared = mapping.prepare()?;
+            let (catalog, report) = InstallationCatalog::from_prepared(&prepared)?;
+            assert_eq!(report.verified_files, 1);
+            let catalog_path = dir.join("installation.catalog");
+            catalog.write(File::create(&catalog_path)?)?;
+            let expected = BlobRef {
+                id: ContentId::of(b"original"),
+                size: 8,
+            };
+            let warm: DescriptorDigestProvider =
+                Arc::new(move |files, _| Ok(vec![expected; files.len()]));
+            let warm_cache = SourceDigestCache::default()
+                .with_catalogs(vec![catalog_path.clone()])
+                .with_descriptor_provider(Some(warm));
+            assert_eq!(warm_cache.file_digest(&path)?, expected);
+            assert!(warm_cache.attested.get().is_none());
+            assert_eq!(warm_cache.catalog_hits(), (0, 0));
+            let cold: DescriptorDigestProvider =
+                Arc::new(|files, resolve| (0..files.len()).map(resolve).collect());
+            let cold_cache = SourceDigestCache::default()
+                .with_catalogs(vec![catalog_path])
+                .with_descriptor_provider(Some(cold));
+            let (mut file, version) = open_source(&path)?;
+            assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
+            assert_eq!(
+                file.stream_position()?,
+                8,
+                "provider misses must read bytes, not namespace catalog paths"
+            );
+            assert!(cold_cache.attested.get().is_none());
+            assert_eq!(cold_cache.catalog_hits(), (0, 0));
+            fs::write(&path, b"changed!")?;
+            assert_eq!(
+                cold_cache.file_digest(&path)?.id,
+                ContentId::of(b"changed!")
+            );
+            assert_eq!(cold_cache.catalog_hits(), (0, 0));
+            Ok(())
+        })
     }
 
-    #[test]
-    fn reuse_does_not_read_and_versions_invalidate_memo() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("tool");
+    fn prepare_version_invalidation(dir: PathBuf) -> Result<impl FnOnce() -> Result<()>> {
+        fs::create_dir(&dir)?;
+        let path = dir.join("tool");
         fs::write(&path, b"version1")?;
         // Exercise the stable fast path after the filesystem timestamp tick,
         // then exercise immediate same-size mutations below.
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let cache = SourceDigestCache::new(NonZeroUsize::MIN);
-        let (mut file, version) = open_source(&path)?;
-        let initial = cache.digest(&path, &file, &version)?;
-        assert_eq!(initial.id, ContentId::of(b"version1"));
-        file.seek(SeekFrom::Start(0))?;
-        assert_eq!(cache.digest(&path, &file, &version)?, initial);
-        assert_eq!(
-            file.stream_position()?,
-            0,
-            "warm digest must not read source"
-        );
-        let replacement = temp.path().join("replacement");
-        fs::write(&replacement, b"version2")?;
-        fs::rename(&replacement, &path)?;
-        let (file, version) = open_source(&path)?;
-        assert_eq!(
-            cache.digest(&path, &file, &version)?.id,
-            ContentId::of(b"version2")
-        );
-        fs::write(&path, b"version3")?;
-        let (file, version) = open_source(&path)?;
-        assert_eq!(
-            cache.digest(&path, &file, &version)?.id,
-            ContentId::of(b"version3")
-        );
-        let other = temp.path().join("other");
-        fs::write(&other, b"other")?;
-        let (file, version) = open_source(&other)?;
-        cache.digest(&other, &file, &version)?;
-        let entries = cache
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("poisoned memo"))?;
-        assert_eq!(entries.by_path.len(), 1);
-        assert!(!entries.by_path.contains_key(&path));
-        drop(entries);
-        Ok(())
+        Ok(move || {
+            let cache = SourceDigestCache::new(NonZeroUsize::MIN);
+            let (mut file, version) = open_source(&path)?;
+            let initial = cache.digest(&path, &file, &version)?;
+            assert_eq!(initial.id, ContentId::of(b"version1"));
+            file.seek(SeekFrom::Start(0))?;
+            assert_eq!(cache.digest(&path, &file, &version)?, initial);
+            assert_eq!(
+                file.stream_position()?,
+                0,
+                "warm digest must not read source"
+            );
+            let replacement = dir.join("replacement");
+            fs::write(&replacement, b"version2")?;
+            fs::rename(&replacement, &path)?;
+            let (file, version) = open_source(&path)?;
+            assert_eq!(
+                cache.digest(&path, &file, &version)?.id,
+                ContentId::of(b"version2")
+            );
+            fs::write(&path, b"version3")?;
+            let (file, version) = open_source(&path)?;
+            assert_eq!(
+                cache.digest(&path, &file, &version)?.id,
+                ContentId::of(b"version3")
+            );
+            let other = dir.join("other");
+            fs::write(&other, b"other")?;
+            let (file, version) = open_source(&other)?;
+            cache.digest(&other, &file, &version)?;
+            let entries = cache
+                .entries
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned memo"))?;
+            assert_eq!(entries.by_path.len(), 1);
+            assert!(!entries.by_path.contains_key(&path));
+            drop(entries);
+            Ok(())
+        })
     }
 }
