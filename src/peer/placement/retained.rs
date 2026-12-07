@@ -135,18 +135,37 @@ mod tests {
     }
 
     #[test]
-    fn native_recent_acquired_inputs_have_independent_expiry_and_capacity() {
+    fn native_recent_acquired_inputs_expire_independently_of_retained_results() -> anyhow::Result<()>
+    {
         let now = Instant::now();
         let blob = ContentId::of(b"input");
+        let retained = BlobRef {
+            id: ContentId::of(b"retained"),
+            size: 8,
+        };
+        let grace = Duration::from_secs(60);
         let mut recent = RecentResidency::default();
-        recent.record_inputs(&BTreeMap::from([(blob, 5)]), now);
+        recent.record(&manifest(retained), now, grace, now)?;
+        recent.record_inputs(
+            &BTreeMap::from([(blob, 5), (retained.id, retained.size)]),
+            now,
+        );
         assert!(recent.contains(blob, 5, now));
         assert!(!recent.retained(blob, 5, now));
         assert!(!recent.contains(blob, 6, now));
-        assert!(!recent.contains(blob, 5, now + INPUT_LIFETIME));
-        recent.reap(now + INPUT_LIFETIME);
+        let later = now + INPUT_LIFETIME;
+        assert!(!recent.contains(blob, 5, later));
+        recent.reap(later);
+        assert!(!recent.contains(blob, 5, later));
+        assert!(recent.retained(retained.id, retained.size, later));
         assert!(recent.acquired.blobs.is_empty());
         assert!(recent.acquired.expiry.is_empty());
+        recent.record_inputs(&BTreeMap::from([(blob, 5)]), later);
+        assert!(recent.contains(blob, 5, later));
+        assert!(!recent.retained(blob, 5, later));
+        recent.reap(now + grace);
+        assert!(!recent.contains(retained.id, retained.size, now + grace));
+        Ok(())
     }
 
     #[test]
@@ -171,7 +190,7 @@ mod tests {
         assert!(outputs.retained.blobs.is_empty());
         assert!(outputs.retained.expiry.is_empty());
         outputs.record(&manifest, now, grace, now + grace)?;
-        assert!(outputs.retained.blobs.is_empty());
+        assert!(!outputs.contains(blob.id, blob.size, now + grace));
         Ok(())
     }
 
@@ -182,18 +201,38 @@ mod tests {
             id: ContentId::of(b"result"),
             size: 6,
         };
-        let manifest = manifest(blob);
+        let result = manifest(blob);
         let mut outputs = RecentResidency::default();
-        outputs.record(&manifest, now, Duration::from_secs(10), now)?;
+        outputs.record(&result, now, Duration::from_secs(10), now)?;
         outputs.record(
-            &manifest,
+            &result,
             now + Duration::from_secs(2),
             Duration::from_secs(20),
             now + Duration::from_secs(2),
         )?;
-        outputs.record(&manifest, now, Duration::from_secs(5), now)?;
+        let refresh = now + Duration::from_secs(3);
+        // A shorter replay and a conflicting extent must not shorten or
+        // extend the actual pin. Reap across the original deadline.
+        outputs.record(&result, now, Duration::from_secs(5), refresh)?;
+        outputs.record(
+            &manifest(BlobRef { size: 7, ..blob }),
+            refresh,
+            Duration::from_secs(60),
+            refresh,
+        )?;
+        assert!(!outputs.contains(blob.id, 7, refresh));
+        let reaped = now + Duration::from_secs(10);
+        outputs.reap(reaped);
+        assert!(outputs.contains(blob.id, blob.size, reaped));
+        let before_expiry = now + Duration::from_secs(21);
+        assert!(outputs.contains(blob.id, blob.size, before_expiry));
+        assert!(!outputs.contains(blob.id, blob.size, now + Duration::from_secs(22)));
         assert_eq!(outputs.retained.expiry.len(), 1);
-        assert!(outputs.contains(blob.id, blob.size, now + Duration::from_secs(21)));
+        outputs.reap(now + Duration::from_secs(22));
+        assert!(!outputs.contains(blob.id, blob.size, now + Duration::from_secs(22)));
+        // Reacquire the result with a short deadline, then exert pressure.
+        let pressure = now + Duration::from_secs(23);
+        outputs.record(&result, pressure, Duration::from_secs(12), pressure)?;
         let mut large = ResultManifest {
             outputs: BTreeMap::new(),
             stdout: None,
@@ -211,10 +250,22 @@ mod tests {
                 },
             );
         }
-        outputs.record(&large, now, Duration::from_secs(60), now)?;
-        assert_eq!(outputs.retained.blobs.len(), MAX_BLOBS);
-        assert_eq!(outputs.retained.expiry.len(), MAX_BLOBS);
-        assert!(!outputs.contains(blob.id, blob.size, now));
+        outputs.record(&large, pressure, Duration::from_secs(60), pressure)?;
+        assert!(!outputs.contains(blob.id, blob.size, pressure));
+        let available = (0..=MAX_BLOBS)
+            .filter(|n| outputs.contains(ContentId::of(&n.to_le_bytes()), 1, pressure))
+            .count();
+        assert_eq!(available, MAX_BLOBS);
+        // Both metadata indexes must stay bounded in memory.
+        assert!(outputs.retained.blobs.len() <= MAX_BLOBS);
+        assert!(outputs.retained.expiry.len() <= MAX_BLOBS);
+        let later = pressure + Duration::from_secs(60);
+        outputs.reap(later);
+        assert!((0..=MAX_BLOBS).all(|n| !outputs.contains(
+            ContentId::of(&n.to_le_bytes()),
+            1,
+            later
+        )));
         Ok(())
     }
 }
