@@ -38,7 +38,7 @@ const COMMAND_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::SHRINK)
     .union(SealFlags::SEAL);
 
-pub(crate) fn command(spec: &sccache_build::CommandSpec, timeout_secs: u64) -> Result<Command> {
+pub fn command(spec: &sccache_build::CommandSpec, timeout_secs: u64) -> Result<Command> {
     validate_script_command(spec)?;
     let mut payload = File::from(memfd_create(
         "sccache-script-command",
@@ -107,7 +107,7 @@ fn read_command(fd: i32) -> Result<sccache_build::CommandSpec> {
 
 /// The flag is handled at fresh executable entry, before logging, runtime,
 /// configuration or any worker threads are created.
-pub(crate) fn run_if_requested() -> Option<Result<i32>> {
+pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = std::env::args_os().skip(1);
     if args.next()? != FLAG {
         return None;
