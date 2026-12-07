@@ -2388,7 +2388,7 @@ mod server {
 fn trace_duplicate_publication(
     parent: crate::latency_trace::TraceContext,
     admission: Option<u64>,
-    publication: crate::build_runtime::analytics::DuplicatePublication,
+    publication: &crate::build_runtime::analytics::DuplicatePublication,
 ) {
     use crate::build_runtime::analytics::DuplicateOutputClass;
     if !crate::latency_trace::enabled() {

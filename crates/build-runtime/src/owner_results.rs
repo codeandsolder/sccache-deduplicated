@@ -131,7 +131,7 @@ impl OwnerCompilePermit {
             if let (Some(observe), Some(trace), Some(duplicate)) =
                 (results.duplicate_observer, self.trace, duplicate)
             {
-                observe(trace, self.admission_generation, duplicate);
+                observe(trace, self.admission_generation, &duplicate);
             }
             // Explicit drop keeps the complete permit alive through commit.
             drop(self);
@@ -146,7 +146,7 @@ impl OwnerCompilePermit {
 /// ordering and worker discovery.
 #[derive(Clone)]
 pub struct OwnerResults {
-    duplicate_observer: Option<fn(TraceContext, Option<u64>, DuplicatePublication)>,
+    duplicate_observer: Option<fn(TraceContext, Option<u64>, &DuplicatePublication)>,
     catalog: Arc<ResultCatalog>,
     owners: OwnerDirectory,
     flights: ActionFlights,
@@ -173,7 +173,7 @@ impl OwnerResults {
     #[must_use = "use the result service with its observation sink"]
     pub fn with_duplicate_observer(
         mut self,
-        observer: fn(TraceContext, Option<u64>, DuplicatePublication),
+        observer: fn(TraceContext, Option<u64>, &DuplicatePublication),
     ) -> Self {
         self.duplicate_observer = Some(observer);
         self
