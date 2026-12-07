@@ -22,7 +22,6 @@ const ROSTER_WATCH: u16 = 3;
 const ADVERTISE: u16 = 4;
 const PAGE_SIZE: usize = 128;
 const MAX_CANDIDATES: usize = 16_384;
-const LOCAL_INTERFACE_REFRESH: Duration = Duration::from_secs(5);
 static DIALS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,6 +50,8 @@ struct Page {
     next: Option<PeerId>,
 }
 
+mod interface_events;
+use interface_events::InterfaceEvents;
 mod topology;
 #[cfg(feature = "dist-server")]
 pub(in crate::dist) use topology::Topology;
@@ -187,8 +188,7 @@ async fn maintain(
     let _mesh = credential.mesh()?;
     let local = credential.id()?;
     let mut tasks: HashMap<Candidate, PathTask> = HashMap::new();
-    let mut refresh = tokio::time::interval(LOCAL_INTERFACE_REFRESH);
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interfaces = InterfaceEvents::new();
     loop {
         let desired = candidates(local, &roster.borrow_and_update(), &local_addresses());
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
@@ -199,7 +199,7 @@ async fn maintain(
         }
         tokio::select! {
             result = roster.changed() => result?,
-            _ = refresh.tick() => {}
+            () = interfaces.changed() => {}
         }
     }
 }
@@ -355,6 +355,7 @@ async fn publish(
 ) -> Result<()> {
     let bootstrap = RouteSet::new(peer.scheduler_address(), []);
     let mut delay = Duration::from_millis(100);
+    let mut interfaces = InterfaceEvents::new();
     loop {
         let attempt = async {
             let link = routes
@@ -366,15 +367,13 @@ async fn publish(
                 sccache_cluster_identity::mesh::encode(&published)?,
             );
             tokio::pin!(advertisement);
-            let mut refresh = tokio::time::interval(LOCAL_INTERFACE_REFRESH);
-            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     result = &mut advertisement => {
                         result?;
                         anyhow::bail!("mesh advertisement ended unexpectedly");
                     }
-                    _ = refresh.tick() => {
+                    () = interfaces.changed() => {
                         if advertise() != published {
                             return Ok::<(), anyhow::Error>(());
                         }

@@ -3,11 +3,31 @@
 //! it cannot generate an unbounded queue by repeatedly canceling and reopening.
 use super::wire::Frame;
 use std::{io, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
+
+// A frame credit is exactly one reserved slot, transferred between a caller
+// and the writer. It has no borrowed acquisition state.
+pub(super) struct Credit(Arc<Semaphore>);
+impl Credit {
+    pub async fn acquire(pool: &Arc<Semaphore>) -> Result<Self, tokio::sync::AcquireError> {
+        pool.acquire().await?.forget();
+        Ok(Self(Arc::clone(pool)))
+    }
+
+    fn try_acquire(pool: &Arc<Semaphore>) -> Result<Self, tokio::sync::TryAcquireError> {
+        pool.try_acquire()?.forget();
+        Ok(Self(Arc::clone(pool)))
+    }
+}
+impl Drop for Credit {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
+}
 
 pub(super) struct QueuedFrame {
     pub frame: Frame,
-    _credit: Option<OwnedSemaphorePermit>,
+    _credit: Option<Credit>,
 }
 
 impl From<Frame> for QueuedFrame {
@@ -36,11 +56,11 @@ impl FrameQueue {
         )
     }
 
-    pub async fn reserve(&self) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        Arc::clone(&self.capacity).acquire_owned().await
+    pub async fn reserve(&self) -> Result<Credit, tokio::sync::AcquireError> {
+        Credit::acquire(&self.capacity).await
     }
 
-    pub fn enqueue(&self, frame: Frame, credit: OwnedSemaphorePermit) -> io::Result<()> {
+    pub fn enqueue(&self, frame: Frame, credit: Credit) -> io::Result<()> {
         self.sender
             .send(QueuedFrame {
                 frame,
@@ -50,8 +70,7 @@ impl FrameQueue {
     }
 
     pub fn try_send(&self, frame: Frame) -> io::Result<()> {
-        let credit = Arc::clone(&self.capacity)
-            .try_acquire_owned()
+        let credit = Credit::try_acquire(&self.capacity)
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "mesh queue full"))?;
         self.enqueue(frame, credit)
     }

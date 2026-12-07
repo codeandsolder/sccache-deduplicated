@@ -81,7 +81,9 @@ Worker state updates advertise native execution capacity. Protocol 18 introduces
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by live
 worker connections. Advertisements are hints, not reachability evidence.
-Serving members attempt direct connections across eligible address pairs;
+Linux link, address and route notifications trigger immediate candidate and
+advertisement refresh; bounded rescans are used only when notifications are
+unavailable. Serving members attempt direct connections across eligible address pairs;
 submission-only clients establish outbound links. Mutual TLS authenticates
 both members and the handshake binds both observed socket perspectives.
 Concurrent connections for the same peer/interface pair converge by a stable

@@ -1,6 +1,6 @@
 use super::{
     Lane, LinkInfo, RemotePeer,
-    queue::{FrameQueue, QueuedFrame},
+    queue::{Credit, FrameQueue, QueuedFrame},
     wire::{CHUNK, Fault, FragmentKind, Frame, MAX_BODY, MAX_MESSAGE, Reply},
 };
 use crate::PeerId;
@@ -14,7 +14,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CALLS: usize = 1024;
@@ -233,7 +233,7 @@ impl Link {
             Lane::Ordinary => &self.slots,
             Lane::Control => &self.control_slots,
         };
-        let slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = Arc::clone(slots).acquire_owned() => permit? };
+        let slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = Credit::acquire(slots) => permit? };
         let id = self
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -291,7 +291,7 @@ struct Pending<'a> {
     link: &'a Link,
     id: u64,
     lane: Lane,
-    credit: Option<OwnedSemaphorePermit>,
+    credit: Option<Credit>,
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
