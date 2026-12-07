@@ -1019,6 +1019,51 @@ mod tests {
         Ok(())
     }
 
+    // Capture the changing physical source and inode groups normally. The
+    // large stable subtree is fixture data: publish its distinct file entries
+    // with one shared content blob, rather than compressing and syncing the
+    // same bytes for every header on every capture.
+    fn capture_with_stable_headers(
+        store: &NativeStore,
+        input: &Path,
+        directory: &str,
+        count: usize,
+    ) -> Result<TreeLease> {
+        let captured = store.capture_tree(input)?;
+        let mut manifest = captured.manifest().clone();
+        let header = store.stage(&b"unchanged header"[..])?;
+        for index in 0..count {
+            let path = TreePath::new(format!("{directory}/header-{index:03}").into_bytes())?;
+            assert!(
+                manifest
+                    .entries
+                    .insert(
+                        path,
+                        TreeEntry::File {
+                            blob: header.reference(),
+                            metadata: TreeMetadata::compiler_file(0o644),
+                        }
+                    )
+                    .is_none()
+            );
+        }
+        store.publish_tree_pinned(&manifest, vec![header])
+    }
+
+    fn verify_stable_headers(root: &Path, directory: &str, count: usize) -> Result<()> {
+        let directory = root.join(directory);
+        let first = directory.join("header-000");
+        let last_index = count
+            .checked_sub(1)
+            .context("empty stable header fixture")?;
+        let last = directory.join(format!("header-{last_index:03}"));
+        assert_eq!(fs::read(&first)?, b"unchanged header");
+        assert_eq!(fs::read(&last)?, b"unchanged header");
+        // Sharing content is not the same as declaring an inode hardlink.
+        assert_ne!(fs::metadata(first)?.ino(), fs::metadata(last)?.ino());
+        Ok(())
+    }
+
     #[test]
     fn distinct_regular_file_versions_reuse_pinned_tree_and_isolate_writable_outputs() -> Result<()>
     {
@@ -1031,14 +1076,8 @@ mod tests {
         fs::write(input.join("bin/tool"), b"immutable tool")?;
         fs::hard_link(input.join("bin/tool"), input.join("bin/alias"))?;
         symlink("../bin/tool", input.join("src/link"))?;
-        for index in 0..96 {
-            fs::write(
-                input.join("src").join(format!("header-{index:03}")),
-                b"unchanged header",
-            )?;
-        }
         let store = NativeStore::open(&temp.path().join("store"))?;
-        let first = store.capture_tree(&input)?;
+        let first = capture_with_stable_headers(&store, &input, "src", 96)?;
         let first_id = first.id();
         let first_view = store.mount_tree_protected(first, temp.path(), &[], &mut || Ok(()))?;
         let cached_root = first_view.root().to_owned();
@@ -1048,13 +1087,14 @@ mod tests {
             fs::Permissions::from_mode(0o600),
         )?;
         let source_metadata = fs::metadata(input.join("src/variable"))?;
-        let next = store.capture_tree(&input)?;
+        let next = capture_with_stable_headers(&store, &input, "src", 96)?;
         assert_ne!(next.id(), first_id);
         let target_id = next.id();
         let mut next_view =
             store
                 .mount_tree_protected(next, temp.path(), &[PathBuf::from("out")], &mut || Ok(()))?;
         assert_eq!(next_view.root(), cached_root);
+        verify_stable_headers(&cached_root, "src", 96)?;
         let replaced = next_view.overlay_bindings().collect::<Vec<_>>();
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0].0, &TreePath::new(b"src/variable".to_vec())?);
@@ -1173,14 +1213,8 @@ mod tests {
         let input = temporary.path().join("input");
         fs::create_dir_all(input.join("src"))?;
         fs::write(input.join("src/source"), b"original")?;
-        for index in 0..64 {
-            fs::write(
-                input.join("src").join(format!("header-{index:03}")),
-                b"fixed",
-            )?;
-        }
         let store = NativeStore::open(&temporary.path().join("store"))?;
-        let original = store.capture_tree(&input)?;
+        let original = capture_with_stable_headers(&store, &input, "src", 64)?;
         let mut manifest = original.manifest().clone();
         let base_view =
             store.mount_tree_protected(original, temporary.path(), &[], &mut || Ok(()))?;
@@ -1229,6 +1263,7 @@ mod tests {
             }
             Ok(())
         })?;
+        verify_stable_headers(&shared_root, "src", 64)?;
         drop(base_view);
         Ok(())
     }
@@ -1256,14 +1291,8 @@ mod tests {
         fs::hard_link(work.join("source"), work.join("alias"))?;
         fs::write(work.join("removed"), b"old")?;
         symlink("source", work.join("sym"))?;
-        for index in 0..96 {
-            fs::write(
-                input.join("stable").join(format!("header-{index:03}")),
-                b"header",
-            )?;
-        }
         let store = NativeStore::open(&parent.join("store"))?;
-        let original = store.capture_tree(&input)?;
+        let original = capture_with_stable_headers(&store, &input, "stable", 96)?;
         let old_id = original.id();
         let base = store.mount_tree_protected(original, parent, &[], &mut || Ok(()))?;
         let base_root = base.root().to_owned();
@@ -1273,12 +1302,13 @@ mod tests {
         fs::write(work.join("added"), b"new")?;
         fs::remove_file(work.join("sym"))?;
         symlink("added", work.join("sym"))?;
-        let newer = store.capture_tree(&input)?;
+        let newer = capture_with_stable_headers(&store, &input, "stable", 96)?;
         let newer_id = newer.id();
         assert_ne!(old_id, newer_id);
         let mut view =
             store.mount_tree_protected(newer, parent, &[PathBuf::from("out")], &mut || Ok(()))?;
         assert_eq!(view.root(), base_root);
+        verify_stable_headers(&base_root, "stable", 96)?;
         let bindings = view.overlay_bindings().collect::<Vec<_>>();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].0, &TreePath::new(b"src/work".to_vec())?);
@@ -1330,27 +1360,24 @@ mod tests {
         fs::hard_link(work.join("source"), work.join("alias"))?;
         fs::write(work.join("removed"), b"obsolete")?;
         symlink("source", work.join("selected"))?;
-        for index in 0..64 {
-            fs::write(input.join("headers").join(format!("{index:03}")), b"header")?;
-        }
         let store = NativeStore::open(&temp.path().join("store"))?;
-        let base = store.capture_tree(&input)?;
+        let base = capture_with_stable_headers(&store, &input, "headers", 64)?;
+        let source = base.manifest().clone();
         let cached = store.mount_tree_protected(base, temp.path(), &[], &mut || Ok(()))?;
         let cached_root = cached.root().to_owned();
         let mut variants = Vec::new();
-        let source = store.capture_tree(&input)?;
         let source_name = TreePath::new(b"src/work/source".to_vec())?;
-        let referent = match source.manifest().entries.get(&source_name) {
+        let referent = match source.entries.get(&source_name) {
             Some(TreeEntry::File { .. }) => &source_name,
             Some(TreeEntry::Hardlink(target)) => target,
             _ => anyhow::bail!("captured source must be a regular file or hardlink"),
         };
-        let metadata = match source.manifest().entries.get(referent) {
+        let metadata = match source.entries.get(referent) {
             Some(TreeEntry::File { metadata, .. }) => *metadata,
             _ => anyhow::bail!("captured hardlink referent missing"),
         };
         for index in 0..8 {
-            let mut manifest = source.manifest().clone();
+            let mut manifest = source.clone();
             let content = format!("generated variant {index}").into_bytes();
             let blob = store.stage(content.as_slice())?;
             let name = format!("variant-{index}");
@@ -1414,7 +1441,7 @@ mod tests {
             fs::read_link(cached_root.join("src/work/selected"))?,
             Path::new("source")
         );
-        drop(source);
+        verify_stable_headers(&cached_root, "headers", 64)?;
         drop(cached);
         Ok(())
     }
