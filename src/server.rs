@@ -3190,7 +3190,12 @@ mod tests {
             let (phase, age) = if elapsed < transition {
                 (Phase::DetectCompiler, elapsed)
             } else {
-                (Phase::CompilerQuery, elapsed - transition)
+                (
+                    Phase::CompilerQuery,
+                    elapsed
+                        .checked_sub(transition)
+                        .context("transition has not elapsed")?,
+                )
             };
             assert_eq!(snapshot.phase, phase);
             assert_eq!(Duration::from_millis(snapshot.phase_age_ms), age);
