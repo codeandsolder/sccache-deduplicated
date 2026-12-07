@@ -101,6 +101,9 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
+        if role == "server" {
+            command.env("SCCACHE_DIST_WORKER_NAME", fixture_worker_name(root)?);
+        }
         seed::listener_args(&mut command, listeners);
         seed::inherit_listeners(&mut command, listeners);
         let child = command.spawn()?;
@@ -116,6 +119,14 @@ impl Process {
         }
         Ok(())
     }
+}
+
+fn fixture_worker_name(root: &Path) -> Result<String> {
+    let name = root
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("invalid fixture directory")?;
+    Ok(format!("fixture-{name}"))
 }
 
 impl Drop for Process {
@@ -1936,13 +1947,22 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
             && spans.iter().any(|span| span.name == "worker_job")
             && spans.iter().any(|span| span.name == "allocate_worker")
     })?;
-    verify_trace_pair(&spans)?;
+    let worker_name = fixture_worker_name(root)?;
+    verify_trace_pair(&spans, &worker_name, fleet.worker_id)?;
+    assert_eq!(
+        service.stats()?.dist_compiles,
+        std::collections::HashMap::from([(worker_name, 1)])
+    );
     service.stop()?;
     fleet.finish()?;
     Ok(())
 }
 
-fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> Result<()> {
+fn verify_trace_pair(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
     use opentelemetry_proto::tonic::{common::v1::any_value::Value, trace::v1::Span};
     let attr = |span: &Span, key: &str| -> Option<String> {
         span.attributes
@@ -1964,6 +1984,18 @@ fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> R
     let miss = root_for("worker").context("missing worker trace root")?;
     let hit = root_for("hit").context("missing hit trace root")?;
     assert_ne!(miss.trace_id, hit.trace_id);
+    assert_eq!(attr(miss, "sccache.worker").as_deref(), Some(worker_name));
+    assert_eq!(attr(miss, "sccache.worker_id"), Some(worker_id.to_string()));
+    assert!(attr(miss, "sccache.compiler.version").is_some());
+    let stage = spans
+        .iter()
+        .find(|span| span.name == "native_stage" && span.trace_id == miss.trace_id)
+        .context("missing native stage")?;
+    assert_eq!(attr(stage, "sccache.worker").as_deref(), Some(worker_name));
+    assert_eq!(
+        attr(stage, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
     let action = attr(miss, "sccache.action_key").context("missing native action identity")?;
     assert_eq!(
         attr(hit, "sccache.action_key").as_deref(),

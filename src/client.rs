@@ -367,6 +367,7 @@ mod test {
             compiler_children: 0,
             distributed_job: Some(42),
             worker: Some("worker".into()),
+            worker_id: None,
             trace: crate::server::activity::TraceHistory::new(),
         };
         util::write_length_prefixed_bincode(

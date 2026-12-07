@@ -1817,6 +1817,9 @@ where
         let native_identity = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
+        if let Some(version) = self.compiler.version() {
+            crate::server::activity::compiler_details(&version, "", "");
+        }
         let GenerateHashKeyContext {
             intent,
             creator,
@@ -4021,7 +4024,11 @@ impl CToolchainPackager {
             .installed_file_digests(&selected)?
             .into_iter()
             .map(|blob| blob.id)
-            .collect();
+            .collect::<Vec<_>>();
+        let mut diagnostic_files = vec![self.executable.clone()];
+        diagnostic_files.extend(selected);
+        let mut diagnostic_digests = vec![driver];
+        diagnostic_digests.extend(implementation.iter().copied());
         let assembler = if external_assembler {
             let path = self
                 .named_tool("prog", "as", CToolchainScope::Preprocessed)?
@@ -4038,11 +4045,14 @@ impl CToolchainPackager {
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
             for blob in preparation.installed_file_digests(&selected)? {
                 identity.update(blob.id.as_bytes());
+                diagnostic_digests.push(blob.id);
             }
+            diagnostic_files.extend(selected);
             Some(identity.finish())
         } else {
             None
         };
+        crate::server::activity::compiler_libraries(&diagnostic_files, &diagnostic_digests);
         Ok(CCompilerIdentity {
             executables,
             driver,
