@@ -26,13 +26,28 @@ use crate::{
 type ResolvedInputs = BTreeMap<TreeId, Arc<InputManifest>>;
 type InputResolution = std::result::Result<ResolvedInputs, BTreeSet<TreeId>>;
 
+/// Exact owner observations at the admission boundary, not wire authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionOwnerEvidence {
+    Hit {
+        result: crate::ResultId,
+        worker: crate::PeerId,
+        logical_bytes: u64,
+        blobs: usize,
+    },
+    Unavailable {
+        previous: crate::ResultId,
+        evidence: OwnerMissEvidence,
+    },
+}
+
 /// Completed scheduler decision, including evidence not sent over the wire.
 #[derive(Debug)]
 pub struct AdmissionDecision {
     action: ActionKey,
     reply: NativeAdmission,
     reason: AdmissionReason,
-    owner_miss: Option<(crate::ResultId, OwnerMissEvidence)>,
+    owner: Option<AdmissionOwnerEvidence>,
 }
 
 impl AdmissionDecision {
@@ -46,9 +61,9 @@ impl AdmissionDecision {
         self.reason
     }
 
-    #[must_use = "Classifies the negative owner discovery observations"]
-    pub const fn owner_miss(&self) -> Option<(crate::ResultId, OwnerMissEvidence)> {
-        self.owner_miss
+    #[must_use = "Identifies the actual owner or explains unsuccessful discovery"]
+    pub const fn owner(&self) -> Option<AdmissionOwnerEvidence> {
+        self.owner
     }
 
     #[must_use = "Contains the admission reply for the requester"]
@@ -1216,13 +1231,20 @@ impl NativeSessions {
         })
     }
 
-    fn validate_result_limits(&self, manifest: &ResultManifest) -> Result<()> {
-        self.limits.check_blobs(Kind::Action, &manifest.blobs()?)?;
+    // The closure must come from this exact validated manifest, either at
+    // untrusted worker ingestion or from a verified immutable owner lease.
+    fn validate_result_limits(
+        &self,
+        manifest: &ResultManifest,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<u64> {
+        self.limits.check_blobs(Kind::Action, blobs)?;
+        let logical_bytes = manifest.logical_bytes()?;
         ensure!(
-            manifest.logical_bytes()? <= self.limits.max_result_bytes,
+            logical_bytes <= self.limits.max_result_bytes,
             "native result logical byte limit exceeded"
         );
-        Ok(())
+        Ok(logical_bytes)
     }
 
     /// Declare a successful worker-owned result. This metadata-only
@@ -1240,7 +1262,7 @@ impl NativeSessions {
             matches!(publisher, Publisher::Worker { .. }),
             "native action execution requires a scheduler-assigned worker"
         );
-        self.validate_result_limits(&manifest)?;
+        self.validate_result_limits(&manifest, &manifest.blobs()?)?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, publisher)?;

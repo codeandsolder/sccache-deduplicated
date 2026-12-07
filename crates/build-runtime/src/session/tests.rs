@@ -755,23 +755,79 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     service.begin(ticket, worker, output.clone())?;
     service.publish_worker(ticket, &output, &[(blob, b"object")])?;
     assert_eq!(service.commit(ticket, worker)?, output);
+    let owner = test_peer(3);
+    let hit = service.open_admission(owner)?;
+    let decision =
+        run(service
+            .sessions
+            .admit(hit, owner, None, second, ActionMode::Reuse, BTreeMap::new()))?;
+    assert_eq!(
+        decision.owner(),
+        Some(AdmissionOwnerEvidence::Hit {
+            result: output.id()?,
+            worker: test_peer(1),
+            logical_bytes: 6,
+            blobs: 1,
+        })
+    );
     let NativeAdmission::Hit {
-        ticket: hit,
+        ticket: actual,
         manifest,
-    } = service.admit(
-        None,
-        second,
-        Publisher::Client,
-        ActionMode::Reuse,
-        BTreeMap::new(),
-    )?
+    } = decision.into_reply()
     else {
         bail!("expected semantic hit")
     };
+    assert_eq!(actual, hit);
     assert_eq!(manifest, output);
     service.close(hit, Publisher::Client)?;
     service.close(ticket, Publisher::Client)?;
     drop(service);
+    Ok(())
+}
+
+#[test]
+fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let fingerprint = request.action_fingerprint()?;
+    let data = vec![b'x'; 600];
+    let staged = service.worker.stage(data.as_slice())?;
+    let blob = staged.reference();
+    let output = ResultManifest {
+        outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
+        stdout: Some(blob),
+        stderr: None,
+    };
+    assert_eq!(output.blobs()?.values().sum::<u64>(), 600);
+    assert_eq!(output.logical_bytes()?, 1200);
+    service
+        .worker
+        .publish(&fingerprint, &output, vec![staged], ActionMode::Reuse)?;
+    // Seed a genuine exact owner receipt independent of current session
+    // limits (e.g. a result retained before a tighter configuration).
+    run(async {
+        let crate::OwnerAdmission::Compile(permit) = service
+            .results()
+            .admit(None, fingerprint, ActionMode::Reuse)
+            .await?
+        else {
+            bail!("expected owner compile permit");
+        };
+        drop(permit.publish(test_peer(1), output).await?);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let result = service.admit(
+        None,
+        request,
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    );
+    drop(service);
+    assert!(
+        matches!(result, Err(error) if format!("{error:#}").contains("native result logical byte limit exceeded"))
+    );
     Ok(())
 }
 

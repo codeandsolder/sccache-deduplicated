@@ -150,8 +150,8 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionDecision, AdmissionReason, AdmissionStats, DeliveryReceipt, ManifestStatus,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
+    ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
     NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
     ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };

@@ -4,9 +4,9 @@
 //! authority even if a blocking preparation job is still unwinding.
 
 use super::{
-    AdmissionDecision, AdmissionReason, Kind, NativeLeaseRejected, NativeServiceBusy,
-    NativeSessions, PendingAction, Phase, Ready, RecomputePreparation, ResolvedInputs,
-    SharedSession,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, Kind, NativeLeaseRejected,
+    NativeServiceBusy, NativeSessions, PendingAction, Phase, Ready, RecomputePreparation,
+    ResolvedInputs, SharedSession,
 };
 use crate::{
     ActionKey, ActionMode, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
@@ -172,17 +172,25 @@ impl NativeSessions {
     ) -> Result<AdmissionDecision> {
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
-        let (reply, reason, owner_miss) = match self.results.admit(trace, fingerprint, mode).await?
-        {
+        let (reply, reason, owner) = match self.results.admit(trace, fingerprint, mode).await? {
             OwnerAdmission::InFlight(producer) => (
                 NativeAdmission::InFlight { producer },
                 AdmissionReason::InFlight,
                 None,
             ),
             OwnerAdmission::Hit(lease) => {
-                request.validate_result(lease.manifest())?;
-                self.validate_result_limits(lease.manifest())?;
+                // Owner discovery already verified the full immutable
+                // manifest and its closure. Only the request's contract and
+                // session resource limits remain to be checked here.
+                request.validate_output_contract(lease.manifest())?;
+                let logical_bytes = self.validate_result_limits(lease.manifest(), lease.blobs())?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                let owner = AdmissionOwnerEvidence::Hit {
+                    result: lease.id(),
+                    worker: lease.worker(),
+                    logical_bytes,
+                    blobs: lease.blobs().len(),
+                };
                 let manifest = lease.manifest().clone();
                 claim.publish(
                     Phase::Ready(Ready::Result(Arc::new(lease))),
@@ -195,11 +203,13 @@ impl NativeSessions {
                         manifest,
                     },
                     AdmissionReason::Hit,
-                    None,
+                    Some(owner),
                 )
             }
             OwnerAdmission::Compile(mut permit) => {
-                let owner_miss = permit.take_owner_miss();
+                let owner = permit.take_owner_miss().map(|(previous, evidence)| {
+                    AdmissionOwnerEvidence::Unavailable { previous, evidence }
+                });
                 let sessions = Arc::clone(self);
                 let reason = AdmissionReason::Compile(permit.reason());
                 let prepared = tokio::task::spawn_blocking(move || {
@@ -220,13 +230,13 @@ impl NativeSessions {
                                 ticket: claim.ticket,
                             },
                             reason,
-                            owner_miss,
+                            owner,
                         )
                     }
                     Err(trees) => (
                         NativeAdmission::MissingInputs { trees },
                         AdmissionReason::MissingInputs,
-                        owner_miss,
+                        owner,
                     ),
                 }
             }
@@ -235,7 +245,7 @@ impl NativeSessions {
             action: key,
             reply,
             reason,
-            owner_miss,
+            owner,
         })
     }
 
