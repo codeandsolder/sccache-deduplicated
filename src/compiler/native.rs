@@ -859,6 +859,27 @@ impl NativeCompilerClient {
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
     ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
+        let frontend = self.provenance_directory.as_ref().map(|_| {
+            if plan.rust_argument_offset.is_some() {
+                crate::compiler::rust::provenance_roles(&plan.spec)
+            } else {
+                crate::build_runtime::provenance::FrontendEvidence::default()
+            }
+        });
+        let plan = if plan.rust_response_required() {
+            let admission = self.acquire_preparation().await?;
+            let plan = admission
+                .scope(super::preparation::blocking(pool, move || {
+                    let mut plan = plan;
+                    plan.compact_rust_arguments()?;
+                    Ok::<_, anyhow::Error>(plan)
+                }))
+                .await??;
+            drop(admission);
+            plan
+        } else {
+            plan
+        };
         let fingerprint = plan.spec.action_request()?.action_fingerprint()?;
         let key = fingerprint.key()?;
         crate::server::activity::key_evidence(
@@ -881,7 +902,12 @@ impl NativeCompilerClient {
             plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
         );
         let provenance = self.provenance_directory.as_ref().map(|directory| {
-            provenance_capture::Capture::new(directory, &plan, self.policy.max_metadata_bytes)
+            provenance_capture::Capture::new(
+                directory,
+                &plan,
+                self.policy.max_metadata_bytes,
+                frontend.unwrap_or_default(),
+            )
         });
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
@@ -1251,7 +1277,7 @@ struct CompilerPlan {
     archive_projections:
         BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
-    rust_provenance: bool,
+    rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
 }
 
@@ -1357,6 +1383,98 @@ fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> 
 }
 
 impl CompilerPlan {
+    fn rust_response_required(&self) -> bool {
+        self.rust_argument_offset.is_some_and(|offset| {
+            super::rust_response::needs_response_file(
+                self.spec.command.arguments[offset..]
+                    .iter()
+                    .map(Vec::as_slice),
+            )
+        })
+    }
+
+    fn compact_rust_arguments(&mut self) -> Result<()> {
+        use crate::build_runtime::{MappedTree, PreparedComposition, TreeMetadata};
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStringExt;
+        let offset = self
+            .rust_argument_offset
+            .context("missing Rust command region")?;
+        let command = &mut self.spec.command;
+        let executable = if offset == 0 {
+            PathBuf::from(OsStr::from_bytes(command.executable.as_bytes()))
+        } else {
+            PathBuf::from(OsStr::from_bytes(
+                command
+                    .arguments
+                    .get(offset - 1)
+                    .context("missing wrapped compiler")?,
+            ))
+        };
+        let expanded = command
+            .arguments
+            .split_off(offset)
+            .into_iter()
+            .map(OsString::from_vec)
+            .collect::<Vec<_>>();
+        let mut root = PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?;
+        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        let mut names = BTreeMap::<ContentId, TreePath>::new();
+        let lowered = super::rust_response::encode(&executable, &expanded, |bytes| {
+            let digest = ContentId::of(&bytes);
+            let name = if let Some(name) = names.get(&digest) {
+                name.clone()
+            } else {
+                // Pick an unused deterministic top-level file. Do not mount
+                // over caller inputs, writable regions, or any symlink.
+                let mut counter = 0_u64;
+                let path = loop {
+                    let name = format!("__sccache_rust_args_{}_{counter}.rsp", digest.to_hex());
+                    let path = TreePath::new(name.into_bytes())?;
+                    let absolute = BuildPath::new([b"/", path.as_bytes()].concat())?;
+                    let conflicts =
+                        self.spec.outputs.values().any(|output| {
+                            absolute.within(output.path.as_bytes())
+                                || output.path.within(absolute.as_bytes())
+                        }) || self.spec.scratch.iter().chain(self.spec.mounts.keys()).any(
+                            |region| {
+                                absolute.within(region.as_bytes())
+                                    || region.within(absolute.as_bytes())
+                            },
+                        );
+                    if root.entry(&path).is_none() && !conflicts {
+                        break path;
+                    }
+                    counter = counter
+                        .checked_add(1)
+                        .context("Rust argument file namespace exhausted")?;
+                };
+                mapping.add_bytes(path.clone(), bytes, TreeMetadata::compiler_file(0o644))?;
+                names.insert(digest, path.clone());
+                path
+            };
+            Ok(OsString::from_vec([b"@/", name.as_bytes()].concat()))
+        })?;
+        self.spec
+            .command
+            .arguments
+            .extend(lowered.into_iter().map(OsString::into_vec));
+        if !names.is_empty() {
+            let prepared = mapping.prepare()?;
+            root = root.append(
+                TreeLayer {
+                    tree: prepared.id(),
+                    source: None,
+                    destination: None,
+                },
+                &prepared,
+            )?;
+            self.spec.root = root.finish()?;
+            self.inputs.push(prepared);
+        }
+        self.spec.validate()
+    }
+
     fn attach_stdin(&mut self, bytes: &[u8]) -> Result<()> {
         use crate::build_runtime::{BlobRef, CommandInput, MappedTree, TreeMetadata};
         let blob = BlobRef {
@@ -1645,7 +1763,7 @@ impl CompilerPlan {
         } = prepare_output_layout(outputs, &mut layout)?;
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(key);
-        let rust_provenance = toolchain.is_rust();
+        let rust_argument_offset = toolchain.is_rust().then_some(0);
         let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
@@ -1703,7 +1821,7 @@ impl CompilerPlan {
             link_archives,
             archive_projections: BTreeMap::new(),
             coordinates,
-            rust_provenance,
+            rust_argument_offset,
             codegen_provenance: false,
         })
     }
@@ -1835,12 +1953,6 @@ impl NativeLink {
                     .map_err(|_| anyhow::anyhow!("non-UTF8 native argument"))
             })
             .collect::<Result<_>>()?;
-        // Literal leading @ arguments have already been expanded by the
-        // frontend. The worker command cannot regenerate response files.
-        ensure!(
-            !remote.arguments.iter().any(|arg| arg.starts_with('@')),
-            "native worker would expand a literal response-file operand"
-        );
         Ok(Self {
             inputs,
             workspace,

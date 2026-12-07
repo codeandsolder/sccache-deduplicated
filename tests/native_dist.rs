@@ -4730,7 +4730,8 @@ fn verify_kbuild_output_replay(
 fn write_kbuild_macros(cwd: &Path) -> Result<()> {
     fs::write(
         cwd.join("macros.rs"),
-        r#"extern crate proc_macro;
+        r#"#[cfg(not(CONFIG_RUST = "y"))] compile_error!("missing final response-file configuration");
+        extern crate proc_macro;
         #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
         #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             proc_macro::TokenTree::Literal(proc_macro::Literal::string(
@@ -4744,10 +4745,14 @@ fn write_kbuild_macros(cwd: &Path) -> Result<()> {
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
-    fs::write(
-        cwd.join("rustc_cfg"),
-        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-    )?;
+    // A real Kbuild config has tens of thousands of arguments. Keep
+    // the selected flag at the end so dropping/truncating the file cannot
+    // accidentally satisfy the compiler contract.
+    let mut config = (0..19_093)
+        .map(|index| format!("--cfg=CONFIG_UNUSED_{index}\n"))
+        .collect::<String>();
+    config.push_str("--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n");
+    fs::write(cwd.join("rustc_cfg"), config)?;
     fs::write(
         cwd.join("core.rs"),
         "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
