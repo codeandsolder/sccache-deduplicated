@@ -47,7 +47,9 @@ impl NativeStore {
         for (&id, &size) in blobs {
             let encoding = seed.physical_encoding(id)?;
             if same_filesystem && encoding == Self::physical_encoding() {
-                let allocated = allocation::bytes(&seed.open_file(id)?.metadata()?)?;
+                let allocated = self
+                    .inner
+                    .allocation_charge(&seed.open_file(id)?.metadata()?)?;
                 linked.insert(id, (size, encoding, allocated));
             } else {
                 staged.push(self.stage_expected_physical(
@@ -89,7 +91,7 @@ impl NativeStore {
             for (&blob, (size, encoding, allocated)) in &linked {
                 let measured = link_verified_blob(self, seed, blob, &link, &mut publication)?;
                 ensure!(
-                    measured == *allocated,
+                    measured <= *allocated || self.inner.allocation_policy.deferred(),
                     "seed allocation changed during linking"
                 );
                 live.insert(&blob.0, *size)?;
@@ -98,7 +100,7 @@ impl NativeStore {
                     blob,
                     None,
                     Some(allocation::Class::Live),
-                    Some(measured),
+                    Some(*allocated),
                 )?;
             }
             write
@@ -153,5 +155,5 @@ fn link_verified_blob(
         .inner
         .dirty_blob_directory
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    allocation::bytes(&actual)
+    store.inner.allocation_charge(&actual)
 }

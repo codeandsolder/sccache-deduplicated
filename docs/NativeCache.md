@@ -357,11 +357,21 @@ optional resident watermarks count allocated blocks (st_blocks × 512) of distin
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
 scratch, shared extents and snapshots. Unknown incoming allocations reserve a
-conservative raw-byte forecast against filesystem headroom only. After fsync
-and content verification the actual inode allocation replaces that forecast.
+conservative raw-byte forecast against filesystem headroom only. After content verification and sealing the inode allocation charge replaces
+that forecast. For filesystems with immediate accounting this is the measured
+st_blocks; Linux ZFS instead uses a provisional encoded-extent charge until
+a natural transaction group completion confirms the measurement. ZFS
+maintenance observes the pool's readable txgs kstat, batches publication
+identities and remeasures at most 4096 completed members per pass. Repair
+and GC share mutation exclusion with reconciliation. Restart waits once for
+pre-existing transactions before rebuilding the ledger. ZFS requires enabled
+transaction history and access to /proc/spl/kstat/zfs/<pool>/txgs. Neither
+per-blob nor maintenance pool sync is forced. sync=disabled still deliberately
+weakens durability. Provisional charges can temporarily overestimate small
+files until reconciliation.
 Verified staging occupies filesystem blocks already, so it is not subtracted
-from free space a second time. Complete publication groups reserve their exact
-allocated bytes against resident capacity; incomplete transfers do not hold
+from free space a second time. Complete publication groups reserve their measured or provisional
+allocation against resident capacity; incomplete transfers do not hold
 resident reservations. A compressed object can therefore fit even when its
 logical size exceeds the resident budget. The dashboard shows forecasts,
 verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
@@ -493,8 +503,9 @@ per-file canonical physical extent forecast (32-byte header, 8 bytes per
 allocation quantum) until staged bytes are synced. Original archives use
 raw extent forecasts. Empty files have a nonzero prospective allocation.
 Ingress rejects expanding compressed frames; this matches the canonical
-writer's raw bypass contract. Actual resident allocation is measured from
-st_blocks after sealing, not from the prospective extent forecast. The
+writer's raw bypass contract. Actual resident allocation is measured from st_blocks after sealing and,
+where required, confirmed filesystem transaction completion, not from the
+prospective extent forecast. The
 forecast may overestimate small files on ZFS; filesystem metadata, COW,
 replication and unrelated writers remain outside this extent estimate.
 Recency is in-memory and unknown roots after restart rank oldest.

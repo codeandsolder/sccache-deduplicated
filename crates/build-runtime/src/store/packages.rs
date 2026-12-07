@@ -747,7 +747,9 @@ impl ArchiveStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
-        let reservation = self.budget.finish(super::allocation::bytes(&metadata)?)?;
+        let reservation = self
+            .budget
+            .finish(self.store.inner.allocation_charge(&metadata)?)?;
         Ok((
             PackageSource {
                 identity: self.identity,

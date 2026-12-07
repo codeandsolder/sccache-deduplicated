@@ -495,7 +495,7 @@ impl PhysicalStager {
                 &self.store,
                 self.store
                     .staging_forecast(self.expected.size, NativeStore::physical_encoding())?,
-                allocation::bytes(&metadata)?,
+                self.store.inner.allocation_charge(&metadata)?,
             )?;
             self.reservation.admit(&self.store, 0)?;
         }
@@ -511,18 +511,19 @@ impl PhysicalStager {
 }
 
 impl StagedBlob {
-    /// Actual allocated bytes of this verified staging inode.
+    /// Resident allocation charge for this verified staging inode.
+    /// A filesystem with deferred accounting uses a provisional extent estimate.
     /// # Errors
     /// Returns an error if filesystem accounting overflows.
     pub fn allocated_bytes(&self) -> Result<u64> {
-        allocation::bytes(&self.metadata)
+        self.owner.allocation_charge(&self.metadata)
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
         self.reservation.reconcile(
             store,
             store.staging_forecast(self.reference.size, self.encoding)?,
-            allocation::bytes(&self.metadata)?,
+            self.allocated_bytes()?,
         )
     }
 
@@ -736,7 +737,8 @@ struct Inner {
     publication_queue: commit_queue::PublicationQueue,
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
-    allocation_forecast: allocation::Forecast,
+    allocation_policy: allocation::AllocationPolicy,
+    deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     space_wakeup: tokio::sync::Notify,
@@ -836,6 +838,7 @@ impl Publication {
     fn commit(self, inner: &Inner, write: WriteTransaction) -> Result<()> {
         inner.sync_publication_directories(&self.directories)?;
         write.commit()?;
+        inner.mark_allocations(&self.changed);
         inner.publications.notify(&self.changed);
         // Only release staging reservations after the live accounting commit.
         drop(self);
@@ -1052,6 +1055,9 @@ impl Inner {
         let read = self.db.begin_read()?;
         let blobs = read.open_table(BLOBS)?;
         let layouts = read.open_table(BLOB_LAYOUTS)?;
+        if !blobs.is_empty()? {
+            self.allocation_policy.settle_recovery()?;
+        }
         let mut stale_layouts = Vec::new();
         for entry in layouts.iter()? {
             let (id, _) = entry?;
@@ -1450,7 +1456,7 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
-        let allocation_forecast = allocation::Forecast::new(&root.join("staging"))?;
+        let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1464,7 +1470,8 @@ impl NativeStore {
             publication_queue: commit_queue::PublicationQueue::default(),
             publications: publications::PublicationWaits::default(),
             space_policy,
-            allocation_forecast,
+            allocation_policy,
+            deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
@@ -1550,7 +1557,7 @@ impl NativeStore {
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         staged.as_file().sync_all()?;
         let metadata = staged.as_file().metadata()?;
-        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
+        let reservation = budget.finish(self.inner.allocation_charge(&metadata)?)?;
         Ok(StagedBlob {
             path: staged.into_temp_path(),
             metadata,
@@ -1595,7 +1602,7 @@ impl NativeStore {
     }
 
     pub(crate) fn staging_forecast(&self, size: u64, encoding: BlobEncoding) -> Result<u64> {
-        self.inner.allocation_forecast.file(size, encoding)
+        self.inner.allocation_policy.forecast(size, encoding)
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
@@ -2009,6 +2016,7 @@ impl NativeStore {
                 Attachment::Live => {}
                 Attachment::Repair => {
                     let blob = staged.remove(&id).context("validated repair disappeared")?;
+                    let charge = blob.allocated_bytes()?;
                     layouts.insert(&id.0, blob.encoding as u8)?;
                     publication.reservations.push(
                         self.inner
@@ -2018,15 +2026,16 @@ impl NativeStore {
                         id,
                         Some(allocation::Class::Live),
                         Some(allocation::Class::Live),
-                        Some(allocation::measure(&self.inner.blob_path(id))?),
+                        Some(charge),
                     )?;
                 }
                 Attachment::Resurrect | Attachment::Insert => {
-                    if disposition == Attachment::Insert {
+                    let measured = if disposition == Attachment::Insert {
                         let blob = staged
                             .remove(&id)
                             .context("validated staged content disappeared")?;
                         let encoding = blob.encoding;
+                        let charge = blob.allocated_bytes()?;
                         publication.reservations.push(
                             self.inner
                                 .install_blob(blob, &mut publication.directories)?,
@@ -2036,14 +2045,14 @@ impl NativeStore {
                             previous_layout.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
-                    }
+                        Some(charge)
+                    } else {
+                        None
+                    };
                     let from = pending
                         .get(&id.0)?
                         .is_some()
                         .then_some(allocation::Class::Pending);
-                    let measured = (disposition == Attachment::Insert)
-                        .then(|| allocation::measure(&self.inner.blob_path(id)))
-                        .transpose()?;
                     allocations.transition(id, from, Some(allocation::Class::Live), measured)?;
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
@@ -2467,6 +2476,7 @@ impl NativeStore {
                 )?;
             }
             write.commit()?;
+            self.inner.remove_allocations(&completed);
         }
         Ok(GarbageCollected {
             blobs: u64::try_from(completed.len())?,

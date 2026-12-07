@@ -372,15 +372,16 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for filesystem, index or synchronization failure.
     pub fn maintain_space(&self) -> Result<Option<SpaceReport>> {
-        let Some(policy) = self.inner.space_policy else {
-            return Ok(None);
-        };
         let _maintenance = match self.inner.space_maintenance.try_lock() {
             Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Poisoned(_)) => {
                 return Err(anyhow!("native maintenance lock poisoned"));
             }
+        };
+        self.reconcile_allocations(4096)?;
+        let Some(policy) = self.inner.space_policy else {
+            return Ok(None);
         };
         self.checkpoint_usage_if_due()?;
         let incoming = {
