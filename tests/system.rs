@@ -19,8 +19,8 @@
 #[macro_use]
 extern crate log;
 use crate::harness::{
-    get_stats, sccache_client_cfg, sccache_command, start_local_daemon, stop_local_daemon,
-    write_json_cfg, write_source, zero_stats,
+    WarmDistFixture, get_stats, run_warm_regressions, sccache_client_cfg, sccache_command,
+    start_local_daemon, stop_local_daemon, write_json_cfg, write_source, zero_stats,
 };
 use assert_cmd::prelude::*;
 use fs::File;
@@ -1530,46 +1530,48 @@ fn find_hip_compiler() -> Option<Compiler> {
     None
 }
 
-// Retain the warm worker across the compiler matrix and report each
-// compiler's execution time. Each compiler starts with fresh counters.
+// Keep driver alias resolution and the real compiler matrix on the same
+// worker while giving each contract independent client state and paths.
 #[test]
 #[serial]
-#[cfg(any(unix, target_env = "msvc"))]
-fn test_sccache_command() {
+fn test_sccache_command() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        ("system compiler matrix", verify_system_compiler_commands),
+        ("compiler symlink aliases", verify_symlinked_exe),
+    ])
+}
+
+fn verify_system_compiler_commands(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
     let compilers = find_compilers();
     if compilers.is_empty() {
         warn!("No compilers found, skipping test");
-    } else {
-        // Ensure there's no existing sccache server running.
-        let _ = stop_local_daemon();
-        // Create the configurations
-        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-        system.add_scheduler();
-        system.add_server(&[]);
-        let mut sccache_cfg = sccache_client_cfg();
-        system.configure_client(&mut sccache_cfg);
-        write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
-        let sccache_cached_cfg_path = tempdir.path().join("sccache-cached-cfg");
-        // Start a server.
-        trace!("start server");
-        start_local_daemon(
-            &tempdir.path().join("sccache-cfg.json"),
-            &sccache_cached_cfg_path,
-        );
-        for compiler in compilers {
-            let start = std::time::Instant::now();
-            let name = compiler.name;
-            run_sccache_command_tests(compiler, tempdir.path());
-            eprintln!("system compiler {name}: {:.2?}", start.elapsed());
-            zero_stats();
-        }
-        let _ = stop_local_daemon();
+        return Ok(());
     }
+    let case = fixture.case()?;
+    for compiler in compilers {
+        let start = std::time::Instant::now();
+        let name = compiler.name;
+        run_sccache_command_tests(compiler, case.root.path());
+        eprintln!("system compiler {name}: {:.2?}", start.elapsed());
+        zero_stats();
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_output_contracts() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "assembler identity invalidation",
+            verify_assembler_affects_cache,
+        ),
+        (
+            "relocated Cargo objects and depfiles",
+            verify_cargo_native_relocated_objects_and_depfiles,
+        ),
+    ])
 }
 
 /// The assembler is what turns the compiler's output into the object file, so a
@@ -1577,21 +1579,14 @@ fn test_sccache_command() {
 /// Preprocessor cache mode is the interesting half of this: a hit there hands
 /// back the object cache key stored with the entry, so the assembler has to be
 /// part of that key too.
-#[test]
-#[serial]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn test_assembler_affects_cache() {
+fn verify_assembler_affects_cache(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
 
     // GCC always assembles by spawning `as`, so it needs no flag to opt into
     // this, unlike clang.
     let Some(compiler) = find_compilers().into_iter().find(|c| c.name == "gcc") else {
         warn!("No gcc found, skipping test");
-        return;
+        return Ok(());
     };
     let assembler = Command::new(&compiler.exe)
         .arg("-print-prog-name=as")
@@ -1602,12 +1597,14 @@ fn test_assembler_affects_cache() {
         .and_then(|name| which_in(name, env::var_os("PATH"), env::current_dir().unwrap()).ok());
     let Some(assembler) = assembler else {
         warn!("No assembler found, skipping test");
-        return;
+        return Ok(());
     };
 
     // Something that assembles identically and reports the same version, but
     // isn't the same file, the way a distro rebuild wouldn't be.
-    let bindir = tempdir.path().join("bin");
+    let case = fixture.case()?;
+    let root = case.root.path();
+    let bindir = root.join("bin");
     fs::create_dir_all(&bindir).unwrap();
     // Use a real ELF helper, not a script with an undeclared transitive
     // execution closure. ELF loaders ignore bytes after the mapped image.
@@ -1642,22 +1639,16 @@ fn test_assembler_affects_cache() {
         bindir.join("as")
     );
 
-    copy_to_tempdir(&[INPUT], tempdir.path());
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut sccache_cfg = sccache_client_cfg();
-    system.configure_client(&mut sccache_cfg);
-    write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
-    let cached_cfg = tempdir.path().join("sccache-cached-cfg");
-
+    copy_to_tempdir(&[INPUT], root);
     // The compiler is only looked at once per server, so anything that wants a
     // fresh look at the assembler needs a fresh server.
-    let compile = |search: Option<&OsStr>, expected_hits: u64| {
-        let _ = stop_local_daemon();
-        start_local_daemon(&tempdir.path().join("sccache-cfg.json"), &cached_cfg);
+    let compile = |search: Option<&OsStr>, expected_hits: u64, restart: bool| {
+        if restart {
+            let _ = stop_local_daemon();
+            start_local_daemon(&case.config, &case.cached_config);
+        }
         zero_stats();
-        fs::remove_file(tempdir.path().join(OUTPUT)).ok();
+        fs::remove_file(root.join(OUTPUT)).ok();
         let mut command = sccache_command();
         match search {
             Some(search) => {
@@ -1675,7 +1666,7 @@ fn test_assembler_affects_cache() {
                 OUTPUT,
                 Vec::new(),
             ))
-            .current_dir(tempdir.path())
+            .current_dir(root)
             .assert()
             .success();
         get_stats(move |info| {
@@ -1684,11 +1675,11 @@ fn test_assembler_affects_cache() {
         });
     };
 
-    compile(original_search.as_deref(), 0);
-    compile(Some(bindir.as_os_str()), 0);
+    compile(original_search.as_deref(), 0, false);
+    compile(Some(bindir.as_os_str()), 0, true);
     // Back to the assembler the cache was populated with.
-    compile(original_search.as_deref(), 1);
-    let _ = stop_local_daemon();
+    compile(original_search.as_deref(), 1, true);
+    Ok(())
 }
 
 #[test]
@@ -1783,37 +1774,20 @@ fn test_hip_sccache_command() {
 }
 
 // Test that invoking (e.g.) a symlink called "gcc" to "sccache" results in sccache invoking gcc
-#[test]
-#[serial]
-#[cfg(unix)]
-fn test_symlinked_exe() {
+fn verify_symlinked_exe(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let compilers = find_compilers();
     if compilers.is_empty() {
         warn!("No compilers found, skipping test");
-        return;
+        return Ok(());
     }
 
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
-
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
-    let _ = stop_local_daemon();
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut config = sccache_client_cfg();
-    system.configure_client(&mut config);
-    write_json_cfg(tempdir.path(), "sccache-cfg.json", &config);
-    start_local_daemon(
-        &tempdir.path().join("sccache-cfg.json"),
-        &tempdir.path().join("sccache-cached-cfg"),
-    );
+    let case = fixture.case()?;
+    let root = case.root.path();
 
     let get_version = |compiler: &mut Command| {
         let output = compiler
             .arg("--version")
-            .current_dir(&tempdir)
+            .current_dir(root)
             .output()
             .unwrap();
         assert!(
@@ -1838,7 +1812,7 @@ fn test_symlinked_exe() {
         assert_ne!(compiler_ver_stdout, sc_ver_stdout);
 
         let exe_filename = Path::new(&compiler.exe).file_name().unwrap();
-        let sccache_compiler_alias = tempdir.path().join(exe_filename);
+        let sccache_compiler_alias = root.join(exe_filename);
         unix_fs::symlink(&sccache_path, &sccache_compiler_alias).unwrap();
 
         let compiler_alias_ver_stdout = get_version(
@@ -1848,26 +1822,14 @@ fn test_symlinked_exe() {
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
     }
-    let _ = stop_local_daemon();
+    Ok(())
 }
 
-#[test]
-#[serial]
-#[cfg(target_os = "linux")]
-fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
-    let tempdir = tempfile::tempdir()?;
-    let root = tempdir.path();
-    let _ = stop_local_daemon();
-    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
-    system.add_scheduler();
-    system.add_server(&[]);
-    let mut cfg = sccache_client_cfg();
-    system.configure_client(&mut cfg);
-    write_json_cfg(root, "sccache-cfg.json", &cfg);
-    start_local_daemon(
-        &root.join("sccache-cfg.json"),
-        &root.join("sccache-cached-cfg"),
-    );
+fn verify_cargo_native_relocated_objects_and_depfiles(
+    fixture: &mut WarmDistFixture,
+) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let root = case.root.path();
 
     for compiler_name in ["gcc", "clang"] {
         let compiler = which(compiler_name)?;
@@ -1943,6 +1905,5 @@ fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
             }
         }
     }
-    let _ = stop_local_daemon();
     Ok(())
 }
