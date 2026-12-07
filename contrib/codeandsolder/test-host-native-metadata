@@ -147,10 +147,11 @@ export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT="$work/native"
 # The fixture must not consult the development host's root-owned release
 # settings, which override the test's explicitly supplied bundle paths.
 cp "$here"/{sccache-release-update,host-native-metadata} "$work/"
+mkdir -p "$work/etc/sccache" "$work/etc/sccache-dist"
 check_update() {
     bwrap --unshare-user --uid 0 --gid 0 --unshare-net --die-with-parent \
         --ro-bind / / --proc /proc --dev /dev --bind "$work" "$work" \
-        --tmpfs /etc/sccache --tmpfs /etc/sccache-dist \
+        --ro-bind "$work/etc" /etc \
         "$work/sccache-release-update" --check-only
 }
 actual="$(check_update)"
