@@ -2314,18 +2314,23 @@ fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Re
     let cwd = case.root.path();
     fs::write(
         cwd.join("aliases.c"),
-        "int f(int x) { return x * 7 + 1; }\n",
+        "int f(int x) { int unused; return x * 7 + 1; }\n",
     )?;
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
         for (first, second) in [
-            (&[][..], &["-O0", "-g0"][..]),
+            (&[][..], &["-O0", "-g0", "-fdiagnostics-show-option"][..]),
             (&["-O", "-g"][..], &["-O1", "-g2"][..]),
+            (
+                &["-fno-diagnostics-show-option"][..],
+                &["-fdiagnostics-show-option", "-fno-diagnostics-show-option"][..],
+            ),
         ] {
-            let compile = |flags: &[&str], refresh: bool| -> anyhow::Result<Vec<u8>> {
+            let compile = |flags: &[&str], refresh: bool| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
                 let mut command = sccache_command();
                 command.arg(&compiler).current_dir(cwd).args(flags).args([
                     "-frecord-gcc-switches",
+                    "-Wall",
                     "-c",
                     "aliases.c",
                     "-o",
@@ -2334,8 +2339,23 @@ fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Re
                 if refresh {
                     command.env("SCCACHE_RECACHE", "1");
                 }
-                command.assert().success();
-                Ok(fs::read(cwd.join("aliases.o"))?)
+                let output = command.output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                // The actual warning and its selected display policy survive
+                // both a verified hit and an independent refresh.
+                let diagnostic = String::from_utf8_lossy(&output.stderr);
+                assert!(diagnostic.contains("unused"), "{diagnostic}");
+                let show_option = flags.last() != Some(&"-fno-diagnostics-show-option");
+                assert_eq!(
+                    diagnostic.contains("-Wunused-variable"),
+                    show_option,
+                    "{diagnostic}"
+                );
+                Ok((fs::read(cwd.join("aliases.o"))?, output.stderr))
             };
             zero_stats();
             let original = compile(first, false)?;

@@ -289,7 +289,10 @@ canonicalized too, including function-like and extended names. Recording does
 not prevent independent object output relocation. Linker diagnostic traces,
 statistics and map displays may report the logical worker namespace.
 
-Equivalent optimization/debug options use canonical frontend arguments. Clang
+Equivalent optimization/debug options use canonical frontend arguments.
+The default diagnostic option-name display is implicit; repeated explicit
+display switches collapse to their last effective setting. Warning severity
+and enabled diagnostic categories remain part of the compilation. Clang
 command and DWARF recording use logical paths in the metadata supplied to its
 frontend; preprocessed assembly line markers are normalized in the actual
 worker input as well as its identity. Cached diagnostic streams never trigger

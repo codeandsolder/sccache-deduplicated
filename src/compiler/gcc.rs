@@ -249,6 +249,7 @@ pub(super) fn canonical_scalar_options(
         })
         .count();
     let mut result = Vec::new();
+    let mut show_diagnostic_option = true;
     for arg in parsed {
         if let Argument::UnknownFlag(flag) = &arg {
             let canonical = match flag.to_str() {
@@ -256,6 +257,13 @@ pub(super) fn canonical_scalar_options(
                 Some("-g0") if debug == 0 => continue,
                 Some("-O") => Some("-O1"),
                 Some("-g") => Some("-g2"),
+                // Both drivers show warning option names by default. These
+                // switches select the last effective display policy, not a
+                // diagnostic category or its error/warning severity.
+                Some("-fdiagnostics-show-option" | "-fno-diagnostics-show-option") => {
+                    show_diagnostic_option = flag == "-fdiagnostics-show-option";
+                    continue;
+                }
                 Some("-frecord-gcc-switches") if kind == CCompilerKind::Clang => {
                     Some("-frecord-command-line")
                 }
@@ -278,6 +286,9 @@ pub(super) fn canonical_scalar_options(
         result.extend(arg.iter_os_strings());
     }
 
+    if !show_diagnostic_option {
+        result.push("-fno-diagnostics-show-option".into());
+    }
     Ok(result)
 }
 
