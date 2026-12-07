@@ -24,12 +24,11 @@ pub(super) enum RustToolchainScope {
 }
 
 /// The C frontend owns source replay and normalized-driver decisions.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CPackagingPolicy {
     Full,
     Preprocessed,
     SourceReplay,
-    ProjectedSourceReplay,
+    ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,7 +133,7 @@ impl DeferredToolchain {
                 | Self::DirectDriver(_)
                 | Self::C(
                     _,
-                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay
+                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay(_)
                 )
         )
     }
@@ -165,14 +164,19 @@ impl DeferredToolchain {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
-                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay
-                ) || (policy == CPackagingPolicy::Preprocessed && !opaque);
+                    CPackagingPolicy::SourceReplay | CPackagingPolicy::ProjectedSourceReplay(_)
+                ) || (matches!(policy, CPackagingPolicy::Preprocessed)
+                    && !opaque);
                 let scope = if preprocessed {
                     CToolchainScope::Preprocessed
                 } else {
                     CToolchainScope::Full
                 };
-                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(command);
+                let physical = match &policy {
+                    CPackagingPolicy::ProjectedSourceReplay(physical) => physical.as_ref(),
+                    _ => command,
+                };
+                let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
                 let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
                 let package = builder.into_native_toolchain()?;
                 anyhow::ensure!(

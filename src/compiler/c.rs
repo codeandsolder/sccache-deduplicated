@@ -1146,7 +1146,7 @@ impl CSourceInput {
         }
     }
 
-    fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
+    const fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
         match self {
             Self::Replay { projection, .. } => projection.as_ref(),
             _ => None,
@@ -3692,7 +3692,16 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
         let policy = if self.source.projection().is_some() {
-            CPackagingPolicy::ProjectedSourceReplay
+            let physical = self.compiler.generate_native_command(CCompileContext {
+                path_transformer: &mut dist::PathTransformer::new(),
+                executable: &self.executable,
+                parsed_args: &self.parsed_args,
+                cwd: &self.cwd,
+                env_vars: &self.env_vars,
+                native_resolution: self.native_resolution.as_ref(),
+                native_source: true,
+            })?;
+            CPackagingPolicy::ProjectedSourceReplay(Box::new(physical.into_spec()?))
         } else if matches!(self.source, CSourceInput::Replay { .. }) {
             CPackagingPolicy::SourceReplay
         } else if matches!(

@@ -95,11 +95,11 @@ impl ExecutionProjection {
                     "source layout overlaps compiler search roots"
                 );
             }
-            if tokens.len() == 1 {
-                if let Some(mapped) = self.prefix_option(&tokens[0]) {
-                    result.push(mapped);
-                    continue;
-                }
+            if tokens.len() == 1
+                && let Some(mapped) = self.prefix_option(&tokens[0])
+            {
+                result.push(mapped);
+                continue;
             }
             result.extend(tokens);
         }
@@ -165,7 +165,7 @@ impl ExecutionProjection {
             return true;
         }
         let before = macro_maps(original_args.iter().map(|arg| arg.as_encoded_bytes()));
-        let after = macro_maps(projected.iter().map(|arg| arg.as_bytes()));
+        let after = macro_maps(projected.iter().map(String::as_bytes));
         let mut matches = true;
         rewrite_linemarkers(original, |name| {
             if let Ok(name_str) = std::str::from_utf8(name)
