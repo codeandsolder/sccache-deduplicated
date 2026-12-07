@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub(in crate::compiler) struct ExecutionProjection {
     maps: Vec<PrefixMap>,
     verified_tree: Option<TreeId>,
+    explicit_prefix_maps: bool,
 }
 
 impl ExecutionProjection {
@@ -20,6 +21,7 @@ impl ExecutionProjection {
         Self {
             maps: paths.maps.clone(),
             verified_tree: None,
+            explicit_prefix_maps: paths.explicit_prefix_maps,
         }
     }
 
@@ -156,40 +158,54 @@ impl ExecutionProjection {
         Ok(())
     }
 
-    /// The preprocessor cannot evaluate frontend-only filename builtins.
-    /// Check the possible macro-map results for each real source marker
-    /// independently of the debug mapping policy.
-    pub(in crate::compiler) fn builtin_names_match(
+    /// The preprocessor cannot evaluate frontend-only filename builtins or
+    /// describe emitted debug filenames. Check the caller's explicit map
+    /// semantics independently of the compiler's ordinary source stream.
+    pub(in crate::compiler) fn filename_contracts_match(
         &self,
         original: &[u8],
         original_args: &[OsString],
         projected: &[String],
+        physical_cwd: &Path,
     ) -> bool {
-        if ![b"__builtin_FILE".as_slice(), b"__builtin_source_location"]
+        let observes_builtin = [b"__builtin_FILE".as_slice(), b"__builtin_source_location"]
             .iter()
-            .any(|token| memchr::memmem::find(original, token).is_some())
-        {
+            .any(|token| memchr::memmem::find(original, token).is_some());
+        if !observes_builtin && !self.explicit_prefix_maps {
             return true;
         }
-        let before = macro_maps(original_args.iter().map(|arg| arg.as_encoded_bytes()));
-        let after = macro_maps(projected.iter().map(String::as_bytes));
-        let mut matches = true;
-        rewrite_linemarkers(original, |name| {
+        let before = original_args.iter().map(|arg| arg.as_encoded_bytes());
+        let after = projected.iter().map(String::as_bytes);
+        let macro_before = prefix_maps(before.clone(), PrefixRole::Macro);
+        let macro_after = prefix_maps(after.clone(), PrefixRole::Macro);
+        let debug_before = prefix_maps(before, PrefixRole::Debug);
+        let debug_after = prefix_maps(after, PrefixRole::Debug);
+        let check = |name: &[u8], builtin: bool| {
             // Match the exact marker spelling expected by the preprocessing
-            // proof, including GCC's working-directory marker with trailing
-            // slashes. Path component normalization is for actual operands,
-            // not compiler prefix substitutions.
-            if let Some(mapped) = self.maps.iter().rev().find_map(|map| {
+            // proof, including trailing slashes. Prefix-map matching is
+            // lexical, not filesystem path normalization.
+            let mapped = self.maps.iter().rev().find_map(|map| {
                 name.strip_prefix(map.physical.as_bytes())
                     .map(|suffix| [map.canonical.as_bytes(), suffix].concat())
-            }) {
-                let lhs = possible_macro_names(name, &before);
-                let rhs = possible_macro_names(&mapped, &after);
-                // When several overlapping maps would give different results,
-                // their actual precedence may differ across compiler families.
-                // Require a uniquely determined unchanged value.
-                matches &= lhs.len() == 1 && lhs == rhs;
-            }
+            });
+            let mapped = mapped.as_deref().unwrap_or(name);
+            let macro_matches = !builtin || !observes_builtin || {
+                let lhs = possible_names(name, &macro_before);
+                let rhs = possible_names(mapped, &macro_after);
+                lhs.len() == 1 && lhs == rhs
+            };
+            let debug_matches = !self.explicit_prefix_maps || {
+                let lhs = matching_names(name, &debug_before);
+                let rhs = matching_names(mapped, &debug_after);
+                // Unmapped debug coordinates may adopt the canonical
+                // execution path; an explicit substitution must survive.
+                lhs == rhs && lhs.len() <= 1
+            };
+            macro_matches && debug_matches
+        };
+        let mut matches = check(physical_cwd.as_os_str().as_encoded_bytes(), false);
+        rewrite_linemarkers(original, |name| {
+            matches &= check(name, true);
             None
         });
         matches
@@ -321,10 +337,23 @@ impl ExecutionProjection {
     }
 }
 
-fn macro_maps<'a>(args: impl Iterator<Item = &'a [u8]>) -> Vec<(&'a [u8], &'a [u8])> {
+#[derive(Clone, Copy)]
+enum PrefixRole {
+    Macro,
+    Debug,
+}
+
+fn prefix_maps<'a>(
+    args: impl Iterator<Item = &'a [u8]>,
+    role: PrefixRole,
+) -> Vec<(&'a [u8], &'a [u8])> {
     args.filter_map(|arg| {
+        let option = match role {
+            PrefixRole::Macro => b"-fmacro-prefix-map=".as_slice(),
+            PrefixRole::Debug => b"-fdebug-prefix-map=".as_slice(),
+        };
         let map = arg
-            .strip_prefix(b"-fmacro-prefix-map=")
+            .strip_prefix(option)
             .or_else(|| arg.strip_prefix(b"-ffile-prefix-map="))?;
         let split = memchr::memchr(b'=', map)?;
         Some((&map[..split], &map[split + 1..]))
@@ -332,17 +361,17 @@ fn macro_maps<'a>(args: impl Iterator<Item = &'a [u8]>) -> Vec<(&'a [u8], &'a [u
     .collect()
 }
 
-fn possible_macro_names(
-    name: &[u8],
-    maps: &[(&[u8], &[u8])],
-) -> std::collections::BTreeSet<Vec<u8>> {
-    let mut results = maps
-        .iter()
+fn matching_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTreeSet<Vec<u8>> {
+    maps.iter()
         .filter_map(|(from, to)| {
             name.strip_prefix(*from)
                 .map(|suffix| [*to, suffix].concat())
         })
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect()
+}
+
+fn possible_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTreeSet<Vec<u8>> {
+    let mut results = matching_names(name, maps);
     if results.is_empty() {
         results.insert(name.to_vec());
     }

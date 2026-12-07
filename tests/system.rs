@@ -1629,16 +1629,31 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             verify_native_serialized_coordinates,
         ),
         (
+            "content-validated Clang PCH",
+            verify_clang_pch_content_validation,
+        ),
+    ])
+}
+
+#[test]
+#[serial]
+fn test_system_native_serialized_ir_contracts() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        (
+            "serialized compiler source coordinates",
+            verify_native_serialized_coordinates,
+        ),
+        (
             "serialized IR link and source contracts",
             verify_native_ir_link_contracts,
         ),
         (
-            "serialized IR physical diagnostics",
-            verify_native_ir_diagnostics,
+            "serialized IR explicit prefix maps",
+            verify_native_ir_explicit_maps,
         ),
         (
-            "content-validated Clang PCH",
-            verify_clang_pch_content_validation,
+            "serialized IR physical diagnostics",
+            verify_native_ir_diagnostics,
         ),
     ])
 }
@@ -2577,6 +2592,54 @@ fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()
         assert_eq!(2, info.stats.cache_misses.all());
         assert_eq!(0, info.stats.cache_hits.all());
     });
+    Ok(())
+}
+
+fn verify_native_ir_explicit_maps(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for (index, name) in ["explicit-a", "explicit-b", "explicit-b"]
+            .iter()
+            .enumerate()
+        {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("unit.c");
+            fs::write(
+                &input,
+                r#"int main(void) {
+    return __builtin_strcmp(__FILE__, "/canonical/unit.c")
+        || __builtin_strcmp(__builtin_FILE(), "/canonical/unit.c");
+}
+"#,
+            )?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-O2", "-flto", "-c"])
+                .arg(format!("-ffile-prefix-map={}=/canonical", cwd.display()))
+                .arg(&input)
+                .args(["-o", "unit.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            objects.push(fs::read(cwd.join("unit.o"))?);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
+                });
+            }
+            link_ir_oracle(&compiler, &cwd, 0, None)?;
+        }
+        assert_eq!(objects[0], objects[1]);
+        assert_eq!(objects[1], objects[2]);
+    }
     Ok(())
 }
 

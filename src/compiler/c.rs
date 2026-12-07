@@ -2597,12 +2597,13 @@ where
                         .cloned()
                         .collect::<Vec<_>>();
                     anyhow::ensure!(
-                        projection.builtin_names_match(
+                        projection.filename_contracts_match(
                             &preprocessor_output,
                             &original,
-                            &command.arguments
+                            &command.arguments,
+                            &cwd,
                         ),
-                        "projected frontend filename differs"
+                        "projected explicit filename contract differs"
                     );
                     Ok(command)
                 });
