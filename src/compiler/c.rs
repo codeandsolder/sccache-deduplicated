@@ -3926,7 +3926,7 @@ impl CToolchainPackager {
                 &self.cwd,
                 &mut |executable, libraries| additional.observe(executable, libraries),
             )?;
-        } else {
+        } else if inventory.planned {
             let mut seen = HashSet::new();
             for executable in inventory.executables {
                 if !seen.insert(executable.clone()) {
@@ -3940,6 +3940,10 @@ impl CToolchainPackager {
                 additional.observe(&executable, &libraries)?;
                 builder.add_resolved_executable(&executable, &libraries)?;
             }
+        } else {
+            for executable in inventory.executables {
+                builder.add_executable_and_deps(executable, &self.env_vars, &self.cwd)?;
+            }
         }
         Ok((builder, additional.files))
     }
@@ -3951,141 +3955,40 @@ impl CToolchainPackager {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[test]
-#[ignore = "requires installed GCC C and C++ frontends"]
-fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
-    use crate::build_runtime::{CommandSpec, TreePath};
-    use std::os::unix::ffi::OsStrExt;
-    let temp = tempfile::tempdir()?;
-    let executable = which::which("gcc")?;
-    let packager = CToolchainPackager {
-        executable: executable.clone(),
-        kind: CCompilerKind::Gcc,
-        cwd: temp.path().canonicalize()?,
-        env_vars: vec![
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("LC_ALL".into(), "C".into()),
-        ],
-        driver_args: Vec::new(),
-        known_executables: None,
+mod reachable_stage_tests {
+    use super::*;
+    use crate::build_runtime::{CommandSpec, PreparedTree, SourceDigestCache, TreeEntry, TreePath};
+    use std::{
+        collections::BTreeSet,
+        os::unix::ffi::OsStrExt,
+        time::{Duration, Instant},
     };
-    let command = |language: &str, extra: &[&str]| -> Result<CommandSpec> {
-        let arguments = ["-x", language, "-c", "/dev/null", "-o", "/out/object.o"]
-            .into_iter()
-            .chain(extra.iter().copied())
-            .map(str::to_owned)
-            .collect();
+
+    fn gcc_packager(cwd: &Path) -> Result<CToolchainPackager> {
+        Ok(CToolchainPackager {
+            executable: which::which("gcc")?,
+            kind: CCompilerKind::Gcc,
+            cwd: cwd.canonicalize()?,
+            env_vars: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LC_ALL".into(), "C".into()),
+            ],
+            driver_args: Vec::new(),
+            known_executables: None,
+        })
+    }
+
+    fn command(
+        packager: &CToolchainPackager,
+        language: &str,
+        extra: &[&str],
+    ) -> Result<CommandSpec> {
         crate::compiler::NativeCommand {
-            executable: executable.to_str().context("non-UTF8 compiler")?.into(),
-            arguments,
-            env_vars: vec![],
-            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
-        }
-        .into_spec()
-    };
-    for (language, extra, expected) in [
-        ("c", &[][..], &["cc1", "as"][..]),
-        (
-            "c++",
-            &["-g", "-gsplit-dwarf"][..],
-            &["cc1plus", "as", "objcopy"][..],
-        ),
-        ("c", &["-flto"][..], &["cc1", "as"][..]),
-        ("c-header", &[][..], &["cc1"][..]),
-        ("assembler", &[][..], &["as"][..]),
-    ] {
-        let selected = packager.planned_helpers(&command(language, extra)?)?;
-        let names = selected
-            .iter()
-            .map(|(name, _)| name.as_os_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, expected, "{language} {extra:?}");
-    }
-    let ordinary = command("c", &[])?;
-    let split = command("c++", &["-g", "-gsplit-dwarf"])?;
-    let unreachable = packager
-        .named_tool("prog", "collect2", CToolchainScope::Preprocessed)?
-        .context("missing installed collect2")?
-        .canonicalize()?;
-    let known = packager
-        .planned_helpers(&ordinary)?
-        .into_iter()
-        .map(|(_, path)| path.canonicalize())
-        .collect::<std::io::Result<HashSet<_>>>()?;
-    let packager = CToolchainPackager {
-        known_executables: Some(known),
-        ..packager
-    };
-    let (builder, extra) =
-        packager.package_builder(CToolchainScope::Preprocessed, Some(&ordinary))?;
-    assert!(extra.is_empty());
-    let cache = crate::build_runtime::SourceDigestCache::default();
-    let tree = builder
-        .into_native_toolchain()?
-        .mapping
-        .prepare_with_cache(&cache)?;
-    let path = TreePath::new(
-        unreachable
-            .strip_prefix("/")?
-            .as_os_str()
-            .as_bytes()
-            .to_vec(),
-    )?;
-    assert!(!tree.manifest().entries.contains_key(&path));
-    let split_inventory = packager.planned_helpers(&split)?;
-    let objcopy = split_inventory
-        .iter()
-        .find(|(name, _)| name == "objcopy")
-        .context("missing split DWARF postprocessor")?
-        .1
-        .canonicalize()?;
-    let (builder, additional) =
-        packager.package_builder(CToolchainScope::Preprocessed, Some(&split))?;
-    assert!(additional.contains(&objcopy));
-    let tree = builder
-        .into_native_toolchain()?
-        .mapping
-        .prepare_with_cache(&cache)?;
-    for file in additional {
-        let path = TreePath::new(file.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
-        assert!(tree.manifest().entries.contains_key(&path), "{file:?}");
-    }
-
-    Ok(())
-}
-
-#[cfg(all(
-    test,
-    feature = "dist-client",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-#[ignore = "requires installed GCC; compares broad and action-specific capture"]
-fn gcc_reachable_toolchain_capture_benchmark() -> Result<()> {
-    use crate::build_runtime::{SourceDigestCache, TreeEntry};
-    use std::{collections::BTreeSet, time::Instant};
-    let temp = tempfile::tempdir()?;
-    let executable = which::which("gcc")?;
-    let packager = CToolchainPackager {
-        executable: executable.clone(),
-        kind: CCompilerKind::Gcc,
-        cwd: temp.path().canonicalize()?,
-        env_vars: vec![
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("LC_ALL".into(), "C".into()),
-        ],
-        driver_args: Vec::new(),
-        known_executables: None,
-    };
-    let cache = SourceDigestCache::default();
-    for (language, extra) in [
-        ("c", &[][..]),
-        ("c++", &["-g", "-gsplit-dwarf"][..]),
-        ("assembler", &[][..]),
-    ] {
-        let command = crate::compiler::NativeCommand {
-            executable: executable.to_str().context("non-UTF8 compiler")?.into(),
+            executable: packager
+                .executable
+                .to_str()
+                .context("non-UTF8 compiler")?
+                .into(),
             arguments: ["-x", language, "-c", "/dev/null", "-o", "/out/object.o"]
                 .into_iter()
                 .chain(extra.iter().copied())
@@ -4094,50 +3997,162 @@ fn gcc_reachable_toolchain_capture_benchmark() -> Result<()> {
             env_vars: Vec::new(),
             cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
         }
-        .into_spec()?;
-        let measure = |planned| -> Result<_> {
-            let start = Instant::now();
-            let (builder, _) = packager.package_builder(CToolchainScope::Preprocessed, planned)?;
-            let tree = builder
-                .into_native_toolchain()?
-                .mapping
-                .prepare_with_cache(&cache)?;
-            let elapsed = start.elapsed();
-            let mut blobs = BTreeSet::new();
-            let mut bytes = 0;
-            for entry in tree.manifest().entries.values() {
-                if let TreeEntry::File { blob, .. } = entry
-                    && blobs.insert(blob.id)
-                {
-                    bytes += blob.size;
-                }
-            }
-            Ok((elapsed, blobs.len(), bytes))
-        };
-        // Warm both inventories before alternating the measurements.
-        let _ = measure(None)?;
-        let _ = measure(Some(&command))?;
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for index in 0..7 {
-            if index % 2 == 0 {
-                old.push(measure(None)?);
-                new.push(measure(Some(&command))?);
-            } else {
-                new.push(measure(Some(&command))?);
-                old.push(measure(None)?);
+        .into_spec()
+    }
+
+    fn select_known(packager: &mut CToolchainPackager, command: &CommandSpec) -> Result<()> {
+        let known = packager
+            .planned_helpers(command)?
+            .into_iter()
+            .map(|(_, path)| path.canonicalize())
+            .chain(std::iter::once(packager.executable.canonicalize()))
+            .collect::<std::io::Result<HashSet<_>>>()?;
+        packager.known_executables = Some(known);
+        Ok(())
+    }
+
+    fn capture(
+        packager: &CToolchainPackager,
+        cache: &SourceDigestCache,
+        planned: Option<&CommandSpec>,
+    ) -> Result<(PreparedTree, Vec<PathBuf>)> {
+        let (builder, additional) =
+            packager.package_builder(CToolchainScope::Preprocessed, planned)?;
+        let tree = builder
+            .into_native_toolchain()?
+            .mapping
+            .prepare_with_cache(cache)?;
+        Ok((tree, additional))
+    }
+
+    fn tree_path(path: &Path) -> Result<TreePath> {
+        TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
+    }
+
+    #[test]
+    #[ignore = "requires installed GCC C and C++ frontends"]
+    fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let packager = gcc_packager(temp.path())?;
+        for (language, extra, expected) in [
+            ("c", &[][..], &["cc1", "as"][..]),
+            (
+                "c++",
+                &["-g", "-gsplit-dwarf"][..],
+                &["cc1plus", "as", "objcopy"][..],
+            ),
+            ("c", &["-flto"][..], &["cc1", "as"][..]),
+            ("c-header", &[][..], &["cc1"][..]),
+            ("assembler", &[][..], &["as"][..]),
+            ("assembler-with-cpp", &[][..], &["cc1", "as"][..]),
+        ] {
+            let selected = packager.planned_helpers(&command(&packager, language, extra)?)?;
+            let names = selected
+                .iter()
+                .map(|(name, _)| name.as_os_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected, "{language} {extra:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed GCC C and C++ frontends"]
+    fn gcc_execution_inventory_excludes_unreachable_and_binds_split_dwarf_code() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut packager = gcc_packager(temp.path())?;
+        let ordinary = command(&packager, "c", &[])?;
+        let unreachable = packager
+            .named_tool("prog", "collect2", CToolchainScope::Preprocessed)?
+            .context("missing installed collect2")?
+            .canonicalize()?;
+        select_known(&mut packager, &ordinary)?;
+        let cache = SourceDigestCache::default();
+        let (tree, extra) = capture(&packager, &cache, Some(&ordinary))?;
+        assert!(extra.is_empty());
+        assert!(
+            !tree
+                .manifest()
+                .entries
+                .contains_key(&tree_path(&unreachable)?)
+        );
+        let cxx = command(&packager, "c++", &[])?;
+        select_known(&mut packager, &cxx)?;
+        let split = command(&packager, "c++", &["-g", "-gsplit-dwarf"])?;
+        let selected = packager.planned_helpers(&split)?;
+        let objcopy = selected
+            .iter()
+            .find(|(name, _)| name == "objcopy")
+            .context("missing split DWARF postprocessor")?
+            .1
+            .canonicalize()?;
+        let (tree, additional) = capture(&packager, &cache, Some(&split))?;
+        assert_eq!(additional.first(), Some(&objcopy));
+        for file in additional {
+            assert!(
+                tree.manifest().entries.contains_key(&tree_path(&file)?),
+                "{file:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn measure(
+        packager: &CToolchainPackager,
+        cache: &SourceDigestCache,
+        planned: Option<&CommandSpec>,
+    ) -> Result<(Duration, usize, u64)> {
+        let start = Instant::now();
+        let (tree, _) = capture(packager, cache, planned)?;
+        let elapsed = start.elapsed();
+        let mut blobs = BTreeSet::new();
+        let mut bytes = 0;
+        for entry in tree.manifest().entries.values() {
+            if let TreeEntry::File { blob, .. } = entry
+                && blobs.insert(blob.id)
+            {
+                bytes += blob.size;
             }
         }
-        old.sort_unstable();
-        new.sort_unstable();
-        println!(
-            "{language} {extra:?}: broad {:?}, reachable {:?}",
-            old[3], new[3]
-        );
-        assert!(new[3].1 < old[3].1);
-        assert!(new[3].2 < old[3].2);
+        Ok((elapsed, blobs.len(), bytes))
     }
-    Ok(())
+
+    #[test]
+    #[ignore = "requires installed GCC; compares broad and action-specific capture"]
+    fn gcc_reachable_toolchain_capture_benchmark() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let packager = gcc_packager(temp.path())?;
+        let cache = SourceDigestCache::default();
+        for (language, extra) in [
+            ("c", &[][..]),
+            ("c++", &["-g", "-gsplit-dwarf"][..]),
+            ("assembler", &[][..]),
+        ] {
+            let command = command(&packager, language, extra)?;
+            let _ = measure(&packager, &cache, None)?;
+            let _ = measure(&packager, &cache, Some(&command))?;
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for index in 0..7 {
+                if index % 2 == 0 {
+                    old.push(measure(&packager, &cache, None)?);
+                    new.push(measure(&packager, &cache, Some(&command))?);
+                } else {
+                    new.push(measure(&packager, &cache, Some(&command))?);
+                    old.push(measure(&packager, &cache, None)?);
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            println!(
+                "{language} {extra:?}: broad {:?}, reachable {:?}",
+                old[3], new[3]
+            );
+            assert!(new[3].1 < old[3].1);
+            assert!(new[3].2 < old[3].2);
+        }
+        Ok(())
+    }
 }
 
 pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
