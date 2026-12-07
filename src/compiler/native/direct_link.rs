@@ -116,6 +116,20 @@ impl LinkCompilation {
             ) && !value.is_empty()),
             "link driver loader injection is not a declared toolchain input"
         );
+        // A direct driver action (multiple phases, assembly, linking) uses
+        // the same macro spelling policy as a staged compilation. Keep
+        // arbitrary extension/wrapper argv and override semantics intact.
+        let arguments = if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+            && !super::super::c_driver_environment::opaque_driver_extension(&arguments)
+            && super::super::c::validate_automatic_c_toolchain(&executable, &environment).is_ok()
+            && !environment
+                .iter()
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        {
+            super::super::gcc::canonical_macro_options(&arguments)?
+        } else {
+            arguments
+        };
         let environment =
             super::super::c_driver_environment::link_environment(&arguments, environment, true);
         let arguments = super::super::c::lower_direct_native_target(
@@ -135,21 +149,24 @@ impl LinkCompilation {
             0,
         );
         let capture = CapturedInvocation {
-            arguments: arguments.clone(),
+            arguments,
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
             responses: BTreeMap::new(),
             existing_paths: BTreeMap::new(),
         };
-        let DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            links,
-            relative_root,
-            environment,
-            ..
-        } = inputs.prepare_direct(&capture, stdin.as_deref())?;
+        let (
+            DirectDriverPlan {
+                tools,
+                inputs,
+                outputs,
+                links,
+                relative_root,
+                environment,
+                ..
+            },
+            arguments,
+        ) = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let append_files = outputs
             .files
             .iter()

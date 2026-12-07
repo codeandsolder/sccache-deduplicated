@@ -1458,16 +1458,21 @@ pub mod server {
         };
     }
 
-    /// Relative CPU/I/O weights of compiler subprocesses in a delegated node unit.
+    /// Relative CPU and optional I/O weights of compiler subprocesses.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct CompilerCgroupWeights {
         pub cpu: u16,
-        pub io: u16,
+        /// Omit when the kernel or storage policy has no I/O weight controller.
+        pub io: Option<u16>,
     }
 
     impl CompilerCgroupWeights {
-        pub const BACKGROUND: Self = Self { cpu: 10, io: 10 };
+        pub const BACKGROUND: Self = Self {
+            cpu: 10,
+            io: Some(10),
+        };
+        pub const CPU_BACKGROUND: Self = Self { cpu: 10, io: None };
     }
 
     /// Compute capability of a native peer. A storage-only peer omits it.
@@ -1544,7 +1549,8 @@ pub mod server {
                         .priority
                         .is_some_and(|priority| priority.nice > 19)
                     || execution.compiler_cgroup.is_some_and(|weights| {
-                        !(1..=10_000).contains(&weights.cpu) || !(1..=10_000).contains(&weights.io)
+                        !(1..=10_000).contains(&weights.cpu)
+                            || weights.io.is_some_and(|io| !(1..=10_000).contains(&io))
                     }))
             {
                 bail!("invalid native peer execution configuration");

@@ -8,6 +8,9 @@ pub struct TraceSearch {
     pub host: String,
     pub revision: String,
     pub compiler: String,
+    pub compiler_version: String,
+    pub compiler_target: String,
+    pub worker: String,
     pub output: String,
     pub outcome: String,
     pub slowest: bool,
@@ -20,6 +23,9 @@ impl Default for TraceSearch {
             host: String::new(),
             revision: String::new(),
             compiler: String::new(),
+            compiler_version: String::new(),
+            compiler_target: String::new(),
+            worker: String::new(),
             output: String::new(),
             outcome: String::new(),
             slowest: true,
@@ -35,9 +41,13 @@ pub struct TraceSummary {
     pub host: String,
     pub revision: String,
     pub compiler: String,
+    pub compiler_version: String,
+    pub compiler_host: String,
+    pub compiler_target: String,
     pub output: String,
     pub outcome: String,
     pub worker: String,
+    pub worker_id: String,
     pub action: String,
 }
 
@@ -63,10 +73,19 @@ pub struct TraceSpan {
     pub producer: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceFailure {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub diagnostic: String,
+    pub abort_reason: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceDetail {
     pub id: String,
     pub request: Option<TraceSummary>,
+    pub failure: Option<TraceFailure>,
     pub omitted_intervals: u64,
     pub spans: Vec<TraceSpan>,
     pub truncated: bool,

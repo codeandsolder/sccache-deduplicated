@@ -1090,6 +1090,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     };
     let worker = test_peer(1);
     let allocation = WorkerAllocation {
+        worker_name: Some("fixture-worker".into()),
         peer: worker,
         routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
         job: 42,
@@ -1365,6 +1366,7 @@ fn delegation_is_nonblocking_and_retries_early_worker_verification() -> Result<(
             bail!("expected compilation");
         };
         let worker = WorkerAllocation {
+            worker_name: Some("fixture-worker".into()),
             peer: test_peer(1),
             routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
             job: u64::from(accepted),
@@ -1456,6 +1458,7 @@ fn unconfirmed_assignment_can_be_reallocated_without_delegating_to_old_worker() 
         job: 41,
     };
     let replacement = WorkerAllocation {
+        worker_name: Some("fixture-worker".into()),
         peer: test_peer(2),
         routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
         job: 42,
@@ -1521,6 +1524,7 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
         bail!("expected compilation");
     };
     let worker = WorkerAllocation {
+        worker_name: Some("fixture-worker".into()),
         peer: test_peer(1),
         routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
         job: 42,
@@ -2296,6 +2300,7 @@ fn delegate_input(
 ) -> Result<Publisher> {
     let peer = test_peer(1);
     let allocation = WorkerAllocation {
+        worker_name: Some("fixture-worker".into()),
         peer,
         job,
         routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
@@ -3116,6 +3121,7 @@ fn retained_input_action(
     let worker = Publisher::Worker { peer, job: 17 };
     service.schedule(ticket, &request, origin, selection(), |_, _| {
         Ok(ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: Some("fixture-worker".into()),
             peer,
             job: 17,
             routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),

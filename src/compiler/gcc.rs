@@ -30,7 +30,6 @@ use crate::util::{OsStrExt, run_input_output};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::collections::HashMap;
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -193,6 +192,157 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
                 | "-fno-unwind-tables"
         )
     )
+}
+
+/// GCC and Clang use 1 when a -D operand contains no '='. This also
+/// applies to function-like, extended and non-ASCII macro names. Canonicalize
+/// separated/concatenated -D and -U spellings without reordering definitions.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn canonical_macro_options(arguments: &[OsString]) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    for argument in
+        ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes()
+    {
+        let argument = argument?;
+        if let Argument::WithValue(flag @ ("-D" | "-U"), PreprocessorArgument(value), _) = &argument
+            && !value.is_empty()
+        {
+            let mut canonical = OsString::from(flag);
+            canonical.push(value);
+            if *flag == "-D" && !value.as_encoded_bytes().contains(&b'=') {
+                canonical.push("=1");
+            }
+            result.push(canonical);
+        } else {
+            result.extend(argument.iter_os_strings());
+        }
+    }
+    Ok(result)
+}
+
+/// Canonicalize aliases and explicit defaults for ordinary C-family frontend
+/// actions. Work on parsed tokens to avoid treating an operand as an option.
+/// Preserve ordering when other optimization/debug selectors are present.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn canonical_scalar_options(
+    arguments: &[OsString],
+    kind: CCompilerKind,
+) -> Result<Vec<OsString>> {
+    let parsed = ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let count = |prefix: &[u8]| {
+        parsed
+            .iter()
+            .filter(|arg| {
+                !matches!(arg, Argument::Raw(_))
+                    && arg.flag_or_raw().as_encoded_bytes().starts_with(prefix)
+            })
+            .count()
+    };
+    let optimization = count(b"-O");
+    let debug = parsed
+        .iter()
+        .filter(|arg| {
+            !matches!(arg, Argument::Raw(_))
+                && super::c::enables_debug_information(arg.flag_or_raw().as_encoded_bytes())
+        })
+        .count();
+    let mut result = Vec::new();
+    let mut show_diagnostic_option = true;
+    for arg in parsed {
+        if let Argument::UnknownFlag(flag) = &arg {
+            let canonical = match flag.to_str() {
+                Some("-O0") if optimization == 1 => continue,
+                Some("-g0") if debug == 0 => continue,
+                Some("-O") => Some("-O1"),
+                Some("-g") => Some("-g2"),
+                // Both drivers show warning option names by default. These
+                // switches select the last effective display policy, not a
+                // diagnostic category or its error/warning severity.
+                Some("-fdiagnostics-show-option" | "-fno-diagnostics-show-option") => {
+                    show_diagnostic_option = flag == "-fdiagnostics-show-option";
+                    continue;
+                }
+                Some("-frecord-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-frecord-command-line")
+                }
+                Some("-fno-record-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-fno-record-command-line")
+                }
+                Some("-grecord-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-grecord-command-line")
+                }
+                Some("-gno-record-gcc-switches") if kind == CCompilerKind::Clang => {
+                    Some("-gno-record-command-line")
+                }
+                _ => None,
+            };
+            if let Some(canonical) = canonical {
+                result.push(canonical.into());
+                continue;
+            }
+        }
+        result.extend(arg.iter_os_strings());
+    }
+
+    if !show_diagnostic_option {
+        result.push("-fno-diagnostics-show-option".into());
+    }
+    Ok(result)
+}
+
+/// A named-tool lookup selects an installation component, not a compilation.
+/// Retain target, multilib, search and extension options; strip ordinary
+/// frontend code-generation and diagnostic settings from the actual query.
+#[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu"))]
+pub(super) fn tool_lookup_arguments(arguments: &[OsString]) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    for arg in ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes() {
+        let arg = arg?;
+        let flag = arg.flag_or_raw().as_encoded_bytes();
+        let irrelevant = !matches!(arg, Argument::Raw(_))
+            && (matches!(
+                flag,
+                b"-O"
+                    | b"-O0"
+                    | b"-O1"
+                    | b"-O2"
+                    | b"-O3"
+                    | b"-Og"
+                    | b"-Os"
+                    | b"-Oz"
+                    | b"-Ofast"
+                    | b"-g"
+                    | b"-g0"
+                    | b"-g1"
+                    | b"-g2"
+                    | b"-g3"
+                    | b"-v"
+                    | b"--verbose"
+            ) || [
+                b"-fdebug-prefix-map=".as_slice(),
+                b"-ffile-prefix-map=",
+                b"-fmacro-prefix-map=",
+                b"-frandom-seed=",
+                b"-fdiagnostics-",
+                b"-frecord-",
+                b"-fno-record-",
+                b"-grecord-",
+                b"-gno-record-",
+            ]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+                || matches!(&arg, Argument::UnknownFlag(_))
+                    && flag.starts_with(b"-W")
+                    && ![b"-Wa,".as_slice(), b"-Wl,", b"-Wp,"]
+                        .iter()
+                        .any(|prefix| flag.starts_with(prefix)));
+        if !irrelevant {
+            result.extend(arg.iter_os_strings());
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn dist_common_args(
@@ -397,7 +547,7 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
 
 /// Resolve the file operand in Clang's -fmodule-file=path and
 /// -fmodule-file=name=path forms without losing non-Unicode path bytes.
-fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
+pub(super) fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
     let bytes = value.as_encoded_bytes();
     let path_bytes = bytes
         .iter()
@@ -469,7 +619,6 @@ where
     let mut color_mode = ColorMode::Auto;
     let mut seen_arch = None;
     let mut serialize_diagnostics = None;
-    let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -628,10 +777,8 @@ where
             }
             Some(Arch(arch)) => {
                 match seen_arch {
-                    Some(s) if &s != arch && dont_cache_multiarch => {
-                        cannot_cache!(
-                            "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set"
-                        )
+                    Some(s) if &s != arch => {
+                        cannot_cache!("multiple architectures require exact driver execution")
                     }
                     _ => {}
                 }
@@ -993,38 +1140,10 @@ where
     if !mode.preserves_locations(parsed_args.profile_generate) {
         arguments.extend(ignorable_whitespace_flags.into_iter().map(OsString::from));
     }
-    // Explicitly rewrite the -arch args to be preprocessor defines of the form
-    // __arch__ so that they affect the preprocessor output but don't cause
-    // clang to error.
-    let rewritten_arch_args = parsed_args
-        .arch_args
-        .iter()
-        .filter(|&arg| arg.ne(ARCH_FLAG))
-        .filter_map(|arg| {
-            arg.to_str()
-                .map(|arg_string| format!("-D__{arg_string}__=1").into())
-        })
-        .collect::<Vec<OsString>>();
-
-    let mut arch_args_to_use = &rewritten_arch_args;
-    let mut unique_rewritten = rewritten_arch_args.clone();
-    unique_rewritten.sort();
-    unique_rewritten.dedup();
-    if unique_rewritten.len() <= 1 {
-        // don't use rewritten arch args if there is only one arch
-        arch_args_to_use = &parsed_args.arch_args;
-    } else {
-        debug!(
-            "rewrote {} architecture arguments into {} arguments",
-            parsed_args.arch_args.len(),
-            arch_args_to_use.len()
-        );
-    }
-
     arguments.extend_from_slice(&parsed_args.preprocessor_args);
     arguments.extend_from_slice(&parsed_args.dependency_args);
     arguments.extend_from_slice(&parsed_args.common_args);
-    arguments.extend_from_slice(arch_args_to_use);
+    arguments.extend_from_slice(&parsed_args.arch_args);
     if parsed_args.double_dash_input {
         arguments.push("--".into());
     }
@@ -1205,18 +1324,6 @@ where
         .get("obj")
         .ok_or_else(|| anyhow!("Missing object file output"))?;
     let out_file = &out_file.path;
-    let has_verbose_flag = parsed_args
-        .common_args
-        .iter()
-        .chain(&parsed_args.preprocessor_args)
-        .chain(&parsed_args.dependency_args)
-        .chain(&parsed_args.unhashed_args)
-        .chain(&parsed_args.arch_args)
-        .any(|arg| arg == "-v" || arg == "--verbose");
-    anyhow::ensure!(
-        !has_verbose_flag,
-        "verbose compiler invocation requires an exact local driver"
-    );
     anyhow::ensure!(
         parsed_args.language != Language::Cuda,
         "Clang CUDA requires separate host and device preprocessing"
@@ -1431,8 +1538,6 @@ mod test {
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::utils::*;
-
-    use temp_env::{with_var, with_var_unset};
 
     fn parse_arguments_(
         arguments: Vec<String>,
@@ -2270,35 +2375,6 @@ mod test {
         assert!(!args.common_args.contains(&"-fdiagnostics-color".into()));
     }
 
-    #[test]
-    fn test_preprocess_cmd_rewrites_archs() {
-        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            let args = stringvec!["-arch", "arm64", "-arch", "i386", "-c", "foo.cc"];
-            let parsed_args = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {o:?}"),
-            };
-            let mut cmd = MockCommand {
-                child: None,
-                args: vec![],
-            };
-            preprocess_cmd(
-                &mut cmd,
-                &parsed_args,
-                Path::new(""),
-                &[],
-                PreprocessMode::PreserveSourceLocations,
-                GccPreprocessConfig {
-                    ignorable_whitespace_flags: vec![],
-                    language_to_arg: language_to_gcc_arg,
-                },
-            );
-            // make sure the architectures were rewritten to prepocessor defines
-            let expected_args = ovec!["-x", "c++", "-E", "-D__arm64__=1", "-D__i386__=1", "foo.cc"];
-            assert_eq!(cmd.args, expected_args);
-        });
-    }
-
     #[test_case::test_case(PreprocessMode::NormalizeForKey, false, true; "key only")]
     #[test_case::test_case(PreprocessMode::NormalizeForKey, true, false; "profile overrides normalization")]
     #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, false; "native plan")]
@@ -2700,79 +2776,26 @@ mod test {
     }
 
     #[test]
-    fn test_parse_arguments_multiarch_cache_disabled() {
-        with_var_unset("SCCACHE_CACHE_MULTIARCH", || {
-            assert_eq!(
-                CompilerArguments::CannotCache(
-                    "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set",
-                    None
-                ),
-                parse_arguments_(
-                    stringvec![
-                        "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-                    ],
-                    false
-                )
-            );
-        });
-    }
-
-    #[test]
-    fn test_parse_arguments_multiple_arch() {
-        match parse_arguments_(
-            stringvec!["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"],
-            false,
-        ) {
-            CompilerArguments::Ok(_) => {}
-            o => panic!("Got unexpected parse result: {o:?}"),
+    fn distinct_architectures_require_exact_driver() {
+        assert_eq!(
+            CompilerArguments::CannotCache(
+                "multiple architectures require exact driver execution",
+                None
+            ),
+            parse_arguments_(
+                stringvec!["-arch", "arm64", "-arch", "x86_64", "-c", "foo.cpp"],
+                false
+            )
+        );
+        for args in [
+            stringvec!["-arch", "arm64", "-c", "foo.cpp"],
+            stringvec!["-arch", "arm64", "-arch", "arm64", "-c", "foo.cpp"],
+        ] {
+            assert!(matches!(
+                parse_arguments_(args, false),
+                CompilerArguments::Ok(_)
+            ));
         }
-
-        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            match parse_arguments_(
-                stringvec![
-                    "-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"
-                ],
-                false,
-            ) {
-                CompilerArguments::Ok(_) => {}
-                o => panic!("Got unexpected parse result: {o:?}"),
-            }
-
-            let args = stringvec![
-                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-            ];
-            let ParsedArguments {
-                input,
-                language,
-                compilation_flag,
-                outputs,
-                preprocessor_args,
-                msvc_show_includes,
-                common_args,
-                arch_args,
-                ..
-            } = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {o:?}"),
-            };
-            assert_eq!(Some("foo.cpp"), input.to_str());
-            assert_eq!(Language::Cxx, language);
-            assert_eq!(Some("-c"), compilation_flag.to_str());
-            assert_map_contains!(
-                outputs,
-                (
-                    "obj",
-                    ArtifactDescriptor {
-                        path: "foo.o".into(),
-                        optional: false
-                    }
-                )
-            );
-            assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-            assert_eq!(ovec!["-fPIC"], common_args);
-            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], arch_args);
-            assert!(!msvc_show_includes);
-        });
     }
 
     #[test]
@@ -3170,11 +3193,11 @@ mod test {
             CCompilerKind::Gcc,
             language_to_gcc_arg,
         );
-        if verbose.is_some() {
-            assert!(command.unwrap_err().to_string().contains("verbose"));
-        } else {
-            assert_compile_command_declared(&command?)?;
+        let command = command?;
+        if let Some(flag) = verbose {
+            assert!(command.arguments.iter().any(|arg| arg == flag));
         }
+        assert_compile_command_declared(&command)?;
         Ok(())
     }
 

@@ -230,6 +230,7 @@ mod tests {
         let detail = TraceDetail {
             id: "request".into(),
             request: None,
+            failure: None,
             omitted_intervals: 0,
             spans: vec![root, worker, process],
             truncated: false,

@@ -314,8 +314,46 @@ max_result_bytes = 1073741824
             .execution
             .as_mut()
             .context("missing execution")?
-            .compiler_cgroup = Some(server::CompilerCgroupWeights { cpu: 100, io: 0 });
+            .compiler_cgroup = Some(server::CompilerCgroupWeights {
+            cpu: 100,
+            io: Some(0),
+        });
         assert!(NodeConfig::compose(client, worker, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_cpu_only_and_io_weight_profiles_roundtrip() -> Result<()> {
+        for weights in [
+            server::CompilerCgroupWeights { cpu: 37, io: None },
+            server::CompilerCgroupWeights {
+                cpu: 37,
+                io: Some(23),
+            },
+        ] {
+            let (client, mut worker) = roles()?;
+            worker
+                .native_worker
+                .execution
+                .as_mut()
+                .context("missing execution")?
+                .compiler_cgroup = Some(weights);
+            let config = NodeConfig::compose(client, worker, None)?;
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("node.toml");
+            std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+            let loaded = NodeConfig::from_path(&path)?.context("missing node")?;
+            assert_eq!(
+                loaded
+                    .worker
+                    .context("missing worker")?
+                    .native_worker
+                    .execution
+                    .context("missing execution")?
+                    .compiler_cgroup,
+                Some(weights)
+            );
+        }
         Ok(())
     }
 

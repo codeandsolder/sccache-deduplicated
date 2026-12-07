@@ -137,8 +137,8 @@
     "unit": "ops",
     "queries": [
       {
-        "expr": "((label_replace((sum by(server)(rate(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__rate_interval]))), \"tailscale_ip\", \"$1\", \"server\", \"([^:]+):.*\")) * on(tailscale_ip) group_left(hostname) (max by(tailscale_ip,hostname) ({__name__=~\"tailscale_(peer|self)_info\",resolution=\"raw\",tailscale_ip!=\"\"}))) or (label_replace(((label_replace((sum by(server)(rate(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__rate_interval]))), \"tailscale_ip\", \"$1\", \"server\", \"([^:]+):.*\")) unless on(tailscale_ip) (max by(tailscale_ip,hostname) ({__name__=~\"tailscale_(peer|self)_info\",resolution=\"raw\",tailscale_ip!=\"\"}))), \"hostname\", \"$1\", \"server\", \"(.*)\"))",
-        "legend": "{{hostname}}"
+        "expr": "sum by(server)(rate(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__rate_interval]))",
+        "legend": "{{server}}"
       }
     ]
   },
@@ -243,8 +243,8 @@
     "unit": "short",
     "queries": [
       {
-        "expr": "((label_replace((sum by(server)(increase(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__range]))), \"tailscale_ip\", \"$1\", \"server\", \"([^:]+):.*\")) * on(tailscale_ip) group_left(hostname) (max by(tailscale_ip,hostname) ({__name__=~\"tailscale_(peer|self)_info\",resolution=\"raw\",tailscale_ip!=\"\"}))) or (label_replace(((label_replace((sum by(server)(increase(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__range]))), \"tailscale_ip\", \"$1\", \"server\", \"([^:]+):.*\")) unless on(tailscale_ip) (max by(tailscale_ip,hostname) ({__name__=~\"tailscale_(peer|self)_info\",resolution=\"raw\",tailscale_ip!=\"\"}))), \"hostname\", \"$1\", \"server\", \"(.*)\"))",
-        "legend": "{{hostname}}"
+        "expr": "sum by(server)(increase(sccache_dist_compiles_total{instance=~\"$client\",resolution=\"raw\"}[$__range]))",
+        "legend": "{{server}}"
       }
     ]
   },

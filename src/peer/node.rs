@@ -27,14 +27,8 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             socket,
             worker,
             trace_source,
-            delegate_compiler_cgroup,
-        } => compose_config(
-            &submission,
-            socket,
-            &worker,
-            trace_source,
-            delegate_compiler_cgroup,
-        ),
+            compiler_cgroup,
+        } => compose_config(&submission, socket, &worker, trace_source, compiler_cgroup),
         NodeCommand::StoragePlan {
             reclaim_stopped_views,
             submission,
@@ -106,19 +100,24 @@ fn compose_config(
     socket: PathBuf,
     worker: &Path,
     trace_source: Option<sccache::config::node::TraceSource>,
-    delegate_compiler_cgroup: bool,
+    compiler_cgroup: Option<sccache::config::server::CompilerCgroupWeights>,
 ) -> Result<i32> {
     use sccache::config::{server, try_read_config_file};
     let mut worker = server::from_path(worker)?.context("missing worker config")?;
-    if delegate_compiler_cgroup && worker.native_worker.execution_cores() > 0 {
+    if let Some(weights) = compiler_cgroup
+        && worker.native_worker.execution_cores() > 0
+    {
         let execution = worker
             .native_worker
             .execution
             .as_mut()
             .context("compiler cgroup requires compute capability")?;
-        execution
-            .compiler_cgroup
-            .get_or_insert(server::CompilerCgroupWeights::BACKGROUND);
+        let configured = execution.compiler_cgroup.get_or_insert(weights);
+        // Keep explicit CPU and I/O weights, but the selected controller
+        // profile decides whether the I/O controller is used at all.
+        configured.io = weights
+            .io
+            .and_then(|default| configured.io.or(Some(default)));
     }
     let config = NodeConfig::compose(
         Submission {

@@ -18,8 +18,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatx, Request, Session, SessionUnmounter, StatxMask,
+    IoctlFlags, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, Session, SessionUnmounter,
+    StatxMask,
 };
 use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
@@ -236,6 +237,22 @@ fn timestamp(ts: TreeTimestamp) -> Result<SystemTime> {
 }
 
 impl Filesystem for VirtualFs {
+    fn ioctl(
+        &self,
+        _: &Request,
+        _: INodeNo,
+        _: FileHandle,
+        _: IoctlFlags,
+        _: u32,
+        _: &[u8],
+        _: u32,
+        reply: ReplyIoctl,
+    ) {
+        // CAS files have no device or filesystem-specific ioctl interface.
+        // Report unsupported requests as ordinary file descriptors do.
+        reply.error(Errno::ENOTTY);
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let found = self.node(parent).and_then(|node| match &node.kind {
             Kind::Directory(children) => children
@@ -1600,6 +1617,14 @@ mod tests {
         let first = store.mount_tree_protected(first_lease, &scratch_one, &[], &mut || Ok(()))?;
         let root = first.root().to_owned();
         let ino = fs::metadata(root.join("artifact"))?.ino();
+        let descriptor = File::open(root.join("artifact"))?;
+        for _ in 0..2 {
+            assert_eq!(
+                rustix::termios::tcgetattr(&descriptor).unwrap_err(),
+                rustix::io::Errno::NOTTY
+            );
+        }
+        drop(descriptor);
         assert_eq!(
             fs::read(root.join("artifact"))?,
             b"generated compiler output"

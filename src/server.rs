@@ -1477,11 +1477,12 @@ where
         }
         .await;
         if let Err(error) = result {
-            activity.outcome(activity::TraceOutcome::Abandoned);
+            let reason = format!("{error:#}");
+            activity.aborted(&reason);
             // The monitored future has been dropped. Some blocking I/O
             // may still finish, so the outcome is explicitly ambiguous.
             if !error.is::<IpcSendFailure>() {
-                let _ = send_compile_abort(sink, &format!("{error:#}"), chunk_bytes).await;
+                let _ = send_compile_abort(sink, &reason, chunk_bytes).await;
             }
             return Err(error);
         }
@@ -1897,7 +1898,7 @@ where
                                         if report.successful {
                                             stats.cache_writes = stats.cache_writes.saturating_add(1);
                                         }
-                                        stats_ingest::record_peer(&mut stats.dist_compiles, &peer.to_string(), 1);
+                                        stats_ingest::record_peer(&mut stats.dist_compiles, &activity::worker_name(peer), 1);
                                     }
                                 }
                             }
@@ -2946,7 +2947,7 @@ mod tests {
             .cache_hits
             .increment(&CompilerKind::Rust, Language::Rust);
         first.record_not_cacheable("crate-type", Some("bin"));
-        let peer = "12".repeat(32);
+        let peer = "cachyasus".to_owned();
         stats_ingest::record_peer(&mut first.dist_compiles, &peer, 1);
         first.validate_delta()?;
         service.merge_stats(first).await;

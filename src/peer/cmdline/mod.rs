@@ -138,7 +138,7 @@ pub enum NodeCommand {
         socket: std::path::PathBuf,
         worker: std::path::PathBuf,
         trace_source: Option<config::node::TraceSource>,
-        delegate_compiler_cgroup: bool,
+        compiler_cgroup: Option<config::server::CompilerCgroupWeights>,
     },
     StoragePlan {
         reclaim_stopped_views: bool,
