@@ -101,19 +101,6 @@ pub trait WireMessage {
     fn into_binary(self) -> Result<Option<Bytes>>;
 }
 
-impl WireMessage for wreq::ws::message::Message {
-    fn binary(bytes: Bytes) -> Self {
-        Self::Binary(bytes)
-    }
-    fn into_binary(self) -> Result<Option<Bytes>> {
-        match self {
-            Self::Binary(bytes) => Ok(Some(bytes)),
-            Self::Ping(_) | Self::Pong(_) => Ok(None),
-            _ => anyhow::bail!("unexpected WebSocket message"),
-        }
-    }
-}
-
 impl WireMessage for tokio_tungstenite::tungstenite::Message {
     fn binary(bytes: Bytes) -> Self {
         Self::Binary(bytes)

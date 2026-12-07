@@ -102,13 +102,7 @@ pub(super) async fn serve(
     let socket = WebSocketStream::from_raw_socket(
         TokioIo::new(upgrade.await?),
         Role::Server,
-        Some(
-            WebSocketConfig::default()
-                .max_message_size(Some(MAX_FRAME))
-                .max_frame_size(Some(MAX_FRAME))
-                .write_buffer_size(0)
-                .max_write_buffer_size(MAX_FRAME * 2),
-        ),
+        Some(socket_config()),
     )
     .await;
     mesh.accept(
@@ -119,4 +113,13 @@ pub(super) async fn serve(
         Arc::new(move || SystemTime::now() < local_expiry && peer.valid() && authorize(peer)),
     )
     .await
+}
+
+// Identical bounded framing and backpressure policy for both link endpoints.
+pub(super) fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME))
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_FRAME * 2)
 }

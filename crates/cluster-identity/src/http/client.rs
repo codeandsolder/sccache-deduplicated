@@ -11,7 +11,7 @@ use bincode::Options;
 use btls::x509::X509;
 use futures::StreamExt;
 use http::{
-    Uri,
+    HeaderMap, StatusCode, Uri, Version, header,
     uri::{Authority, PathAndQuery, Scheme},
 };
 use wreq::tls::{
@@ -22,7 +22,7 @@ use wreq::tls::{
 use super::{CONTROL_LIMIT, CONTROL_TIMEOUT, ENROLL_NODE, RENEW, codec};
 use crate::{
     EnrollmentRequest, EnrollmentResponse, Identity, NetworkPath, PeerId, Role, TlsCredentials,
-    mesh::{Link, MAX_FRAME, Mesh, PATH, PROTOCOL, RemotePeer},
+    mesh::{Link, Mesh, PATH, PROTOCOL, RemotePeer},
 };
 
 // A single result batch can have eight independent HTTP/1.1 responses.
@@ -191,21 +191,17 @@ impl ClusterHttpClient {
     }
 
     async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
-        let uri = Uri::builder()
-            .scheme("wss")
-            .authority(self.authority.clone())
-            .path_and_query(PATH)
-            .build()?;
+        let nonce = tokio_tungstenite::tungstenite::handshake::client::generate_key();
         let reply = self
-            .client
-            .websocket(uri)
-            .protocols([PROTOCOL])
-            .max_message_size(MAX_FRAME)
-            .max_frame_size(MAX_FRAME)
-            .write_buffer_size(0)
-            .max_write_buffer_size(MAX_FRAME * 2)
+            .request(http::Method::GET, PATH)?
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, nonce.as_str())
+            .header(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL)
             .send()
             .await?;
+        validate_mesh_upgrade(reply.status(), reply.version(), reply.headers(), &nonce)?;
         let local = reply
             .local_addr()
             .context("missing local mesh socket address")?;
@@ -233,7 +229,12 @@ impl ClusterHttpClient {
         connector
             .mesh
             .initiate(
-                reply.into_websocket().await?,
+                tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    reply.upgrade().await?,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    Some(super::mesh_upgrade::socket_config()),
+                )
+                .await,
                 RemotePeer {
                     id: connector.peer,
                     role: connector.role,
@@ -264,6 +265,52 @@ impl ClusterHttpClient {
             .build()?;
         Ok(self.client.request(method, uri))
     }
+}
+
+// Wreq owns the authenticated HTTP connection; Tungstenite owns framing
+// after the checked upgrade. No second socket or TLS handshake is opened.
+fn validate_mesh_upgrade(
+    status: StatusCode,
+    version: Version,
+    headers: &HeaderMap,
+    nonce: &str,
+) -> Result<()> {
+    ensure!(
+        status == StatusCode::SWITCHING_PROTOCOLS && version == Version::HTTP_11,
+        "invalid mesh upgrade status or HTTP version"
+    );
+    ensure!(
+        headers.get_all(header::CONNECTION).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        }),
+        "mesh upgrade missing connection token"
+    );
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(nonce.as_bytes());
+    for (name, expected, ignore_case) in [
+        (header::UPGRADE, "websocket", true),
+        (header::SEC_WEBSOCKET_ACCEPT, accept.as_str(), false),
+        (header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL, false),
+    ] {
+        let values = headers.get_all(name);
+        let mut values = values.iter();
+        ensure!(
+            values.next().is_some_and(|value| if ignore_case {
+                value.as_bytes().eq_ignore_ascii_case(expected.as_bytes())
+            } else {
+                value.as_bytes() == expected.as_bytes()
+            }) && values.next().is_none(),
+            "invalid mesh upgrade header"
+        );
+    }
+    ensure!(
+        !headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS),
+        "unexpected mesh WebSocket extension"
+    );
+    Ok(())
 }
 
 /// A client pinned to the cluster CA and expected scheduler public key.
@@ -378,6 +425,39 @@ mod tests {
     use tokio::{net::TcpListener, task::JoinHandle};
 
     const BATCH_WIDTH: usize = 8;
+
+    #[test]
+    fn mesh_upgrade_rejects_invalid_negotiation() -> Result<()> {
+        let nonce = "dGhlIHNhbXBsZSBub25jZQ==";
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONNECTION, "keep-alive, Upgrade".parse()?);
+        headers.insert(header::UPGRADE, "WebSocket".parse()?);
+        headers.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".parse()?,
+        );
+        headers.insert(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse()?);
+        let status = StatusCode::SWITCHING_PROTOCOLS;
+        let version = Version::HTTP_11;
+        validate_mesh_upgrade(status, version, &headers, nonce)?;
+        for (name, value) in [
+            (header::CONNECTION, "keep-alive"),
+            (header::UPGRADE, "h2c"),
+            (header::SEC_WEBSOCKET_ACCEPT, "incorrect"),
+            (header::SEC_WEBSOCKET_PROTOCOL, "other"),
+            (header::SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.insert(name, value.parse()?);
+            assert!(validate_mesh_upgrade(status, version, &invalid, nonce).is_err());
+        }
+        let mut invalid = headers.clone();
+        invalid.append(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse()?);
+        assert!(validate_mesh_upgrade(status, version, &invalid, nonce).is_err());
+        assert!(validate_mesh_upgrade(StatusCode::OK, version, &headers, nonce).is_err());
+        assert!(validate_mesh_upgrade(status, Version::HTTP_10, &headers, nonce).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {

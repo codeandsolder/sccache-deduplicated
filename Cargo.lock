@@ -4738,7 +4738,6 @@ dependencies = [
  "system-configuration",
  "tokio",
  "tokio-btls",
- "tokio-tungstenite",
  "tokio-util",
  "tower",
  "url",
