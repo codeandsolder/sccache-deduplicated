@@ -59,20 +59,9 @@ impl ScriptOutput {
     fn parse_reader(mut reader: impl BufRead) -> Result<Self> {
         let mut output = Self::default();
         let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
+        while let Some(modern) = read_directive(&mut reader, &mut line)? {
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let (line, modern) = if let Some(line) = line.strip_prefix(b"cargo::") {
-                (line, true)
-            } else if let Some(line) = line.strip_prefix(b"cargo:") {
-                (line, false)
-            } else {
-                continue;
-            };
             output.directive(line, modern)?;
         }
         Ok(output)
@@ -165,9 +154,55 @@ impl ScriptOutput {
     }
 }
 
+// The only retained line is a directive. Ordinary diagnostics can be very
+// large, even without line breaks; skip them directly from the reader buffer.
+fn read_directive(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<bool>> {
+    loop {
+        let mut prefix = b"cargo:".as_slice();
+        while !prefix.is_empty() {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let count = bytes.len().min(prefix.len());
+            if bytes[..count] != prefix[..count] {
+                reader.skip_until(b'\n')?;
+                break;
+            }
+            reader.consume(count);
+            prefix = &prefix[count..];
+        }
+        if !prefix.is_empty() {
+            continue;
+        }
+        let modern = reader.fill_buf()?.first() == Some(&b':');
+        if modern {
+            reader.consume(1);
+        }
+        line.clear();
+        reader.read_until(b'\n', line)?;
+        return Ok(Some(modern));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_output_is_not_accumulated_in_directive_buffer() -> Result<()> {
+        let mut bytes = vec![b'x'; 1024 * 1024];
+        bytes.extend_from_slice(b"\ncarg\ncargo::rustc-env=X=1\ncar");
+        let mut reader = BufReader::with_capacity(3, bytes.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(read_directive(&mut reader, &mut line)?, Some(true));
+        assert_eq!(line, b"rustc-env=X=1\n");
+        assert!(line.capacity() < 128);
+        assert_eq!(read_directive(&mut reader, &mut line)?, None);
+        assert!(ScriptOutput::parse(b"cargo:").is_err());
+        assert!(ScriptOutput::parse(b"cargo::").is_err());
+        Ok(())
+    }
+
     #[test]
     fn streaming_reader_handles_partial_lines_and_non_utf8_logs() -> Result<()> {
         let bytes = b"\xff ordinary\r\ncargo::rustc-env=TOKEN=a=b\r\ncargo:root=/some/path\ncargo::rustc-link-lib=foo\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-lib=bar";
