@@ -4445,6 +4445,62 @@ mod reachable_stage_tests {
     }
 
     #[test]
+    #[ignore = "requires installed Clang-CL and Linux ptrace"]
+    fn clang_cl_packages_selected_llvm_driver_and_builtin_headers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let compiler = super::super::msvc::Msvc {
+            includes_prefix: "Note: including file:".into(),
+            is_clang: true,
+            version: None,
+        };
+        let mut packager = CToolchainPackager {
+            executable: which::which("clang-cl")?,
+            kind: compiler.native_toolchain_kind(),
+            cwd: temp.path().canonicalize()?,
+            env_vars: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LC_ALL".into(), "C".into()),
+            ],
+            driver_args: Vec::new(),
+            known_executables: None,
+        };
+        fs::write(
+            packager.cwd.join("unit.c"),
+            b"#include <limits.h>\nint answer = CHAR_BIT;\n",
+        )?;
+        let command = crate::compiler::NativeCommand {
+            executable: packager
+                .executable
+                .to_str()
+                .context("non-UTF8 compiler")?
+                .into(),
+            arguments: ["/c", "/nologo", "unit.c", "/Founit.obj"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            env_vars: Vec::new(),
+            cwd: packager.cwd.to_str().context("non-UTF8 directory")?.into(),
+        }
+        .into_spec()?;
+        select_known(&mut packager, &command)?;
+        let header = packager
+            .named_tool("file", "include/limits.h", CToolchainScope::Preprocessed)?
+            .context("missing Clang-CL builtin limits.h")?;
+        let (tree, _) = capture(&packager, &SourceDigestCache::default(), Some(&command))?;
+        for path in [
+            &packager.executable,
+            &packager.executable.canonicalize()?,
+            &header,
+        ] {
+            assert!(
+                tree.manifest().entries.contains_key(&tree_path(path)?),
+                "{path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires installed GCC C and C++ frontends"]
     fn gcc_execution_inventory_follows_actual_compilation_stages() -> Result<()> {
         let temp = tempfile::tempdir()?;
