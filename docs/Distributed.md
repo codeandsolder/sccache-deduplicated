@@ -714,9 +714,11 @@ worker node registers its physical reactor once as `node`; separate scheduler
 control and native cache reactors have distinct roles. Scheduler and
 worker-only processes use the same opt-in metrics settings as submission.
 
-`sccache_http_admission_permits{listener,class,state}` reports capacity and
-occupied permits in each of the four independent listener lanes. Admission
-occupancy is not a Tokio queue; at capacity the lane rejects new admission.
+`sccache_admission_permits{service,class,state}` reports capacity and
+occupied permits in each of the four independent HTTP listener lanes and in
+the shared submission executor and preparation lanes. Admission occupancy
+is not a Tokio queue; HTTP lanes reject new admission at capacity while
+submission lanes wait for a permit.
 When the shared CAS codec is configured, `sccache_codec_frame_credits{state}`
 reports capacity and occupancy of the real read-ahead / processing / delivery
 window, `sccache_codec_dispatcher_frames` reports currently admitted dispatcher

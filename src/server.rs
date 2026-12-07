@@ -741,6 +741,10 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                     Arc::clone(&service.activities).report_live(Arc::clone(client), instance),
                 ))
             });
+        #[cfg(all(target_os = "linux", feature = "direct-metrics"))]
+        let _admission_metrics = shared
+            .as_ref()
+            .and_then(|executor| executor.register_admission_metrics());
         #[cfg(feature = "direct-metrics")]
         let telemetry_task = crate::telemetry::spawn(&service.rt, service.clone());
 

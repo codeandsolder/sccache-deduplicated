@@ -936,15 +936,20 @@ impl Listener {
         let pools = Arc::new(AdmissionPools::new(threads));
         #[cfg(feature = "direct-metrics")]
         let _admission_metrics = kind.and_then(|kind| {
-            crate::telemetry::register_admission(
+            use crate::telemetry::{AdmissionLane, register_admission};
+            register_admission(
                 kind.metrics_role(),
-                threads,
                 [
-                    ("control", Arc::clone(&pools.control)),
-                    ("metadata", Arc::clone(&pools.metadata)),
-                    ("dispatch", Arc::clone(&pools.dispatch)),
-                    ("bulk", Arc::clone(&pools.bulk)),
-                ],
+                    ("control", &pools.control),
+                    ("metadata", &pools.metadata),
+                    ("dispatch", &pools.dispatch),
+                    ("bulk", &pools.bulk),
+                ]
+                .map(|(class, permits)| AdmissionLane {
+                    class,
+                    capacity: threads,
+                    permits: Arc::clone(permits),
+                }),
             )
         });
         #[cfg(not(feature = "direct-metrics"))]

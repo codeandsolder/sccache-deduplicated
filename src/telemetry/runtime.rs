@@ -30,16 +30,16 @@ impl RuntimeRole {
     }
 }
 
-type AdmissionLanes = [(&'static str, Arc<Semaphore>); 4];
-
-struct Admission {
-    capacity: usize,
-    lanes: AdmissionLanes,
+#[derive(Clone)]
+pub(crate) struct AdmissionLane {
+    pub class: &'static str,
+    pub capacity: usize,
+    pub permits: Arc<Semaphore>,
 }
 
 struct Registry {
     runtimes: BTreeMap<RuntimeRole, RuntimeMetrics>,
-    admission: BTreeMap<RuntimeRole, Admission>,
+    admission: BTreeMap<RuntimeRole, Vec<AdmissionLane>>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
@@ -56,7 +56,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 #[derive(Clone, Copy)]
 enum Kind {
     Runtime,
-    #[cfg(any(feature = "dist-server", test))]
+    #[cfg(any(feature = "dist-server", target_os = "linux", test))]
     Admission,
 }
 
@@ -74,7 +74,7 @@ impl Drop for Registration {
             Kind::Runtime => {
                 registry.runtimes.remove(&self.role);
             }
-            #[cfg(any(feature = "dist-server", test))]
+            #[cfg(any(feature = "dist-server", target_os = "linux", test))]
             Kind::Admission => {
                 registry.admission.remove(&self.role);
             }
@@ -104,15 +104,14 @@ pub fn register_runtime(
     })
 }
 
-#[cfg(any(feature = "dist-server", test))]
+#[cfg(any(feature = "dist-server", target_os = "linux", test))]
 pub(crate) fn register_admission(
     role: RuntimeRole,
-    capacity: usize,
-    lanes: AdmissionLanes,
+    lanes: impl IntoIterator<Item = AdmissionLane>,
 ) -> Option<Registration> {
     match registry().admission.entry(role) {
         Entry::Vacant(entry) => {
-            entry.insert(Admission { capacity, lanes });
+            entry.insert(lanes.into_iter().collect());
         }
         Entry::Occupied(_) => {
             warn!(
@@ -169,16 +168,15 @@ pub(super) fn samples() -> (Vec<(RuntimeRole, RuntimeSample)>, Vec<AdmissionSamp
     let admission = registry
         .admission
         .iter()
-        .flat_map(|(&role, admission)| {
-            admission
-                .lanes
-                .iter()
-                .map(move |(class, pool)| AdmissionSample {
-                    role,
-                    class,
-                    capacity: admission.capacity,
-                    occupied: admission.capacity.saturating_sub(pool.available_permits()),
-                })
+        .flat_map(|(&role, lanes)| {
+            lanes.iter().map(move |lane| AdmissionSample {
+                role,
+                class: lane.class,
+                capacity: lane.capacity,
+                occupied: lane
+                    .capacity
+                    .saturating_sub(lane.permits.available_permits()),
+            })
         })
         .collect();
     drop(registry);
@@ -255,16 +253,21 @@ mod tests {
 
     #[test]
     fn admission_observation_follows_real_permit_ownership() -> anyhow::Result<()> {
-        let control = Arc::new(Semaphore::new(4));
+        let control = Arc::new(Semaphore::new(1));
         let bulk = Arc::new(Semaphore::new(4));
         let registration = register_admission(
             RuntimeRole::SchedulerNative,
-            4,
             [
-                ("control", Arc::clone(&control)),
-                ("metadata", Arc::new(Semaphore::new(4))),
-                ("dispatch", Arc::new(Semaphore::new(4))),
-                ("bulk", Arc::clone(&bulk)),
+                AdmissionLane {
+                    class: "control",
+                    capacity: 1,
+                    permits: control,
+                },
+                AdmissionLane {
+                    class: "bulk",
+                    capacity: 4,
+                    permits: Arc::clone(&bulk),
+                },
             ],
         )
         .ok_or_else(|| anyhow::anyhow!("admission registration unavailable"))?;
@@ -277,7 +280,7 @@ mod tests {
                 .map(|sample| (sample.capacity, sample.occupied))
         };
         assert_eq!(occupied("bulk"), Some((4, 3)));
-        assert_eq!(occupied("control"), Some((4, 0)));
+        assert_eq!(occupied("control"), Some((1, 0)));
         drop(permits);
         assert_eq!(occupied("bulk"), Some((4, 0)));
         drop(registration);

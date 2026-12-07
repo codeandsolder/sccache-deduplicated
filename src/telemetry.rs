@@ -20,8 +20,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 mod runtime;
-#[cfg(feature = "dist-server")]
-pub(crate) use runtime::register_admission;
+#[cfg(any(feature = "dist-server", target_os = "linux"))]
+pub(crate) use runtime::{AdmissionLane, register_admission};
 pub use runtime::{Registration, RuntimeRole, register_runtime};
 
 pub(crate) const CAPABILITY: &str = "direct-metrics";
@@ -193,10 +193,10 @@ impl Publisher {
         for sample in admission {
             for (state, value) in [("capacity", sample.capacity), ("occupied", sample.occupied)] {
                 self.set_u64(
-                    "sccache_http_admission_permits",
+                    "sccache_admission_permits",
                     usize_to_u64(value),
                     [
-                        ("listener", sample.role.label()),
+                        ("service", sample.role.label()),
                         ("class", sample.class),
                         ("state", state),
                     ],
