@@ -83,11 +83,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8de5c29b43d0dca1c58ee0753911a234bf6717ca # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@7883b0938314bd2af1930bfe070c025681379351 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify Windows response-file and canonical path contracts
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib -- compiler::rust_response::tests compiler::msvc::test::windows_final_path --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8de5c29b43d0dca1c58ee0753911a234bf6717ca # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@7883b0938314bd2af1930bfe070c025681379351 # ci-release
