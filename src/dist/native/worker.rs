@@ -656,23 +656,24 @@ impl NativeCacheClient {
             );
             Ok(())
         };
-        let work = async {
-            let (observed, imported) = tokio::join!(
-                self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
-                    "incremental_observe", &ticket, budget.min(self.timeout)),
-                self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check)),
-            );
-            if let Err(error) = imported {
-                log::debug!("optional incremental delivery unavailable: {error:#}");
-            }
-            observed
-        };
-        let observed = super::wait_for_worker_phase(
-            (deadline, &|| lease.check()),
-            "incremental staging",
-            Box::pin(work),
-        )
-        .await;
+        let lease_check = &|| lease.check();
+        let (observed, imported) = tokio::join!(
+            super::wait_for_worker_phase(
+                (deadline, lease_check),
+                "incremental predecessor discovery",
+                Box::pin(self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
+                    "incremental_observe", &ticket, budget.min(self.timeout),
+                )),
+            ),
+            super::wait_for_worker_phase(
+                (deadline, lease_check),
+                "incremental seed delivery",
+                Box::pin(self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check))),
+            ),
+        );
+        if let Err(error) = imported {
+            log::debug!("optional incremental delivery unavailable: {error:#}");
+        }
         // A seed is advisory: exhausting its staging budget must never
         // discard a successfully staged required input closure.
         lease.check()?;

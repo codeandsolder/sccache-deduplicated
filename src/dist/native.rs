@@ -804,7 +804,11 @@ impl NativeCacheClient {
             return Ok(None);
         };
         let ticket = read.ticket;
-        let result = async {
+        let _guard = TreeReadGuard {
+            client: self.clone(),
+            ticket,
+        };
+        async {
             let renewals =
                 renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
             let check = &|| {
@@ -878,20 +882,7 @@ impl NativeCacheClient {
             }
             Ok(Some(tree))
         }
-        .await;
-        let _ = self
-            .control_with_timeout_async::<_, ()>(
-                "close",
-                &CloseRequest {
-                    ticket,
-                    delivery: None,
-                },
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(self.timeout),
-            )
-            .await;
-        result
+        .await
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
