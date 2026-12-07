@@ -107,6 +107,17 @@ pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
     (timeout, output_limit, cancellation)
 }
 
+/// Check the cancellation of the current blocking preparation, if any.
+pub(crate) fn checkpoint() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !CANCELLATION
+            .try_with(CancellationToken::is_cancelled)
+            .unwrap_or(false),
+        "native preparation cancelled"
+    );
+    Ok(())
+}
+
 /// Hold admission until the blocking closure and its owned resources have
 /// been dropped, not until the `JoinHandle` stops being awaited.
 pub async fn blocking<F, R>(pool: &Handle, work: F) -> Result<R, JoinError>
