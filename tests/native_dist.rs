@@ -10628,8 +10628,24 @@ fn native_declared_command_cli(
         fleet.worker_id,
     )?;
     verify_declared_command_input_changes(root, &relocated, &mut manifest, &first, &cold, run)?;
+    verify_failed_command_trace(collector)?;
     verify_interrupted_declared_command(root, fleet, &service, &path, &mut manifest, run)?;
     service.stop()?;
+    Ok(())
+}
+
+fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
+    collector.collect(|spans| {
+        spans.iter().any(|span| {
+            span.name == "compile"
+                && span.parent_span_id.is_empty()
+                && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+                && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
+                && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
+                && trace_attribute(span, "sccache.abort_reason").is_none()
+        })
+    })?;
     Ok(())
 }
 
