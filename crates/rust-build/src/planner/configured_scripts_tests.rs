@@ -1,6 +1,6 @@
 //! Differential qualification of configured build-script result selection.
+use super::test_support::fixture_graph;
 use super::*;
-use crate::{Lockfile, ResolveOptions, Sources};
 use std::fs;
 
 fn override_fixture(root: &Path) -> Result<()> {
@@ -427,26 +427,4 @@ fn assert_selected_domains(selected: &SelectedPlan<'_>, cross_target: bool) -> R
         );
     }
     Ok(())
-}
-
-fn fixture_graph(root: &Path, workspace: &Workspace, toolchain: &Toolchain) -> Result<Graph> {
-    let sources = Sources::new(
-        workspace,
-        Lockfile::load(&root.join("Cargo.lock"))?,
-        None,
-        root.join("sources"),
-    );
-    Graph::resolve(
-        &sources,
-        ResolveOptions {
-            selected: workspace.defaults.clone(),
-            features: BTreeSet::new(),
-            default_features: true,
-            all_features: false,
-            dev_dependencies: false,
-            host: toolchain.host.clone(),
-            target: toolchain.target.clone(),
-            source_jobs: std::num::NonZeroUsize::MIN,
-        },
-    )
 }

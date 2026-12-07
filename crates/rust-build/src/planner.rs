@@ -1,8 +1,8 @@
 //! Translate the resolved unit graph into compiler, build-script and final
 //! publication actions. The common runtime owns readiness and cache admission.
 use crate::{
-    BuildDomain, DependencyKind, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput,
-    Target, TargetKind, Workspace,
+    BuildDomain, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput, Target,
+    TargetKind, Workspace,
 };
 use crate::{
     BuildMode as Mode, PlanOptions, Settings, Toolchain,
@@ -20,6 +20,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
+
+mod script_inputs;
+use script_inputs::{DependencySet, ScriptInputs, dependency_set};
 
 #[derive(Debug)]
 enum Action {
@@ -187,6 +190,7 @@ pub struct Planner<'a> {
     effective_profiles: BTreeMap<(usize, bool), Profile>,
     compiler_tags: BTreeMap<usize, String>,
     script_states: BTreeMap<usize, ScriptState>,
+    script_inputs: ScriptInputs,
     intermediate: PathBuf,
     final_root: PathBuf,
     nodes: Vec<Node>,
@@ -221,6 +225,7 @@ impl<'a> SelectedPlan<'a> {
     /// # Errors
     /// Failed compiler output queries or conflicting destinations.
     pub fn lower(mut self) -> Result<(Planner<'a>, BuildGraph)> {
+        self.planner.prepare_link_inputs(&self.readiness)?;
         self.planner.resolve_companions(&self.readiness)?;
         self.planner.lower_outputs(&self.readiness)?;
         self.planner.resolve_lto(&self.readiness)?;
@@ -261,21 +266,6 @@ fn target_arguments(
             target.crate_types.join(",").into()
         },
     ]
-}
-
-const fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
-    if script {
-        &[DependencyKind::Build]
-    } else if test
-        || matches!(
-            target.kind,
-            TargetKind::Example | TargetKind::Test | TargetKind::Bench
-        )
-    {
-        &[DependencyKind::Normal, DependencyKind::Dev]
-    } else {
-        &[DependencyKind::Normal]
-    }
 }
 
 fn envify(value: &str) -> String {
@@ -331,6 +321,7 @@ impl<'a> Planner<'a> {
             effective_profiles: BTreeMap::new(),
             compiler_tags: BTreeMap::new(),
             script_states: BTreeMap::new(),
+            script_inputs: ScriptInputs::default(),
             intermediate,
             final_root,
             nodes: Vec::new(),
@@ -1018,8 +1009,8 @@ impl<'a> Planner<'a> {
                     ..
                 } => {
                     for edge in &self.graph.units[unit].edges {
-                        let required = dependency_kinds(self.target(unit, target), script, test)
-                            .contains(&edge.kind);
+                        let required = dependency_set(self.target(unit, target), script, test)
+                            .contains(edge.kind);
                         if required {
                             deps.insert(
                                 self.libraries[edge.unit].context("dependency has no library")?,
@@ -1044,18 +1035,14 @@ impl<'a> Planner<'a> {
                     unit,
                     execution: ScriptExecution::Process { .. },
                 } => {
-                    for edge in &self.graph.units[unit].edges {
-                        if edge.kind != DependencyKind::Dev
-                            && let Some(script) = self.scripts[edge.unit]
-                        {
-                            deps.insert(script);
-                        }
-                    }
+                    let metadata = self.metadata_units(unit);
+                    deps.extend(metadata.iter().filter_map(|&dep| self.scripts[dep]));
+                    self.script_inputs.metadata.insert(unit, metadata);
                 }
                 Action::Rustdoc { unit, target, test } => {
                     for edge in &self.graph.units[unit].edges {
-                        if edge.kind == DependencyKind::Normal
-                            || (test && edge.kind == DependencyKind::Dev)
+                        if dependency_set(self.target(unit, target), false, test)
+                            .contains(edge.kind)
                         {
                             deps.insert(
                                 self.libraries[edge.unit].context("missing rustdoc dependency")?,
@@ -1474,37 +1461,6 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<&str>> {
-        let mut seen = BTreeSet::new();
-        let mut stack = self.graph.units[unit]
-            .edges
-            .iter()
-            .filter(|e| kinds.contains(&e.kind))
-            .map(|e| e.unit)
-            .collect::<Vec<_>>();
-        let mut result = Vec::new();
-        while let Some(dep) = stack.pop() {
-            if !seen.insert(dep) {
-                continue;
-            }
-            if let Some(script) = self.script_result(dep)? {
-                for directive in &script.links {
-                    if let LinkDirective::Search(value) = directive {
-                        result.push(value.as_str());
-                    }
-                }
-            }
-            stack.extend(
-                self.graph.units[dep]
-                    .edges
-                    .iter()
-                    .filter(|e| e.kind == DependencyKind::Normal)
-                    .map(|e| e.unit),
-            );
-        }
-        Ok(result)
-    }
-
     // Cargo compiles path sources inside the invoking workspace with a
     // workspace-relative source and working directory. Sources outside
     // that workspace (and immutable registry/Git sources) retain their
@@ -1675,7 +1631,7 @@ impl<'a> Planner<'a> {
         }
         let mut aliases = BTreeMap::new();
         for edge in &self.graph.units[unit].edges {
-            if dependency_kinds(target, script, test).contains(&edge.kind) {
+            if dependency_set(target, script, test).contains(edge.kind) {
                 let library = self.libraries[edge.unit].context("missing extern library")?;
                 if let Some(previous) = aliases.insert(crate_name(&edge.alias), library) {
                     ensure!(
@@ -1695,13 +1651,12 @@ impl<'a> Planner<'a> {
         {
             self.extern_arg(args, &self.graph.library(unit)?.name, lib)?;
         }
-        let kinds = dependency_kinds(target, script, test);
-        for value in self.native_search(unit, kinds)? {
-            args.extend(["-L".into(), value.into()]);
-        }
         if !script {
             self.apply_script_output(unit, target, test, args, env)?;
         }
+        self.visit_dependency_searches(unit, dependency_set(target, script, test), |value| {
+            args.extend(["-L".into(), value.into()]);
+        })?;
         Ok(())
     }
 
@@ -1784,7 +1739,7 @@ impl<'a> Planner<'a> {
             args.extend(["--out-dir".into(), self.docs_directory().into_os_string()]);
             args.extend(self.options.trailing.iter().cloned());
         }
-        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
+        self.runtime_libraries(unit, host, dependency_set(target, false, test), &mut env)?;
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
         let platform = if host {
             &self.toolchain.host
@@ -1812,29 +1767,20 @@ impl<'a> Planner<'a> {
         &self,
         unit: usize,
         host: bool,
-        kinds: &[DependencyKind],
+        dependencies: DependencySet,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
         let mut directories = vec![self.output_dir(host)];
-        for search in self.native_search(unit, kinds)? {
+        let mut add_search = |search: &str| {
             let path = PathBuf::from(search.split_once('=').map_or(search, |(_, p)| p));
             if path.starts_with(&self.intermediate) {
                 directories.push(path);
             }
+        };
+        if dependencies != DependencySet::Build {
+            self.visit_script_searches(unit, &mut add_search)?;
         }
-        if !kinds.contains(&DependencyKind::Build)
-            && let Some(script) = self.script_result(unit)?
-        {
-            for link in &script.links {
-                if let LinkDirective::Search(search) = link {
-                    let path =
-                        PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
-                    if path.starts_with(&self.intermediate) {
-                        directories.push(path);
-                    }
-                }
-            }
-        }
+        self.visit_dependency_searches(unit, dependencies, add_search)?;
         if let Some(sysroot) = self.toolchain.rustc.parent().and_then(Path::parent) {
             directories.push(sysroot.join("lib"));
             let platform = if host {
@@ -1868,20 +1814,26 @@ impl<'a> Planner<'a> {
         unit: usize,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
-        for edge in &self.graph.units[unit].edges {
-            if edge.kind == DependencyKind::Dev {
-                continue;
-            }
-            let dependency = self.unit_manifest(edge.unit);
-            if let Some(links) = &dependency.package.links
-                && let Some(output) = self.script_result(edge.unit)?
-            {
-                for (name, value) in &output.metadata {
-                    env.insert(
-                        format!("DEP_{}_{}", envify(links), envify(name)).into(),
-                        value.into(),
-                    );
-                }
+        let units = self
+            .script_inputs
+            .metadata
+            .get(&unit)
+            .context("missing build script metadata dependencies")?;
+        for &dep in units {
+            let links = self
+                .unit_manifest(dep)
+                .package
+                .links
+                .as_deref()
+                .context("missing metadata links name")?;
+            let output = self
+                .script_result(dep)?
+                .context("missing dependency script result")?;
+            for (name, value) in &output.metadata {
+                env.insert(
+                    format!("DEP_{}_{}", envify(links), envify(name)).into(),
+                    value.into(),
+                );
             }
         }
         Ok(())
@@ -1976,7 +1928,7 @@ impl<'a> Planner<'a> {
         );
         self.script_dependency_metadata(unit, &mut env)?;
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
-        self.runtime_libraries(unit, true, &[DependencyKind::Build], &mut env)?;
+        self.runtime_libraries(unit, true, DependencySet::Build, &mut env)?;
         let executable = self.nodes[compiler]
             .outputs
             .first()
@@ -2011,7 +1963,7 @@ impl<'a> Planner<'a> {
         }
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
         let host = self.host(unit, false);
-        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
+        self.runtime_libraries(unit, host, dependency_set(target, false, test), &mut env)?;
         let platform = if host {
             &self.toolchain.host
         } else {
@@ -2161,6 +2113,10 @@ fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
 
 #[cfg(test)]
 mod configured_scripts_tests;
+#[cfg(test)]
+mod script_inputs_tests;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
