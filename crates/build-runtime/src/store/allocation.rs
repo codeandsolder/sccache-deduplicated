@@ -1048,13 +1048,35 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn real_zfs_group_manifest(payloads: &[&[u8]]) -> Result<crate::TreeManifest> {
+        use crate::{BlobRef, TreeEntry, TreeManifest, TreeMetadata, TreePath};
+        let entries = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                Ok((
+                    TreePath::new(format!("input-{index}").into_bytes())?,
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(bytes),
+                            size: bytes.len() as u64,
+                        },
+                        metadata: TreeMetadata::compiler_file(0o644),
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires actual writable Linux ZFS and natural transaction group completion"]
     async fn real_zfs_group_pressure_retries_without_reupload() -> Result<()> {
-        use crate::{
-            BlobRef, NativeServiceBusy, NativeStore, TreeEntry, TreeManifest, TreeMetadata,
-            TreePath, transfer::Transfer,
-        };
+        use crate::{BlobRef, NativeServiceBusy, NativeStore, transfer::Transfer};
         use std::{
             io::Read as _,
             time::{Duration, Instant},
@@ -1075,26 +1097,7 @@ mod tests {
         limits.max_resident_bytes = Some(quota);
         limits.target_resident_bytes = Some(quota);
         let store = NativeStore::open_managed(1, &root, &root, limits)?;
-        let entries = payloads
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| {
-                Ok((
-                    TreePath::new(format!("input-{index}").into_bytes())?,
-                    TreeEntry::File {
-                        blob: BlobRef {
-                            id: ContentId::of(bytes),
-                            size: bytes.len() as u64,
-                        },
-                        metadata: TreeMetadata::compiler_file(0o644),
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let manifest = TreeManifest {
-            root: TreeMetadata::COMPILER_DIRECTORY,
-            entries,
-        };
+        let manifest = real_zfs_group_manifest(&payloads)?;
         let mut transfer = Transfer::new(&store, store.reserve_blobs(&manifest.blobs()?)?)?;
         for bytes in payloads {
             let blob = BlobRef {
@@ -1135,7 +1138,7 @@ mod tests {
                 Err(error) => return Err(error),
             }
         }
-        assert!(transfer.missing().is_empty());
+        assert_eq!(transfer.missing(), [] as [BlobRef; 0]);
         let lease = transfer.publish_async(&store, manifest).await?;
         let mut measured = 0;
         for bytes in payloads {
