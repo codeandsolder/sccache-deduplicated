@@ -51,13 +51,13 @@ reject() {
 }
 # A single inspection binds all fields to the selected immutable image.
 : > "$root/inspect-calls"
-[[ $("$profile" image-key "$image") == "$key" ]]
+[[ $("$profile" verify "$image" "$root/empty") == "$image|$key" ]]
 [[ $(wc -l < "$root/inspect-calls") == 1 ]]
 printf '"%s"\n"1"\nnull\nnull\n' "$base" > "$root/inspect-override"
-[[ -z $("$profile" image-key "$base") ]]
+[[ $("$profile" verify "$base" "$root/empty") == "$base|" ]]
 reject_metadata() {
     printf '%s\n' "$@" > "$root/inspect-override"
-    reject 65 "$profile" image-key "$image"
+    reject 65 "$profile" verify "$image" "$root/empty"
 }
 reject_metadata "\"$other\"" '"1"' null null
 reject_metadata "\"$image\"" '"2"' null null
@@ -95,7 +95,10 @@ reject 65 "$profile" register "$base" "$manifest" "$wrong" "$catalog"
 reject 65 "$profile" register "$base" "$manifest" "$other" "$catalog"
 reject 69 "$profile" select "$other" "$manifest" "$catalog"
 reject 65 "$profile" verify "$image" "$root/other"
-"$profile" verify "$image" "$root/equivalent"
+[[ $("$profile" verify "$image" "$root/equivalent") == "$image|$key" ]]
+: > "$root/inspect-calls"
+[[ $("$profile" ensure "$base" "$manifest" "$catalog" "$root/no-broker") == "$image|$key" ]]
+[[ $(wc -l < "$root/inspect-calls") == 1 ]]
 [[ $(find "$catalog" -type f ! -path "*/.locks/*" | wc -l) == 1 ]]
 printf 'debian:latest\n' > "$catalog/${base#sha256:}/$key"
 reject 65 "$profile" select "$base" "$manifest" "$catalog"
@@ -112,6 +115,6 @@ printf 'resolution handoff' > "$3/resolution"
 printf 'pkg-config\npoppler-utils\n'
 MOCK
 chmod +x "$root/bin/native-frontend"
-[[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project" "$root/native snapshot" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
+[[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project/.sccache-runtime-packages" "$root/native snapshot" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
 [[ $(cat "$root/native snapshot/resolution") == 'resolution handoff' ]]
 echo 'Immutable runtime profile normalization, explicit selection, ancestry and atomic registration passed'
