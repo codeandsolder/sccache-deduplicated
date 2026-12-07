@@ -10046,7 +10046,8 @@ fn native_action_result_contracts() -> Result<()> {
         1024 * 1024,
     )?;
     eprintln!("native action fleet setup: {:.2?}", start.elapsed());
-    let stages: [Stage; 3] = [
+    let stages: [Stage; 4] = [
+        ("declared command CLI", native_declared_command_cli),
         (
             "test baseline and scope",
             native_test_execution_refreshes_and_reuses_verified_results,
@@ -10068,6 +10069,112 @@ fn native_action_result_contracts() -> Result<()> {
     }
     drop(client);
     fleet.finish()?;
+    Ok(())
+}
+
+fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient) -> Result<()> {
+    // Capture only the actual interpreter, tool and their dynamic dependencies.
+    // Each first-level directory is a separate immutable mount.
+    let toolchain = root.join("toolchain");
+    let mut files = std::collections::BTreeSet::new();
+    for executable in ["/usr/bin/sh", "/usr/bin/touch"] {
+        files.insert(PathBuf::from(executable));
+        let ldd = Command::new("ldd").arg(executable).output()?;
+        ensure!(ldd.status.success(), "fixture toolchain discovery failed");
+        for token in std::str::from_utf8(&ldd.stdout)?.split_whitespace() {
+            if token.starts_with('/') {
+                files.insert(PathBuf::from(token));
+            }
+        }
+    }
+    let mut mounts = BTreeMap::new();
+    for file in files {
+        let relative = file.strip_prefix("/")?;
+        let top = relative
+            .components()
+            .next()
+            .context("missing toolchain root")?
+            .as_os_str();
+        let destination = toolchain.join(relative);
+        fs::create_dir_all(destination.parent().context("missing tool parent")?)?;
+        fs::copy(&file, destination)?;
+        mounts.insert(format!("/{}", top.to_string_lossy()), toolchain.join(top));
+    }
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("input"), b"fixture\n")?;
+    fs::write(root.join("stdin"), b"declared stdin\n")?;
+    mounts.insert("/src".into(), source.clone());
+    let mut manifest = serde_json::json!({
+        "reproducible": true,
+        "platform_contract": PLATFORM,
+        "executable": "/usr/bin/sh",
+        "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/touch -d @12345 /out/generated /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
+        "cwd": "/src",
+        "environment": {"LC_ALL":"C", "PREFIX":"generated"},
+        "umask": 23,
+        "mounts": mounts,
+        "directories": ["/out"],
+        "scratch": [],
+        "stdin": "stdin",
+        "outputs": {"tree": {"path":"/out", "destination":"first", "kind":"Tree", "required":true}},
+        "receipt": "first.json"
+    });
+    let mut service = LocalService::start(root, fleet)?;
+    let path = root.join("action.json");
+    let run = |declaration: &serde_json::Value| -> Result<std::process::Output> {
+        fs::write(&path, serde_json::to_vec(declaration)?)?;
+        Ok(service
+            .command(executable::sccache())
+            .env("SCCACHE_LOG", "error")
+            .arg("--native-action")
+            .arg(&path)
+            .output()?)
+    };
+    let cold = run(&manifest)?;
+    ensure!(
+        cold.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(cold.stdout, b"stdout\n");
+    assert_eq!(cold.stderr, b"stderr\n");
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(root.join("first.json"))?)?;
+    assert_eq!(first["cache_hit"], false);
+    assert_eq!(
+        fs::read(root.join("first/generated"))?,
+        b"generated:fixture:declared stdin"
+    );
+    let relocated = root.join("relocated");
+    fs::rename(source, &relocated)?;
+    manifest["mounts"]["/src"] = serde_json::to_value(&relocated)?;
+    manifest["outputs"]["tree"]["destination"] = "second".into();
+    manifest["receipt"] = "second.json".into();
+    let hit = run(&manifest)?;
+    ensure!(
+        hit.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+    assert_eq!(hit.stdout, cold.stdout);
+    assert_eq!(hit.stderr, cold.stderr);
+    let second: serde_json::Value = serde_json::from_slice(&fs::read(root.join("second.json"))?)?;
+    assert_eq!(second["cache_hit"], true);
+    assert_eq!(second["action"], first["action"]);
+    assert_eq!(second["result"], first["result"]);
+    assert_eq!(
+        capture_exact_directory(&root.join("first"))?.id(),
+        capture_exact_directory(&root.join("second"))?.id()
+    );
+    fs::write(relocated.join("optional"), b"present")?;
+    manifest["outputs"]["tree"]["destination"] = "failed".into();
+    manifest["receipt"] = "failed.json".into();
+    let failure = run(&manifest)?;
+    assert_eq!(failure.status.code(), Some(7));
+    assert_eq!(failure.stderr, b"failed\n");
+    assert!(!root.join("failed").exists());
+    assert!(!root.join("failed.json").exists());
+    service.stop()?;
     Ok(())
 }
 
