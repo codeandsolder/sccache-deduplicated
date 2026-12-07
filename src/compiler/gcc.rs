@@ -30,7 +30,6 @@ use crate::util::{OsStrExt, run_input_output};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::collections::HashMap;
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -397,7 +396,7 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
 
 /// Resolve the file operand in Clang's -fmodule-file=path and
 /// -fmodule-file=name=path forms without losing non-Unicode path bytes.
-fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
+pub(super) fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
     let bytes = value.as_encoded_bytes();
     let path_bytes = bytes
         .iter()
@@ -469,7 +468,6 @@ where
     let mut color_mode = ColorMode::Auto;
     let mut seen_arch = None;
     let mut serialize_diagnostics = None;
-    let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -628,10 +626,8 @@ where
             }
             Some(Arch(arch)) => {
                 match seen_arch {
-                    Some(s) if &s != arch && dont_cache_multiarch => {
-                        cannot_cache!(
-                            "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set"
-                        )
+                    Some(s) if &s != arch => {
+                        cannot_cache!("multiple architectures require exact driver execution")
                     }
                     _ => {}
                 }
@@ -993,38 +989,10 @@ where
     if !mode.preserves_locations(parsed_args.profile_generate) {
         arguments.extend(ignorable_whitespace_flags.into_iter().map(OsString::from));
     }
-    // Explicitly rewrite the -arch args to be preprocessor defines of the form
-    // __arch__ so that they affect the preprocessor output but don't cause
-    // clang to error.
-    let rewritten_arch_args = parsed_args
-        .arch_args
-        .iter()
-        .filter(|&arg| arg.ne(ARCH_FLAG))
-        .filter_map(|arg| {
-            arg.to_str()
-                .map(|arg_string| format!("-D__{arg_string}__=1").into())
-        })
-        .collect::<Vec<OsString>>();
-
-    let mut arch_args_to_use = &rewritten_arch_args;
-    let mut unique_rewritten = rewritten_arch_args.clone();
-    unique_rewritten.sort();
-    unique_rewritten.dedup();
-    if unique_rewritten.len() <= 1 {
-        // don't use rewritten arch args if there is only one arch
-        arch_args_to_use = &parsed_args.arch_args;
-    } else {
-        debug!(
-            "rewrote {} architecture arguments into {} arguments",
-            parsed_args.arch_args.len(),
-            arch_args_to_use.len()
-        );
-    }
-
     arguments.extend_from_slice(&parsed_args.preprocessor_args);
     arguments.extend_from_slice(&parsed_args.dependency_args);
     arguments.extend_from_slice(&parsed_args.common_args);
-    arguments.extend_from_slice(arch_args_to_use);
+    arguments.extend_from_slice(&parsed_args.arch_args);
     if parsed_args.double_dash_input {
         arguments.push("--".into());
     }
@@ -1431,8 +1399,6 @@ mod test {
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::utils::*;
-
-    use temp_env::{with_var, with_var_unset};
 
     fn parse_arguments_(
         arguments: Vec<String>,
@@ -2270,35 +2236,6 @@ mod test {
         assert!(!args.common_args.contains(&"-fdiagnostics-color".into()));
     }
 
-    #[test]
-    fn test_preprocess_cmd_rewrites_archs() {
-        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            let args = stringvec!["-arch", "arm64", "-arch", "i386", "-c", "foo.cc"];
-            let parsed_args = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {o:?}"),
-            };
-            let mut cmd = MockCommand {
-                child: None,
-                args: vec![],
-            };
-            preprocess_cmd(
-                &mut cmd,
-                &parsed_args,
-                Path::new(""),
-                &[],
-                PreprocessMode::PreserveSourceLocations,
-                GccPreprocessConfig {
-                    ignorable_whitespace_flags: vec![],
-                    language_to_arg: language_to_gcc_arg,
-                },
-            );
-            // make sure the architectures were rewritten to prepocessor defines
-            let expected_args = ovec!["-x", "c++", "-E", "-D__arm64__=1", "-D__i386__=1", "foo.cc"];
-            assert_eq!(cmd.args, expected_args);
-        });
-    }
-
     #[test_case::test_case(PreprocessMode::NormalizeForKey, false, true; "key only")]
     #[test_case::test_case(PreprocessMode::NormalizeForKey, true, false; "profile overrides normalization")]
     #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, false; "native plan")]
@@ -2700,79 +2637,26 @@ mod test {
     }
 
     #[test]
-    fn test_parse_arguments_multiarch_cache_disabled() {
-        with_var_unset("SCCACHE_CACHE_MULTIARCH", || {
-            assert_eq!(
-                CompilerArguments::CannotCache(
-                    "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set",
-                    None
-                ),
-                parse_arguments_(
-                    stringvec![
-                        "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-                    ],
-                    false
-                )
-            );
-        });
-    }
-
-    #[test]
-    fn test_parse_arguments_multiple_arch() {
-        match parse_arguments_(
-            stringvec!["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"],
-            false,
-        ) {
-            CompilerArguments::Ok(_) => {}
-            o => panic!("Got unexpected parse result: {o:?}"),
+    fn distinct_architectures_require_exact_driver() {
+        assert_eq!(
+            CompilerArguments::CannotCache(
+                "multiple architectures require exact driver execution",
+                None
+            ),
+            parse_arguments_(
+                stringvec!["-arch", "arm64", "-arch", "x86_64", "-c", "foo.cpp"],
+                false
+            )
+        );
+        for args in [
+            stringvec!["-arch", "arm64", "-c", "foo.cpp"],
+            stringvec!["-arch", "arm64", "-arch", "arm64", "-c", "foo.cpp"],
+        ] {
+            assert!(matches!(
+                parse_arguments_(args, false),
+                CompilerArguments::Ok(_)
+            ));
         }
-
-        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            match parse_arguments_(
-                stringvec![
-                    "-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"
-                ],
-                false,
-            ) {
-                CompilerArguments::Ok(_) => {}
-                o => panic!("Got unexpected parse result: {o:?}"),
-            }
-
-            let args = stringvec![
-                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-            ];
-            let ParsedArguments {
-                input,
-                language,
-                compilation_flag,
-                outputs,
-                preprocessor_args,
-                msvc_show_includes,
-                common_args,
-                arch_args,
-                ..
-            } = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {o:?}"),
-            };
-            assert_eq!(Some("foo.cpp"), input.to_str());
-            assert_eq!(Language::Cxx, language);
-            assert_eq!(Some("-c"), compilation_flag.to_str());
-            assert_map_contains!(
-                outputs,
-                (
-                    "obj",
-                    ArtifactDescriptor {
-                        path: "foo.o".into(),
-                        optional: false
-                    }
-                )
-            );
-            assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-            assert_eq!(ovec!["-fPIC"], common_args);
-            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], arch_args);
-            assert!(!msvc_show_includes);
-        });
     }
 
     #[test]

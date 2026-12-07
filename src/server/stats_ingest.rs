@@ -185,7 +185,7 @@ pub(super) fn reason(value: &str) -> &str {
         | "Can't handle complex arguments through clang"
         | "Can't handle Raw arguments with -Xclang"
         | "Can't handle UnknownFlag arguments with -Xclang"
-        | "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set" => value,
+        | "multiple architectures require exact driver execution" => value,
         _ if value.starts_with(['-', '/', '@']) => "unsupported compiler option",
         _ => OTHER,
     }

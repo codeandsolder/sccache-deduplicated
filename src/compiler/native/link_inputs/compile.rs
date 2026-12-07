@@ -448,6 +448,18 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                     args.next().context("missing dependency output")?,
                 ));
             }
+            Some("-output")
+                if program
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| {
+                        name == "lipo" || name == "llvm-lipo" || name.starts_with("llvm-lipo-")
+                    }) =>
+            {
+                outputs.push(PathBuf::from(
+                    args.next().context("missing universal binary output")?,
+                ));
+            }
             Some("-o") => {
                 let path = args.next().context("missing driver stage output operand")?;
                 outputs.push(PathBuf::from(path));
@@ -693,6 +705,32 @@ fn dependency_arguments(
     Ok((result, inputs))
 }
 
+// The driver cannot emit a single Make dependency rule for a universal
+// compilation. Preserve every other typed operand and query each architecture.
+fn architecture_dependency_queries(query: Vec<OsString>) -> Result<Vec<Vec<OsString>>> {
+    let parsed = ArgsIter::new(query.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let architectures = parsed
+        .iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(ArgData::Arch(arch)) => Some(arch.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if architectures.len() <= 1 {
+        return Ok(vec![query]);
+    }
+    Ok(architectures
+        .iter()
+        .map(|architecture| {
+            parsed.iter().filter(|arg| {
+            !matches!(arg.get_data(), Some(ArgData::Arch(arch)) if arch != architecture)
+        }).flat_map(Argument::iter_os_strings).collect()
+        })
+        .collect())
+}
+
 pub(in crate::compiler) fn strip_dependency_arguments(
     arguments: &[OsString],
     cwd: &Path,
@@ -880,34 +918,36 @@ impl CompileGraph {
             // example). Capture those observations in the same scan.
             let mut environment = environment.clone();
             environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
-            let (result, observed) = DiscoveryPaths::query_native(
-                driver,
-                &query,
-                cwd,
-                &environment,
-                private,
-                &graph.generated,
-                stdin,
-                crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
-            )?;
-            graph.inputs.extend(observed.files);
-            graph.inputs.extend(observed.executed_files);
-            graph.inputs.extend(observed.interpreter_files);
-            graph.directories.extend(observed.directories);
-            ensure!(
-                result.status.success(),
-                "compound compiler dependency discovery failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            ensure!(
-                !result.stdout.is_empty(),
-                "compound dependency discovery produced no dependency rule"
-            );
-            graph.inputs.extend(
-                make_dependencies(&result.stdout)?
-                    .into_iter()
-                    .map(|path| cwd.join(path)),
-            );
+            for query in architecture_dependency_queries(query)? {
+                let (result, observed) = DiscoveryPaths::query_native(
+                    driver,
+                    &query,
+                    cwd,
+                    &environment,
+                    private,
+                    &graph.generated,
+                    stdin,
+                    crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
+                )?;
+                graph.inputs.extend(observed.files);
+                graph.inputs.extend(observed.executed_files);
+                graph.inputs.extend(observed.interpreter_files);
+                graph.directories.extend(observed.directories);
+                ensure!(
+                    result.status.success(),
+                    "compound compiler dependency discovery failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                ensure!(
+                    !result.stdout.is_empty(),
+                    "compound dependency discovery produced no dependency rule"
+                );
+                graph.inputs.extend(
+                    make_dependencies(&result.stdout)?
+                        .into_iter()
+                        .map(|path| cwd.join(path)),
+                );
+            }
         }
         AssemblyDiscovery {
             cwd,
@@ -931,6 +971,52 @@ impl CompileGraph {
 mod tests {
     use super::*;
     use std::process::Command;
+    #[test]
+    #[ignore = "requires Clang and Linux ptrace"]
+    fn universal_driver_discovers_both_architecture_headers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let private = root.join("discovery");
+        std::fs::create_dir(&private)?;
+        std::fs::write(root.join("arm.h"), "#define VALUE 1\n")?;
+        std::fs::write(root.join("intel.h"), "#define VALUE 2\n")?;
+        std::fs::write(
+            root.join("universal.c"),
+            "#if defined(__aarch64__)\n#include \"arm.h\"\n#elif defined(__x86_64__)\n#include \"intel.h\"\n#else\n#error unexpected architecture\n#endif\nint value = VALUE;\n",
+        )?;
+        let args = [
+            "--target=x86_64-apple-darwin",
+            "-arch",
+            "x86_64",
+            "-arch",
+            "arm64",
+            "-c",
+            "universal.c",
+            "-o",
+            "universal.o",
+        ]
+        .map(OsString::from);
+        let compiler = Path::new("/usr/bin/clang");
+        let stages = [
+            (
+                compiler.to_path_buf(),
+                vec!["-cc1".into(), "universal.c".into()],
+            ),
+            (
+                PathBuf::from("lipo"),
+                vec!["-create".into(), "-output".into(), "universal.o".into()],
+            ),
+        ];
+        let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let graph =
+            CompileGraph::discover(compiler, &stages, &args, root, &environment, &private, None)?;
+        assert!(graph.inputs.contains(&root.join("arm.h")));
+        assert!(graph.inputs.contains(&root.join("intel.h")));
+        assert!(graph.outputs.contains(&root.join("universal.o")));
+        assert!(!graph.inputs.contains(&root.join("universal.o")));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GCC, Clang and Linux ptrace"]
     fn dependency_scan_captures_successful_header_existence_probes() -> Result<()> {

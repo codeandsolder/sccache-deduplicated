@@ -1263,6 +1263,11 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments>;
+    /// Clang-CL's include-report prefix, when native source replay is supported.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn clang_cl_includes_prefix(&self) -> Option<&str> {
+        None
+    }
     /// Run the C preprocessor with the specified set of arguments.
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
     where
@@ -1596,6 +1601,7 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
         gcc::{self, ArgData},
     };
     let mut inputs = 0;
+    let mut architecture = None;
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
         (gcc::ARGS, clang::ARGS),
@@ -1604,6 +1610,15 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     {
         let Ok(arg) = arg else { return false };
         match &arg {
+            Argument::WithValue(_, ArgData::Arch(arch), _) => {
+                if architecture
+                    .as_ref()
+                    .is_some_and(|previous| previous != arch)
+                {
+                    return true;
+                }
+                architecture = Some(arch.clone());
+            }
             Argument::Raw(path) if path != "--" => inputs += 1,
             Argument::Flag(_, ArgData::StdinInput) => inputs += 1,
             Argument::WithValue(_, ArgData::Output(path), _) if path == Path::new("-") => {
@@ -1660,6 +1675,7 @@ fn exact_driver_routes_phase_and_stream_operands() {
         &["-x", "none", "-c", "probe.c"],
         &["-c", "probe.c", "-x", "c++"],
         &["-x", "cpp-output", "-c", "probe.i"],
+        &["-arch", "arm64", "-arch", "x86_64", "-c", "probe.c"],
     ] {
         assert!(exact(args), "{args:?}");
     }
@@ -2144,6 +2160,36 @@ where
                 Some((opaque_executable, paths, absolute_identity)),
                 environment,
             )
+        } else if let Some(prefix) = self
+            .compiler
+            .clang_cl_includes_prefix()
+            .filter(|_| native_identity)
+        {
+            // Clang-CL's BMI reader validates source identities. Preserve the
+            // original source closure, not a flattened preprocessed surrogate.
+            let executable = self.executable.clone();
+            let args = parsed_args.clone();
+            let directory = cwd.clone();
+            let environment = env_vars.clone();
+            let prefix = prefix.to_owned();
+            let (output, paths) = super::preparation::blocking(pool, move || {
+                super::msvc::trace_source_preprocessing(
+                    &executable,
+                    &args,
+                    &directory,
+                    &environment,
+                    &prefix,
+                )
+            })
+            .await??;
+            let mut digest = CompilerKeyHasher::audited("clang-cl-source-replay-v1");
+            hash_arguments(&mut digest, &parsed_args.preprocessor_args, &[]);
+            for (name, value) in &env_vars {
+                hash_length_prefixed(&mut digest, name.as_os_str().as_encoded_bytes());
+                hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
+            }
+            extra_hashes.push(digest.finish());
+            (Some(output), Some((false, paths, true)), env_vars)
         } else if native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language.needs_c_preprocessing()
@@ -2168,6 +2214,8 @@ where
         } else {
             (None, None, env_vars)
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let native_source = native_source || source_observation.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let source_result: Option<process::Output> = None;
 
