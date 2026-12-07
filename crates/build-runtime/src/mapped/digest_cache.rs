@@ -706,7 +706,7 @@ impl InvocationDigests {
     }
 
     /// Installation attestations actually consulted during this invocation.
-    /// A subsequent descriptor-memo hit is counted separately by reuse().
+    /// A subsequent descriptor-memo hit is counted separately by `reuse()`.
     #[must_use = "reports invocation-local reuse of verified installation metadata"]
     pub fn catalog_reuse(&self) -> (u64, u64) {
         (
