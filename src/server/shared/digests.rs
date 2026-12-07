@@ -390,7 +390,7 @@ impl MemoTransport {
         result.map(|(result, _)| result)
     }
 
-    pub(super) fn digest_provider(&self) -> DescriptorDigestProvider {
+    pub(crate) fn digest_provider(&self) -> DescriptorDigestProvider {
         let stream = Arc::clone(&self.stream);
         Arc::new(move |files, resolve| {
             ensure!(

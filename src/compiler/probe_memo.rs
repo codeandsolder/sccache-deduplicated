@@ -47,10 +47,26 @@ impl Invocation {
         arguments: Vec<OsString>,
         source: Option<Vec<u8>>,
     ) -> Self {
+        Self::from_environment(
+            executable,
+            cwd,
+            environment.iter().cloned().collect(),
+            arguments,
+            source,
+        )
+    }
+
+    pub(super) fn from_environment(
+        executable: &Path,
+        cwd: &Path,
+        environment: BTreeMap<OsString, OsString>,
+        arguments: Vec<OsString>,
+        source: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             executable: executable.to_owned(),
             cwd: cwd.to_owned(),
-            environment: environment.iter().cloned().collect(),
+            environment,
             arguments,
             source,
         }
@@ -214,25 +230,28 @@ impl ProbeMemo {
         pool: &tokio::runtime::Handle,
     ) -> Result<Output> {
         let memo = Arc::clone(self);
-        super::preparation::blocking(pool, move || {
-            // An initial PATH search occurs before the tracer attaches.
-            // Opaque scripts may also reenter the managed daemon. Neither
-            // can hold a reusable query slot while executing.
-            if !invocation.witnessable() {
-                return invocation
-                    .execute(DiscoveryMode::CaptureOnly)
-                    .map(|(output, _)| output);
+        super::preparation::blocking(pool, move || memo.run_sync(invocation)).await?
+    }
+
+    /// Synchronous queries already running under an admitted blocking
+    /// preparation use exactly the same verified transaction as detection.
+    pub(super) fn run_sync(&self, invocation: Invocation) -> Result<Output> {
+        // An initial PATH search occurs before the tracer attaches.
+        // Opaque scripts may also reenter the managed daemon. Neither
+        // can hold a reusable query slot while executing.
+        if !invocation.witnessable() {
+            return invocation
+                .execute(DiscoveryMode::CaptureOnly)
+                .map(|(output, _)| output);
+        }
+        let key = invocation.key().0;
+        let work = |candidate: Option<&[u8]>| Self::query(invocation, candidate);
+        match &self.backend {
+            Backend::Local(store) => {
+                store.transact(ContentId::of(b"local compiler probes"), key, work)
             }
-            let key = invocation.key().0;
-            let work = |candidate: Option<&[u8]>| Self::query(invocation, candidate);
-            match &memo.backend {
-                Backend::Local(store) => {
-                    store.transact(ContentId::of(b"local compiler probes"), key, work)
-                }
-                Backend::Shared(transport) => transport.probe(key, work),
-            }
-        })
-        .await?
+            Backend::Shared(transport) => transport.probe(key, work),
+        }
     }
 
     fn query(invocation: Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
@@ -448,6 +467,135 @@ mod tests {
             Record::publication(&failed, None),
             Update::Discard
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux ptrace and the installed ELF loader"]
+    fn loader_probe_reuses_exact_selection_and_invalidates_absent_candidate() -> Result<()> {
+        use super::super::dynamic_dependencies::{ElfLoader, parse_selection};
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let root = tempfile::tempdir()?;
+        let preferred = root.path().join("preferred");
+        fs_err::create_dir(&preferred)?;
+        std::thread::sleep(Duration::from_secs(4));
+        let executable = Path::new("/usr/bin/gcc");
+        let interpreter = ElfLoader::open(executable.to_owned(), root.path())?
+            .interpreter
+            .ok_or_else(|| anyhow::anyhow!("GCC has no ELF interpreter"))?;
+        let environment = [("LD_LIBRARY_PATH".into(), preferred.as_os_str().to_owned())];
+        let query = || {
+            Invocation::new(
+                &interpreter,
+                root.path(),
+                &environment,
+                vec!["--list".into(), executable.as_os_str().to_owned()],
+                None,
+            )
+        };
+        let (first, update) = ProbeMemo::query(query(), None)?;
+        ensure!(
+            first.status.success(),
+            "initial loader query: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("loader probe did not publish");
+        };
+        ensure!(
+            matches!(Record::decode(&bytes), Some(Record::Observed(_))),
+            "loader query did not retain a complete witness"
+        );
+        let expected = parse_selection(&first.stdout, root.path())?;
+        let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert!(matches!(update, Update::Keep));
+        assert_eq!(parse_selection(&hit.stdout, root.path())?, expected);
+        let name = b"libc.so.6".as_slice();
+        let original = expected
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("GCC loader did not select libc"))?;
+        let candidate = preferred.join(std::ffi::OsStr::from_bytes(name));
+        symlink(original, &candidate)?;
+        let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert!(changed.status.success());
+        assert_eq!(
+            parse_selection(&changed.stdout, root.path())?.get(name),
+            Some(&candidate)
+        );
+        fs_err::remove_file(candidate)?;
+        let (restored, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert_eq!(parse_selection(&restored.stdout, root.path())?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual timing on installed ELF loaders"]
+    fn benchmark_verified_loader_queries() -> Result<()> {
+        use super::super::dynamic_dependencies::{ElfLoader, loader_prefix, parse_selection};
+        use std::time::Instant;
+
+        let root = tempfile::tempdir()?;
+        let driver = PathBuf::from("/usr/bin/g++");
+        let frontend = Command::new(&driver)
+            .arg("-print-prog-name=cc1plus")
+            .output()?;
+        ensure!(frontend.status.success(), "GCC frontend selection failed");
+        let frontend = PathBuf::from(String::from_utf8(frontend.stdout)?.trim());
+        let environment = [("LC_ALL".into(), "C".into())];
+        for executable in [driver, frontend, PathBuf::from("/usr/bin/as")] {
+            let interpreter = ElfLoader::open(executable.clone(), root.path())?
+                .interpreter
+                .ok_or_else(|| anyhow::anyhow!("compiler helper has no interpreter"))?;
+            for host_cache in [true, false] {
+                let mut arguments = loader_prefix(&interpreter, host_cache);
+                arguments.extend(["--list".into(), executable.as_os_str().to_owned()]);
+                let query = || {
+                    Invocation::new(
+                        &interpreter,
+                        root.path(),
+                        &environment,
+                        arguments.clone(),
+                        None,
+                    )
+                };
+                let start = Instant::now();
+                let (first, update) = ProbeMemo::query(query(), None)?;
+                let cold = start.elapsed();
+                ensure!(first.status.success(), "loader query failed");
+                let Update::Publish(bytes) = update else {
+                    anyhow::bail!("loader probe did not publish");
+                };
+                ensure!(
+                    matches!(Record::decode(&bytes), Some(Record::Observed(_))),
+                    "loader query not reusable: {}",
+                    executable.display()
+                );
+                let expected = parse_selection(&first.stdout, root.path())?;
+                let mut capture = Vec::new();
+                let mut memo = Vec::new();
+                for _ in 0..16 {
+                    let start = Instant::now();
+                    let (fresh, _) = query().execute(DiscoveryMode::CaptureOnly)?;
+                    capture.push(start.elapsed());
+                    let start = Instant::now();
+                    let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+                    memo.push(start.elapsed());
+                    assert!(fresh.status.success());
+                    assert!(matches!(update, Update::Keep));
+                    assert_eq!(parse_selection(&fresh.stdout, root.path())?, expected);
+                    assert_eq!(parse_selection(&hit.stdout, root.path())?, expected);
+                }
+                capture.sort_unstable();
+                memo.sort_unstable();
+                eprintln!(
+                    "{} host_cache={host_cache} witness={cold:?} fresh={:?} verified={:?} record={}B",
+                    executable.display(),
+                    capture[8],
+                    memo[8],
+                    bytes.len()
+                );
+            }
+        }
         Ok(())
     }
 

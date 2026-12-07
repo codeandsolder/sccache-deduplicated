@@ -69,6 +69,11 @@ pub struct NativeCompilerClient {
     provenance_directory: Option<PathBuf>,
     preparation: Option<crate::jobserver::remote::RemoteClient>,
     native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    compiler_probes: Arc<super::probe_memo::ProbeMemo>,
 }
 
 /// The mutable source observation memo is owned by exactly one compile
@@ -304,6 +309,11 @@ impl NativeCompilerClient {
             provenance_directory: None,
             preparation: None,
             native_descriptors: None,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            compiler_probes: Arc::default(),
         }
     }
 
@@ -326,6 +336,11 @@ impl NativeCompilerClient {
             provenance_directory: None,
             preparation: None,
             native_descriptors: None,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            compiler_probes: Arc::default(),
         }
     }
 
@@ -347,6 +362,27 @@ impl NativeCompilerClient {
         self
     }
 
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[must_use = "the returned client owns the shared probe memo"]
+    pub(crate) fn with_compiler_probes(
+        mut self,
+        probes: Arc<super::probe_memo::ProbeMemo>,
+    ) -> Self {
+        self.compiler_probes = probes;
+        self
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn compiler_probes(&self) -> Arc<super::probe_memo::ProbeMemo> {
+        Arc::clone(&self.compiler_probes)
+    }
+
     pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
         let permit = if let Some(budget) = &self.preparation {
             crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
@@ -354,7 +390,13 @@ impl NativeCompilerClient {
         } else {
             None
         };
-        Ok(super::preparation::Admission::new(permit, &self.policy))
+        let admission = super::preparation::Admission::new(permit, &self.policy);
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let admission = admission.with_probes(self.compiler_probes());
+        Ok(admission)
     }
 
     #[must_use = "the returned native compiler client carries the observation configuration"]
