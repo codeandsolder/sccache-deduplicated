@@ -534,7 +534,7 @@ fn footprint(directory: &std::path::Path, parts: &[&[u8]]) -> Result<u64> {
 
 #[test]
 fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let footprint = footprint(dir.path(), &[b"object", b"stdout"])?;
     let (store, service) = managed_ingress(dir.path(), footprint)?;
     let client = test_peer(2);
@@ -587,7 +587,7 @@ fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
 
 #[test]
 fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let footprint = footprint(dir.path(), &[b"object"])?;
     let (store, service) = managed_ingress(dir.path(), footprint)?;
     let client = test_peer(2);
@@ -619,7 +619,7 @@ fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
 
 #[test]
 fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let (store, service) = managed_ingress(dir.path(), 10)?;
     let client = test_peer(2);
     let tree = input_tree(&[("obj", b"object"), ("stdout", b"stdout")])?;

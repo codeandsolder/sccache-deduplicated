@@ -448,6 +448,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
     let key = publish(&store, "data")?;
+    let resident = store.stats()?.allocated_bytes;
     let mutation = store.inner.lock_mutations()?;
     let report = thread::scope(|scope| -> Result<_> {
         let (send, receive) = mpsc::channel();
@@ -462,7 +463,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
     })?
     .context("missing space policy")?;
     assert!(report.minimum_satisfied);
-    assert_eq!(report.resident_bytes, measured(&store, b"data")?);
+    assert_eq!(report.resident_bytes, resident);
     // A due checkpoint was postponed, not dropped, while publication owned
     // the mutation mutex.
     assert!(
@@ -556,7 +557,7 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
 
 #[test]
 fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let first = publish(&store, "aaa")?;
     let second = publish(&store, "bbb")?;
@@ -586,7 +587,7 @@ fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()
 
 #[test]
 fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let payload = "keep".repeat(4096);
     let keep = publish(&store, &payload)?;
@@ -646,7 +647,7 @@ fn clean_shutdown_checkpoints_unflushed_accesses() -> Result<()> {
 
 #[test]
 fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let first_bytes = allocation_for(temp.path(), b"12345")?;
     let second_bytes = allocation_for(temp.path(), b"abcdef")?;
@@ -693,7 +694,7 @@ fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
 
 #[test]
 fn exact_budget_allows_exact_verified_blob_but_rejects_oversize() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let allocated = allocation_for(temp.path(), b"abc")?;
     limit.max_resident_bytes = Some(allocated.max(3));
@@ -728,7 +729,7 @@ fn staged_release_never_waits_for_space_admission_lock() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
     let staged = store.stage(&b"reservation"[..])?;
-    let allocated = super::super::allocation::bytes(&staged.metadata)?;
+    let allocated = staged.allocated_bytes();
     let held = store
         .inner
         .space
@@ -836,7 +837,7 @@ fn bounded_eviction_selection_keeps_only_lowest_utility_roots() -> Result<()> {
 
 #[test]
 fn committed_action_releases_staging_reservations_into_resident_accounting() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let allocated = allocation_for(temp.path(), b"12345")?;
     limit.max_resident_bytes = Some(allocated.max(5));
@@ -853,7 +854,7 @@ fn committed_action_releases_staging_reservations_into_resident_accounting() -> 
 
 #[test]
 fn committed_tree_releases_staging_reservations_into_resident_accounting() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let allocated = allocation_for(temp.path(), b"12345")?;
     limit.max_resident_bytes = Some(allocated.max(5));
@@ -997,7 +998,7 @@ fn eviction_prefers_exclusive_tree_content_over_shared_tree_blobs() -> Result<()
 
 #[test]
 fn physical_reclaim_estimate_uses_file_allocation_not_logical_size() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let name = "compressible-allocation-".repeat(4096);
     let action = publish(&store, &name)?;
@@ -1088,7 +1089,7 @@ fn eviction_counts_retained_package_archive_even_when_tree_files_are_shared() ->
 
 #[test]
 fn output_headroom_survives_other_staging_and_converts_without_double_charge() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let input_bytes = allocation_for(temp.path(), b"abc")?;
     let result_bytes = allocation_for(temp.path(), b"result!")?;
@@ -1257,7 +1258,7 @@ fn observation_does_not_reclaim_or_wait_for_admission() -> Result<()> {
 
 #[test]
 fn maintenance_replenishes_headroom_before_admission_pressure() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(dir.path())?;
     for name in ["aaa", "bbb", "ccc"] {
         publish(&store, name)?;
@@ -1341,7 +1342,7 @@ fn productive_reclamation_accelerates_as_the_buffer_fills_and_stalls_back_off() 
 
 #[tokio::test]
 async fn admission_consuming_the_ready_buffer_wakes_idle_maintenance() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let allocation = allocation_for(dir.path(), b"target")?;
     limit.max_resident_bytes = Some(allocation);
@@ -1361,7 +1362,7 @@ async fn admission_consuming_the_ready_buffer_wakes_idle_maintenance() -> Result
 
 #[test]
 fn prospective_writes_do_not_consume_resident_capacity() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let allocated = allocation_for(dir.path(), b"hot")?;
     limit.max_resident_bytes = Some(allocated);
@@ -1382,7 +1383,7 @@ fn prospective_writes_do_not_consume_resident_capacity() -> Result<()> {
 
 #[test]
 fn full_admission_does_not_evict_until_maintenance_replenishes_headroom() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let mut limit = policy();
     let unit = allocation_for(dir.path(), b"aaaa")?;
     limit.max_resident_bytes = Some(unit * 3);
