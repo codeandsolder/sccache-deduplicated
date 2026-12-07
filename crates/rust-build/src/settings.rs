@@ -16,7 +16,7 @@ use toml::{Table, Value};
 #[derive(Debug)]
 pub struct Toolchain {
     pub rustc: PathBuf,
-    sysroot: PathBuf,
+    sysroot: Option<PathBuf>,
     probe_cwd: PathBuf,
     pub host: Platform,
     pub target: Platform,
@@ -173,7 +173,7 @@ impl CompilerIdentity {
     /// Extend the selected compiler identity with the actual build platforms.
     ///
     /// # Errors
-    /// Invalid target, compiler sysroot, host or cfg response.
+    /// Invalid target, host or cfg response.
     pub fn platforms(self, target: Option<&OsStr>, settings: &Settings) -> Result<Toolchain> {
         let Self {
             rustc,
@@ -194,7 +194,6 @@ impl CompilerIdentity {
             })
             .transpose()?;
         let target = target.as_deref();
-        let sysroot = sysroot.map_or_else(|| compiler_sysroot(&rustc, cwd), Ok)?;
         let host = version
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
@@ -231,12 +230,22 @@ fn compiler_sysroot(rustc: &Path, cwd: &Path) -> Result<PathBuf> {
 }
 
 impl Toolchain {
+    // Platform resolution does not use a companion installation. Only
+    // concrete companion selection needs the sysroot, and explicitly pinned
+    // installations have already been verified by CompilerIdentity.
+    fn companion_root(&self) -> Result<std::borrow::Cow<'_, Path>> {
+        self.sysroot.as_deref().map_or_else(
+            || compiler_sysroot(&self.rustc, &self.probe_cwd).map(std::borrow::Cow::Owned),
+            |root| Ok(std::borrow::Cow::Borrowed(root)),
+        )
+    }
+
     pub(crate) fn clippy(&self) -> Result<PathBuf> {
-        native_clippy(&self.sysroot, &self.probe_cwd, &self.version)
+        native_clippy(&self.companion_root()?, &self.probe_cwd, &self.version)
     }
 
     pub(crate) fn rustdoc(&self) -> Result<PathBuf> {
-        installation_tool(&self.sysroot, "rustdoc")
+        installation_tool(&self.companion_root()?, "rustdoc")
     }
 
     /// Compiler flags used to derive this exact platform configuration.
@@ -843,6 +852,50 @@ mod installation_tests {
         fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &root)?;
         assert_eq!(native_clippy(&root, &root, "selected version")?, driver);
         assert_eq!(fs::read(bin.join("clippy-driver"))?, b"stock driver");
+        Ok(())
+    }
+
+    #[test]
+    fn platform_selection_does_not_query_companion_sysroot() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let rustc = bin.join("rustc");
+        let probe_log = root.join("probes");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {probe_log:?}
+case "$*" in
+-vV) printf 'rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n' ;;
+'--print cfg') printf 'unix\n' ;;
+--print=sysroot) printf '%s\n' {root:?} ;;
+*) exit 1 ;;
+esac
+"#,
+        );
+        fs::write(&rustc, script)?;
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
+        let settings = Settings::default();
+        let toolchain =
+            CompilerIdentity::discover(&root, Some(&rustc), None)?.platforms(None, &settings)?;
+        assert_eq!(fs::read_to_string(&probe_log)?, "-vV\n--print cfg\n");
+        assert!(toolchain.rustdoc().is_err());
+        assert_eq!(
+            fs::read_to_string(&probe_log)?,
+            "-vV\n--print cfg\n--print=sysroot\n"
+        );
+        fs::write(bin.join("rustdoc"), b"selected companion")?;
+        assert_eq!(toolchain.rustdoc()?, bin.join("rustdoc"));
+        fs::write(&probe_log, b"")?;
+        let pinned = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
+        assert_eq!(pinned.rustdoc()?, bin.join("rustdoc"));
+        // Pinned installations verify once up front, not again at lowering.
+        assert_eq!(
+            fs::read_to_string(&probe_log)?,
+            "--print=sysroot\n-vV\n--print cfg\n"
+        );
         Ok(())
     }
 
