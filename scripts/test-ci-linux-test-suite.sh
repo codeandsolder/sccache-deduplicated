@@ -11,14 +11,14 @@ set -euo pipefail
 if [[ "$1" == test ]]; then
   [[ "${CARGO_BUILD_WARNINGS:-}" == deny ]]
   printf '%s\n' "$@" > "$TEST_SCRATCH/doctests"
-  exit
+  exit "${DOC_STATUS:-0}"
 fi
 [[ "$1" == nextest ]]
 shift
 case "$1" in
   list)
     [[ "${CARGO_BUILD_WARNINGS:-}" == deny ]]
-    printf '%s\n' "$@" > "$TEST_SCRATCH/compile"
+    printf '%s\n' "$@" >> "$TEST_SCRATCH/compile"
     printf '{"metadata":"fixture"}\n'
     ;;
   archive)
@@ -39,7 +39,12 @@ case "$1" in
       --archive-file) [[ "$3" == "$TEST_SCRATCH/release.tar.zst" ]] ;;
       *) exit 1 ;;
     esac
+    if [[ " $* " == *' --run-ignored only '* ]]; then
+      printf '%s\n' "$@" > "$TEST_SCRATCH/pr-smoke"
+      exit "${SMOKE_STATUS:-0}"
+    fi
     printf '%s\n' "$@" > "$TEST_SCRATCH/run"
+    if [[ " $* " == *' --run-ignored default '* ]]; then exit "${UNIT_STATUS:-0}"; fi
     ;;
   *) exit 1 ;;
 esac
@@ -56,6 +61,25 @@ rg -qx -- 'default' "$scratch/run"
 rg -qx -- '--doc' "$scratch/doctests"
 # Rustdoc must use the exact same workspace, target, features and profile.
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
+rg -qx -- 'only' "$scratch/pr-smoke"
+rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
+rg -Fq 'test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)' "$scratch/pr-smoke"
+# Both Nextest selections consume exactly the one compiled inventory.
+[[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
+for failed in unit smoke doc; do
+  rm "$scratch/compile" "$scratch/run" "$scratch/pr-smoke" "$scratch/doctests"
+  case "$failed" in
+    unit) export UNIT_STATUS=17; expected=17 ;;
+    smoke) export SMOKE_STATUS=19; expected=19 ;;
+    doc) export DOC_STATUS=23; expected=23 ;;
+  esac
+  result=0
+  bash scripts/ci-linux-test-suite.sh routine || result=$?
+  [[ "$result" == "$expected" ]]
+  [[ -s "$scratch/run" && -s "$scratch/pr-smoke" && -s "$scratch/doctests" ]]
+  [[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
+  unset UNIT_STATUS SMOKE_STATUS DOC_STATUS
+done
 rm "$scratch/doctests"
 [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
 bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"

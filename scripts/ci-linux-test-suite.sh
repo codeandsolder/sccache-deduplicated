@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The routine gate runs ordinary library/binary unit tests and executable API docs.
+# The routine gate runs unit tests, real-process contracts and executable API docs.
 # Release archives optimized tests on the production build runner and runs
 # that exact inventory on the namespace-capable execution runner.
 set -euo pipefail
@@ -16,6 +16,9 @@ case "$tier" in
     # Real external toolchain, large payload, and storage stress tests belong
     # to the release suite even when implemented as library tests.
     filter='not test(/native_rust_archive_projection_preserves_real_link_outputs|worker_owned_publication_and_verified_client_hit_over_http|async_control_rejects_oversized_response_without_content_length_claim|executable_discovery_is_distinct_from_file_capture|staging_many_blobs_does_not_hold_file_descriptors|mature_compiler_probe_contracts|_benchmark$|(^|::)benchmark_/)'
+    # These contracts passed release qualification using prerequisites already
+    # installed on the routine runner. Keep other ignored tests release-only.
+    smoke_filter='test(=compiler::c::direct_native_target_preserves_caller_macros) | test(=compiler::c_toolchain::tests::custom_shared_library_selection_survives_search_reconstruction) | test(=discovery::cancelled_discovery_does_not_launch_a_process) | test(=discovery::capture_only_preserves_eof_output_and_status_without_observations) | test(=discovery::cancellation_stops_detached_descendants_after_pipes_close) | test(=discovery::discovery_deadline_and_combined_capture_budget) | test(=discovery::discovery_drains_both_pipes_and_preserves_exit_status) | test(=discovery::normalization_only_preserves_writable_and_excluded_metadata) | test(=discovery::successful_exec_observations_retain_aliases_and_actual_images) | test(=sandbox::tests::discovery_executes_without_procfs_and_denies_nested_namespaces) | test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)'
     ignored=default
     ;;
   archive)
@@ -63,8 +66,14 @@ trap 'rm -f -- "$metadata"' EXIT
 # Deny warnings only when compiling our own test graph, never in the
 # independent Cargo fixtures that intentionally exercise warnings.
 CARGO_BUILD_WARNINGS=deny cargo nextest list "${args[@]}" --lib --bins --list-type binaries-only --message-format json > "$metadata"
+# Both Nextest selections use the same test inventory, without recompilation.
+# Retain a failure from any selection while collecting the others' results.
+status=0
 env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
-  --run-ignored "$ignored" --no-fail-fast --no-tests=fail -E "$filter"
+  --run-ignored "$ignored" --no-fail-fast --no-tests=fail -E "$filter" || status=$?
+env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
+  --run-ignored only --no-fail-fast --no-tests=fail -E "$smoke_filter" || status=$?
 # Rustdoc does not participate in Nextest's inventory. Reuse the same target,
 # features and build profile in this job rather than compiling another lane.
-CARGO_BUILD_WARNINGS=deny cargo test "${args[@]}" --doc
+CARGO_BUILD_WARNINGS=deny cargo test "${args[@]}" --doc || status=$?
+((status == 0)) || exit "$status"

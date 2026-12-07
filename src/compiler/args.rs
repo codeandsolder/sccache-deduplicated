@@ -927,7 +927,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn all_compiler_tables_match_linear_grammar() {
+    fn all_compiler_tables_match_independent_prefix_grammar() {
         use super::super::{cicc, clang, cudafe, diab, gcc, nvcc, nvhpc, ptxas, tasking_vx};
         assert_table_grammar(cicc::ARGS);
         assert_table_grammar(clang::ARGS);
@@ -940,47 +940,59 @@ pub(super) mod tests {
         assert_table_grammar(tasking_vx::ARGS);
     }
 
-    // An independent linear grammar oracle: check the whole table, then
-    // choose the longest admissible name, without using the search predicate.
+    // Independent grammar oracle: exact-name dictionary and exhaustive
+    // candidate prefixes, rather than the production sorted-table search.
+    // Shared flag prefixes generate the same probes, so visit each once.
     pub(in crate::compiler) fn assert_table_grammar<T: ArgumentValue>(
         table: &'static [ArgInfo<T>],
     ) {
+        use std::collections::{BTreeSet, HashMap};
         assert!(
             table
                 .windows(2)
                 .all(|pair| pair[0].flag_str() < pair[1].flag_str())
         );
+        let rules: HashMap<_, _> = table
+            .iter()
+            .map(|info| {
+                let operand = match info {
+                    ArgInfo::Flag(..) | ArgInfo::TakeArg(_, _, ArgDisposition::Separated) => None,
+                    ArgInfo::TakeArg(
+                        _,
+                        _,
+                        ArgDisposition::Concatenated(delimiter)
+                        | ArgDisposition::CanBeSeparated(delimiter)
+                        | ArgDisposition::CanBeConcatenated(delimiter),
+                    ) => Some(*delimiter),
+                };
+                (info.flag_str(), operand)
+            })
+            .collect();
         let compare = |key: &str| {
-            let expected = table
-                .iter()
-                .filter(|info| {
-                    let name = info.flag_str();
-                    if key == name {
-                        return true;
+            let expected = key
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(key.len()))
+                .rev()
+                .find_map(|end| {
+                    let (name, operand) = rules.get_key_value(&key[..end])?;
+                    if end == key.len()
+                        || operand.is_some_and(|delimiter| {
+                            delimiter.is_none_or(|byte| key.as_bytes().get(end) == Some(&byte))
+                        })
+                    {
+                        Some(*name)
+                    } else {
+                        None
                     }
-                    match info {
-                        ArgInfo::Flag(..) | ArgInfo::TakeArg(_, _, ArgDisposition::Separated) => {
-                            false
-                        }
-                        ArgInfo::TakeArg(
-                            _,
-                            _,
-                            ArgDisposition::Concatenated(delimiter)
-                            | ArgDisposition::CanBeSeparated(delimiter)
-                            | ArgDisposition::CanBeConcatenated(delimiter),
-                        ) => key.strip_prefix(name).is_some_and(|suffix| {
-                            delimiter.is_none_or(|d| suffix.starts_with(char::from(d)))
-                        }),
-                    }
-                })
-                .max_by_key(|info| info.flag_str().len())
-                .map(ArgInfo::flag_str);
+                });
             assert_eq!(
                 table.search(OsStr::new(key)).map(ArgInfo::flag_str),
                 expected,
                 "{key}"
             );
         };
+        let mut prefixes = BTreeSet::new();
         for info in table {
             let name = info.flag_str();
             for suffix in [
@@ -993,9 +1005,12 @@ pub(super) mod tests {
                 .skip(1)
                 .chain(std::iter::once((name.len(), '\0')))
             {
-                for byte in b'!'..=b'~' {
-                    compare(&format!("{}{}x", &name[..index], char::from(byte)));
-                }
+                prefixes.insert(&name[..index]);
+            }
+        }
+        for prefix in prefixes {
+            for byte in b'!'..=b'~' {
+                compare(&format!("{prefix}{}x", char::from(byte)));
             }
         }
     }
