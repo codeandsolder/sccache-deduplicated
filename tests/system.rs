@@ -1586,6 +1586,23 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "relocated Cargo objects and depfiles",
             verify_cargo_native_relocated_objects_and_depfiles,
         ),
+        (
+            "independent source and build roots",
+            verify_native_source_coordinates,
+        ),
+        (
+            "nested CMake scratch roots",
+            verify_native_probe_coordinates,
+        ),
+        (
+            "GCC coverage reproducibility",
+            verify_gcc_coverage_reproducibility,
+        ),
+        ("GCC effective tuning", verify_gcc_effective_tuning),
+        (
+            "relocated compiler diagnostics",
+            verify_native_relocated_diagnostics,
+        ),
     ])
 }
 
@@ -1923,26 +1940,6 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
     Ok(())
 }
 
-#[test]
-#[serial]
-fn test_native_reproducibility() -> anyhow::Result<()> {
-    run_warm_regressions(&[
-        (
-            "independent source and build roots",
-            verify_native_source_coordinates,
-        ),
-        (
-            "nested CMake scratch roots",
-            verify_native_probe_coordinates,
-        ),
-        (
-            "GCC coverage reproducibility",
-            verify_gcc_coverage_reproducibility,
-        ),
-        ("GCC effective tuning", verify_gcc_effective_tuning),
-    ])
-}
-
 fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
@@ -2143,5 +2140,38 @@ fn verify_gcc_effective_tuning(fixture: &mut WarmDistFixture) -> anyhow::Result<
     });
     assert_eq!(implicit, compile(Some("-mtune=generic"), true)?);
     assert_ne!(implicit, compile(Some("-mtune=haswell"), false)?);
+    Ok(())
+}
+
+fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("gcc")?;
+    let mut objects = Vec::new();
+    for name in ["warning-first", "warning-second", "warning-second"] {
+        let cwd = case.root.path().join(name);
+        fs::create_dir_all(&cwd)?;
+        let input = cwd.join("warning.c");
+        fs::write(&input, "int f(void) { int unused = 0; return 7; }\n")?;
+        let output = sccache_command()
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(["-g", "-Wall", "-c"])
+            .arg(&input)
+            .args(["-o", "warning.o"])
+            .output()?;
+        assert!(output.status.success());
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostics.contains("unused"), "{diagnostics}");
+        assert!(
+            diagnostics.contains(input.to_str().unwrap()),
+            "{diagnostics}"
+        );
+        if name == "warning-second" {
+            assert!(!diagnostics.contains("warning-first"), "{diagnostics}");
+        }
+        objects.push(fs::read(cwd.join("warning.o"))?);
+    }
+    assert_eq!(objects[0], objects[1]);
+    assert_eq!(objects[1], objects[2]);
     Ok(())
 }

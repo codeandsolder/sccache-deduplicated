@@ -17,6 +17,7 @@ fn random_seed_option(argument: &OsStr) -> bool {
 /// coverage stamp unless explicitly seeded. Use the actual frontend input
 /// and logical translation unit, not a single seed shared by every unit.
 /// The seed is a backend option; ordinary preprocessing does not use it.
+#[derive(Clone, Copy)]
 pub(super) struct SeedInput<'a> {
     pub kind: CCompilerKind,
     pub args: &'a ParsedArguments,
@@ -83,7 +84,7 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod target {
-    use super::*;
+    use super::{OsStr, OsString, ParsedArguments, Path};
     use crate::mock_command::{CommandCreatorSync, RunCommand};
     use crate::util::run_input_output;
 

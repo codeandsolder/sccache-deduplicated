@@ -334,8 +334,8 @@ impl NativeSourcePaths {
     /// Ordinary native coordinates have two independent consumers: debug
     /// information and file-name macros/front-end builtins. The latter must
     /// be mapped by the compiler as well, not just inferred from the
-    /// preprocessor stream. GCC's combined -ffile-prefix-map can override
-    /// explicit -fmacro-prefix-map regardless of argument order.
+    /// preprocessor stream. GCC's combined `-ffile-prefix-map` can override
+    /// explicit `-fmacro-prefix-map` regardless of argument order.
     ///
     /// Defaults precede all caller macro maps. Do not introduce a more
     /// specific default inside a caller's existing prefix (Clang chooses
@@ -467,7 +467,7 @@ impl NativeSourcePaths {
     }
 }
 
-/// A CMake try_compile owns a generated CMake project under its documented
+/// A `CMake` `try_compile` owns a generated `CMake` project under its documented
 /// scratch parent. Treat the whole scratch project as a build coordinate,
 /// not an arbitrary matching substring in an unrelated path.
 fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
@@ -509,7 +509,7 @@ fn workspace_root(directory: &Path) -> Option<&Path> {
     })
 }
 
-fn ordinary_source_replay(args: &ParsedArguments) -> bool {
+const fn ordinary_source_replay(args: &ParsedArguments) -> bool {
     matches!(
         args.language,
         Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
