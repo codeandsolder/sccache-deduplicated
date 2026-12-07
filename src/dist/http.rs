@@ -978,7 +978,10 @@ mod server {
                             let limit = state.handler.native_metadata_limit();
                             let operation: crate::build_runtime::wire::OwnerLeaseRequest =
                                 try_or_400_log!(req_id, native::metadata(request, limit));
-                            if matches!(operation, crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }) {
+                            if !matches!(
+                                operation,
+                                crate::build_runtime::wire::OwnerLeaseRequest::Acquire { .. }
+                            ) {
                                 return StatusCode::BAD_REQUEST.into_response();
                             }
                             let reply = try_or_500_log!(
@@ -995,10 +998,18 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit().min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40)),
+                    |state: &WorkerHttp<S>| {
+                        Some(state.handler.native_metadata_limit().min(
+                            64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40,
+                        ))
+                    },
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |_| {
-                            native::owner_projection_response(request, state.handler.native_metadata_limit(), |operation| state.handler.handle_owner_lease(operation))
+                            native::owner_projection_response(
+                                request,
+                                state.handler.native_metadata_limit(),
+                                |operation| state.handler.handle_owner_lease(operation),
+                            )
                         })
                     },
                 ),
@@ -1017,33 +1028,8 @@ mod server {
                             return response;
                         }
                         let limit = state.handler.native_metadata_limit();
-                        native::worker_ingress_control(
-                            request,
-                            state.handler.tree_ingress(),
-                            limit,
-                            false,
-                        )
-                        .await
-                    },
-                ),
-            )
-            .route(
-                "/api/v1/distserver/tree_lease",
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Control,
-                    |state: Arc<WorkerHttp<S>>, request| async move {
-                        if let Some(response) = role_error(&request, Role::Scheduler) {
-                            return response;
-                        }
-                        let limit = state.handler.native_metadata_limit();
-                        native::worker_ingress_control(
-                            request,
-                            state.handler.tree_ingress(),
-                            limit,
-                            true,
-                        )
-                        .await
+                        native::worker_ingress_control(request, state.handler.tree_ingress(), limit)
+                            .await
                     },
                 ),
             )
@@ -1577,6 +1563,45 @@ mod server {
     }
 
     impl SchedulerRequester {
+        async fn worker_lease<R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            method: u16,
+            request: crate::build_runtime::wire::WorkerLeaseControl,
+        ) -> Result<R> {
+            use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
+            use sccache_cluster_identity::mesh::{decode, encode};
+            let body = encode(&request)?;
+            let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |_| async {
+                let link = match self.routes.existing_mesh_link(worker, Role::Worker)? {
+                    Some(link) => link,
+                    None => {
+                        let routes = self.addresses(worker).map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                        })?;
+                        self.routes
+                            .mesh_link(worker, Role::Worker, &routes)
+                            .await
+                            .map_err(|error| {
+                                std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                            })?
+                    }
+                };
+                let bytes = link.call(method, body.clone()).await?;
+                decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
+            })
+            .await;
+            result.map_err(|error| match error.downcast_ref::<LeaseRenewalFailure>() {
+                Some(LeaseRenewalFailure::Expired) => error.context(NativeLeaseRejected::Expired),
+                Some(LeaseRenewalFailure::Unauthorized) => {
+                    error.context(NativeLeaseRejected::Unauthorized)
+                }
+                _ => error,
+            })
+        }
+    }
+
+    impl SchedulerRequester {
         async fn worker_control<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
             &self,
             worker: ServerId,
@@ -1772,34 +1797,48 @@ mod server {
             request: crate::build_runtime::wire::TreeIngressRequest,
         ) -> crate::build_runtime::TreeIngressFuture<'_> {
             Box::pin(async move {
-                use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
-                self.worker_control(
-                    worker,
-                    if matches!(
-                        request,
-                        crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
-                            | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
-                    ) {
-                        "/api/v1/distserver/tree_lease"
-                    } else {
-                        "/api/v1/distserver/tree_ingress"
-                    },
-                    &request,
-                )
-                .await
-                .map_err(|error| {
-                    match error
-                        .downcast_ref::<wreq::Error>()
-                        .and_then(wreq::Error::status)
-                    {
-                        Some(StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
-                        Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
-                        Some(StatusCode::FORBIDDEN) => {
-                            error.context(NativeLeaseRejected::Unauthorized)
-                        }
-                        _ => error.context("worker ingress control failed"),
+                use crate::build_runtime::{
+                    NativeLeaseRejected, NativeServiceBusy,
+                    wire::{MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl},
+                };
+                match request {
+                    TreeIngressRequest::Renew { ticket } => {
+                        return self
+                            .worker_lease(
+                                worker,
+                                MESH_WORKER_TREE_LEASE,
+                                WorkerLeaseControl::Renew(ticket),
+                            )
+                            .await;
                     }
-                })
+                    TreeIngressRequest::Release { ticket } => {
+                        return self
+                            .worker_lease(
+                                worker,
+                                MESH_WORKER_TREE_LEASE,
+                                WorkerLeaseControl::Release(ticket),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+                self.worker_control(worker, "/api/v1/distserver/tree_ingress", &request)
+                    .await
+                    .map_err(|error| {
+                        match error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status)
+                        {
+                            Some(StatusCode::SERVICE_UNAVAILABLE) => {
+                                error.context(NativeServiceBusy)
+                            }
+                            Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+                            Some(StatusCode::FORBIDDEN) => {
+                                error.context(NativeLeaseRejected::Unauthorized)
+                            }
+                            _ => error.context("worker ingress control failed"),
+                        }
+                    })
             })
         }
     }
@@ -1817,8 +1856,32 @@ mod server {
             request: crate::build_runtime::wire::OwnerLeaseRequest,
         ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
             Box::pin(async move {
-                // Acquire (including create), renew and release are all
-                // replayable on the exact same group and immutable object.
+                use crate::build_runtime::wire::{
+                    MESH_WORKER_OWNER_LEASE, OwnerLeaseRequest, WorkerLeaseControl,
+                };
+                match request {
+                    OwnerLeaseRequest::Renew { group } => {
+                        return self
+                            .worker_lease(
+                                server_id,
+                                MESH_WORKER_OWNER_LEASE,
+                                WorkerLeaseControl::Renew(group),
+                            )
+                            .await;
+                    }
+                    OwnerLeaseRequest::Release { group } => {
+                        return self
+                            .worker_lease(
+                                server_id,
+                                MESH_WORKER_OWNER_LEASE,
+                                WorkerLeaseControl::Release(group),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+                // Acquisition and projection can carry large immutable metadata.
+                // Replay is tied to the exact group and immutable object.
                 // A lost response must not create another group or change
                 // the worker whose content the caller is retaining.
                 let path = if matches!(
@@ -2078,6 +2141,7 @@ mod server {
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
+            let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
                 routes: Arc::new(ClusterRoutes::for_peer(Arc::clone(&peer))),
@@ -2139,7 +2203,7 @@ mod server {
             )?;
             let blocking_threads = server.blocking_threads();
             let runner = Box::pin(async move {
-                let _job_watch = job_watch;
+                let _mesh_services = (job_watch, worker_leases);
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
@@ -2156,6 +2220,19 @@ mod server {
                 local_content,
             })
         }
+    }
+
+    fn register_worker_leases<S: dist::ServerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+        let owner = Arc::downgrade(handler);
+        native::lease_control::register_worker(mesh, handler.tree_ingress(), move |request| {
+            owner
+                .upgrade()
+                .context("worker is shutting down")?
+                .handle_owner_lease(request)
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]

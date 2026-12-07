@@ -102,7 +102,8 @@ resubscribes to the exact producer incarnation, current job phase, publication s
 reconnection, without issuing recurring status requests. Worker delegation
 authorization waits for the exact allocation to commit, using a cancellable
 subscription bound to the immutable execution declaration. Action, build retention,
-remote tree and input-claim renewals reuse the mesh; explicit expiry/ownership
+remote tree and input-claim renewals reuse the mesh, including worker-owned
+retention and ingress renewal/release calls; explicit expiry/ownership
 rejections are distinct from uncertain transport or busy replies. Worker job-state
 updates use this same multiplexed transport. Bulk CAS and large diagnostic
 payloads remain on the existing bounded HTTP data plane; persistent peer

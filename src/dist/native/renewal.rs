@@ -153,15 +153,16 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<LeaseRenewalFailure>(),
-        Some(LeaseRenewalFailure::Busy | LeaseRenewalFailure::Unavailable)
-    ) || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
-        )
-    }) || retryable_transport_error(error)
+    error
+        .downcast_ref::<LeaseRenewalFailure>()
+        .is_some_and(|failure| failure.retryable())
+        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
+            )
+        })
+        || retryable_transport_error(error)
 }
 
 async fn renewal_loop<F, Fut>(interval: Duration, timeout: Duration, renew: F) -> Result<()>

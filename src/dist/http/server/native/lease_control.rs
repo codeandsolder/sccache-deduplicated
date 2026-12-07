@@ -5,9 +5,11 @@ use super::{
 };
 use crate::{
     build_runtime::{
-        OwnerLeaseError,
+        OwnerLeaseError, TreeIngress,
         wire::{
-            LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest, MESH_RENEW_LEASE, Publisher,
+            LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest, MESH_RENEW_LEASE,
+            MESH_WORKER_OWNER_LEASE, MESH_WORKER_TREE_LEASE, OwnerLeaseReply, OwnerLeaseRequest,
+            Publisher, TreeIngressReply, TreeIngressRequest, WorkerLeaseControl,
         },
     },
     dist::{JobId, NativeLifecycleEvent},
@@ -15,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result};
 use sccache_cluster_identity::{
     Role,
-    mesh::{RemotePeer, ServiceRegistration, decode, encode},
+    mesh::{Mesh, RemotePeer, ServiceRegistration, decode, encode},
 };
 use std::sync::Arc;
 
@@ -39,6 +41,48 @@ pub(super) fn register(
             encode(&result.map_err(|error| classify(&error)))
         }
     })
+}
+
+pub(in crate::dist::http::server) fn register_worker(
+    mesh: &Arc<Mesh>,
+    ingress: Arc<TreeIngress>,
+    owner: impl Fn(OwnerLeaseRequest) -> Result<OwnerLeaseReply> + Send + Sync + 'static,
+) -> Result<[ServiceRegistration; 2]> {
+    let owner = Arc::new(owner);
+    let owner_registration = mesh.register(MESH_WORKER_OWNER_LEASE, move |peer, body| {
+        let owner = Arc::clone(&owner);
+        async move {
+            if peer.role != Role::Scheduler {
+                return encode(&Err::<OwnerLeaseReply, _>(
+                    LeaseRenewalFailure::Unauthorized,
+                ));
+            }
+            let request = match decode(&body)? {
+                WorkerLeaseControl::Renew(group) => OwnerLeaseRequest::Renew { group },
+                WorkerLeaseControl::Release(group) => OwnerLeaseRequest::Release { group },
+            };
+            let result = tokio::task::spawn_blocking(move || owner(request)).await?;
+            encode(&result.map_err(|error| classify(&error)))
+        }
+    })?;
+    let ingress_registration = mesh.register(MESH_WORKER_TREE_LEASE, move |peer, body| {
+        let ingress = Arc::clone(&ingress);
+        async move {
+            if peer.role != Role::Scheduler {
+                return encode(&Err::<TreeIngressReply, _>(
+                    LeaseRenewalFailure::Unauthorized,
+                ));
+            }
+            let request = match decode(&body)? {
+                WorkerLeaseControl::Renew(ticket) => TreeIngressRequest::Renew { ticket },
+                WorkerLeaseControl::Release(ticket) => TreeIngressRequest::Release { ticket },
+            };
+            let result = ingress.handle(request).await;
+            drop(ingress);
+            encode(&result.map_err(|error| classify(&error)))
+        }
+    })?;
+    Ok([owner_registration, ingress_registration])
 }
 
 async fn renew(

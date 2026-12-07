@@ -175,6 +175,37 @@ struct TestOwnerTransport {
     pause_owner: Arc<OwnerPause>,
 }
 
+impl TestOwnerTransport {
+    fn transport(&self, worker: ServerId) -> Result<sccache_cluster_identity::ClusterHttpClient> {
+        let routes = self
+            .route
+            .lock()
+            .unwrap()
+            .clone()
+            .context("missing worker route")?;
+        sccache_cluster_identity::ClusterHttpClient::new(
+            &self.scheduler,
+            worker,
+            Role::Worker,
+            routes.primary,
+        )
+    }
+
+    async fn mesh_lease<R: serde::de::DeserializeOwned>(
+        &self,
+        worker: ServerId,
+        method: u16,
+        request: crate::build_runtime::wire::WorkerLeaseControl,
+    ) -> Result<R> {
+        use crate::build_runtime::wire::LeaseRenewalFailure;
+        use sccache_cluster_identity::mesh::{decode, encode};
+        let transport = self.transport(worker)?;
+        let link = transport.mesh_link().await?;
+        let reply = link.call(method, encode(&request)?).await?;
+        decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
+    }
+}
+
 impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
     fn live_workers(&self) -> Result<Vec<ServerId>> {
         Ok(vec![self.worker])
@@ -185,24 +216,12 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
         Box::pin(async move {
-            use crate::build_runtime::wire::OwnerLeaseRequest;
+            use crate::build_runtime::wire::{
+                MESH_WORKER_OWNER_LEASE, OwnerLeaseRequest, WorkerLeaseControl,
+            };
             ensure!(worker == self.worker, "unknown test worker");
-            if matches!(
-                request,
-                crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
-            ) {
-                let routes = self
-                    .route
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .context("missing worker route")?;
-                let transport = sccache_cluster_identity::ClusterHttpClient::new(
-                    &self.scheduler,
-                    worker,
-                    Role::Worker,
-                    routes.primary,
-                )?;
+            if matches!(request, OwnerLeaseRequest::ProjectArchives { .. }) {
+                let transport = self.transport(worker)?;
                 let response = transport
                     .request(
                         http::Method::POST,
@@ -223,7 +242,25 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
                 OwnerLeaseRequest::Release { group } => Some(*group),
                 _ => None,
             };
-            let reply = self.leases.handle(request)?;
+            let reply = match request {
+                OwnerLeaseRequest::Renew { group } => {
+                    self.mesh_lease(
+                        worker,
+                        MESH_WORKER_OWNER_LEASE,
+                        WorkerLeaseControl::Renew(group),
+                    )
+                    .await?
+                }
+                OwnerLeaseRequest::Release { group } => {
+                    self.mesh_lease(
+                        worker,
+                        MESH_WORKER_OWNER_LEASE,
+                        WorkerLeaseControl::Release(group),
+                    )
+                    .await?
+                }
+                request => self.leases.handle(request)?,
+            };
             if let Some(group) = acquisition
                 && self
                     .pause_owner
@@ -270,30 +307,34 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::TreeIngressRequest,
     ) -> crate::build_runtime::TreeIngressFuture<'_> {
         Box::pin(async move {
-            use crate::build_runtime::wire::TreeIngressRequest;
-            ensure!(worker == self.worker, "unknown test ingress worker");
-            let routes = self
-                .route
-                .lock()
-                .unwrap()
-                .clone()
-                .context("missing worker route")?;
-            let transport = sccache_cluster_identity::ClusterHttpClient::new(
-                &self.scheduler,
-                worker,
-                Role::Worker,
-                routes.primary,
-            )?;
-            let path = if matches!(
-                request,
-                TreeIngressRequest::Renew { .. } | TreeIngressRequest::Release { .. }
-            ) {
-                "/api/v1/distserver/tree_lease"
-            } else {
-                "/api/v1/distserver/tree_ingress"
+            use crate::build_runtime::wire::{
+                MESH_WORKER_TREE_LEASE, TreeIngressRequest, WorkerLeaseControl,
             };
+            ensure!(worker == self.worker, "unknown test ingress worker");
+            match request {
+                TreeIngressRequest::Renew { ticket } => {
+                    return self
+                        .mesh_lease(
+                            worker,
+                            MESH_WORKER_TREE_LEASE,
+                            WorkerLeaseControl::Renew(ticket),
+                        )
+                        .await;
+                }
+                TreeIngressRequest::Release { ticket } => {
+                    return self
+                        .mesh_lease(
+                            worker,
+                            MESH_WORKER_TREE_LEASE,
+                            WorkerLeaseControl::Release(ticket),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+            let transport = self.transport(worker)?;
             let response = transport
-                .request(http::Method::POST, path)?
+                .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
                 .header("Content-Type", "application/octet-stream")
                 .body(codec().serialize(&request)?)
                 .send()
@@ -416,7 +457,6 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
     let projection_leases = Arc::clone(&state.leases);
     let authorizer = Arc::clone(&state.authorizer);
     let control = Arc::clone(&state.ingress);
-    let lease = Arc::clone(&state.ingress);
     let upload = Arc::clone(&state.ingress);
     routes(
         Router::new()
@@ -462,17 +502,7 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     MethodFilter::POST,
                     AdmissionClass::Metadata,
                     move |_: Arc<()>, request| {
-                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024, false)
-                    },
-                ),
-            )
-            .route(
-                "/api/v1/distserver/tree_lease",
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Control,
-                    move |_: Arc<()>, request| {
-                        worker_ingress_control(request, Arc::clone(&lease), 1024 * 1024, true)
+                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024)
                     },
                 ),
             )
@@ -567,24 +597,49 @@ fn fixture_enrollment(
     ))
 }
 
+struct FixtureWorkerListener {
+    listener: Listener,
+    services: [sccache_cluster_identity::mesh::ServiceRegistration; 2],
+}
+impl FixtureWorkerListener {
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+    fn run_until(self, stop: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
+        let Self {
+            listener,
+            services: _services,
+        } = self;
+        listener.run_until(stop)
+    }
+}
+
 fn fixture_worker_listener(
     worker: &PeerCredentials,
     scheduler: ServerId,
     worker_state: &FixtureWorkerState,
-) -> Result<Listener> {
+) -> Result<FixtureWorkerListener> {
     let worker_credential = worker.current()?;
+    let tls = Arc::new(ClusterListener::new(&worker_credential)?);
+    let leases = Arc::clone(&worker_state.leases);
+    let services = lease_control::register_worker(
+        tls.mesh(),
+        Arc::clone(&worker_state.ingress),
+        move |request| leases.handle(request),
+    )?;
     let revocations = Arc::new(super::super::cluster_http::Revocations::default());
     revocations.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
-    Listener::bind(
+    let listener = Listener::bind(
         "127.0.0.1:0".parse()?,
-        Arc::new(ClusterListener::new(&worker_credential)?),
+        tls,
         ListenerRole::Worker {
             scheduler,
             revocations,
         },
         4,
         fixture_worker_router(worker_state),
-    )
+    )?;
+    Ok(FixtureWorkerListener { listener, services })
 }
 
 fn with_native_service(
@@ -917,6 +972,28 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
                 .downcast_ref::<LeaseRenewalFailure>(),
             Some(&LeaseRenewalFailure::Unauthorized)
         );
+        let peer = endpoint.worker_transport(&endpoint.client)?;
+        let runtime = crate::http_client::io_runtime()?;
+        runtime.block_on(async {
+            use crate::build_runtime::wire::{
+                MESH_WORKER_OWNER_LEASE, MESH_WORKER_TREE_LEASE, OwnerLeaseReply, TreeIngressReply,
+                WorkerLeaseControl,
+            };
+            use sccache_cluster_identity::mesh::{decode, encode};
+            let link = peer.mesh_link().await?;
+            let payload = encode(&WorkerLeaseControl::Release(group))?;
+            let response = link.call(MESH_WORKER_OWNER_LEASE, payload.clone()).await?;
+            assert_eq!(
+                decode::<std::result::Result<OwnerLeaseReply, LeaseRenewalFailure>>(&response)?,
+                Err(LeaseRenewalFailure::Unauthorized)
+            );
+            let response = link.call(MESH_WORKER_TREE_LEASE, payload).await?;
+            assert_eq!(
+                decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&response)?,
+                Err(LeaseRenewalFailure::Unauthorized)
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
         client.close_retention(group)?;
         assert_eq!(
             client

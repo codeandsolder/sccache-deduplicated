@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-mod lease_control;
+pub(super) mod lease_control;
 mod maintenance;
 mod network;
 pub(super) use maintenance::MaintenanceGate;
@@ -1228,7 +1228,6 @@ pub(super) async fn worker_ingress_control(
     mut request: Request,
     service: Arc<crate::build_runtime::TreeIngress>,
     limit: usize,
-    lease_only: bool,
 ) -> Response {
     if let Some(response) = role_error(&request, Role::Scheduler) {
         return response;
@@ -1244,12 +1243,11 @@ pub(super) async fn worker_ingress_control(
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
         ensure!(
-            lease_only
-                == matches!(
-                    operation,
-                    crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
-                        | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
-                ),
+            matches!(
+                operation,
+                crate::build_runtime::wire::TreeIngressRequest::Offer { .. }
+                    | crate::build_runtime::wire::TreeIngressRequest::Commit { .. }
+            ),
             "wrong worker ingress control lane"
         );
         encode(&service.handle(operation).await?, limit)

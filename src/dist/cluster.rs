@@ -386,6 +386,18 @@ impl ClusterRoutes {
         Ok(path)
     }
 
+    /// Reuse authenticated connectivity even when a route advertisement has
+    /// expired or never contained an inbound route to this member.
+    /// # Errors
+    /// Local credentials or transport state are unavailable.
+    pub(super) fn existing_mesh_link(
+        &self,
+        peer: PeerId,
+        role: Role,
+    ) -> Result<Option<Arc<sccache_cluster_identity::mesh::Link>>> {
+        Ok((self.current)()?.mesh()?.best_link(peer, role))
+    }
+
     /// Reuse an established bidirectional link, or race a bounded set of
     /// source-specific connection candidates. No application request is sent
     /// until a single authenticated link has been selected.
@@ -398,8 +410,7 @@ impl ClusterRoutes {
         routes: &RouteSet,
     ) -> Result<Arc<sccache_cluster_identity::mesh::Link>> {
         use futures::{StreamExt as _, stream};
-        let mesh = (self.current)()?.mesh()?;
-        if let Some(link) = mesh.best_link(peer, role) {
+        if let Some(link) = self.existing_mesh_link(peer, role)? {
             return Ok(link);
         }
         let mut attempts = stream::iter(self.ordered(peer, role, routes))

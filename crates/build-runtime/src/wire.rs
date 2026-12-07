@@ -125,6 +125,16 @@ pub enum LeaseRenewalRequest {
     },
 }
 
+/// Small worker-owned lease operations never carry an acquisition manifest.
+pub const MESH_WORKER_OWNER_LEASE: u16 = 14;
+pub const MESH_WORKER_TREE_LEASE: u16 = 15;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum WorkerLeaseControl {
+    Renew(Ticket),
+    Release(Ticket),
+}
+
 /// Only definitive ownership rejection proves loss. Busy or unavailable
 /// services, including interrupted downstream renewals, are retryable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +143,13 @@ pub enum LeaseRenewalFailure {
     Unauthorized,
     Busy,
     Unavailable,
+}
+
+impl LeaseRenewalFailure {
+    #[must_use = "only authoritative rejection proves lease loss"]
+    pub const fn retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::Unavailable)
+    }
 }
 
 impl std::fmt::Display for LeaseRenewalFailure {
