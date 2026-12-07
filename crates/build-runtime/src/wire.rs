@@ -308,6 +308,26 @@ impl ActionRequest {
     }
 }
 
+/// The exact bytes of an early required file output, independently pinned
+/// in the producing worker's CAS. This is not a successful result receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyArtifactReceipt {
+    pub name: String,
+    pub blob: BlobRef,
+    pub mode: u32,
+}
+
+impl EarlyArtifactReceipt {
+    /// The exact final artifact contract.
+    #[must_use = "compare the early output to the terminal result"]
+    pub const fn artifact(&self) -> crate::Artifact {
+        crate::Artifact::File {
+            blob: self.blob,
+            mode: Some(self.mode),
+        }
+    }
+}
+
 /// Result of requesting a native action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeAdmission {

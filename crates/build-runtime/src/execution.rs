@@ -811,13 +811,18 @@ impl RunningChild {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
-            let mut fds = vec![PollFd::new(&pidfd, PollFlags::IN)];
-            if let Some((events, _)) = &early {
-                fds.push(PollFd::new(&events.watch, PollFlags::IN));
-            }
-            let result = poll(&mut fds, Some(&interval));
-            let changed = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
-            drop(fds);
+            let mut fds = [
+                PollFd::new(&pidfd, PollFlags::IN),
+                PollFd::new(&pidfd, PollFlags::IN),
+            ];
+            let count = if let Some((events, _)) = &early {
+                fds[1] = PollFd::new(&events.watch, PollFlags::IN);
+                2
+            } else {
+                1
+            };
+            let result = poll(&mut fds[..count], Some(&interval));
+            let changed = count == 2 && !fds[1].revents().is_empty();
             if changed && let Some((events, capture)) = &mut early {
                 events.drain(stderr, capture, progress)?;
             }
@@ -1023,11 +1028,7 @@ pub fn execute(
     let preparation = started.elapsed();
     let running = Instant::now();
     phase(ExecutionPhase::Process);
-    let ProcessResult {
-        status,
-        stdout,
-        stderr,
-    } = run_child(
+    let process_result = run_child(
         &build.plan,
         build.stdin,
         &invocation,
@@ -1039,27 +1040,21 @@ pub fn execute(
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
     check()?;
-    let mut capture = Capture {
+    let capture = Capture {
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget,
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
-    let stdout = capture.diagnostic(stdout, &mut check)?;
-    let stderr = capture.diagnostic(stderr, &mut check)?;
-    let (outputs, early_leases) = if status.success() {
-        let (verified, leases) = early
-            .map(|early| early.finish(&mut capture, &mut check))
-            .transpose()?
-            .unwrap_or_default();
-        (
-            capture.remaining_outputs(&build.outputs, spec, verified, &mut check)?,
-            leases,
-        )
-    } else {
-        (BTreeMap::new(), Vec::new())
-    };
+    let mut result = capture_process_result(
+        process_result,
+        spec,
+        &build.outputs,
+        capture,
+        early,
+        &mut check,
+    )?;
     store.check_execution_space()?;
     check()?;
     let timings = ExecutionTimings {
@@ -1073,9 +1068,40 @@ pub fn execute(
         timings.process,
         timings.capture
     );
+    result.timings = timings;
+    Ok(result)
+}
+
+fn capture_process_result(
+    process: ProcessResult,
+    spec: &ExecutionSpec,
+    locations: &BTreeMap<String, OutputLocation>,
+    mut capture: Capture,
+    early: Option<EarlyCapture<'_, '_>>,
+    check: &mut Checkpoint<'_>,
+) -> Result<CapturedExecution> {
+    let ProcessResult {
+        status,
+        stdout,
+        stderr,
+    } = process;
+    let stdout = capture.diagnostic(stdout, check)?;
+    let stderr = capture.diagnostic(stderr, check)?;
+    let (outputs, early_leases) = if status.success() {
+        let verified = early
+            .map(|early| early.finish(&mut capture, check))
+            .transpose()?
+            .unwrap_or_default();
+        (
+            capture.remaining_outputs(locations, spec, verified.artifacts, check)?,
+            verified.leases,
+        )
+    } else {
+        (BTreeMap::new(), Vec::new())
+    };
     Ok(CapturedExecution {
         status,
-        timings,
+        timings: ExecutionTimings::default(),
         manifest: ResultManifest {
             outputs,
             stdout,

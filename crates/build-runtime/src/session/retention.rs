@@ -47,6 +47,7 @@ impl RetentionState {
 enum RetainedObject {
     Result(ResultId),
     Package(PackageIdentity),
+    Tree(crate::TreeId),
     Projection(PeerId),
 }
 
@@ -56,6 +57,7 @@ struct Group {
     metadata_bytes: u64,
     results: BTreeMap<ResultId, Arc<RemoteResult>>,
     packages: BTreeMap<PackageIdentity, Arc<RemotePackage>>,
+    trees: BTreeMap<crate::TreeId, Arc<crate::RemoteTree>>,
     workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
     blobs: BTreeMap<ContentId, (u64, RetainedObject)>,
     projections: BTreeMap<ContentId, BlobRef>,
@@ -204,6 +206,12 @@ impl Group {
         self.packages.insert(id, lease);
     }
 
+    fn insert_tree(&mut self, lease: Arc<crate::RemoteTree>, next_bytes: u64) {
+        let id = lease.id();
+        self.register(&lease, RetainedObject::Tree(id), next_bytes);
+        self.trees.insert(id, lease);
+    }
+
     fn source(&self, blob: BlobRef) -> Result<PeerId> {
         let (size, object) = self
             .blobs
@@ -218,6 +226,11 @@ impl Group {
             }
             RetainedObject::Package(id) => {
                 let lease = self.packages.get(id).context("retained package missing")?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(lease.worker())
+            }
+            RetainedObject::Tree(id) => {
+                let lease = self.trees.get(id).context("retained tree missing")?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 Ok(lease.worker())
             }
@@ -260,6 +273,7 @@ impl NativeSessions {
                 metadata_bytes: 0,
                 results: BTreeMap::new(),
                 packages: BTreeMap::new(),
+                trees: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
                 projections: BTreeMap::new(),
@@ -356,6 +370,62 @@ impl NativeSessions {
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
         group.insert(Arc::new(acquired), next_bytes);
+        drop(groups);
+        Ok(())
+    }
+
+    // Transfer a producer's independent tree lease to the requesting build.
+    // The provisional lease stays alive throughout the owner acquisition.
+    pub(super) async fn retain_early_tree(
+        &self,
+        group: Ticket,
+        lease: Arc<crate::RemoteTree>,
+        owner: PeerId,
+    ) -> Result<()> {
+        let gate = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            Arc::clone(&group.add_gate)
+        };
+        let _add = gate.lock().await;
+        let (worker_group, next_bytes) = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            if group.trees.contains_key(&lease.id()) {
+                return Ok(());
+            }
+            let charge = group.admission_charge(
+                lease.manifest(),
+                lease.blobs(),
+                u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            )?;
+            (group.workers.get(&lease.worker()).cloned(), charge)
+        };
+        let acquired = if let Some(worker_group) = worker_group {
+            worker_group.acquire(lease.verified_manifest()).await?
+        } else {
+            self.results
+                .owners()
+                .acquire_on(lease.worker(), lease.verified_manifest())
+                .await?
+        }
+        .context("early artifact unavailable on its worker")?;
+        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
+        let mut groups = self.retained.lock()?;
+        let group = groups
+            .groups
+            .get_mut(&group)
+            .context("unknown or expired native retention group")?;
+        group.touch(owner, self.deadline())?;
+        group.insert_tree(Arc::new(acquired), next_bytes);
         drop(groups);
         Ok(())
     }

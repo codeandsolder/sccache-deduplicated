@@ -2623,7 +2623,10 @@ mod tests {
             &leases,
             None,
             || Ok(()),
-            |_| {},
+            crate::build_runtime::ExecutionObserver {
+                phase: |_| {},
+                early: None,
+            },
         )?;
         if !result.status().success() {
             let mut stderr = Vec::new();

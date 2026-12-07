@@ -3,7 +3,7 @@
 use super::{Capture, OutputLocation};
 use crate::{
     Artifact, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec, NativeStore, OutputKind,
-    TreeEntry, TreeLease, TreeManifest, TreeMetadata, TreePath, checkpoint::CheckedReader,
+    TreeLease, checkpoint::CheckedReader,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::{
@@ -22,7 +22,7 @@ use std::{
 };
 
 /// An independently pinned snapshot, not evidence of producer success.
-/// The tree has one entry, named "artifact", containing the exact bytes.
+/// The tree has one entry, named "blob", containing the exact bytes.
 pub struct EarlyArtifact {
     pub name: String,
     pub path: BuildPath,
@@ -39,6 +39,12 @@ pub struct EarlyArtifactObserver<'a> {
 struct Retained {
     artifact: Artifact,
     lease: Arc<TreeLease>,
+}
+
+#[derive(Default)]
+pub(super) struct VerifiedEarly {
+    pub artifacts: BTreeMap<String, Artifact>,
+    pub leases: Vec<Arc<TreeLease>>,
 }
 
 pub(super) struct EarlyCapture<'a, 'b> {
@@ -59,8 +65,8 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         remaining: u64,
         observer: EarlyArtifactObserver<'b>,
     ) -> Result<Self> {
-        let requested = observer
-            .outputs
+        let EarlyArtifactObserver { outputs, ready } = observer;
+        let requested = outputs
             .iter()
             .map(|name| {
                 let output = spec.outputs.get(name).context("unknown early output")?;
@@ -78,7 +84,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             locations,
             store,
             remaining,
-            ready: observer.ready,
+            ready,
         })
     }
 
@@ -152,17 +158,21 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             blob,
             mode: Some(mode),
         };
-        let manifest = TreeManifest {
-            root: TreeMetadata::COMPILER_DIRECTORY,
-            entries: BTreeMap::from([(
-                TreePath::new(b"artifact".to_vec())?,
-                TreeEntry::File {
-                    blob,
-                    metadata: TreeMetadata::compiler_file(mode),
-                },
-            )]),
+        let manifest = NativeStore::blob_retention_manifest(blob)?;
+        let lease = match self.store.publish_tree_pinned(&manifest, vec![stage]) {
+            Ok(lease) => Arc::new(lease),
+            Err(error)
+                if error.is::<crate::StageSpaceExhausted>()
+                    || error.is::<crate::StageSpaceTooLarge>()
+                    || error.is::<crate::NativeServiceBusy>() =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
-        let lease = Arc::new(self.store.publish_tree_pinned(&manifest, vec![stage])?);
+        if lease.physical_encoding(blob.id)? != NativeStore::physical_encoding() {
+            return Ok(());
+        }
         check()?;
         (self.ready)(EarlyArtifact {
             name: name.clone(),
@@ -183,9 +193,8 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         self,
         capture: &mut Capture,
         check: &mut Checkpoint<'_>,
-    ) -> Result<(BTreeMap<String, Artifact>, Vec<Arc<TreeLease>>)> {
-        let mut verified = BTreeMap::new();
-        let mut leases = Vec::new();
+    ) -> Result<VerifiedEarly> {
+        let mut verified = VerifiedEarly::default();
         for (name, retained) in self.retained {
             let Artifact::File { blob, mode } = retained.artifact else {
                 anyhow::bail!("early artifact is not a file");
@@ -238,10 +247,12 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
                 .entry(blob.id)
                 .or_insert(Arc::new(retained.lease.open_file(blob.id)?));
             capture.remaining -= blob.size;
-            verified.insert(name, Artifact::File { blob, mode });
-            leases.push(retained.lease);
+            verified
+                .artifacts
+                .insert(name, Artifact::File { blob, mode });
+            verified.leases.push(retained.lease);
         }
-        Ok((verified, leases))
+        Ok(verified)
     }
 }
 
@@ -295,10 +306,10 @@ impl MetadataEvents {
         let mut events = [MaybeUninit::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.watch, &mut events);
         loop {
+            check()?;
             match reader.next() {
-                Ok(_) => {}
                 Err(Errno::WOULDBLOCK) => break,
-                Err(Errno::INTR) => {}
+                Ok(_) | Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -341,7 +352,7 @@ impl MetadataEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandSpec, ExecutionRoot, OutputSpec, TreeRecipe};
+    use crate::{CommandSpec, ExecutionRoot, OutputSpec, TreeMetadata, TreeRecipe};
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -474,12 +485,12 @@ mod tests {
             match outcome {
                 "success" => {
                     assert!(status.success());
-                    let (verified, leases) = early.finish(&mut final_capture, &mut || Ok(()))?;
-                    assert_eq!(verified.len(), 1);
-                    assert_eq!(leases.len(), 1);
+                    let verified = early.finish(&mut final_capture, &mut || Ok(()))?;
+                    assert_eq!(verified.artifacts.len(), 1);
+                    assert_eq!(verified.leases.len(), 1);
                     assert!(final_capture.staged.is_empty(), "metadata compressed again");
                     assert_eq!(
-                        verified["metadata"],
+                        verified.artifacts["metadata"],
                         observed.as_ref().context("no early event")?.artifact
                     );
                     assert_eq!(final_capture.remaining, 4096 - 8);
