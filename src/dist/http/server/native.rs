@@ -661,6 +661,7 @@ fn native_retention_routes<F: Send + Sync + 'static>(
     let retention_sessions = Arc::clone(sessions);
     let package_sessions = Arc::clone(sessions);
     let projection_sessions = Arc::clone(sessions);
+    let early_sessions = Arc::clone(sessions);
     router
         .route(
             "/api/v5/native/client/retain_add",
@@ -669,6 +670,21 @@ fn native_retention_routes<F: Send + Sync + 'static>(
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_early",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Watch,
+                move |_: Arc<F>, request| {
+                    early_artifact_response(
+                        request,
+                        Arc::clone(&early_sessions),
+                        metadata_limit,
+                        false,
+                    )
                 },
             ),
         )
@@ -711,6 +727,17 @@ fn native_worker_metadata_routes<F: Send + Sync + 'static>(
             AdmissionClass::Metadata,
             move |_: Arc<F>, request| {
                 commit_response(request, "worker", "commit", commit.clone(), metadata_limit)
+            },
+        ),
+    );
+    let early_sessions = Arc::clone(&commits.sessions);
+    router = router.route(
+        "/api/v5/native/worker/early_artifact",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                early_artifact_response(request, Arc::clone(&early_sessions), metadata_limit, true)
             },
         ),
     );
@@ -1327,6 +1354,48 @@ async fn admit_response(
     }
     .await;
     native_response("admit", result)
+}
+
+async fn early_artifact_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+    publish: bool,
+) -> Response {
+    let (role, operation) = if publish {
+        ("worker", "early_artifact")
+    } else {
+        ("client", "retain_early")
+    };
+    let publisher = match request_publisher(&request, role) {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .context("early artifact body")?;
+        if publish {
+            let (ticket, receipt) = decode_metadata(&data, limit)?;
+            encode(
+                &sessions
+                    .publish_early_artifact(ticket, publisher, receipt)
+                    .await?,
+                limit,
+            )
+        } else {
+            let (group, action, requested) = decode_metadata(&data, limit)?;
+            encode(
+                &sessions
+                    .retain_next_early_artifact(group, action, request.id(), requested)
+                    .await?,
+                limit,
+            )
+        }
+    }
+    .await;
+    native_response(operation, result)
 }
 
 async fn retain_response(

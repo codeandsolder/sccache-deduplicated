@@ -426,6 +426,17 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<R> {
         let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
+        self.control_until(operation, value, deadline).await
+    }
+
+    /// The caller sets the deadline for a passive, cancellable observation.
+    /// Ordinary control requests continue to use their short request budget.
+    pub(super) async fn control_until<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+        deadline: RequestDeadline,
+    ) -> Result<R> {
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
         let bytes = self.control_bytes(operation, data.into(), deadline).await?;

@@ -1,3 +1,3 @@
 pub fn value() -> u32 {
-    env!("FIXTURE_NUMBER").parse().unwrap()
+    fixture_leaf::offset(env!("FIXTURE_NUMBER").parse().unwrap())
 }

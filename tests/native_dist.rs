@@ -36,6 +36,8 @@ use sccache::{
 mod cargo_traffic;
 #[path = "harness/executable.rs"]
 mod executable;
+#[path = "harness/metadata_pipeline.rs"]
+mod metadata_pipeline;
 
 #[path = "harness/namespace.rs"]
 mod namespace;
@@ -9351,6 +9353,7 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
         scratch: std::collections::BTreeSet::default(),
