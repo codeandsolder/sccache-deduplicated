@@ -2522,6 +2522,7 @@ where
                 &preprocessor_output,
             )
             && let Some(paths) = &canonical_native
+            && let Some(preparation) = &native
             && let Some((_, observed, false)) = &source_observation
         {
             let projection = super::canonical_native::ExecutionProjection::new(paths);
@@ -2565,13 +2566,26 @@ where
                 Ok(command) => {
                     let observed = observed.clone();
                     let directory = cwd.clone();
+                    let preparation = preparation.clone();
+                    let additional = parsed_args
+                        .extra_hash_files
+                        .iter()
+                        .chain(&parsed_args.extra_dist_files)
+                        .cloned()
+                        .collect::<Vec<_>>();
                     let expected = super::canonical_native::expected_preprocessing(
                         &preprocessor_output,
                         paths,
                     );
                     match super::preparation::blocking(pool, move || {
-                        projection.verify(&observed, &directory, &command, &expected)?;
-                        Ok::<_, anyhow::Error>(projection)
+                        projection.verify(
+                            &observed,
+                            &additional,
+                            &directory,
+                            &command,
+                            &expected,
+                            &preparation,
+                        )
                     })
                     .await?
                     {
@@ -3838,6 +3852,7 @@ impl CInputsPackager {
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
         let mut canonical = None;
         let mut source_prefix_maps = None;
+        let mut verified_tree = None;
         match source {
             CSourceInput::File { path, bytes } => {
                 if super::discovery::sandbox_null_input(&path)? {
@@ -3863,6 +3878,13 @@ impl CInputsPackager {
                     inputs.file(&file, None)?;
                 }
                 source_prefix_maps = projection.is_none().then_some(prefix_maps);
+                if let Some(projection) = projection {
+                    verified_tree = Some(
+                        projection
+                            .verified_tree()
+                            .context("missing source projection proof")?,
+                    );
+                }
             }
             CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
             CSourceInput::Stdin(_) => {}
@@ -3872,6 +3894,7 @@ impl CInputsPackager {
         }
         let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
+        plan.verified_tree = verified_tree;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(

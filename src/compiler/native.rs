@@ -104,7 +104,7 @@ impl NativePreparation {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
     }
 
-    fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         self.client.prepare_mapping(mapping, &self.observed)
     }
 }
@@ -1827,12 +1827,19 @@ impl CompilerPlan {
             link_metadata,
             link_archives,
             source_prefix_maps,
+            verified_tree,
         } = inputs;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(mapped)?
         } else {
             mapped.prepare()?
         };
+        if let Some(verified) = verified_tree {
+            ensure!(
+                inputs.id() == verified,
+                "projected source inputs changed after compiler verification"
+            );
+        }
         let (toolchain, additional_identity) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(

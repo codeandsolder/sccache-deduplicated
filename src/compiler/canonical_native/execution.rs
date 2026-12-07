@@ -1,6 +1,7 @@
 //! Realize the source coordinate policy in the worker's filesystem, rather
 //! than pretending serialized compiler state has already remapped filenames.
 use super::{NativeSourcePaths, PrefixMap, PreprocessedAnalysis, rewrite_linemarkers};
+use crate::build_runtime::TreeId;
 use crate::compiler::{NativeCommand, args::ArgsIter, clang, gcc};
 use crate::dist::{PathTransformer, pkg::CompilerInputs};
 use anyhow::{Context, Result, ensure};
@@ -11,13 +12,19 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub(in crate::compiler) struct ExecutionProjection {
     maps: Vec<PrefixMap>,
+    verified_tree: Option<TreeId>,
 }
 
 impl ExecutionProjection {
     pub(in crate::compiler) fn new(paths: &NativeSourcePaths) -> Self {
         Self {
             maps: paths.maps.clone(),
+            verified_tree: None,
         }
+    }
+
+    pub(in crate::compiler) const fn verified_tree(&self) -> Option<TreeId> {
+        self.verified_tree
     }
 
     pub(in crate::compiler) fn configure(&self, transformer: &mut PathTransformer) {
@@ -184,40 +191,75 @@ impl ExecutionProjection {
         matches
     }
 
-    /// Qualify the exact projected source closure with the compiler's own
-    /// preprocessing before using the layout for codegen. Failed projection
-    /// is not a cache hit: the original physical replay remains available.
-    pub(in crate::compiler) fn verify(
+    fn source_inputs(
         &self,
         paths: &super::super::discovery::DiscoveryPaths,
-        physical_cwd: &Path,
-        command: &NativeCommand,
-        expected: &[u8],
-    ) -> Result<()> {
-        use crate::build_runtime::sandbox::SandboxInvocation;
+        additional: &[PathBuf],
+    ) -> Result<CompilerInputs> {
         let mut transformer = PathTransformer::new();
         self.configure(&mut transformer);
         let mut inputs = CompilerInputs::new(transformer);
-        inputs.directory(physical_cwd)?;
         for directory in &paths.directories {
             inputs.directory(directory)?;
         }
+        for file in paths.files.iter().chain(additional) {
+            inputs.file(file, None)?;
+        }
+        Ok(inputs)
+    }
+
+    /// Qualify the original-source replay using its complete captured
+    /// content identity before and after the probe. The actual action must
+    /// consume the same tree. This follows the mapped-tree quiescence
+    /// contract; content verification is not based on mtimes alone.
+    pub(in crate::compiler) fn verify(
+        mut self,
+        paths: &super::super::discovery::DiscoveryPaths,
+        additional: &[PathBuf],
+        physical_cwd: &Path,
+        command: &NativeCommand,
+        expected: &[u8],
+        preparation: &super::super::native::NativePreparation,
+    ) -> Result<Self> {
+        use crate::build_runtime::sandbox::SandboxInvocation;
+        use std::os::unix::fs::MetadataExt as _;
+        let capture = || {
+            preparation.prepare_mapping(
+                self.source_inputs(paths, additional)?
+                    .into_native_mapping()?,
+            )
+        };
+        let before = capture()?;
+        let mut inputs = self.source_inputs(paths, additional)?;
+        inputs.directory(physical_cwd)?;
         let mut aliases = BTreeMap::new();
         for path in paths
             .files
             .iter()
+            .chain(additional)
             .chain(&paths.executed_files)
             .chain(&paths.interpreter_files)
         {
             let logical = self.path(path).context("unrepresentable input path")?;
-            if logical != path.to_str().context("non-UTF8 input path")? {
-                let real = path.canonicalize()?;
-                if let Some(previous) = aliases.insert(real, logical.clone()) {
-                    ensure!(
-                        previous == logical,
-                        "mapped alias would change source file identity"
-                    );
-                }
+            let metadata = std::fs::metadata(path)?;
+            let mapped = logical != path.to_str().context("non-UTF8 input path")?;
+            let resolved = path.canonicalize()?;
+            // Mapped inputs use a flat placement. Reject inode splitting
+            // across aliases (including hardlinks and aliases crossing a
+            // mapped boundary), not just duplicated canonical filenames.
+            let placement = if mapped {
+                PathBuf::from(&logical)
+            } else {
+                resolved
+            };
+            if let Some((previous, previous_mapped)) = aliases.insert(
+                (metadata.dev(), metadata.ino()),
+                (placement.clone(), mapped),
+            ) {
+                ensure!(
+                    !(mapped || previous_mapped) || previous == placement,
+                    "mapped alias would change source file identity"
+                );
             }
             inputs.file(path, None)?;
         }
@@ -265,7 +307,13 @@ impl ExecutionProjection {
             output.stdout == expected,
             "projected preprocessing changed compiler-observed source"
         );
-        Ok(())
+        let after = capture()?;
+        ensure!(
+            before.id() == after.id(),
+            "projected source tree changed during verification"
+        );
+        self.verified_tree = Some(after.id());
+        Ok(self)
     }
 }
 
