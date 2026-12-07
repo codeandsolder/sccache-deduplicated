@@ -1,5 +1,7 @@
 //! Scheduler-side continuation coordination. No artifact bytes traverse this state.
-use super::*;
+use super::{
+    Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
+};
 use crate::wire::{LinkDemand, LinkDiscovery, LinkResolution, LinkSupply};
 
 #[derive(Default)]
@@ -77,6 +79,7 @@ impl NativeSessions {
             link.requests.pop();
             return Err(error);
         }
+        drop(state);
         Ok(None)
     }
 
@@ -125,6 +128,7 @@ impl NativeSessions {
         action.inputs = inputs;
         action.inputs_staged = false;
         *previous = Some(supply.resolution);
+        drop(state);
         Ok(())
     }
 
@@ -158,6 +162,7 @@ impl NativeSessions {
             "discovery differs from observed link requests"
         );
         link.discovery = Some(manifest);
+        drop(state);
         Ok(())
     }
 }

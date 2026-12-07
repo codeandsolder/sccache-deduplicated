@@ -3,9 +3,9 @@
 //! installed, checked and removed before output capture.
 use super::{
     Arc, BTreeMap, BlobEncoding, BlobRef, BuildPath, CheckedReader, Checkpoint, Context, Errno,
-    File, MetadataExt, Mode, MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild,
-    ResolveFlags, Result, SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing,
-    ensure, openat2, relative, sandbox_plan_from_root,
+    File, Mode, MountedTree, OFlags, OsStr, OsStrExt, Path, PathBuf, PreparedBuild, ResolveFlags,
+    Result, SandboxPlan, Stat, Timespec, TreeEntry, TreeLease, TreePath, backing, ensure, openat2,
+    relative, sandbox_plan_from_root,
 };
 use rustix::fs::{
     AtFlags, Timestamps, fchmod, futimens, linkat, mkdirat, statat, symlinkat, unlinkat, utimensat,

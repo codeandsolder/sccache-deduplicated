@@ -1903,7 +1903,7 @@ mod result_tests {
         spec: &ExecutionSpec,
         manifest: &ResultManifest,
         destinations: &BTreeMap<String, PathBuf>,
-        inputs: &LocalInputs,
+        inputs: &LocalInputs<'_>,
         max_result_bytes: u64,
         delivery_umask: Option<u32>,
         mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,

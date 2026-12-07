@@ -3313,6 +3313,7 @@ fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> 
         assert_eq!(manifest, expected);
         service.close(ticket, Publisher::Client)?;
     }
+    Ok(())
 }
 
 async fn publish_test_early_artifact(

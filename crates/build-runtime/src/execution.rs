@@ -1401,10 +1401,20 @@ fn execute_inner(
     )?;
     store.check_execution_space()?;
     check()?;
+    record_timings(&mut result, preparation, process, running.elapsed());
+    Ok(result)
+}
+
+fn record_timings(
+    result: &mut CapturedExecution,
+    preparation: Duration,
+    process: Duration,
+    elapsed: Duration,
+) {
     let timings = ExecutionTimings {
         preparation,
         process,
-        capture: running.elapsed().saturating_sub(process),
+        capture: elapsed.saturating_sub(process),
     };
     log::debug!(
         "native execution phases: preparation={:?} process={:?} capture={:?}",
@@ -1413,7 +1423,6 @@ fn execute_inner(
         timings.capture
     );
     result.timings = timings;
-    Ok(result)
 }
 
 fn capture_process_result(

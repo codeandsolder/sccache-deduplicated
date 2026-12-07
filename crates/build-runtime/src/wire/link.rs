@@ -1,5 +1,8 @@
 //! Portable declarations for late-bound native linker input discovery.
-use super::*;
+use super::{
+    BTreeMap, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest, Serialize,
+    TreeId, TreeManifest, ensure,
+};
 use crate::{Artifact, BuildPath, CommandSpec, TreeLayer};
 use bincode::Options as _;
 

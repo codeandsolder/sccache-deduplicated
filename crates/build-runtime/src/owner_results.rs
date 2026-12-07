@@ -119,7 +119,7 @@ impl OwnerCompilePermit {
                         return permit.publish(producer, manifest).await;
                     }
                     OwnerAdmission::InFlight(_) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
             }

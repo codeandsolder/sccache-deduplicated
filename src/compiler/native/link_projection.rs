@@ -266,6 +266,7 @@ mod tests {
             .collect::<Result<BTreeSet<_>>>()?;
         let capture = |names: &[&str], archives: &[&str]| -> Result<CapturedInputs> {
             Ok(CapturedInputs {
+                environment: Default::default(),
                 trees: vec![tree(&[], None)?, tree(names, None)?],
                 metadata_projection: true,
                 archive_projection: Some(
@@ -323,6 +324,7 @@ mod tests {
             );
         }
         roles.observe(&CapturedInputs {
+            environment: Default::default(),
             trees: vec![],
             metadata_projection: false,
             archive_projection: None,
