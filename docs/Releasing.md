@@ -20,7 +20,9 @@ final-target fat LTO using the retained dependency intermediates. Dashboard
 WASM is built only once. The Ubuntu 26.04 execution runner runs the archived
 test graph against the same production browser assets without recompiling
 the application. The same extracted harness then smoke-tests both final LTO
-executables, including real distributed assembler execution and cache reuse.
+executables, checking CLI identity, one real distributed assembler execution
+and verified cache replay. The full assembler contract is executed once in
+the archived integration suite, not repeated for each final executable.
 Publication requires both the build and execution jobs to
 pass and verifies the embedded source revision, ABI, capabilities and asset
 generation before publishing an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the

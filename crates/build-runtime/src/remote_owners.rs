@@ -133,7 +133,7 @@ impl OwnerManifest for RetainedPackage {
 pub struct VerifiedOwnerManifest<M: OwnerManifest> {
     manifest: Arc<M>,
     id: M::Id,
-    blobs: BTreeMap<ContentId, u64>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
@@ -144,7 +144,7 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
         Ok(Arc::new(Self {
             manifest: Arc::new(manifest),
             id,
-            blobs,
+            blobs: Arc::new(blobs),
         }))
     }
 
@@ -158,9 +158,19 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
         &self.manifest
     }
 
+    /// Share the immutable manifest for another local protocol request.
+    #[must_use = "the returned manifest shares the verified metadata"]
+    pub(crate) fn shared_manifest(&self) -> Arc<M> {
+        Arc::clone(&self.manifest)
+    }
+
     #[must_use = "the closure describes every verified content reference"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
+    }
+
+    pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
+        Arc::clone(&self.blobs)
     }
 }
 

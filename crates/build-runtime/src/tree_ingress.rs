@@ -465,7 +465,7 @@ impl TreeIngress {
                         sender,
                         manifest,
                     } => Ok(TreeIngressReply::Offered {
-                        offer: service.offer(ticket, sender, manifest)?,
+                        offer: service.offer(ticket, sender, Arc::unwrap_or_clone(manifest))?,
                         lease: service.limits.renewal(),
                     }),
                     TreeIngressRequest::Renew { ticket } => {

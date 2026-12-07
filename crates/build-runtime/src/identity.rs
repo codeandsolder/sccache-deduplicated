@@ -196,11 +196,7 @@ impl Artifact {
                         "generated files must be flat regular files"
                     );
                 }
-                // Topology validation already builds the unique blob map.
-                // Reuse it instead of discarding it and traversing again.
-                for (id, size) in tree.validate_and_blobs()? {
-                    insert(id, size)?;
-                }
+                tree.collect_validated_blobs(insert)?;
             }
         }
         Ok(())
@@ -423,6 +419,63 @@ mod tests {
             first.differing_components(&second),
             BTreeSet::from(["env", "toolchain"])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn result_tree_closure_rejects_conflicting_lengths_across_outputs() -> Result<()> {
+        use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+        let metadata = TreeMetadata {
+            mode: 0o644,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let blob = BlobRef {
+            id: ContentId::of(b"object"),
+            size: 6,
+        };
+        let tree = |second: BlobRef| -> Result<Artifact> {
+            Ok(Artifact::Tree(TreeManifest {
+                root: TreeMetadata {
+                    mode: 0o755,
+                    ..metadata
+                },
+                entries: BTreeMap::from([
+                    (
+                        TreePath::new(b"a".to_vec())?,
+                        TreeEntry::File { blob, metadata },
+                    ),
+                    (
+                        TreePath::new(b"b".to_vec())?,
+                        TreeEntry::File {
+                            blob: second,
+                            metadata,
+                        },
+                    ),
+                ]),
+            }))
+        };
+        let mut result = ResultManifest {
+            outputs: BTreeMap::from([
+                ("tree".into(), tree(blob)?),
+                ("file".into(), Artifact::File { blob, mode: None }),
+            ]),
+            stdout: Some(blob),
+            stderr: None,
+        };
+        let selected = BTreeSet::from(["file".into()]);
+        assert_eq!(result.blobs()?, BTreeMap::from([(blob.id, blob.size)]));
+        assert_eq!(result.validated_selection(&selected)?, result.blobs()?);
+        let wrong = BlobRef { size: 7, ..blob };
+        result.outputs.insert("tree".into(), tree(wrong)?);
+        assert!(result.blobs().is_err());
+        assert!(result.validated_selection(&selected).is_err());
+        result.outputs.insert("tree".into(), tree(blob)?);
+        result.stdout = Some(wrong);
+        assert!(result.blobs().is_err());
+        assert!(result.validated_selection(&selected).is_err());
         Ok(())
     }
 
