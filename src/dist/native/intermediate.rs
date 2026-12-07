@@ -5,8 +5,8 @@ use crate::{
         Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
         RetainedPackage, TreeEntry,
         intermediate_fs::{
-            IntermediateContent, IntermediateReference, attach_intermediate, intermediate_session,
-            project_registry_package,
+            IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
+            intermediate_session, project_registry_package,
         },
         materialize_tree,
         wire::Ticket,
@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -262,7 +261,7 @@ impl Destinations {
                     anyhow::bail!("append output requires eager delivery")
                 }
                 Artifact::File { blob, mode } => {
-                    staged.file(
+                    staged.reference(
                         path.clone(),
                         mode.map(|mode| super::client::delivery_mode(mode, delivery_umask)),
                         |file| {
@@ -283,7 +282,7 @@ impl Destinations {
                         };
                         let destination =
                             super::client::generated_file_destination(path, relative)?;
-                        staged.file(
+                        staged.reference(
                             destination,
                             Some(super::client::delivery_mode(metadata.mode, delivery_umask)),
                             |file| {
@@ -301,9 +300,8 @@ impl Destinations {
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
                     let tree = super::client::delivery_tree(tree, delivery_umask);
                     let tree = materialize_tree(&tree, parent, &mut || Ok(()), |blob, path, _| {
-                        let file = File::create_new(path)?;
-                        attach_intermediate(
-                            &file,
+                        create_intermediate(
+                            path,
                             IntermediateReference {
                                 session: *session,
                                 blob,

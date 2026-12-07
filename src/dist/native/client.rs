@@ -1432,17 +1432,17 @@ pub(super) struct StagedIntermediates {
 }
 
 impl StagedIntermediates {
-    pub(super) fn file(
+    pub(super) fn reference(
         &mut self,
         destination: PathBuf,
         mode: Option<u32>,
-        write: impl FnOnce(&mut fs::File) -> Result<()>,
+        attach: impl FnOnce(&fs::File) -> Result<()>,
     ) -> Result<()> {
         let parent = destination
             .parent()
             .context("missing intermediate output parent")?;
-        let (staged, mut file) = self.directories.create(parent)?;
-        write(&mut file)?;
+        let (staged, file) = self.directories.create_reference(parent)?;
+        attach(&file)?;
         if let Some(mode) = mode {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
@@ -1887,7 +1887,6 @@ mod result_tests {
 
     #[test]
     fn large_generated_output_sets_use_bounded_descriptors() -> Result<()> {
-        use std::io::Write as _;
         let (mut spec, input, mut manifest) = fixture()?;
         spec.outputs
             .get_mut("intermediate")
@@ -1961,18 +1960,22 @@ mod result_tests {
         // The lazy publication path uses the same descriptor-free staging.
         let mut lazy = StagedIntermediates::default();
         for index in 0..384 {
-            lazy.file(
+            lazy.reference(
                 directory.join(format!("lazy-{index}")),
                 Some(0o644),
-                |file| Ok(file.write_all(data(index))?),
+                |file| {
+                    let access = rustix::fs::fcntl_getfl(file)? & rustix::fs::OFlags::ACCMODE;
+                    assert_eq!(access, rustix::fs::OFlags::RDONLY);
+                    Ok(())
+                },
             )?;
         }
         lazy.install()?;
         assert_eq!(fs::read_dir(&directory)?.count(), 769);
         for index in 0..384 {
             assert_eq!(
-                fs::read(directory.join(format!("lazy-{index}")))?,
-                data(index)
+                fs::metadata(directory.join(format!("lazy-{index}")))?.len(),
+                0
             );
         }
         Ok(())

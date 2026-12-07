@@ -643,20 +643,33 @@ pub fn project_registry_package(
         package,
         parent,
         &mut || Ok(()),
-        |blob, path, _| {
-            let file = File::create_new(path)?;
-            attach_intermediate(&file, IntermediateReference { session, blob })
-        },
+        |blob, path, _| create_intermediate(path, IntermediateReference { session, blob }),
     )?;
     tree.publish(destination)
 }
 
-/// Install a reference on a fresh staging file. The FUSE server authenticates
+/// Create a retained reference without acquiring a writable data descriptor.
+/// # Errors
+/// Returns an error if exclusive creation or reference attachment fails.
+pub fn create_intermediate(path: &Path, reference: IntermediateReference) -> Result<()> {
+    let file = File::from(rfs::open(
+        path,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    attach_intermediate(&file, reference)
+}
+
+/// Install a reference on a fresh read-only staging descriptor. The FUSE server authenticates
 /// it and supplies its exact size without downloading content.
 /// # Errors
 /// Returns an error for unknown leases, existing data or non-intermediate files.
 pub fn attach_intermediate(file: &File, reference: IntermediateReference) -> Result<()> {
     ensure!(is_fuse(file)?, "intermediate output is not on a FUSE mount");
+    ensure!(
+        rfs::fcntl_getfl(file)? & OFlags::ACCMODE == OFlags::RDONLY,
+        "retained publication must not acquire a writable data descriptor"
+    );
     rfs::fsetxattr(
         file,
         REFERENCE_XATTR,
