@@ -40,6 +40,9 @@ impl StatsDelta {
         );
         let mut peers = BTreeMap::<String, usize>::new();
         for (key, value) in std::mem::take(&mut stats.dist_compiles) {
+            if value == 0 {
+                continue;
+            }
             let count = peers.entry(canonical_peer(&key)).or_default();
             *count = count.saturating_add(value);
         }
@@ -414,8 +417,12 @@ mod tests {
         let mut state = StatsAccumulator::default();
         let known = "ff".repeat(32);
         let mut first = ServerStats::default();
+        for index in 0..256_u64 {
+            first.dist_compiles.insert(format!("{index:064x}"), 0);
+        }
         record_peer(&mut first.dist_compiles, &known, 1);
         apply(&mut state, first);
+        assert_eq!(state.lifetime.dist_compiles.len(), 1);
         state.current = ServerStats::default();
         let mut delta = ServerStats::default();
         for index in 0..8192_u64 {

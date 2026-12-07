@@ -427,6 +427,59 @@ fn usize_to_u64(value: usize) -> u64 {
 mod tests {
     use super::{DEFAULT_INTERVAL_MS, env_u64};
 
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn disconnection_clears_previously_published_capacity_gauges() -> Result<(), String> {
+        use super::{Publisher, SeriesKey};
+        use crate::{dist::SchedulerStatusResult, server::DistInfo};
+        use lurkmoar::ClientBuilder;
+        use std::{collections::HashMap, time::Duration};
+
+        let client = ClientBuilder::new("http://127.0.0.1:9")
+            .timeout(Duration::from_millis(50))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut publisher = Publisher {
+            client,
+            gauges: HashMap::new(),
+            force_heartbeat: false,
+        };
+        publisher.update_dist(&DistInfo::SchedulerStatus(
+            None,
+            SchedulerStatusResult {
+                num_servers: 3,
+                num_cpus: 24,
+                in_progress: 8,
+                max_jobs: 48,
+                available_jobs: 40,
+            },
+        ))?;
+        publisher.update_dist(&DistInfo::NotConnected(None, "test disconnect".into()))?;
+        for kind in [
+            "connected",
+            "servers",
+            "cpus",
+            "in_progress",
+            "max_jobs",
+            "available_jobs",
+        ] {
+            let key = SeriesKey {
+                name: "sccache_dist_status",
+                labels: vec![("kind".into(), kind.into())],
+            };
+            let gauge = publisher
+                .gauges
+                .get(&key)
+                .ok_or_else(|| format!("missing status gauge {kind}"))?;
+            // Gauge::set returns false when the value is already admitted.
+            assert!(
+                !gauge.set(0.0).map_err(|error| error.to_string())?,
+                "{kind} retained stale capacity"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn missing_numeric_environment_uses_default() {
         assert_eq!(

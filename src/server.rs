@@ -2324,16 +2324,15 @@ fn set_percentage_stat(
     total: u128,
     name: &str,
 ) {
-    if total == 0 {
+    // Hundredths of a percent, rounded to nearest. The widened denominator
+    // and numerator also cover independently saturated hit and miss counts.
+    let Some(hundredths) = (u128::from(count_hits) * 10_000 + total / 2).checked_div(total) else {
         vec.push((name.to_string(), "-".to_string(), 0));
-    } else {
-        // Hundredths of a percent, rounded to nearest. u128 keeps the multiply exact
-        // even when the counters approach u64::MAX.
-        let hundredths = (u128::from(count_hits) * 10_000 + total / 2) / total;
-        let whole = hundredths / 100;
-        let fraction = hundredths % 100;
-        vec.push((name.to_string(), format!("{whole}.{fraction:02} %"), 2));
-    }
+        return;
+    };
+    let whole = hundredths / 100;
+    let fraction = hundredths % 100;
+    vec.push((name.to_string(), format!("{whole}.{fraction:02} %"), 2));
 }
 
 impl ServerInfo {
