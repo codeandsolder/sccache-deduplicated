@@ -1110,7 +1110,7 @@ impl NativeCacheClient {
         let allocation = allocation.clone();
         let ticket = pin.ticket;
         let max_result_bytes = policy.max_result_bytes;
-        let worker = crate::util::spawn_on(runtime.handle(), async move {
+        let worker = crate::util::spawn_on(runtime, async move {
             observer
                 .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
                 .await

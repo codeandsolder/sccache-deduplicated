@@ -210,7 +210,7 @@ fn send(
     let runtime = crate::http_client::io_runtime()?;
     let (events, receive) = mpsc::channel();
     let demand = events.clone();
-    let _task = crate::util::spawn_on(runtime.handle(), async move {
+    let _task = crate::util::spawn_on(runtime, async move {
         let work = reply(request, length, limit, demand);
         let result = if let Some(action) = action {
             action.run(work).await

@@ -20,24 +20,69 @@ pub(crate) fn new_http_client_builder() -> wreq::ClientBuilder {
     wreq::Client::builder().redirect(wreq::redirect::Policy::limited(10))
 }
 
+#[cfg(any(feature = "dist-server", feature = "dist-client"))]
+struct IoRuntime {
+    handle: tokio::runtime::Handle,
+    // Short-lived CLI and standalone role processes lazily own their network
+    // runtime here. A composed node owns its runtime in its supervisor.
+    _owner: Option<tokio::runtime::Runtime>,
+}
+
+#[cfg(any(feature = "dist-server", feature = "dist-client"))]
+static IO_RUNTIME: std::sync::OnceLock<std::io::Result<IoRuntime>> = std::sync::OnceLock::new();
+
 /// Shared asynchronous network reactor for synchronous compiler/storage callers.
 /// Use only at synchronous boundaries; async callers await requests directly.
 /// # Errors
 /// Returns an error if the shared network runtime cannot be initialized.
 #[cfg(any(feature = "dist-server", feature = "dist-client"))]
-pub fn io_runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
-        std::sync::OnceLock::new();
-    RUNTIME
+pub fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
+    IO_RUNTIME
         .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::util::num_cpus())
                 .thread_name("sccache-http-io")
                 .enable_all()
-                .build()
+                .build()?;
+            Ok(IoRuntime {
+                handle: runtime.handle().clone(),
+                _owner: Some(runtime),
+            })
         })
         .as_ref()
+        .map(|runtime| &runtime.handle)
         .map_err(|error| anyhow!("initialize HTTP runtime: {error}"))
+}
+
+/// Initialize the process-wide reactor before any node capability opens
+/// credentials, creates a transport, or starts a dispatch pipeline. All
+/// synchronous networking boundaries then use this same runtime. Its owner
+/// must outlive the services and their synchronous shutdown hooks.
+/// # Errors
+/// Returns an error if another reactor has already been initialized or the
+/// configured node runtime cannot be constructed.
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+pub fn initialize_node_runtime(
+    worker_threads: usize,
+    blocking_threads: usize,
+) -> Result<tokio::runtime::Runtime> {
+    anyhow::ensure!(
+        IO_RUNTIME.get().is_none(),
+        "node runtime must be initialized before any capability"
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(blocking_threads)
+        .thread_name("sccache-node-io")
+        .enable_all()
+        .build()?;
+    IO_RUNTIME
+        .set(Ok(IoRuntime {
+            handle: runtime.handle().clone(),
+            _owner: None,
+        }))
+        .map_err(|_| anyhow!("node runtime already initialized"))?;
+    Ok(runtime)
 }
 
 /// Collect bounded metadata from any byte stream without trusting a peer's

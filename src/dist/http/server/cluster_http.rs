@@ -347,6 +347,17 @@ impl AdmissionPools {
         bulk.saturating_mul(4)
     }
 
+    // Called after the listener and every connection have been stopped.
+    // Detached admitted async/blocking operations may still own permits.
+    // Wait for their completion before dropping the service's final owner.
+    async fn drain(&self, width: usize) -> Result<()> {
+        let width = u32::try_from(width).context("HTTP admission capacity exceeds u32")?;
+        for pool in [&self.control, &self.metadata, &self.dispatch, &self.bulk] {
+            drop(pool.acquire_many(width).await?);
+        }
+        Ok(())
+    }
+
     fn acquire(&self, class: AdmissionClass) -> Option<Arc<OwnedSemaphorePermit>> {
         let pool = match class {
             AdmissionClass::Control => &self.control,
@@ -879,7 +890,11 @@ impl Listener {
     }
 
     pub(super) fn blocking_threads(&self) -> usize {
-        AdmissionPools::total_capacity(self.threads)
+        Self::required_blocking_threads(self.threads)
+    }
+
+    pub(super) fn required_blocking_threads(threads: usize) -> usize {
+        AdmissionPools::total_capacity(threads)
             .saturating_mul(2)
             .max(8)
     }
@@ -896,7 +911,8 @@ impl Listener {
         let socket = tokio::net::TcpListener::from_std(socket)?;
         let connections = Arc::new(Semaphore::new(LISTENER_CONNECTION_LIMIT));
         let process_connections = process_connections();
-        let router = router.layer(Extension(Arc::new(AdmissionPools::new(threads))));
+        let pools = Arc::new(AdmissionPools::new(threads));
+        let router = router.layer(Extension(Arc::clone(&pools)));
         let router = match role {
             ListenerRole::Scheduler(enrollment) => tls.scheduler_router(enrollment, router)?,
             ListenerRole::Worker {
@@ -961,8 +977,11 @@ impl Listener {
                 }
             });
         };
+        drop(socket);
         tasks.shutdown().await;
-        result
+        drop(router);
+        let drained = pools.drain(threads).await;
+        result.and(drained)
     }
 }
 
@@ -1168,6 +1187,34 @@ mod streaming_tests {
             drop(permits);
             assert!(pools.acquire(class).is_some());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_detached_admitted_operation() -> Result<()> {
+        let pools = Arc::new(AdmissionPools::new(1));
+        let permit = pools
+            .acquire(AdmissionClass::Control)
+            .context("control permit")?;
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, completed) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(blocking_reply(permit, move || {
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            let _ = finished.send(());
+            StatusCode::OK.into_response()
+        }));
+        started.await?;
+        // Simulate cancellation of the connection while its admitted
+        // blocking operation still owns the request state.
+        request.abort();
+        let _ = request.await;
+        let mut drain = std::pin::pin!(pools.drain(1));
+        assert!(futures::poll!(&mut drain).is_pending());
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), &mut drain).await??;
+        completed.await?;
         Ok(())
     }
 

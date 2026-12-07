@@ -1316,7 +1316,7 @@ mod tests {
             Duration::from_secs(2),
             1024,
         )?
-        .with_local_content(Some(local));
+        .with_local_content(Some(local.clone()));
         let plan = |token: &str| BlobSourcePlan {
             blob,
             sources: vec![BlobSource {
@@ -1356,6 +1356,18 @@ mod tests {
                     .is_none()
             );
         }
+        local.close();
+        assert!(
+            client
+                .try_local_file(
+                    &plan("physical"),
+                    Instant::now() + Duration::from_secs(2),
+                    Arc::clone(&destination),
+                )
+                .await
+                .is_none(),
+            "a stale client capability must not reopen worker content after shutdown"
+        );
         Ok(())
     }
 

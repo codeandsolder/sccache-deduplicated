@@ -582,6 +582,19 @@ impl DistSystem {
                 .any(|line| line == "READY=1")
         );
         let pid = self.servers[handle.index].child.id();
+        // Observe the actual service process after both roles are ready.
+        // A separate network reactor would leave its own threads alive.
+        let names: Vec<_> = fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path().join("comm")))
+            .filter_map(|name| match name {
+                Ok(name) => Some(name),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("cannot inspect node thread: {error}"),
+            })
+            .collect();
+        assert!(names.iter().any(|name| name.trim() == "sccache-node-io"));
+        assert!(!names.iter().any(|name| name.trim() == "sccache-http-io"));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

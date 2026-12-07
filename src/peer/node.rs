@@ -88,18 +88,20 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
     activation.finish()?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
+    // The existing network runtime also drives the node listeners, worker
+    // dispatch stages and submission brokers. Reserve the former separate
+    // network and listener blocking budgets, without a second async reactor.
+    let blocking = worker.as_ref().map_or(0, |_| {
+        sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads()
+    });
+    let runtime = sccache::http_client::initialize_node_runtime(
+        std::cmp::max(20, 2 * sccache::util::num_cpus()),
+        blocking.saturating_add(if submission.is_some() { 1024 } else { 512 }),
+    )?;
     let stop = CancellationToken::new();
     let mut worker = worker
         .map(|config| worker_server(config)?.prepare(worker_socket, stop.clone()))
         .transpose()?;
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    runtime
-        .enable_all()
-        .worker_threads(std::cmp::max(20, 2 * sccache::util::num_cpus()));
-    if let Some(worker) = &worker {
-        runtime.max_blocking_threads(worker.blocking_threads().saturating_add(512));
-    }
-    let runtime = runtime.build()?;
     let submission = submission
         .map(|(socket, config)| {
             sccache::server::prepare_managed_submission(
@@ -114,10 +116,15 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         info!("Node submission listening on {}", submission.bound_addr());
     }
     let result = runtime.block_on(supervise(submission, worker.as_mut(), stop));
-    // The dispatcher may have blocking HTTP handlers and synchronous teardown.
-    // Keep its owner alive until the runtime and all such handlers are gone.
-    drop(runtime);
+    // The process-wide runtime must remain alive while the worker's
+    // synchronous destructor drains staging, compilers and publication.
+    // The listener has joined admitted HTTP operations; also revoke local
+    // content admission before dropping the final dispatcher owner.
+    if let Some(worker) = &worker {
+        worker.close_local_content();
+    }
     drop(worker);
+    drop(runtime);
     sccache::latency_trace::flush();
     result?;
     Ok(0)
