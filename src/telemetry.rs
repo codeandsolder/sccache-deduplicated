@@ -36,7 +36,6 @@ const SPILL_AFTER_ENV: &str = "SCCACHE_METRICS_SPILL_AFTER_SECONDS";
 const SPOOL_DIR_ENV: &str = "SCCACHE_METRICS_SPOOL_DIR";
 const SPOOL_MAX_ENV: &str = "SCCACHE_METRICS_SPOOL_MAX_BYTES";
 const DEFAULT_INTERVAL_MS: u64 = 2_500;
-const DEFAULT_TIMEOUT_MS: u64 = 1_000;
 const DEFAULT_HEARTBEAT_MS: u64 = 60_000;
 const DEFAULT_SPILL_AFTER_SECONDS: u64 = 10;
 const DEFAULT_SPOOL_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -66,7 +65,11 @@ impl Publisher {
         }
 
         let interval = env_duration_ms(INTERVAL_ENV, DEFAULT_INTERVAL_MS, 100)?;
-        let timeout = env_duration_ms(TIMEOUT_ENV, DEFAULT_TIMEOUT_MS, 1)?;
+        let timeout = env_duration_ms(
+            TIMEOUT_ENV,
+            sccache_timing::timeouts().metrics_request_ms,
+            1,
+        )?;
         let heartbeat = env_duration_ms(HEARTBEAT_ENV, DEFAULT_HEARTBEAT_MS, 1_000)?;
         let spill_after = env_duration_seconds(SPILL_AFTER_ENV, DEFAULT_SPILL_AFTER_SECONDS, 1)?;
         let instance = metrics_instance()?;

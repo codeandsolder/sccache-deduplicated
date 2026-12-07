@@ -62,6 +62,7 @@ struct Credentials {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    timeouts: sccache_timing::Timeouts,
     activity_id: String,
     compile: Compile,
     aliases: CompilerAliases,
@@ -437,6 +438,7 @@ impl SharedExecutor {
 
         let mut input = child.stdin.take().context("missing executor input")?;
         let job = Job {
+            timeouts: sccache_timing::timeouts().clone(),
             activity_id: activity.snapshot().id,
             compile,
             aliases: self.aliases.clone(),

@@ -23,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TTL: Duration = Duration::from_secs(30);
 const MAX_INTERFACES: usize = 256;
 const SCALE: u64 = 1000;
 
@@ -67,7 +66,10 @@ impl Sample {
         let unknown_epoch = self.counters.unknown_epoch.load(Ordering::Relaxed);
         // Link replacement, counter reset or suspended sampling invalidates
         // this window rather than introducing a huge unsigned delta.
-        if let Some(bytes) = total.checked_sub(self.total).filter(|_| elapsed <= TTL) {
+        if let Some(bytes) = total
+            .checked_sub(self.total)
+            .filter(|_| elapsed <= sccache_timing::timeouts().route_interface_lifetime())
+        {
             let own = managed.wrapping_sub(self.managed);
             self.rate = per_second(bytes, elapsed);
             self.external = per_second(bytes.saturating_sub(own), elapsed);
@@ -75,7 +77,10 @@ impl Sample {
                 && bytes.saturating_sub(own) <= own / 8 + (64 << 10)
                 && self.counters.unattributed.load(Ordering::Relaxed) == 0
                 && unknown_epoch == self.unknown_epoch;
-            if now.duration_since(self.peak_at) >= TTL || self.rate >= self.peak {
+            if now.duration_since(self.peak_at)
+                >= sccache_timing::timeouts().route_interface_lifetime()
+                || self.rate >= self.peak
+            {
                 self.peak = self.rate;
                 self.peak_at = now;
             }

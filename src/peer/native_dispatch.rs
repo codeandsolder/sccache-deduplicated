@@ -37,8 +37,6 @@ use tokio_util::sync::CancellationToken;
 mod priority;
 use sccache::config::server::ExecutionPriority;
 
-const RESULT_RETENTION: Duration = Duration::from_mins(5);
-
 enum Terminal {
     Stored,
     Failed(Box<CapturedExecution>),
@@ -190,7 +188,7 @@ struct Shared {
 impl Shared {
     fn reap(reservations: &mut HashMap<JobId, Reservation>) {
         reservations.retain(|_, entry| {
-            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= RESULT_RETENTION)
+            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= sccache_timing::timeouts().worker_result_replay())
         });
     }
 

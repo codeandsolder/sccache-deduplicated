@@ -11,6 +11,7 @@ release="$root/cache/$tag"
 mkdir -p "$release"
 cat > "$root/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname -- "$0")/../curl.log"
 case "${*: -1}" in
     */releases/tags/*) printf '{"published_at":"2026-01-01T00:00:00Z"}\n';;
     */releases\?per_page=50)
@@ -89,6 +90,17 @@ result=$("$updater" --plan-only)
 cmp "$root/live" "$root/original-live"
 cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
+
+printf 'github_request_seconds=7\n' > "$root/update-timeouts.conf"
+: > "$root/curl.log"
+result=$("$updater" --timeouts "$root/update-timeouts.conf" --plan-only)
+[[ "$result" == *"plan update_required=1"* ]]
+rg -q -- '--max-time 7' "$root/curl.log"
+printf 'unknown_timeout=7\n' > "$root/update-timeouts.conf"
+if "$updater" --timeouts "$root/update-timeouts.conf" --plan-only; then
+    echo "Unknown updater setting was accepted" >&2
+    exit 1
+fi
 
 # Exercise release discovery itself, not just the explicit tag override.
 result=$(env -u SCCACHE_AUTOUPDATE_TAG MOCK_RELEASE_TAG="$tag" "$updater" --plan-only)

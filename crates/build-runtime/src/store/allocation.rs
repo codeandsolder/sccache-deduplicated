@@ -206,7 +206,7 @@ impl AllocationPolicy {
             .as_deref()
             .context("missing ZFS allocation clock")?;
         let target = TxgSnapshot::read(clock)?.barrier()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + sccache_timing::timeouts().zfs_settlement();
         loop {
             let snapshot = TxgSnapshot::read(clock)?;
             if snapshot.committed >= target {
@@ -216,7 +216,10 @@ impl AllocationPolicy {
                 std::time::Instant::now() < deadline,
                 "ZFS allocation settlement timed out waiting for transaction group {target}"
             );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(
+                std::time::Duration::from_millis(100)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
         }
     }
 }

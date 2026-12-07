@@ -241,15 +241,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
-dependencies = [
- "fastrand",
-]
-
-[[package]]
 name = "base16"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,7 +1462,7 @@ dependencies = [
 [[package]]
 name = "http2"
 version = "0.5.20"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.1#9daeef991e0e236804a7f0fd7d803fe9cac9f998"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.2#f7f3160031fa6ddb6cd8eb586259c8640235bd63"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2210,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=b67e9f206e0fd8bab6d632e5e3ee620b41beae0f#b67e9f206e0fd8bab6d632e5e3ee620b41beae0f"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=6420856651357877ae73adffea554abdb06adb08#6420856651357877ae73adffea554abdb06adb08"
 dependencies = [
  "bytes",
  "flate2",
@@ -2336,7 +2327,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "netty"
 version = "0.2.5"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.1#9daeef991e0e236804a7f0fd7d803fe9cac9f998"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=wreq-transport-v0.0.2#f7f3160031fa6ddb6cd8eb586259c8640235bd63"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -3074,7 +3065,6 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "axum",
- "backon",
  "base64 0.23.1",
  "bincode",
  "blake3",
@@ -3118,6 +3108,7 @@ dependencies = [
  "sccache-dashboard",
  "sccache-peer-identity",
  "sccache-rust-build",
+ "sccache-timing",
  "semver",
  "serde",
  "serde_bytes",
@@ -3171,6 +3162,7 @@ dependencies = [
  "redb",
  "rustix",
  "sccache-peer-identity",
+ "sccache-timing",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3195,6 +3187,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "sccache-peer-identity",
+ "sccache-timing",
  "serde",
  "tempfile",
  "tokio",
@@ -3220,6 +3213,7 @@ dependencies = [
  "log",
  "object",
  "sccache-build",
+ "sccache-timing",
  "send_wrapper",
  "serde",
  "serde_json",
@@ -3262,6 +3256,13 @@ dependencies = [
  "toml",
  "url",
  "which",
+]
+
+[[package]]
+name = "sccache-timing"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -4676,7 +4677,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=efb1f229074e69c2e601693b85bc0e57e6717237#efb1f229074e69c2e601693b85bc0e57e6717237"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=51a30c862f91221636fdfd1f8e7532aff1b36688#51a30c862f91221636fdfd1f8e7532aff1b36688"
 dependencies = [
  "base64 0.23.1",
  "btls",

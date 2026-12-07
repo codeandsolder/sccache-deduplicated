@@ -40,7 +40,7 @@ fn telemetry_source(url: &str) -> Result<(url::Url, wreq::Client)> {
         base.set_path(&format!("{}/", base.path()));
     }
     let client = wreq::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(sccache_timing::timeouts().dashboard_request())
         .redirect(wreq::redirect::Policy::none())
         .no_proxy()
         .build()?;
@@ -585,7 +585,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
         let client = wreq::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(sccache_timing::timeouts().dashboard_status_request())
             .build()?;
         let response = client
             .get(format!("{base}/api/events"))

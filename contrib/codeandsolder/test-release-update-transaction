@@ -24,6 +24,10 @@ chmod 0644 "$root/etc/sccache/update-state/state"
 # The participant reads the same local config when reached through SSH.
 printf 'EXPECTED_ROLLOUT_EPOCH=6\n' > "$root/etc/sccache/release-update.conf"
 chmod 0600 "$root/etc/sccache/release-update.conf"
+
+# Fixtures deliberately test unreachable endpoints. Keep their watchdogs
+# independent of the production service startup budget.
+printf 'readiness_seconds=2\nservice_probe_seconds=1\n' > "$root/etc/sccache/update-timeouts.conf"
 printf "fixture node\n" > "$root/etc/sccache/node.toml"
 chmod 0600 "$root/etc/sccache/node.toml"
 cp /etc/{passwd,group,nsswitch.conf} "$root/etc/"

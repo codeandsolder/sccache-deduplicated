@@ -36,7 +36,7 @@ basedirs = ["/home/user/project"]
 [connection_limits]
 # Omit max_connections for the capacity-derived default.
 # max_connections = 1024
-idle_request_timeout_secs = 90
+idle_request_timeout_secs = 30
 
 [dist]
 # where to find the scheduler
@@ -54,9 +54,9 @@ scheduler_id = "<64-digit scheduler peer ID>"
 [dist.native]
 endpoint = "https://1.2.3.4:10502"
 platform_contract = "site-defined-linux-execution-contract-v1"
-request_timeout_secs = 120
-build_timeout_secs = 600
-renewal_interval_secs = 15
+request_timeout_secs = 180
+build_timeout_secs = 3600
+renewal_interval_secs = 10
 scheduler_recovery_state = "/run/sccache-shared/scheduler-state"
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
@@ -77,6 +77,132 @@ scheduler incarnation and readiness after a compute worker registers. A
 transport outage alone does not invalidate work; a confirmed replacement
 does. The state is regenerated at every submission-daemon start.
 
+### Operational timeouts
+
+All client, scheduler and worker TOML files accept an optional top-level
+`[timeouts]` table (JSON uses the equivalent `timeouts` object). For a
+combined node, put this table at the node root, not in its nested role
+configuration. Only override the values you need; missing keys use the
+defaults shown below. Values are milliseconds, positive except that
+`daemon_idle_ms = 0` disables idle shutdown. Unknown keys and inconsistent
+heartbeat/expiry or header bounds are rejected during startup. Restart the
+affected processes to apply changes. A private shared-daemon executor uses
+its parent's validated policy, not the submitting user's policy.
+
+The defaults favor rapid failure detection without expiring owned work:
+
+- IPC connections and cluster TCP connections have three-second limits; daemon
+  startup gets 30 seconds. Managed daemons do not shut themselves down when idle.
+- TLS handshakes get ten seconds including admission. The HTTP header/idle
+  connection limit is two minutes, with a 90-second client keepalive pool.
+- Healthy heartbeats run every three seconds. New placement stops after 15 seconds
+  of silence, but existing assignments and peer identity are retained for 120
+  seconds. Lease renewal is independent of this freshness test.
+- Advisory routing/package probes are subsecond or low-single-digit seconds.
+  Actual transfers have progress-based idle timers and cost-dependent budgets.
+- Native action lifetime defaults to 3600 seconds; worker execution defaults to
+  2700 seconds. Worker authorization, staging and publication have separate
+  30-second, 15-minute and five-minute caps. A client action can expire earlier.
+  Native request budget defaults to 180 seconds, scheduler idle lease to 300
+  seconds, and renewal cadence to ten seconds.
+
+These are phase-specific budgets, not independent extensions of an action's
+absolute deadline. The separately configurable `server_startup_timeout_ms` (default 30000),
+`connection_limits.idle_request_timeout_secs` (default 30), `[compile_limits]`
+(default 900-second phase / 3600-second execution limits), native
+request/build/worker execution deadlines and lease durations still apply.
+When changing peer lifetimes, keep heartbeat intervals and lease policies
+compatible across the cluster. Existing `SCCACHE_IDLE_TIMEOUT` and
+`SCCACHE_METRICS_TIMEOUT_MS` settings, if present, override their respective
+file defaults. No new environment variables are needed.
+
+```toml
+[timeouts]
+ipc_connect_ms = 3_000
+ipc_inactivity_ms = 120_000
+ipc_heartbeat_ms = 5_000
+ipc_observer_report_ms = 500
+daemon_idle_ms = 0
+daemon_shutdown_ms = 30_000
+cluster_connect_ms = 3_000
+cluster_handshake_ms = 10_000
+cluster_header_ms = 120_000
+cluster_assignment_freshness_ms = 15_000
+cluster_control_ms = 20_000
+cluster_body_idle_ms = 60_000
+cluster_pool_idle_ms = 90_000
+cluster_heartbeat_ms = 3_000
+cluster_heartbeat_request_ms = 8_000
+cluster_state_update_ms = 30_000
+cluster_heartbeat_failure_ms = 2_000
+cluster_peer_expiry_ms = 120_000
+cluster_assignment_ms = 12_000
+cluster_status_ms = 5_000
+http_body_idle_ms = 60_000
+http_metadata_body_ms = 120_000
+http_control_body_ms = 5_000
+legacy_control_ms = 30_000
+auth_request_ms = 20_000
+oauth_shutdown_ms = 2_000
+native_authorization_ms = 30_000
+native_staging_ms = 900_000
+native_publication_ms = 300_000
+native_cleanup_ms = 3_000
+native_renewal_request_ms = 8_000
+native_trace_report_ms = 1_000
+native_route_discovery_ms = 1_000
+native_route_refresh_ms = 10_000
+native_route_lifetime_ms = 120_000
+peer_probe_ms = 500
+peer_header_min_ms = 500
+peer_header_max_ms = 4_000
+peer_header_unmeasured_ms = 2_000
+peer_header_margin_ms = 250
+peer_transfer_margin_ms = 15_000
+peer_source_lifetime_ms = 30_000
+scheduler_allocation_ms = 45_000
+scheduler_placement_freshness_ms = 12_000
+scheduler_live_trace_lifetime_ms = 15_000
+scheduler_unclaimed_pending_ms = 120_000
+scheduler_unclaimed_ready_ms = 60_000
+scheduler_completion_replay_ms = 900_000
+scheduler_admission_idle_ms = 120_000
+scheduler_peer_discovery_ms = 100
+scheduler_package_placement_ms = 300
+scheduler_package_discovery_ms = 3_000
+scheduler_package_pin_ms = 5_000
+worker_result_replay_ms = 600_000
+worker_completion_ack_ms = 500
+package_upstream_connect_ms = 5_000
+compiler_discovery_ms = 120_000
+zfs_settlement_ms = 60_000
+metrics_request_ms = 2_000
+registry_index_request_ms = 60_000
+trace_export_request_ms = 2_000
+trace_flush_ms = 3_000
+dashboard_request_ms = 5_000
+dashboard_trace_search_ms = 20_000
+dashboard_status_request_ms = 3_000
+route_interface_lifetime_ms = 5_000
+route_overlap_lifetime_ms = 120_000
+scheduler_delivery_sample_lifetime_ms = 900_000
+route_success_lifetime_ms = 30_000
+route_failure_lifetime_ms = 2_000
+route_rate_lifetime_ms = 60_000
+scheduler_input_hint_lifetime_ms = 12_000
+scheduler_result_hint_lifetime_ms = 1_800_000
+```
+
+The allocation budget also bounds scheduler-side waiting for placement,
+including a stalled worker allocation request; on expiry, the dispatch
+reservation is released and the client receives a retryable service-busy
+response within its own deadline. The 45-second default bounds one allocation RPC, not total queue time.
+The client retries saturation within the build deadline.
+
+Offline `native-import-rust` accepts `--decoder-timeout-secs` (default 600).
+Retry backoff, polling cadence, immutable filesystem coherence policies, and
+unit-test watchdogs are not operator deadlines.
+
 ### Daemon connection admission
 
 The public listener accepts at most `connection_limits.max_connections`
@@ -87,6 +213,12 @@ Excess connections remain in the operating system's listen backlog until
 admitted. Size an explicit override to leave room for compile observation,
 control and transfer connections as well as compilers. Both settings must be
 positive when specified.
+
+Initial daemon TCP and Unix-domain connection attempts and post-start
+reconnection each use `timeouts.ipc_connect_ms` (default three seconds), including retry waits.
+This is separate from the server startup notification timeout and the
+connected IPC inactivity timeout. A connection timeout does not trigger
+an automatic daemon startup: an existing listener may be saturated.
 
 The idle request deadline applies while waiting for a complete next request
 frame, including the first frame. Partial data does not renew the deadline.
@@ -108,6 +240,55 @@ If no such env variable is set, sccache looks at default locations as below:
 - macOS: `~/Library/Application Support/Mozilla.sccache/config`
 - Windows: `%APPDATA%\Mozilla\sccache\config\config`
 
+
+
+## Deployment and CI timeouts
+
+The shell wrapper reads its existing wrapper configuration file:
+`connect_timeout_seconds=2` bounds one TCP connection attempt.
+The wrapper waits for an authoritative ready generation before starting its
+readiness budget; a maintenance marker is never bypassed based on age.
+A changed generation starts a fresh readiness budget.
+
+The release updater reads `/etc/sccache/update-timeouts.conf` if present,
+or a file selected using `--timeouts FILE` before the operation flag.
+The format is positive integer seconds, one key/value pair per line.
+Defaults:
+
+```ini
+metrics_connect_seconds=2
+metrics_request_seconds=3
+github_connect_seconds=10
+github_request_seconds=30
+download_stall_seconds=60
+tcp_probe_seconds=2
+dashboard_probe_seconds=5
+service_probe_seconds=15
+readiness_seconds=30
+distributed_readiness_seconds=120
+```
+
+Readiness budgets cover probes as well as retry waits.
+
+Repository Actions variables override the workflow deadlines without modifying
+workflow code. The prefix for all keys below is `SCCACHE_CI_`.
+
+| Key suffix | Default |
+| --- | ---: |
+| `ROUTINE_TIMEOUT_MINUTES` | 15 |
+| `FOCUSED_TIMEOUT_MINUTES` | 30 |
+| `RELEASE_TIMEOUT_MINUTES` | 90 |
+| `WINDOWS_TIMEOUT_MINUTES` | 20 |
+| `SNAP_TIMEOUT_MINUTES` | 45 |
+| `CLOSE_SNAP_TIMEOUT_MINUTES` | 5 |
+| `PUBLISH_GATE_TIMEOUT_MINUTES` | 5 |
+| `PUBLISH_BUILD_TIMEOUT_MINUTES` | 90 |
+| `PUBLISH_RELEASE_TIMEOUT_MINUTES` | 10 |
+| `BENCHMARKS_TIMEOUT_MINUTES` | 45 |
+| `BENCHMARK_CASE_TIMEOUT_SECONDS` | 180 |
+
+Use positive integer values. The native performance comparison script also
+accepts the per-case timeout in seconds as its optional final argument.
 
 ## env
 
