@@ -626,15 +626,12 @@ pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<Inter
 /// closure for the lifetime of the mount.
 ///
 /// # Errors
-/// Invalid provenance, unauthorized content, existing destination or I/O error.
+/// Unauthorized content, existing destination or I/O error.
 pub fn project_registry_package(
-    package: &crate::RetainedPackage,
-    identity: crate::PackageIdentity,
-    stem: &str,
+    package: &crate::VerifiedRegistryPackage<'_>,
     session: Ticket,
     destination: &Path,
 ) -> Result<()> {
-    package.validate_registry(identity, stem)?;
     let parent = destination
         .parent()
         .context("missing package destination parent")?;
@@ -642,7 +639,7 @@ pub fn project_registry_package(
         intermediate_session(parent)? == Some(session),
         "package destination is outside its retained build session"
     );
-    let tree = crate::materialize_tree(&package.manifest, parent, |blob, path| {
+    let tree = crate::tree_fs::materialize_registry_tree(package, parent, |blob, path| {
         let file = File::create_new(path)?;
         attach_intermediate(&file, IntermediateReference { session, blob })
     })?;
