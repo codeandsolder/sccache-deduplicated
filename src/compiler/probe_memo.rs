@@ -77,7 +77,7 @@ impl Invocation {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v1");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v2");
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
         field(&mut hash, self.cwd.as_os_str().as_encoded_bytes());
         hash.update(&(self.arguments.len() as u64).to_le_bytes());
@@ -311,6 +311,8 @@ mod tests {
         fs_err::write(b.join("selected.h"), b"SECOND_DIRECTORY\n")?;
         symlink(&a, selection.join("cwd"))?;
         fs_err::create_dir_all(loader.join("preferred"))?;
+        let descriptors = root.path().join("descriptors");
+        prepare_descriptor_probe(&descriptors)?;
         // Mature all independent probe input trees together. Each probe still
         // uses its own store, backend, source directories and observations.
         std::thread::sleep(Duration::from_secs(4));
@@ -327,6 +329,97 @@ mod tests {
             .context("working-directory reselection")?;
         loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(&loader)
             .context("loader selection")?;
+        descriptor_name_probe(&descriptors).context("descriptor names")?;
+        Ok(())
+    }
+
+    fn prepare_descriptor_probe(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+        for name in ["a", "b"] {
+            fs_err::create_dir_all(root.join(name))?;
+        }
+        fs_err::write(root.join("a/input"), b"same inode")?;
+        fs_err::hard_link(root.join("a/input"), root.join("b/input"))?;
+        symlink(root.join("a"), root.join("selected"))?;
+        let source = root.join("probe.c");
+        fs_err::write(
+            &source,
+            br#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int fd = argc > 1 ? open(argv[1], O_RDONLY) : STDOUT_FILENO;
+    if (fd < 0) return 1;
+    char link[64], name[4096];
+    if (snprintf(link, sizeof link, "/proc/self/fd/%d", fd) < 0) return 2;
+    ssize_t n = readlink(link, name, sizeof name);
+    if (n < 0) return 3;
+    return write(STDOUT_FILENO, name, (size_t)n) == n ? 0 : 4;
+}
+"#,
+        )?;
+        ensure!(
+            Command::new("/usr/bin/gcc")
+                .arg(&source)
+                .arg("-o")
+                .arg(root.join("probe"))
+                .status()?
+                .success(),
+            "compile descriptor query"
+        );
+        Ok(())
+    }
+
+    fn descriptor_name_probe(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let executable = root.join("probe");
+        let selected = root.join("selected");
+        let query = || {
+            Invocation::new(
+                &executable,
+                root,
+                &[],
+                vec![selected.join("input").into_os_string()],
+                None,
+            )
+        };
+        let (first, update) = ProbeMemo::query(query(), None)?;
+        assert!(first.status.success());
+        assert_eq!(
+            first.stdout,
+            root.join("a/input").as_os_str().as_encoded_bytes()
+        );
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("descriptor query did not publish");
+        };
+        assert!(matches!(Record::decode(&bytes), Some(Record::Observed(_))));
+        let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert_eq!(hit.stdout, first.stdout);
+        assert!(matches!(update, Update::Keep));
+        // Both hard links still have the same stat and lstat identities.
+        // The returned kernel path, however, depends on the selected parent.
+        fs_err::remove_file(&selected)?;
+        symlink(root.join("b"), &selected)?;
+        let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        assert!(changed.status.success());
+        assert_eq!(
+            changed.stdout,
+            root.join("b/input").as_os_str().as_encoded_bytes()
+        );
+        let (inherited, update) = ProbeMemo::query(
+            Invocation::new(&executable, root, &[], Vec::new(), None),
+            None,
+        )?;
+        assert!(inherited.status.success());
+        assert!(inherited.stdout.starts_with(b"pipe:["));
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("missing inherited descriptor capture policy");
+        };
+        assert!(matches!(
+            Record::decode(&bytes),
+            Some(Record::CaptureSince(_))
+        ));
         Ok(())
     }
 

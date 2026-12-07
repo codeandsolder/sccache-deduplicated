@@ -63,6 +63,7 @@ rg -qx -- '--doc' "$scratch/doctests"
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
 rg -qx -- 'only' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
+rg -Fq 'test(=compiler::probe_memo::tests::mature_compiler_probe_contracts)' "$scratch/pr-smoke"
 rg -Fq 'test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)' "$scratch/pr-smoke"
 rg -Fq 'test(=intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close)' "$scratch/pr-smoke"
 rg -Fq 'test(=dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result)' "$scratch/pr-smoke"
