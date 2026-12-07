@@ -1,10 +1,11 @@
 //! One immutable compiler-input inventory per compiled test workspace.
 //!
-//! The seed and disposable worker stores reside in Cargo's integration-test
-//! runtime directory, not beside the test executable: managed Cargo can keep
-//! its intermediate executable on a leased FUSE mount that cannot host worker
-//! FUSE views. Nextest runs separate processes, so an OS lock protects seed
-//! preparation and reopening. The input store has no result mappings.
+//! The seed resides beside the delivered application under the active test
+//! build directory, including when Nextest remaps an archived build. The
+//! test harness itself can live on a leased intermediate mount, which is not
+//! necessarily the delivered application's filesystem. Nextest runs separate
+//! processes, so an OS lock protects seed preparation and reopening. The
+//! input store has no result mappings.
 
 use std::{
     env,
@@ -129,7 +130,15 @@ fn prepare(seed: &Path) -> Result<TreeId> {
 }
 
 fn fixture_directory() -> Result<PathBuf> {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-fixtures");
+    let subject = super::executable::sccache();
+    ensure!(
+        subject.is_absolute(),
+        "test subject must be an absolute path"
+    );
+    let directory = subject
+        .parent()
+        .context("test subject must have a build directory")?
+        .join("native-fixtures");
     fs::create_dir_all(&directory)?;
     Ok(directory)
 }
@@ -202,10 +211,9 @@ impl Drop for FixtureStorage {
 
 pub fn fixture_storage() -> Result<FixtureStorage> {
     let directory = fixture_directory()?;
-    // The enclosing managed Cargo invocation may put CARGO_TARGET_TMPDIR
-    // on its leased intermediate filesystem. A worker cannot mount another
-    // FUSE view there. Only the disposable worker store needs a physical
-    // mountpoint; the seed retains its existing build-scoped lifetime.
+    // If the delivered application is on a leased filesystem, the worker
+    // still needs a physical mountpoint. Keep the seed build-scoped and own
+    // the disposable worker directory with a temporary-directory guard.
     #[cfg(target_os = "linux")]
     let directory = if rustix::fs::statfs(&directory)?.f_type == 0x6573_5546 {
         PathBuf::from("/tmp")
