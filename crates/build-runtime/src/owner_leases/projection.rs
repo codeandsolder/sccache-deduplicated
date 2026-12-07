@@ -366,6 +366,23 @@ impl OwnerLeases {
         Ok(OwnerProjection::Projected(projected))
     }
 
+    /// Identify declared blobs with a currently live local recipe without
+    /// opening the original archives. The staging reader must recheck
+    /// ownership, since the originating lease may close after this lookup.
+    /// # Errors
+    /// Invalid content lengths or inconsistent owner metadata.
+    pub fn available_projections(&self, blobs: &[BlobRef]) -> Result<BTreeSet<ContentId>> {
+        let state = self.lock()?;
+        let mut available = BTreeSet::new();
+        for &blob in blobs {
+            if !state.projections.candidates(&state, blob)?.is_empty() {
+                available.insert(blob.id);
+            }
+        }
+        drop(state);
+        Ok(available)
+    }
+
     /// Open a projected identity from any still-retained exact original.
     /// The caller must first authorize the requested projected blob for the
     /// recipient (the same capability boundary as ordinary CAS delivery).

@@ -81,6 +81,7 @@ struct TestEndpoint {
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
+    owner_leases: Arc<crate::build_runtime::OwnerLeases>,
     catalog_directory: std::path::PathBuf,
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
@@ -610,6 +611,7 @@ fn with_native_service(
             worker,
             sources,
             worker_store: worker_state.store,
+            owner_leases: worker_state.leases,
             catalog_directory: directory.path().join("result-catalog"),
             worker_routes,
             ingress: worker_state.ingress,
@@ -1245,6 +1247,8 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
         drop(fixture);
         let group = client.open_retention()?;
         client.retain_result(group, ticket, manifest.id()?)?;
+        let local_group = client.open_retention()?;
+        client.retain_result(local_group, ticket, manifest.id()?)?;
         client.close(ticket)?;
         assert!(client.download_retained(group, projected).is_err());
         assert!(
@@ -1279,9 +1283,14 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
             .read_to_end(&mut received)?;
         assert_eq!(received, expected);
         verify_projected_worker_input(endpoint, &client, projected, &expected, group)?;
-        endpoint.assert_metadata_only()?;
-
         assert!(client.download_retained(group, projected).is_err());
+        assert_eq!(
+            client.project_retained_archives(local_group, &[original])?,
+            vec![OwnerProjection::Projected(projected)]
+        );
+        verify_local_projected_input(endpoint, &client, original, projected, &expected)?;
+        client.close_retention(local_group)?;
+        endpoint.assert_metadata_only()?;
         Ok(())
     })
 }
@@ -1329,6 +1338,83 @@ fn verify_projected_worker_input(
     );
     worker.close(read.ticket)?;
     client.close(ticket)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_local_projected_input(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    original: BlobRef,
+    projected: BlobRef,
+    expected: &[u8],
+) -> Result<()> {
+    use crate::{
+        build_runtime::ExecutionPolicy,
+        dist::native::{ArtifactGrace, PackageTransportTracker, WorkerDelivery, WorkerPreparation},
+    };
+    let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+    // Both input identities can be resolved on this worker. The original
+    // is physical; the projection has only a live local recipe. Withhold
+    // all HTTP source routes for the latter. No origin uploader runs.
+    endpoint
+        .sources
+        .lock()
+        .unwrap()
+        .insert(projected.id, Vec::new());
+    let (ticket, id, spec) = admit_lazy_input_fixture(client, projected, original)?;
+    assert!(matches!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(_)
+    ));
+    let scratch = tempfile::tempdir()?;
+    let policy = ExecutionPolicy {
+        platform: spec.platform,
+        bubblewrap: "/usr/bin/bwrap".into(),
+        scratch: scratch.path().to_owned(),
+        timeout: Duration::from_secs(10),
+        max_result_bytes: 1024,
+    };
+    let transport =
+        PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
+    let delivery = WorkerDelivery {
+        renewal_interval: Duration::from_secs(1),
+        package_import: None,
+        package_origins: None,
+        transport: &transport,
+        owner_leases: &endpoint.owner_leases,
+        execution_queue: &queue,
+        artifact_grace: &grace,
+    };
+    let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(
+        ticket,
+        &spec,
+        &endpoint.worker_store,
+        &policy,
+        delivery,
+        WorkerPreparation {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            input_blobs: BTreeMap::from([
+                (original.id, original.size),
+                (projected.id, projected.size),
+            ]),
+            on_progress: &mut |_| {},
+            on_authorized: || std::future::ready(Ok(())),
+        },
+    ))?;
+    let mut actual = Vec::new();
+    endpoint
+        .worker_store
+        .open_available_blob(projected)?
+        .context("missing locally staged projection")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert!(endpoint.worker_store.lookup_tree(id)?.is_some());
+    drop(prepared);
+    client.close(ticket)?;
+    endpoint.sources.lock().unwrap().remove(&projected.id);
     Ok(())
 }
 
@@ -2749,6 +2835,11 @@ fn execute_shell_fixture(
         package_import: None,
         package_origins: None,
         transport: &transport,
+        owner_leases: &Arc::new(crate::build_runtime::OwnerLeases::new(
+            worker_store.clone(),
+            Duration::from_secs(60),
+            1024 * 1024,
+        )?),
         execution_queue: &execution_queue,
         artifact_grace,
     };
