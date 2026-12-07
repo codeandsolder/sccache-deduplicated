@@ -2888,6 +2888,74 @@ fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_codeview_provenance() -> anyhow::Result<()> {
+    run_warm_regressions(&[("CodeView provenance", verify_native_codeview_provenance)])
+}
+
+fn verify_native_codeview_provenance(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let linker = which("lld-link")?;
+    let mut objects = Vec::new();
+    let mut executables = Vec::new();
+    let mut databases = Vec::new();
+    zero_stats();
+    for (index, root) in ["cv-a", "cv-b", "cv-b"].iter().enumerate() {
+        let cwd = case.root.path().join(root);
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(&cwd).args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-Werror",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ]);
+        if index == 1 {
+            command.arg("-gno-codeview-command-line");
+        }
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        objects.push(fs::read(cwd.join("unit.obj"))?);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+        Command::new(&linker)
+            .current_dir(&cwd)
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([
+                "/entry:f",
+                "/subsystem:console",
+                "/nodefaultlib",
+                "/debug",
+                "/pdbaltpath:%_PDB%",
+                "/pdbsourcepath:/canonical",
+                "/out:unit.exe",
+                "/pdb:unit.pdb",
+                "unit.obj",
+            ])
+            .assert()
+            .success();
+        executables.push(fs::read(cwd.join("unit.exe"))?);
+        databases.push(fs::read(cwd.join("unit.pdb"))?);
+    }
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(executables.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(databases.windows(2).all(|pair| pair[0] == pair[1]));
+    Ok(())
+}
+
 fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for name in ["gcc", "clang"] {

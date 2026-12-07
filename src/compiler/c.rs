@@ -1911,6 +1911,18 @@ where
             )
             .await;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity && self.compiler.kind() == CCompilerKind::Clang {
+            super::c_reproducibility::normalize_codeview(
+                &self.executable,
+                self.compiler.version().as_deref(),
+                &mut parsed_args,
+                &cwd,
+                &env_vars,
+                pool,
+            )
+            .await;
+        }
         let key_args = parsed_args.clone();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let null_input = if native_identity
