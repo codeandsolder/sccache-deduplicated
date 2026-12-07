@@ -72,11 +72,6 @@ pub enum CompilerKind {
     Rust,
 }
 
-// Used for tests
-// Need to be consistent with `Language`
-#[cfg(test)]
-const EXPECTED_LANGUAGE_COUNT: usize = 21;
-
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
     AssemblerToPreprocess,
@@ -104,6 +99,31 @@ pub enum Language {
 }
 
 impl Language {
+    pub(crate) const ALL: [Self; 22] = [
+        Self::AssemblerToPreprocess,
+        Self::Assembler,
+        Self::C,
+        Self::Cxx,
+        Self::GenericHeader,
+        Self::CHeader,
+        Self::CPreprocessed,
+        Self::CxxHeader,
+        Self::CxxPreprocessed,
+        Self::ObjectiveC,
+        Self::ObjectiveCHeader,
+        Self::ObjectiveCPreprocessed,
+        Self::ObjectiveCxx,
+        Self::ObjectiveCxxPreprocessed,
+        Self::ObjectiveCxxHeader,
+        Self::Cuda,
+        Self::CudaFE,
+        Self::Ptx,
+        Self::Cubin,
+        Self::Rust,
+        Self::Hip,
+        Self::CxxModule,
+    ];
+
     pub fn from_file_name(file: &Path) -> Option<Self> {
         match file.extension().and_then(|e| e.to_str()) {
             // gcc: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
@@ -1712,38 +1732,7 @@ mod test {
 
     #[test]
     fn test_c_preprocessing_consistent() {
-        // Must contain all possible values from `Language`.
-        // Cannot use `enum_iterator` because it adds macro to the real enum,
-        // and we don't want to add additional dependencies.
-        let languages = vec![
-            Language::AssemblerToPreprocess,
-            Language::Assembler,
-            Language::C,
-            Language::Cxx,
-            Language::GenericHeader,
-            Language::CHeader,
-            Language::CPreprocessed,
-            Language::CxxHeader,
-            Language::CxxPreprocessed,
-            Language::ObjectiveC,
-            Language::ObjectiveCHeader,
-            Language::ObjectiveCPreprocessed,
-            Language::ObjectiveCxx,
-            Language::ObjectiveCxxPreprocessed,
-            Language::ObjectiveCxxHeader,
-            Language::Cuda,
-            Language::CudaFE,
-            Language::Ptx,
-            Language::Cubin,
-            Language::Rust,
-            Language::Hip,
-        ];
-
-        assert_eq!(
-            languages.len(),
-            EXPECTED_LANGUAGE_COUNT,
-            "update the list of supported languages"
-        );
+        let languages = Language::ALL;
 
         for lang in languages {
             let maybe_processed = lang.to_c_preprocessed_language();
