@@ -329,7 +329,6 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         )?;
         verify_stale_heartbeat_delegation(
             &dispatcher,
-            &requester,
             &verification_rx,
             &states,
             &mut delegation_tx,
@@ -551,28 +550,36 @@ fn verify_cancelled_delegation(
         assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
     }
     assert_eq!(active_jobs(dispatcher), [] as [sccache::dist::JobId; 0]);
-    assert!(
-        dispatcher
-            .assign(third, assignment(3)?, Arc::clone(requester))
-            .is_err()
-    );
+    // Lost client ACKs cannot consume execution credits. A replay of the
+    // original assignment is still idempotent while its receipt is retained.
+    let cutoff = Instant::now();
+    dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
+    assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
+    dispatcher.assign(first, assignment(1)?, Arc::clone(requester))?;
+    assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
+    assert!(verification_rx.try_recv().is_err());
+    assert!(matches!(
+        dispatcher.poll(first, NativeRunRequest::Poll)?,
+        NativeRunResult::InfrastructureFailure { .. }
+    ));
     for _ in 0..2 {
         assert_eq!(
             dispatcher.poll(first, NativeRunRequest::Acknowledge)?,
             NativeRunResult::Acknowledged
         );
     }
+    dispatcher.assign(first, assignment(1)?, Arc::clone(requester))?;
     assert_eq!(
         dispatcher.poll(first, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound
     );
+    assert!(verification_rx.try_recv().is_err());
 
     Ok(())
 }
 
 fn verify_stale_heartbeat_delegation(
     dispatcher: &NativeDispatcher,
-    requester: &Arc<dyn ServerOutgoing>,
     verification_rx: &mpsc::Receiver<JobId>,
     states: &mpsc::Receiver<(JobId, JobState)>,
     delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
@@ -581,10 +588,7 @@ fn verify_stale_heartbeat_delegation(
     let (second, third) = (JobId(2), JobId(3));
     // An older heartbeat cannot cancel a new assignment. A scheduler
     // that declines delegation must never observe Started.
-    let cutoff = Instant::now();
-    dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
-    assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
-    assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
+    assert!(verification_rx.try_recv().is_err());
     assert!(states.try_recv().is_err());
     verify_terminal_expiry(dispatcher, second, third)?;
     delegation_tx
@@ -625,18 +629,16 @@ fn verify_terminal_expiry(
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();
-        let finished = reservations
-            .get_mut(&completed)
-            .context("missing completed job")?;
-        let State::Terminal { completed_at, .. } = &mut finished.state else {
-            anyhow::bail!("completed job is not terminal");
-        };
-        *completed_at = old;
         let running = reservations
+            .active
             .get_mut(&active)
             .context("missing active job")?;
         running.accepted_at = old;
         running.phase_since = old;
+        reservations.reap(
+            Instant::now() + RESULT_RETENTION + Duration::from_secs(1),
+            RESULT_RETENTION,
+        );
         drop(reservations);
     }
     assert_eq!(

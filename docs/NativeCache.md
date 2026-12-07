@@ -1154,7 +1154,8 @@ waiting for a tree, storage or another producer consumes no extra admission
 slot. Resource-specific transfer semaphores and store admission bound the actual work.
 The optional native execution setting `max_inflight_jobs` (default four times
 compiler width) bounds reservations across assignments, staging, ready jobs,
-execution, publication and unacknowledged terminal responses.
+execution and publication. Terminal receipts retain diagnostics and replay identity
+under an independent bounded budget; they do not consume execution slots.
 
 Already cached input trees and partial resident blobs are pinned when the
 assignment is accepted. Assignment protocol v5 enqueues the job immediately

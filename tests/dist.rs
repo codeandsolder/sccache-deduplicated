@@ -753,6 +753,7 @@ impl ServerIncoming for FailingServer {
                     compiler_slots: 1,
                     staging_slots: 4,
                     publication_slots: 4,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()

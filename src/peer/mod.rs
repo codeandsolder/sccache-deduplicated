@@ -1105,7 +1105,7 @@ impl CompletedJobAcks {
         use sccache::build_runtime::wire::NativeJobPhase;
         self.prune(now);
         // A known completed reservation may still have a replayable terminal
-        // response on the worker. Preserve occupancy but never charge CPU
+        // response on the worker. Never charge occupancy or CPU
         // work from a snapshot captured before its completion.
         for &(id, server, completed) in &self.recent {
             if server == owner && queue.jobs.contains_key(&id) {
@@ -2720,6 +2720,7 @@ mod scheduler_tests {
                 compiler_slots: 4,
                 staging_slots: 16,
                 publication_slots: 16,
+                receipt_credits: 65536,
                 ..Default::default()
             },
             ..Default::default()
@@ -3439,7 +3440,7 @@ mod scheduler_tests {
         assert_eq!(details.compiler_demand(), 0);
         assert_eq!(
             queue.available_reservations(std::iter::empty()),
-            queue.capacity as usize - 1
+            queue.capacity as usize
         );
         drop(servers);
         Ok(())
@@ -3735,6 +3736,7 @@ mod scheduler_tests {
                     compiler_slots: 1,
                     staging_slots: 2,
                     publication_slots: 2,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3820,6 +3822,7 @@ mod scheduler_tests {
                     compiler_slots: 1,
                     staging_slots: 1,
                     publication_slots: 1,
+                    receipt_credits: 65536,
                     ..Default::default()
                 },
                 ..Default::default()

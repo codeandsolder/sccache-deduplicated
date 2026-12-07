@@ -125,7 +125,11 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
         }
         NativeWorker {
             cache_analytics: placement.cache_analytics.clone(),
-            reservations: queue.jobs.len(),
+            reservations: queue
+                .jobs
+                .values()
+                .filter(|job| job.phase != NativeJobPhase::Terminal)
+                .count(),
             compiler_active: queue.compiler_active,
             compiler_slots: queue.compiler_slots,
             staging_slots: queue.staging_slots,

@@ -258,6 +258,12 @@ impl NativeWorker {
             .and_then(|execution| execution.max_inflight_jobs)
     }
 
+    pub(super) fn max_result_bytes(&self) -> u64 {
+        self.execution
+            .as_ref()
+            .map_or(0, |execution| execution.policy.max_result_bytes)
+    }
+
     pub(super) fn execution_priority(&self) -> Option<sccache::config::server::ExecutionPriority> {
         self.execution
             .as_ref()
@@ -635,6 +641,7 @@ mod tests {
             compiler_slots: 4,
             staging_slots: 16,
             publication_slots: 16,
+            receipt_credits: 65536,
             ..Default::default()
         };
         let timing = WorkerTiming {

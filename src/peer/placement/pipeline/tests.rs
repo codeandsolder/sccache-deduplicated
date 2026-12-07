@@ -43,6 +43,7 @@ fn placement() -> NativePlacement {
             compiler_active: 0,
             staging_slots: 2,
             publication_slots: 2,
+            receipt_credits: 65536,
             jobs: std::collections::BTreeMap::new(),
         },
         timing: sccache::build_runtime::wire::WorkerTiming {
@@ -229,9 +230,14 @@ fn native_pipeline_capacity_counts_local_and_unobserved_reservations_once() {
     assert!(placement.queue.valid());
     assert!(placement.queue.has_capacity(std::iter::once(JobId(1))));
     assert!(
-        !placement
+        placement
             .queue
             .has_capacity([JobId(1), JobId(3)].into_iter())
+    );
+    assert!(
+        !placement
+            .queue
+            .has_capacity([JobId(1), JobId(3), JobId(4)].into_iter())
     );
     placement
         .queue

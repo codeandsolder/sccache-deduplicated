@@ -849,7 +849,7 @@ pub struct NativeJobProgress {
 }
 
 /// Bounded snapshot of the worker-owned pipeline, including terminal
-/// responses still occupying reservation capacity.
+/// receipts pending scheduler reconciliation.
 #[cfg(feature = "dist-server")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeQueueSnapshot {
@@ -858,6 +858,8 @@ pub struct NativeQueueSnapshot {
     pub compiler_active: u32,
     pub staging_slots: u32,
     pub publication_slots: u32,
+    /// Independent terminal-receipt budget remaining after local reservations.
+    pub receipt_credits: u32,
     pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
 }
 
@@ -874,6 +876,7 @@ impl NativeQueueSnapshot {
             compiler_active: 0,
             staging_slots: 0,
             publication_slots: 0,
+            receipt_credits: 0,
             jobs: std::collections::BTreeMap::new(),
         }
     }
@@ -888,7 +891,14 @@ impl NativeQueueSnapshot {
             && self.compiler_active <= self.compiler_slots
             && (1..=self.capacity).contains(&self.staging_slots)
             && (1..=self.capacity).contains(&self.publication_slots)
-            && self.jobs.len() <= self.capacity as usize
+            && self.receipt_credits <= Self::MAX_CAPACITY
+            && self.jobs.len() <= Self::MAX_CAPACITY as usize
+            && self
+                .jobs
+                .values()
+                .filter(|job| job.phase != crate::build_runtime::wire::NativeJobPhase::Terminal)
+                .count()
+                <= self.capacity as usize
             && self.jobs.values().all(|job| {
                 !job.phase.inputs_ready()
                     || (job.remaining_input_bytes == 0 && job.remaining_input_blobs == 0)
@@ -903,7 +913,15 @@ impl NativeQueueSnapshot {
     #[must_use = "unobserved reservations and terminal replies also consume local capacity"]
     pub fn available_reservations(&self, assigned: impl Iterator<Item = JobId>) -> usize {
         let unobserved = assigned.filter(|id| !self.jobs.contains_key(id)).count();
-        (self.capacity as usize).saturating_sub(self.jobs.len().saturating_add(unobserved))
+        let active = self
+            .jobs
+            .values()
+            .filter(|job| job.phase != crate::build_runtime::wire::NativeJobPhase::Terminal)
+            .count();
+        (self.capacity as usize)
+            .saturating_sub(active)
+            .min(self.receipt_credits as usize)
+            .saturating_sub(unobserved)
     }
 
     #[must_use = "compiler admission excludes publication-only reservations"]

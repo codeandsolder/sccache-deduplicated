@@ -34,7 +34,11 @@ use sccache::{
 use super::NativeWorker;
 use tokio_util::sync::CancellationToken;
 
+mod completion;
 mod priority;
+mod receipts;
+use completion::spawn_completion_reporter;
+use receipts::Reservations;
 use sccache::config::server::ExecutionPriority;
 
 const RESULT_RETENTION: Duration = Duration::from_mins(5);
@@ -56,6 +60,23 @@ impl Terminal {
         }
     }
 
+    fn charge(&self) -> u64 {
+        match self {
+            Self::Stored => 0,
+            Self::Failed(captured) => {
+                let (stdout, stderr) = captured.diagnostics();
+                stdout
+                    .into_iter()
+                    .chain(stderr)
+                    .map(|blob| blob.size)
+                    .fold(0, u64::saturating_add)
+            }
+            Self::InfrastructureFailure(message) => {
+                u64::try_from(message.len()).unwrap_or(u64::MAX)
+            }
+        }
+    }
+
     fn from_result(job: JobId, result: Result<CapturedExecution>) -> Self {
         match result {
             Ok(captured) if captured.successful_result().is_some() => Self::Stored,
@@ -70,21 +91,14 @@ impl Terminal {
     }
 }
 
-enum State {
-    Active(NativeJobPhase),
-    Terminal {
-        result: Arc<Terminal>,
-        completed_at: Instant,
-    },
-}
-
 struct Reservation {
     declaration: ContentId,
     accepted_at: Instant,
     phase_since: Instant,
     remaining: RemainingInputs,
     cancelled: Arc<AtomicBool>,
-    state: State,
+    phase: NativeJobPhase,
+    changes: tokio::sync::watch::Sender<NativeJobPhase>,
     trace: Option<PhaseTrace>,
 }
 
@@ -121,12 +135,8 @@ const fn trace_phase(phase: NativeJobPhase) -> &'static str {
 
 impl Reservation {
     fn progress(&self, now: Instant) -> NativeJobProgress {
-        let phase = match self.state {
-            State::Active(phase) => phase,
-            State::Terminal { .. } => NativeJobPhase::Terminal,
-        };
         NativeJobProgress {
-            phase,
+            phase: self.phase,
             phase_nanoseconds: u64::try_from(
                 now.saturating_duration_since(self.phase_since).as_nanos(),
             )
@@ -161,24 +171,20 @@ struct Publishing {
 struct Shared {
     worker: NativeWorker,
     queue: Arc<ExecutionQueue>,
-    reservations: Mutex<HashMap<JobId, Reservation>>,
+    reservations: Mutex<Reservations>,
+    completion_changed: tokio::sync::Notify,
     capacity: usize,
 }
 
 impl Shared {
-    fn reap(reservations: &mut HashMap<JobId, Reservation>) {
-        reservations.retain(|_, entry| {
-            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= RESULT_RETENTION)
-        });
-    }
-
     fn phase(&self, job: JobId, phase: NativeJobPhase) {
         let mut reservations = self
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = reservations.get_mut(&job) {
-            entry.state = State::Active(phase);
+        if let Some(entry) = reservations.active.get_mut(&job) {
+            entry.phase = phase;
+            entry.changes.send_replace(phase);
             entry.phase_since = Instant::now();
             if let Some(trace) = &mut entry.trace {
                 trace.phase(trace_phase(phase));
@@ -203,6 +209,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(trace) = reservations
+            .active
             .get_mut(&job)
             .and_then(|entry| entry.trace.as_mut())
         {
@@ -215,61 +222,24 @@ impl Shared {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = reservations.get_mut(&job) {
+        if let Some(entry) = reservations.active.get_mut(&job) {
             entry.remaining = remaining;
         }
     }
 
-    fn terminal(&self, job: JobId, result: Terminal) {
-        let mut reservations = self
+    fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
+        let result = Terminal::from_result(job.id, result);
+        let failed = !matches!(&result, Terminal::Stored);
+        let completed = self
             .reservations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let failed = !matches!(&result, Terminal::Stored);
-        let trace = if let Some(entry) = reservations.get_mut(&job) {
-            let now = Instant::now();
-            entry.state = State::Terminal {
-                result: Arc::new(result),
-                completed_at: now,
-            };
-            entry.phase_since = now;
-            entry.remaining = RemainingInputs::default();
-            entry.trace.take()
-        } else {
-            None
-        };
-        drop(reservations);
-        if let Some(trace) = trace {
-            trace.finish(failed);
-        }
-    }
-
-    async fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
-        // A lost completion acknowledgement must not discard successfully
-        // published outputs or the original compiler diagnostics.
-        match job
-            .requester
-            .do_update_job_state(job.id, JobState::Complete)
-            .await
-        {
-            Ok(UpdateJobStateResult::Success) => (),
-            Ok(UpdateJobStateResult::Fail { msg }) => {
-                warn!("Native job {} completion rejected: {msg}", job.id);
-            }
-            Err(error) => warn!(
-                "Native job {} completion acknowledgement failed: {error:#}",
-                job.id
-            ),
-        }
-        self.terminal(job.id, Terminal::from_result(job.id, result));
-    }
-
-    fn finish_blocking(&self, job: &Job, result: Result<CapturedExecution>) {
-        match sccache::http_client::io_runtime() {
-            Ok(runtime) => runtime.block_on(self.finish(job, result)),
-            Err(error) => {
-                warn!("Native completion runtime unavailable: {error:#}");
-                self.terminal(job.id, Terminal::from_result(job.id, result));
+            .unwrap_or_else(PoisonError::into_inner)
+            .complete(job.id, result, Arc::clone(&job.requester));
+        if let Some(entry) = completed {
+            entry.changes.send_replace(NativeJobPhase::Terminal);
+            self.completion_changed.notify_one();
+            if let Some(trace) = entry.trace {
+                trace.finish(failed);
             }
         }
     }
@@ -334,12 +304,11 @@ impl Shared {
                         }
                     };
                     drop(prepared);
-                    self.finish(&job, Err(anyhow::anyhow!("native compiler pool stopped")))
-                        .await;
+                    self.finish(&job, Err(anyhow::anyhow!("native compiler pool stopped")));
                 }
             }
             Err(error) => {
-                self.finish(&job, Err(error)).await;
+                self.finish(&job, Err(error));
             }
         }
     }
@@ -351,7 +320,7 @@ impl Shared {
         }) {
             Ok(completed) => completed,
             Err(error) => {
-                self.finish_blocking(&job, Err(error));
+                self.finish(&job, Err(error));
                 return;
             }
         };
@@ -359,7 +328,7 @@ impl Shared {
         if let Err(error) = publishing.try_send(Publishing { job, completed }) {
             let Publishing { job, completed } = error.into_inner();
             drop(completed);
-            self.finish_blocking(
+            self.finish(
                 &job,
                 Err(anyhow::anyhow!("native publication pool stopped")),
             );
@@ -370,7 +339,7 @@ impl Shared {
         let Publishing { job, completed } = publishing;
         self.phase(job.id, NativeJobPhase::Publishing);
         let result = self.worker.publish(completed).await;
-        self.finish(&job, result).await;
+        self.finish(&job, result);
     }
 }
 
@@ -602,6 +571,7 @@ pub struct NativeDispatcher {
     maintenance_stop: CancellationToken,
     maintenance_task: tokio::task::JoinHandle<()>,
     placement_task: tokio::task::JoinHandle<()>,
+    completion_task: tokio::task::JoinHandle<()>,
 }
 
 impl ServerIncoming for NativeDispatcher {
@@ -682,7 +652,7 @@ impl NativeDispatcher {
         // Their actual transfers, decoding, storage and compiler operations
         // have separate resource admission. A parked job owns no stage slot.
         // The reservation bound includes assigned, staging, ready, running,
-        // publishing and unacknowledged terminal jobs. Each queue can hold
+        // publishing. Terminal receipts have an independent budget. Each queue can hold
         // that entire bound, so a stage never deadlocks on downstream capacity.
         let capacity = if worker.platform().is_some() {
             worker
@@ -696,10 +666,12 @@ impl NativeDispatcher {
                 && (capacity == 0 || width <= NativeQueueSnapshot::MAX_CAPACITY as usize),
             "native dispatcher reservation or compiler limit out of range"
         );
+        let worker_result_limit = worker.max_result_bytes();
         let shared = Arc::new(Shared {
             worker,
             queue,
-            reservations: Mutex::new(HashMap::new()),
+            reservations: Mutex::new(Reservations::new(capacity, worker_result_limit)),
+            completion_changed: tokio::sync::Notify::new(),
             capacity,
         });
         let runtime = sccache::http_client::io_runtime()?;
@@ -710,12 +682,14 @@ impl NativeDispatcher {
         let maintenance_stop = CancellationToken::new();
         let maintenance_task = spawn_maintenance(runtime, &shared, maintenance_stop.clone());
         let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
+        let completion_task = spawn_completion_reporter(runtime, &shared, maintenance_stop.clone());
         Ok(Self {
             shared,
             compute,
             maintenance_stop,
             maintenance_task,
             placement_task,
+            completion_task,
         })
     }
 
@@ -762,18 +736,25 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Shared::reap(&mut reservations);
-        if let Some(previous) = reservations.get(&id) {
+        reservations.reap(Instant::now(), RESULT_RETENTION);
+        if let Some(previous) = reservations.active.get(&id) {
             ensure!(
                 previous.declaration == declaration && !previous.cancelled.load(Ordering::Acquire),
                 "conflicting or cancelled native assignment for job {id}"
             );
             return Ok(());
         }
-        if reservations.len() >= self.shared.capacity {
+        if let Some(previous) = reservations.receipts.get(&id) {
+            ensure!(
+                previous.declaration == declaration,
+                "conflicting terminal assignment for job {id}"
+            );
+            return Ok(());
+        }
+        if !reservations.can_admit(self.shared.capacity) {
             return Err(sccache::build_runtime::NativeServiceBusy.into());
         }
-        let Entry::Vacant(entry) = reservations.entry(id) else {
+        let Entry::Vacant(entry) = reservations.active.entry(id) else {
             anyhow::bail!("duplicate native assignment for job {id}");
         };
         let mut trace = spec.trace.filter(|_| enabled()).map(|parent| {
@@ -796,7 +777,8 @@ impl NativeDispatcher {
             phase_since: now,
             remaining,
             cancelled: Arc::clone(&cancelled),
-            state: State::Active(NativeJobPhase::Queued),
+            phase: NativeJobPhase::Queued,
+            changes: tokio::sync::watch::channel(NativeJobPhase::Queued).0,
             trace,
         });
         let task = Staging {
@@ -810,7 +792,7 @@ impl NativeDispatcher {
         // No authorization RPC on this request thread: the scheduler has not
         // yet installed the delegated publisher while awaiting our acknowledgement.
         if let Err(error) = compute.staging.try_send(task) {
-            reservations.remove(&id);
+            reservations.active.remove(&id);
             drop(reservations);
             drop(error);
             anyhow::bail!("native staging dispatcher unavailable");
@@ -828,7 +810,7 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Shared::reap(&mut reservations);
+        reservations.reap(Instant::now(), RESULT_RETENTION);
         let now = Instant::now();
         NativeQueueSnapshot {
             capacity: u32::try_from(self.shared.capacity)
@@ -841,10 +823,9 @@ impl NativeDispatcher {
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
             publication_slots: u32::try_from(self.shared.capacity)
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
-            jobs: reservations
-                .iter()
-                .map(|(&id, entry)| (id, entry.progress(now)))
-                .collect(),
+            receipt_credits: u32::try_from(reservations.receipt_credits())
+                .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
+            jobs: reservations.progress(now).collect(),
         }
     }
 
@@ -861,11 +842,11 @@ impl NativeDispatcher {
         // Retain active reservations until their owning stage drains. A
         // terminal result is independent of the scheduler job's lifetime.
         let removed = reservations
+            .active
             .iter()
             .filter(|(id, entry)| {
                 entry.accepted_at < cutoff
                     && !known.contains(id)
-                    && matches!(entry.state, State::Active(_))
                     && !entry.cancelled.swap(true, Ordering::AcqRel)
             })
             .count();
@@ -881,28 +862,26 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Shared::reap(&mut reservations);
+        reservations.reap(Instant::now(), RESULT_RETENTION);
         if request == NativeRunRequest::Acknowledge {
-            if reservations
-                .get(&id)
-                .is_none_or(|entry| matches!(entry.state, State::Terminal { .. }))
-            {
-                reservations.remove(&id);
-                return Ok(NativeRunResult::Acknowledged);
-            }
-            anyhow::bail!("cannot acknowledge an active native job");
+            ensure!(
+                !reservations.active.contains_key(&id),
+                "cannot acknowledge an active native job"
+            );
+            let released = reservations.acknowledge(id);
+            drop(reservations);
+            drop(released);
+            return Ok(NativeRunResult::Acknowledged);
         }
-        let Some(entry) = reservations.get(&id) else {
-            return Ok(NativeRunResult::JobNotFound);
-        };
-        match &entry.state {
-            State::Terminal { result, .. } => {
-                let result = Arc::clone(result);
-                drop(reservations);
-                result.response()
-            }
-            State::Active(phase) => Ok(NativeRunResult::Pending(*phase)),
+        if let Some(entry) = reservations.active.get(&id) {
+            return Ok(NativeRunResult::Pending(entry.phase));
         }
+        let result = reservations
+            .receipts
+            .get(&id)
+            .and_then(|entry| entry.result.clone());
+        drop(reservations);
+        result.map_or(Ok(NativeRunResult::JobNotFound), |result| result.response())
     }
 }
 
@@ -918,7 +897,7 @@ impl Drop for NativeDispatcher {
                 .reservations
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for entry in reservations.values() {
+            for entry in reservations.active.values() {
                 entry.cancelled.store(true, Ordering::Release);
             }
         }
@@ -930,6 +909,7 @@ impl Drop for NativeDispatcher {
         // owners when the dispatcher releases it.
         join_async_stage(&mut self.placement_task);
         join_async_stage(&mut self.maintenance_task);
+        join_async_stage(&mut self.completion_task);
     }
 }
 
