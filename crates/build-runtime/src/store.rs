@@ -801,6 +801,14 @@ struct Inner {
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     space_wakeup: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    incremental_generation: AtomicU64,
+    #[cfg(target_os = "linux")]
+    incremental_incarnation: [u8; 16],
+    #[cfg(target_os = "linux")]
+    incremental_announcements_pending: AtomicBool,
+    #[cfg(target_os = "linux")]
+    incremental_retirement_pending: AtomicBool,
     // Releases never acquire the space admission lock, avoiding lock-order
     // inversion with transactional publication and eviction.
     space_released: space::SpaceReleases,
@@ -1483,6 +1491,8 @@ impl NativeStore {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
         history::initialize(&write)?;
+        #[cfg(target_os = "linux")]
+        incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
@@ -1509,6 +1519,28 @@ impl NativeStore {
             }
         }
         write.commit()?;
+        Ok(())
+    }
+
+    fn initialize_content_directories(root: &Path) -> Result<()> {
+        for name in ["staging", "blobs", "mounts"] {
+            let path = root.join(name);
+            fs::create_dir_all(&path)?;
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_dir()
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o022 == 0,
+                "native store directory is not owner-controlled: {}",
+                path.display()
+            );
+            if name == "staging" || name == "mounts" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        clean_orphan_mounts(&root.join("mounts"))?;
+        File::open(root.join("blobs"))?.sync_all()?;
+        File::open(root)?.sync_all()?;
         Ok(())
     }
 
@@ -1547,24 +1579,7 @@ impl NativeStore {
         log::info!("native index page cache budget: {INDEX_PAGE_CACHE_BYTES} bytes");
         Self::bind_index(&db, &root)?;
         let space_policy = managed.map(|(policy, _)| policy);
-        for name in ["staging", "blobs", "mounts"] {
-            let path = root.join(name);
-            fs::create_dir_all(&path)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.uid() == rustix::process::geteuid().as_raw()
-                    && metadata.mode() & 0o022 == 0,
-                "native store directory is not owner-controlled: {}",
-                path.display()
-            );
-            if name == "staging" || name == "mounts" {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        clean_orphan_mounts(&root.join("mounts"))?;
-        File::open(root.join("blobs"))?.sync_all()?;
-        File::open(&root)?.sync_all()?;
+        Self::initialize_content_directories(&root)?;
         if index_directory != root {
             File::open(&index_directory)?.sync_all()?;
         }
@@ -1576,6 +1591,15 @@ impl NativeStore {
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
+        #[cfg(target_os = "linux")]
+        let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
+        #[cfg(target_os = "linux")]
+        let incremental_incarnation = incremental::incarnation(&db)?;
+        #[cfg(target_os = "linux")]
+        let incremental_announcements_pending =
+            AtomicBool::new(incremental::has_announcements(&db)?);
+        #[cfg(target_os = "linux")]
+        let incremental_retirement_pending = AtomicBool::new(incremental::has_retired(&db)?);
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1594,6 +1618,14 @@ impl NativeStore {
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
+            #[cfg(target_os = "linux")]
+            incremental_generation,
+            #[cfg(target_os = "linux")]
+            incremental_incarnation,
+            #[cfg(target_os = "linux")]
+            incremental_announcements_pending,
+            #[cfg(target_os = "linux")]
+            incremental_retirement_pending,
             space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
         });
@@ -3009,6 +3041,9 @@ impl<L> Seek for LeasedReader<'_, L> {
 
 mod duplicate_results;
 mod history;
+#[cfg(target_os = "linux")]
+mod incremental;
+pub use history::Retirement;
 pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;

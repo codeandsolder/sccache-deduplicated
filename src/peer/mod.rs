@@ -102,19 +102,6 @@ pub unsafe fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
     init_logging(options.get_one::<String>("log-filter").map(String::as_str));
 
-    let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
-    for incr_str in incr_env_strs {
-        match env::var(incr_str) {
-            Ok(incr_val) if incr_val == "1" => {
-                println!(
-                    "sccache: incremental compilation is prohibited: Unset {incr_str} to continue."
-                );
-                std::process::exit(1);
-            }
-            _ => (),
-        }
-    }
-
     let command = match cmdline::parse_command(&options) {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
@@ -3514,6 +3501,7 @@ mod scheduler_tests {
             delivery_profile: None,
             recompute: None,
             spec: ExecutionSpec {
+                rust_argument_offset: None,
                 early_outputs: std::collections::BTreeSet::new(),
                 compiler_result: None,
                 working_inputs: std::collections::BTreeSet::new(),

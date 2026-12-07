@@ -23,6 +23,7 @@ use crate::{
 fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
+        rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),

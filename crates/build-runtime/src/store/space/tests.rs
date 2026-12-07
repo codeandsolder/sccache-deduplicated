@@ -1606,3 +1606,30 @@ fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Resul
     assert_eq!(std::fs::read_dir(dir.path().join("staging"))?.count(), 0);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let action = publish(&store, "exact object")?;
+    let session = temp.path().join("session");
+    std::fs::create_dir(&session)?;
+    std::fs::write(session.join("query-cache"), b"incremental state")?;
+    let tree = store.capture_tree(&session)?;
+    let id = tree.id();
+    let family = crate::incremental::IncrementalIdentity {
+        family: ContentId::of(b"rustc family"),
+        disambiguator: ContentId::of(b"stable metadata"),
+    };
+    store.remember_incremental(family, store.begin_incremental()?, tree)?;
+    // A very popular advisory seed is still a replaceable performance hint.
+    for _ in 0..100 {
+        assert!(store.incremental_seed(family)?.is_some());
+    }
+    assert_eq!(eviction_roots(&store, 1)?, vec![UsageRoot::Tree(id)]);
+    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    assert!(store.incremental_seed(family)?.is_none());
+    assert!(store.lookup(action)?.is_some());
+    Ok(())
+}

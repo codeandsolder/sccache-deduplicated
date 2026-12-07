@@ -20,6 +20,15 @@ impl NativeStore {
     /// Returns an error for unsupported file types, detected mutations,
     /// invalid metadata or storage failure.
     pub fn capture_tree(&self, root: &Path) -> Result<TreeLease> {
+        self.capture_tree_checked(root, &mut || Ok(()))
+    }
+
+    pub(crate) fn capture_tree_checked(
+        &self,
+        root: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<TreeLease> {
+        check()?;
         let fd = openat(
             CWD,
             root,
@@ -27,21 +36,27 @@ impl NativeStore {
             Mode::empty(),
         )?;
         let mut blobs = BTreeMap::new();
-        let manifest = crate::source::capture_tree(&fd, &mut || Ok(()), |_, file, stat, _| {
-            let blob = capture_regular(self, &file, stat)?;
+        let manifest = crate::source::capture_tree(&fd, check, |_, file, stat, check| {
+            let blob = capture_regular(self, &file, stat, check)?;
             let reference = blob.reference();
             blobs.entry(reference.id).or_insert(blob);
             Ok(reference)
         })?;
+        check()?;
         self.publish_tree_pinned(&manifest, blobs.into_values().collect())
     }
 }
 
-pub(super) fn capture_regular(store: &NativeStore, file: &File, stat: &Stat) -> Result<StagedBlob> {
+pub(super) fn capture_regular(
+    store: &NativeStore,
+    file: &File,
+    stat: &Stat,
+    check: &mut crate::Checkpoint<'_>,
+) -> Result<StagedBlob> {
     let file = crate::source::open_pinned_data(file, stat)?;
     let size = u64::try_from(stat.st_size)?;
     let blob = store.stage_compressed_inner(
-        &file,
+        crate::checkpoint::CheckedReader::new(&file, check),
         Some(size),
         crate::store::space::StageBudget::new(store),
     )?;
