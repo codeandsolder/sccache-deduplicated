@@ -3297,6 +3297,7 @@ async fn delegation_watch_resolves_only_after_assignment_commit() -> Result<()> 
         let reply = if accepted {
             ScheduleReply::Assigned(WorkerAllocation {
                 peer: worker,
+                worker_name: None,
                 routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
                 job: 42,
                 auth: "proof".into(),
