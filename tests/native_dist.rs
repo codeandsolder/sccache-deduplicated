@@ -1685,7 +1685,14 @@ struct LocalService {
 
 impl LocalService {
     fn start(root: &Path, fleet: &Fleet) -> Result<Self> {
-        Self::start_configured(root, fleet, None, CompilerAliases::default(), None)
+        Self::start_configured(
+            root,
+            fleet,
+            None,
+            CompilerAliases::default(),
+            None,
+            Default::default(),
+        )
     }
 
     fn start_configured(
@@ -1694,6 +1701,7 @@ impl LocalService {
         traces: Option<sccache::latency_trace::TraceConfig>,
         compiler_aliases: CompilerAliases,
         provenance: Option<PathBuf>,
+        connection_limits: sccache::server::ConnectionLimits,
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -1706,6 +1714,7 @@ impl LocalService {
         let mut config = Config {
             traces,
             compiler_aliases,
+            connection_limits,
             ..Default::default()
         };
         let mut caller = String::from("client_side_mode = true\n[dist]\n");
@@ -1900,6 +1909,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         Some(trace_config(root, &collector.endpoint, "client")),
         CompilerAliases::default(),
         None,
+        Default::default(),
     )?;
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
@@ -2902,6 +2912,7 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         None,
         CompilerAliases::default(),
         Some(provenance.clone()),
+        Default::default(),
     )?;
     let direct = root.join("direct.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
@@ -3076,6 +3087,7 @@ fn cargo_fixture_service(
     root: &Path,
     fleet: &Fleet,
     provenance: Option<PathBuf>,
+    connection_limits: sccache::server::ConnectionLimits,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
@@ -3091,7 +3103,7 @@ fn cargo_fixture_service(
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, provenance)
+    LocalService::start_configured(root, fleet, None, aliases, provenance, connection_limits)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -3173,6 +3185,146 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
     verify_expired_cargo_leases(root)?;
+    Ok(())
+}
+
+/// Retained results must survive both an idle owner connection and the
+/// completion of an independent concurrent Cargo invocation.
+#[test]
+#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
+fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
+    use sccache::build_runtime::{PinnedInput, intermediate_fs::intermediate_reference};
+    use std::{num::NonZeroU64, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::Builder::new()
+        .prefix("native-lease-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let idle = NonZeroU64::MIN.saturating_add(4);
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        sccache::server::ConnectionLimits {
+            idle_request_timeout_secs: idle,
+            ..Default::default()
+        },
+    )?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    fs::write(root.join("producer.rs"), "pub fn answer() -> u32 { 42 }\n")?;
+    fs::write(
+        root.join("consumer.rs"),
+        "pub fn answer() -> u32 { lease_dep::answer() }\n",
+    )?;
+    let launcher = root.join("linker-launchers/cargo-lease-fixture");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+role="$2"
+root="$3"
+out="${CARGO_BUILD_BUILD_DIR%/*}/fixture"
+mkdir -p "$out"
+compiler="$(rustup which rustc)"
+"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_dep --crate-type rlib --emit=metadata,dep-info --out-dir "$out" "$root/producer.rs"
+printf '%s\n' "$out/liblease_dep.rmeta" > "$root/$role.ready.tmp"
+mv "$root/$role.ready.tmp" "$root/$role.ready"
+# Bound the barrier even if the test driver fails before releasing it.
+attempts=0
+while [ ! -f "$root/$role.release" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 1800 ] || exit 70
+    sleep 0.1
+done
+"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_consumer --crate-type rlib --emit=metadata,dep-info --extern "lease_dep=$out/liblease_dep.rmeta" --out-dir "$out" "$root/consumer.rs"
+test -s "$out/liblease_consumer.rmeta"
+"#,
+    )?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+
+    let spawn = |role: &str| -> Result<Process> {
+        let log = root.join(format!("{role}.log"));
+        let output = File::create(&log)?;
+        let mut command = service.command(executable::sccache());
+        command
+            .current_dir(&root)
+            .args(["--cargo-final", "--", "lease-fixture", role])
+            .arg(&root)
+            .env("SCCACHE_CONF", &config)
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("RUSTC_WRAPPER", executable::sccache())
+            .env("TMPDIR", &root)
+            .stdout(output.try_clone()?)
+            .stderr(output);
+        configure_cargo_fixture_command(&mut command, &root)?;
+        Ok(Process {
+            child: command.spawn()?,
+            log,
+        })
+    };
+    let mut left = spawn("left")?;
+    let mut right = spawn("right")?;
+    let result = (|| -> Result<()> {
+        let start = Instant::now();
+        let paths = loop {
+            left.check()?;
+            right.check()?;
+            if let (Ok(left), Ok(right)) = (
+                fs::read_to_string(root.join("left.ready")),
+                fs::read_to_string(root.join("right.ready")),
+            ) {
+                break (PathBuf::from(left.trim()), PathBuf::from(right.trim()));
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "metadata producers timed out"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let left_ref = intermediate_reference(&PinnedInput::open(&paths.0, false)?)?
+            .context("left producer did not publish a retained result")?;
+        let right_ref = intermediate_reference(&PinnedInput::open(&paths.1, false)?)?
+            .context("right producer did not publish a retained result")?;
+        assert_ne!(left_ref.session, right_ref.session);
+        fs::write(root.join("right.release"), b"")?;
+        let status = right.child.wait()?;
+        ensure!(
+            status.success(),
+            "right build failed: {}",
+            fs::read_to_string(&right.log)?
+        );
+
+        // No requests on the left owner, and no reads of its metadata
+        // before this point. Fetch from the actual retained content.
+        thread::sleep(Duration::from_secs(idle.get() + 1));
+        left.check()?;
+        let metadata = fs::read(&paths.0)?;
+        assert_eq!(ContentId::of(&metadata), left_ref.blob.id);
+        assert_eq!(metadata.len() as u64, left_ref.blob.size);
+        Ok(())
+    })();
+    // Always release the children before waiting, including on assertion errors.
+    fs::write(root.join("right.release"), b"")?;
+    fs::write(root.join("left.release"), b"")?;
+    let left_status = left.child.wait()?;
+    let right_status = right.child.wait()?;
+    result?;
+    ensure!(
+        left_status.success(),
+        "left consumer failed: {}",
+        fs::read_to_string(&left.log)?
+    );
+    ensure!(
+        right_status.success(),
+        "right consumer failed: {}",
+        fs::read_to_string(&right.log)?
+    );
+    verify_expired_cargo_leases(&root)?;
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
     Ok(())
 }
 
@@ -3492,7 +3644,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, Default::default())?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -3649,7 +3801,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, Default::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -3919,7 +4071,8 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
     let provenance = root.join("provenance");
-    let mut service = cargo_fixture_service(&root, &fleet, Some(provenance.clone()))?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, Some(provenance.clone()), Default::default())?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
@@ -4110,7 +4263,7 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, Default::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
