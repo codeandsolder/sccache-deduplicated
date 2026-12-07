@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, io::Cursor};
 
 use super::*;
+use crate::store::{ACTIONS, ActionRecord};
 use crate::{
     ActionFingerprint, Artifact, BlobRef, ContentId, ResultManifest, TreeEntry, TreeManifest,
     TreeMetadata, TreePath, TreeTimestamp,

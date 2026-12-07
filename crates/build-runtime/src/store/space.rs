@@ -13,13 +13,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
 use redb::{
-    ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    ReadOnlyMultimapTable, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ACTIONS, ActionRecord, BLOB_ROOTS, Eviction, Inner, NativeStore, PACKAGES, RESULT_ACTIONS,
-    RESULTS, TREE_PACKAGES, TREES, encoding, packages::PackageRecord, persist_usage,
+    BLOB_ROOTS, Eviction, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREE_PACKAGES,
+    TREES, encoding, packages::PackageRecord, persist_usage,
 };
 use crate::{
     ActionKey, BlobRef, ContentId, ResultId, ResultManifest, SpacePolicy, TreeId, TreeManifest,
@@ -82,13 +83,6 @@ impl EvictionTarget {
         match self {
             Self::Action(key, _) => Root::Action(key),
             Self::Tree(id) => Root::Tree(id),
-        }
-    }
-
-    const fn usage_root(self) -> UsageRoot {
-        match self {
-            Self::Action(_, result) => UsageRoot::Result(result),
-            Self::Tree(id) => UsageRoot::Tree(id),
         }
     }
 
@@ -584,9 +578,12 @@ impl NativeStore {
         owners: &ReadOnlyMultimapTable<&[u8; 32], &[u8; 32]>,
         allocations: &ReadOnlyTable<&[u8; 32], u64>,
     ) -> Result<u64> {
+        if disappearing.is_empty() {
+            return Ok(0);
+        }
         let mut potential = 0_u64;
         for &id in blobs.keys() {
-            if pinned_blobs.contains(&id) || disappearing.is_empty() {
+            if pinned_blobs.contains(&id) {
                 continue;
             }
             let mut has_owner = false;
@@ -614,112 +611,149 @@ impl NativeStore {
         Ok(potential)
     }
 
-    fn rank_eviction_candidate(
+    fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
+        // Ranking is advisory: one committed reverse-index snapshot, while
+        // actual eviction still revalidates the action generation and pins.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let read = self.inner.db.begin_read()?;
+        let mut scan = EvictionScan {
+            store: self,
+            owners: read.open_multimap_table(BLOB_ROOTS)?,
+            allocations: super::allocation::allocated(&read)?,
+            observed: now_ms(),
+            limit,
+            candidates: BinaryHeap::new(),
+        };
+        scan.results(&read)?;
+        scan.trees(&read)?;
+        Ok(scan
+            .candidates
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect())
+    }
+}
+
+/// All aliases of an immutable result have the same reuse score. Reclaim
+/// estimates remain per evictable root: removing just one of several aliases
+/// cannot release that result's physical content.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EvictionScore {
+    no_reclaim: bool,
+    utility_per_byte: u128,
+    potential: std::cmp::Reverse<u64>,
+    last_used: u64,
+}
+
+struct EvictionScan<'a> {
+    store: &'a NativeStore,
+    owners: ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
+    allocations: ReadOnlyTable<&'static [u8; 32], u64>,
+    observed: u64,
+    limit: usize,
+    candidates: BinaryHeap<(EvictionScore, EvictionTarget)>,
+}
+
+impl EvictionScan<'_> {
+    fn score(
         &self,
-        candidate: EvictionTarget,
+        root: UsageRoot,
         blobs: &BTreeMap<ContentId, u64>,
         disappearing: &BTreeSet<[u8; 32]>,
-        owners: &ReadOnlyMultimapTable<&[u8; 32], &[u8; 32]>,
-        allocations: &ReadOnlyTable<&[u8; 32], u64>,
-        observed: u64,
-    ) -> Result<(u8, u128, std::cmp::Reverse<u64>, u64, EvictionTarget)> {
+    ) -> Result<EvictionScore> {
         // Release pins before consulting the immutable allocation snapshot.
-        let pins = self.inner.lock_pins()?;
-        let usage = pins.usage.get(&candidate.usage_root()).copied();
-        let pinned_blobs = blobs
-            .keys()
-            .filter(|id| pins.blobs.contains_key(*id))
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let pins = self.store.inner.lock_pins()?;
+        let usage = pins.usage.get(&root).copied();
+        let pinned_blobs = if disappearing.is_empty() {
+            BTreeSet::new()
+        } else {
+            blobs
+                .keys()
+                .filter(|id| pins.blobs.contains_key(*id))
+                .copied()
+                .collect()
+        };
         drop(pins);
         let total_bytes = blobs.values().try_fold(0_u64, |sum, &size| {
             sum.checked_add(size)
                 .context("eviction root bytes overflow")
         })?;
-        let potential =
-            Self::reclaimable_potential(blobs, disappearing, &pinned_blobs, owners, allocations)?;
-        Ok((
-            u8::from(potential == 0),
-            u128::from(reuse_utility(usage.as_ref(), total_bytes, observed))
+        let potential = NativeStore::reclaimable_potential(
+            blobs,
+            disappearing,
+            &pinned_blobs,
+            &self.owners,
+            &self.allocations,
+        )?;
+        Ok(EvictionScore {
+            no_reclaim: potential == 0,
+            utility_per_byte: u128::from(reuse_utility(usage.as_ref(), total_bytes, self.observed))
                 .saturating_mul(1 << 20)
                 / u128::from(potential.max(1)),
-            std::cmp::Reverse(potential),
-            usage.map_or(0, |record| record.last_used_ms),
-            candidate,
-        ))
+            potential: std::cmp::Reverse(potential),
+            last_used: usage.map_or(0, |record| record.last_used_ms),
+        })
     }
 
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
-        // Ranking is advisory: use one committed reverse-index snapshot
-        // without blocking writers. Allocation observations can change as
-        // files disappear; actual eviction revalidates the action generation
-        // and pins, and admission rechecks actual free space afterwards.
-        if limit == 0 {
-            return Ok(Vec::new());
+    fn consider(&mut self, score: EvictionScore, candidate: EvictionTarget) {
+        // Bound memory to K candidates even when the backing index is huge.
+        let rank = (score, candidate);
+        if self.candidates.len() < self.limit {
+            self.candidates.push(rank);
+        } else if self.candidates.peek().is_some_and(|worst| rank < *worst) {
+            self.candidates.pop();
+            self.candidates.push(rank);
         }
-        let read = self.inner.db.begin_read()?;
-        let actions = read.open_table(ACTIONS)?;
+    }
+
+    fn results(&mut self, read: &ReadTransaction) -> Result<()> {
         let results = read.open_table(RESULTS)?;
         let result_actions = read.open_multimap_table(RESULT_ACTIONS)?;
-        let trees = read.open_table(TREES)?;
-        let tree_packages = read.open_multimap_table(TREE_PACKAGES)?;
-        let packages = read.open_table(PACKAGES)?;
-        let blob_roots = read.open_multimap_table(BLOB_ROOTS)?;
-        let allocations = super::allocation::allocated(&read)?;
-        let observed = now_ms();
-        // Bound memory to K candidates even when the backing index is huge.
-        let mut candidates = BinaryHeap::new();
-        let mut consider = |candidate: EvictionTarget,
-                            blobs: &BTreeMap<ContentId, u64>,
-                            disappearing: &BTreeSet<[u8; 32]>|
-         -> Result<()> {
-            let rank = self.rank_eviction_candidate(
-                candidate,
-                blobs,
-                disappearing,
-                &blob_roots,
-                &allocations,
-                observed,
-            )?;
-            if candidates.len() < limit {
-                candidates.push(rank);
-            } else if candidates.peek().is_some_and(|worst| rank < *worst) {
-                candidates.pop();
-                candidates.push(rank);
-            }
-            Ok(())
-        };
-        for entry in actions.iter()? {
-            let (key, value) = entry?;
-            let key = ActionKey(*key.value());
-            if self.inner.lock_pins()?.actions.contains_key(&key) {
-                continue;
-            }
-            let record: ActionRecord = encoding().deserialize(value.value())?;
-            let manifest = results
-                .get(&record.result.0)?
-                .context("missing native eviction result")?;
-            let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
-            let mut aliases = result_actions.get(&record.result.0)?;
-            ensure!(
-                aliases.next().transpose()?.is_some(),
-                "missing native result alias"
-            );
-            let disappearing = if aliases.next().transpose()?.is_none() {
-                BTreeSet::from([record.result.0])
+        for entry in results.iter()? {
+            let (id, value) = entry?;
+            let result = ResultId(*id.value());
+            let aliases = result_actions.get(&result.0)?;
+            ensure!(!aliases.is_empty(), "missing native result alias");
+            let disappearing = if aliases.len() == 1 {
+                BTreeSet::from([result.0])
             } else {
                 BTreeSet::new()
             };
-            consider(
-                EvictionTarget::Action(key, record.result),
-                &manifest.blobs()?,
-                &disappearing,
-            )?;
+            // Decode the immutable manifest at most once, and only if a
+            // candidate is actually evictable. The reverse index provides
+            // action keys without decoding their entire fingerprints.
+            let mut score = None;
+            for alias in aliases {
+                let action = ActionKey(*alias?.value());
+                if self.store.inner.lock_pins()?.actions.contains_key(&action) {
+                    continue;
+                }
+                let rank = if let Some(rank) = score {
+                    rank
+                } else {
+                    let manifest: ResultManifest = encoding().deserialize(value.value())?;
+                    let rank =
+                        self.score(UsageRoot::Result(result), &manifest.blobs()?, &disappearing)?;
+                    score = Some(rank);
+                    rank
+                };
+                self.consider(rank, EvictionTarget::Action(action, result));
+            }
         }
+        Ok(())
+    }
+
+    fn trees(&mut self, read: &ReadTransaction) -> Result<()> {
+        let trees = read.open_table(TREES)?;
+        let tree_packages = read.open_multimap_table(TREE_PACKAGES)?;
+        let packages = read.open_table(PACKAGES)?;
         for entry in trees.iter()? {
             let (id, value) = entry?;
             let id = TreeId(*id.value());
-            if self.inner.lock_pins()?.trees.contains_key(&id) {
+            if self.store.inner.lock_pins()?.trees.contains_key(&id) {
                 continue;
             }
             let manifest: TreeManifest = encoding().deserialize(value.value())?;
@@ -739,13 +773,10 @@ impl NativeStore {
                     ensure!(previous == size, "inconsistent archive content size");
                 }
             }
-            consider(EvictionTarget::Tree(id), &blobs, &disappearing)?;
+            let score = self.score(UsageRoot::Tree(id), &blobs, &disappearing)?;
+            self.consider(score, EvictionTarget::Tree(id));
         }
-        Ok(candidates
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, _, _, _, root)| root)
-            .collect())
+        Ok(())
     }
 }
 
