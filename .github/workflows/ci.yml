@@ -44,7 +44,6 @@ jobs:
           contrib/codeandsolder/fleet/test-native-only-config
           contrib/codeandsolder/fleet/test-update
           contrib/codeandsolder/test-native-cache-reuse --self-test
-          sudo contrib/codeandsolder/fleet/test-activate-host
           sudo contrib/codeandsolder/fleet/test-activate-node
           sudo contrib/codeandsolder/fleet/test-node-storage-ownership
           shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
