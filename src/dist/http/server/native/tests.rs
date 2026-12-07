@@ -1257,8 +1257,11 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
                 )
                 .is_err()
         );
-        let reply = client.project_retained_archives(group, &[original, original])?;
-        assert_eq!(reply, vec![OwnerProjection::Projected(projected); 2]);
+        // The maximum scheduler batch exercises worker splitting and the
+        // response size (larger than the corresponding request body).
+        let count = crate::build_runtime::wire::MAX_SOURCE_BATCH;
+        let reply = client.project_retained_archives(group, &vec![original; count])?;
+        assert_eq!(reply, vec![OwnerProjection::Projected(projected); count]);
         assert_eq!(
             client.project_retained_archives(group, &[original])?,
             vec![OwnerProjection::Projected(projected)]
