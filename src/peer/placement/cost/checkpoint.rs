@@ -79,6 +79,26 @@ struct SavedDelivery {
     age_millis: u64,
 }
 
+impl SavedDelivery {
+    fn restore(
+        self,
+        now: Instant,
+        elapsed: u64,
+    ) -> Option<(super::receiver::Key, super::receiver::Sample)> {
+        let age = Duration::from_millis(elapsed.saturating_add(self.age_millis));
+        if age >= super::receiver::TTL {
+            return None;
+        }
+        let sample = super::receiver::Sample {
+            selected: self.selected,
+            remote: self.remote,
+            count: self.count,
+            seen: now.checked_sub(age)?,
+        };
+        sample.valid().then_some((self.key, sample))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
@@ -232,29 +252,16 @@ impl Snapshot {
             self.deliveries.len() <= super::receiver::LIMIT,
             "too many receiver histories"
         );
-        for saved in self.deliveries {
-            let age = Duration::from_millis(elapsed.saturating_add(saved.age_millis));
-            if age >= super::receiver::TTL {
-                continue;
-            }
-            let Some(seen) = now.checked_sub(age) else {
-                continue;
-            };
-            let sample = super::receiver::Sample {
-                selected: saved.selected,
-                remote: saved.remote,
-                count: saved.count,
-                seen,
-            };
-            if sample.valid() {
-                ensure!(
-                    Arc::make_mut(&mut book.receivers)
-                        .samples
-                        .insert(saved.key, sample)
-                        .is_none(),
-                    "duplicate receiver history in checkpoint"
-                );
-            }
+        let deliveries = &mut Arc::make_mut(&mut book.receivers).samples;
+        for (key, sample) in self
+            .deliveries
+            .into_iter()
+            .filter_map(|saved| saved.restore(now, elapsed))
+        {
+            ensure!(
+                deliveries.insert(key, sample).is_none(),
+                "duplicate receiver history in checkpoint"
+            );
         }
         Ok(book)
     }

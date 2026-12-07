@@ -1602,20 +1602,20 @@ impl Scheduler {
             .clone();
         let learned = servers
             .iter()
-            .filter_map(|(&peer, details)| {
-                (details.capabilities.native_platform == Some(platform)
-                    && details.native_headroom() != 0)
-                    .then(|| {
-                        (
-                            peer,
-                            book.predict(
-                                placement::WorkerScope { peer, platform },
-                                class,
-                                &details.capabilities.native_placement,
-                                now,
-                            ),
-                        )
-                    })
+            .filter(|(_, details)| {
+                details.capabilities.native_platform == Some(platform)
+                    && details.native_headroom() != 0
+            })
+            .map(|(&peer, details)| {
+                (
+                    peer,
+                    book.predict(
+                        placement::WorkerScope { peer, platform },
+                        class,
+                        &details.capabilities.native_placement,
+                        now,
+                    ),
+                )
             })
             .collect();
         let remote_fraction = assignment.recompute.map_or_else(
@@ -2513,7 +2513,9 @@ impl SchedulerIncoming for Scheduler {
                     ))
                 })
                 .collect::<Vec<_>>();
-            (source.server_nonce.clone(), candidates)
+            let nonce = source.server_nonce.clone();
+            drop(servers);
+            (nonce, candidates)
         };
         // The receiver checks the exact closure and physical admission.
         let mut ranked = candidates
@@ -2545,10 +2547,12 @@ impl SchedulerIncoming for Scheduler {
         }) {
             return Ok(None);
         }
-        Ok(ranked.into_iter().find_map(|(_, id, nonce)| {
+        let selected = ranked.into_iter().find_map(|(_, id, nonce)| {
             let current = servers.get(&id)?;
             (current.server_nonce == nonce && current.replica_available(total)).then_some(id)
-        }))
+        });
+        drop(servers);
+        Ok(selected)
     }
 
     fn native_blob_sources(
