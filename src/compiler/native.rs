@@ -869,6 +869,25 @@ impl NativeCompilerClient {
         .await?
     }
 
+    async fn prepare_worker_arguments(
+        &self,
+        mut plan: CompilerPlan,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<CompilerPlan> {
+        if !plan.rust_response_required() {
+            return Ok(plan);
+        }
+        let admission = self.acquire_preparation().await?;
+        let plan = admission
+            .scope(super::preparation::blocking(pool, move || {
+                plan.compact_rust_arguments()?;
+                Ok::<_, anyhow::Error>(plan)
+            }))
+            .await??;
+        drop(admission);
+        Ok(plan)
+    }
+
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
@@ -883,20 +902,7 @@ impl NativeCompilerClient {
                 crate::build_runtime::provenance::FrontendEvidence::default()
             }
         });
-        let plan = if plan.rust_response_required() {
-            let admission = self.acquire_preparation().await?;
-            let plan = admission
-                .scope(super::preparation::blocking(pool, move || {
-                    let mut plan = plan;
-                    plan.compact_rust_arguments()?;
-                    Ok::<_, anyhow::Error>(plan)
-                }))
-                .await??;
-            drop(admission);
-            plan
-        } else {
-            plan
-        };
+        let plan = self.prepare_worker_arguments(plan, pool).await?;
         let fingerprint = plan.spec.action_request()?.action_fingerprint()?;
         let key = fingerprint.key()?;
         crate::server::activity::key_evidence(

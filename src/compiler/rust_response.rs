@@ -73,7 +73,7 @@ pub(super) struct PreparedArguments<'a> {
     directory: Option<tempfile::TempDir>,
 }
 
-impl<'a> PreparedArguments<'a> {
+impl PreparedArguments<'_> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn into_owned(self) -> PreparedArguments<'static> {
         PreparedArguments {
