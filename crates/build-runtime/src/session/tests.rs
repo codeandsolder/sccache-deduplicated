@@ -3208,6 +3208,10 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one leased seed must survive head replacement and verify the successor and incompatible identity"
+)]
 fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let service = service(directory.path())?;
@@ -3281,7 +3285,7 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
         .incremental_announcement()?
         .context("missing replica announcement")?;
     assert_eq!(replica.successor.tree, id);
-    assert!(replica.predecessors.is_empty());
+    assert_eq!(replica.predecessors, Vec::new());
 
     assert_eq!(
         receiver
@@ -3424,6 +3428,10 @@ fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<
 
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same durable outbox and worker stores span offline delivery and scheduler restart"
+)]
 fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Result<()> {
     use crate::IncrementalIdentity;
     let directory = tempfile::tempdir()?;
