@@ -232,14 +232,7 @@ if [[ $security == *name=rootless* ]]; then
     echo 'Rootful Docker is required by the managed shared daemon' >&2
     exit 69
 fi
-[[ $(docker image inspect --format '{{.Id}}' "$image") == "$image" ]] || {
-    echo 'Runtime image ID mismatch' >&2
-    exit 65
-}
-[[ $(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.version"}}' "$image") == 1 ]] || {
-    echo 'Incompatible runtime image' >&2
-    exit 65
-}
+profile_key=$("$profile_tool" image-key "$image")
 [[ -S /run/sccache-shared/sccache.sock ]] || {
     echo 'Managed shared sccache socket is unavailable' >&2
     exit 69
@@ -258,9 +251,6 @@ mounts+=(--mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,read
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
-profile_key=$(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request"}}' "$image")
-if [[ $profile_key == '<no value>' ]]; then profile_key=; fi
-[[ -z $profile_key || $profile_key =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid runtime profile label' >&2; exit 65; }
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
 # This container runs exactly one top-level managed Cargo invocation, so

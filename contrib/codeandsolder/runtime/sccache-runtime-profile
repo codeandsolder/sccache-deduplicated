@@ -16,6 +16,7 @@ Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile register BASE_IMAGE_ID MANIFEST IMAGE_ID CATALOG_DIR
        sccache-runtime-profile select BASE_IMAGE_ID MANIFEST CATALOG_DIR
        sccache-runtime-profile verify IMAGE_ID MANIFEST
+       sccache-runtime-profile image-key IMAGE_ID
 EOF
     exit 64
 }
@@ -45,13 +46,36 @@ request_key() {
     printf '%s\n' "$1" | sha256sum | cut -d ' ' -f1
 }
 image_field() { docker image inspect --format "$2" "$1"; }
-label() { image_field "$1" "{{index .Config.Labels \"org.codeandsolder.sccache-runtime.$2\"}}"; }
-verify_image() {
-    local image=$1 key=$2 base=${3:-} actual_base
+# Inspect the immutable ID and all relevant labels in a single engine call.
+# JSON-encoded fields keep newlines and delimiters inside labels unambiguous.
+inspect_runtime_image() {
+    local image=$1 metadata key base
+    local -a fields
     valid_image "$image"
-    [[ $(image_field "$image" '{{.Id}}') == "$image" ]] || fail "Runtime profile is not resident: $image"
-    [[ $(label "$image" version) == 1 && $(label "$image" profile-request) == "$key" ]] || fail "Runtime profile does not match package request $key: $image"
-    actual_base=$(label "$image" profile-base)
+    metadata=$(image_field "$image" '{{json .Id}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.version")}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request")}}{{"\n"}}{{json (index .Config.Labels "org.codeandsolder.sccache-runtime.profile-base")}}') ||
+        fail "Runtime profile is not resident: $image"
+    mapfile -t fields <<< "$metadata"
+    [[ ${#fields[@]} == 4 && ${fields[0]} == "\"$image\"" ]] || fail "Runtime image ID mismatch: $image"
+    [[ ${fields[1]} == '"1"' ]] || fail "Incompatible runtime image: $image"
+    case ${fields[2]} in
+        null|'""') key= ;;
+        *)
+            [[ ${fields[2]} =~ ^\"[0-9a-f]{64}\"$ ]] || fail "Invalid runtime profile label: $image"
+            key=${fields[2]:1:-1} ;;
+    esac
+    case ${fields[3]} in
+        null|'""') base= ;;
+        *)
+            [[ ${fields[3]} =~ ^\"sha256:[0-9a-f]{64}\"$ ]] || fail "Invalid runtime profile base: $image"
+            base=${fields[3]:1:-1} ;;
+    esac
+    printf '%s|%s\n' "$key" "$base"
+}
+verify_image() {
+    local image=$1 key=$2 base=${3:-} actual actual_base
+    actual=$(inspect_runtime_image "$image")
+    [[ ${actual%%|*} == "$key" ]] || fail "Runtime profile does not match package request $key: $image"
+    actual_base=${actual#*|}
     valid_image "$actual_base"
     [[ -z $base || $actual_base == "$base" ]] || fail "Runtime profile was built for a different base: $actual_base"
 }
@@ -105,7 +129,7 @@ register_image() (
 build_image() (
     local base=$1 manifest=$2 request key scratch here base_tag tag image name digest url
     valid_image "$base"
-    [[ $(image_field "$base" '{{.Id}}') == "$base" && $(label "$base" version) == 1 ]] || fail "Base runtime is not resident or compatible: $base"
+    inspect_runtime_image "$base" >/dev/null
     request=$(normalize "$manifest")
     [[ -n $request ]] || fail 'Empty package requests use the base image directly'
     key=$(request_key "$request")
@@ -255,6 +279,7 @@ case ${1:-} in
     register) [[ $# == 5 ]] || usage; register_image "$2" "$3" "$4" "$5" ;;
     build) [[ $# == 3 ]] || usage; build_image "$2" "$3" ;;
     provision) [[ $# -ge 4 ]] || usage; provision_images "${@:2}" ;;
+    image-key) [[ $# == 2 ]] || usage; metadata=$(inspect_runtime_image "$2"); printf '%s\n' "${metadata%%|*}" ;;
     verify)
         [[ $# == 3 ]] || usage
         valid_image "$2"
