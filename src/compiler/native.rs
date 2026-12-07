@@ -2592,6 +2592,28 @@ fn report_source_reuse(invocation: &NativePreparation) {
     debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
 }
 
+fn record_compiler_stage(
+    result: &NativeBuildResult,
+    executed_key: crate::build_runtime::ActionKey,
+    mode: ActionMode,
+    direct_link: bool,
+    stage_start: Instant,
+) -> crate::protocol::NativeCompileReport {
+    use crate::protocol::{NativeCompileReport, NativeStage};
+    crate::server::activity::native_stage(NativeCompileReport {
+        key: executed_key,
+        mode,
+        source: result.source,
+        stage: if direct_link {
+            NativeStage::Link
+        } else {
+            NativeStage::Compile
+        },
+        successful: result.output.status.success(),
+        duration: stage_start.elapsed(),
+    })
+}
+
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2600,7 +2622,6 @@ pub(super) async fn compile(
     identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
-    use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
     let physical_replay = compilation.native_physical_replay();
@@ -2683,18 +2704,13 @@ pub(super) async fn compile(
             .await;
         }
         let (result, executed_key) = result?;
-        reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key: executed_key,
+        reports.push(record_compiler_stage(
+            &result,
+            executed_key,
             mode,
-            source: result.source,
-            stage: if direct_link {
-                NativeStage::Link
-            } else {
-                NativeStage::Compile
-            },
-            successful: result.output.status.success(),
-            duration: stage_start.elapsed(),
-        }));
+            direct_link,
+            stage_start,
+        ));
         result
     };
     report_source_reuse(&invocation);
