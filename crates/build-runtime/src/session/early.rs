@@ -161,10 +161,9 @@ impl NativeSessions {
         self.renew_retention(group, owner)?;
         let session = self.get(action)?;
         let (receipt, lease) = loop {
-            let (mut changes, deadline) = {
+            let mut changes = {
                 let mut state = Self::lock(&session)?;
                 self.authorize_origin(&mut state, owner)?;
-                let deadline = state.expires;
                 let Phase::Pending(pending) = &mut state.phase else {
                     return Ok(None);
                 };
@@ -185,14 +184,13 @@ impl NativeSessions {
                 }
                 let subscription = pending.early.subscribe();
                 drop(state);
-                (subscription, deadline)
+                subscription
             };
-            // PendingAction owns the sender: fail, close and expiry drop it.
-            // Negotiated completion explicitly wakes the observer as well.
-            if !matches!(
-                tokio::time::timeout_at(deadline.into(), changes.changed()).await,
-                Ok(Ok(()))
-            ) {
+            // The reaper transitions expired actions to Failed and drops the
+            // sender, just like explicit failure or close. A snapshot of the
+            // lease deadline would prematurely stop observing renewed actions.
+            // HTTP cancellation and the caller deadline bound the request.
+            if changes.changed().await.is_err() {
                 return Ok(None);
             }
         };
