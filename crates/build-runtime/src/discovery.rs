@@ -1468,7 +1468,7 @@ impl Observations<'_> {
         }
     }
 
-    fn observe_cwd(&mut self) {
+    const fn observe_cwd(&mut self) {
         if let Some(witness) = &mut self.paths.probe_witness {
             witness.observe_cwd();
         }
