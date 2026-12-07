@@ -135,6 +135,8 @@ pub use owner_results::{
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
+pub use coordinator::FlightObservation;
+#[cfg(all(unix, feature = "store"))]
 mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{

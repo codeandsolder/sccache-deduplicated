@@ -411,6 +411,7 @@ struct Session {
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
     admission_owner: Option<crate::PeerId>,
+    admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
     replica_offered: bool,
     allocating: Option<Arc<AllocationIntent>>,
@@ -786,6 +787,7 @@ impl NativeSessions {
                 hit_action,
                 capacity: Some(capacity),
                 admission_owner,
+                admission_wait: None,
                 recompute_identity: None,
                 replica_offered: false,
                 allocating: None,
@@ -855,6 +857,8 @@ impl NativeSessions {
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
+                        && !(matches!(state.phase, Phase::Admitting(Some(_)))
+                            && state.admission_wait.is_some())
                     {
                         state.capacity.take();
                         expired.push(std::mem::replace(&mut state.phase, Phase::Failed));

@@ -98,7 +98,7 @@ newer queue state. Revocation subscriptions carry authoritative registry
 changes over the mesh and fail closed if their owning connection is lost.
 Control messages up to 16 MiB use bounded 64 KiB fragments; the heartbeat
 lane is independent of data fragments. The client
-resubscribes to the current job phase, publication state or input demand after
+resubscribes to the exact producer incarnation, current job phase, publication state or input demand after
 reconnection, without issuing recurring status requests. Worker delegation
 authorization waits for the exact allocation to commit, using a cancellable
 subscription bound to the immutable execution declaration. Worker job-state

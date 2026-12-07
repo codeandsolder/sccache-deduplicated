@@ -2116,7 +2116,7 @@ impl DirectUploadFixture<'_> {
         else {
             anyhow::bail!("expected compilation");
         };
-        assert_eq!(
+        assert!(matches!(
             client.admit(
                 Some(waiter),
                 &spec,
@@ -2124,9 +2124,9 @@ impl DirectUploadFixture<'_> {
                 &BTreeMap::new()
             )?,
             NativeAdmission::InFlight {
-                producer: Some(producer)
-            }
-        );
+                producer: Some(observed), ..
+            } if observed == producer
+        ));
         let mut wrong_spec = spec.clone();
         wrong_spec.command.arguments.push(b"changed".to_vec());
         assert!(client.schedule(ticket, wrong_spec).is_err());

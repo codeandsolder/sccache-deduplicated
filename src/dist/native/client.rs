@@ -883,7 +883,10 @@ impl NativeCacheClient {
                         manifest,
                     });
                 }
-                NativeAdmission::InFlight { producer } => {
+                NativeAdmission::InFlight {
+                    producer,
+                    generation,
+                } => {
                     self.check_action()?;
                     let producer = producer.filter(|producer| {
                         trace.is_none_or(|own| own.trace_id != producer.trace_id)
@@ -893,9 +896,9 @@ impl NativeCacheClient {
                         waiting = Some(producer);
                     }
                     // No speculative duplicate compilation.
-                    self.action_sleep(
-                        Duration::from_millis(50)
-                            .min(policy.timeout.saturating_sub(start.elapsed())),
+                    reservation.wait_for_producer(
+                        generation,
+                        policy.timeout.saturating_sub(start.elapsed()),
                     )?;
                 }
                 NativeAdmission::MissingInputs { trees } => {

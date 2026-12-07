@@ -438,7 +438,7 @@ impl NativeCacheClient {
     pub fn verify_execution(&self, ticket: Ticket, spec: &ExecutionSpec) -> Result<()> {
         crate::http_client::io_runtime()?.block_on(self.await_delegation(
             ticket,
-            &spec,
+            spec,
             self.timeout,
         ))
     }

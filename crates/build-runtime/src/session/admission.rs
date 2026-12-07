@@ -52,10 +52,31 @@ impl Claim {
         state.hit_action = hit_action;
         state.recompute_identity = recompute_identity;
         state.expires = Instant::now() + self.idle_timeout;
+        state.admission_wait = None;
         state.phase = phase;
         state.changes.send_replace(());
         drop(state);
         Ok(())
+    }
+    fn observe(&self, observation: crate::FlightObservation) -> Result<()> {
+        let mut state = NativeSessions::lock(&self.session)?;
+        ensure!(
+            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
+            NativeLeaseRejected::Expired
+        );
+        state.admission_wait = Some(observation);
+        drop(state);
+        Ok(())
+    }
+
+    fn observation(&self) -> Result<crate::FlightObservation> {
+        let state = NativeSessions::lock(&self.session)?;
+        let observation = state
+            .admission_wait
+            .clone()
+            .ok_or(NativeLeaseRejected::Expired);
+        drop(state);
+        Ok(observation?)
     }
 }
 
@@ -65,6 +86,9 @@ impl Drop for Claim {
             && let Phase::Admitting(attempt) = &mut state.phase
         {
             attempt.take();
+            if state.admission_wait.is_some() {
+                state.expires = Instant::now() + self.idle_timeout;
+            }
         }
     }
 }
@@ -111,6 +135,7 @@ impl NativeSessions {
         &self,
         ticket: Ticket,
         owner: crate::PeerId,
+        generation: Option<Ticket>,
     ) -> Result<(Claim, oneshot::Receiver<()>)> {
         let session = self.get(ticket)?;
         let (sender, cancelled) = oneshot::channel();
@@ -121,11 +146,23 @@ impl NativeSessions {
                 NativeLeaseRejected::Unauthorized
             );
             ensure!(state.expires > Instant::now(), NativeLeaseRejected::Expired);
+            if let Some(generation) = generation {
+                ensure!(
+                    state
+                        .admission_wait
+                        .as_ref()
+                        .is_some_and(|observation| observation.generation == generation),
+                    "admission producer generation differs"
+                );
+            }
             let Phase::Admitting(attempt) = &mut state.phase else {
                 bail!("native admission ticket already used");
             };
             ensure!(attempt.is_none(), NativeServiceBusy);
             *attempt = Some(sender);
+            if generation.is_none() {
+                state.admission_wait = None;
+            }
             state.expires = self.deadline();
         }
         Ok((
@@ -152,7 +189,7 @@ impl NativeSessions {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<AdmissionDecision> {
-        let (claim, cancelled) = self.claim_admission(ticket, owner)?;
+        let (claim, cancelled) = self.claim_admission(ticket, owner, None)?;
         let result = tokio::select! {
             biased;
             _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
@@ -160,6 +197,29 @@ impl NativeSessions {
         };
         self.admission_counters
             .record(result.as_ref().map(AdmissionDecision::reason));
+        result
+    }
+
+    /// Wait for the exact producer recorded by this authenticated admission.
+    /// The connection owns the bounded admission slot while waiting; loss of
+    /// that connection releases the claim, leaving only the ordinary idle
+    /// lease for resubscription. This does not keep the producer alive.
+    /// # Errors
+    /// Expired, mismatched, busy or unauthorized admission.
+    pub async fn wait_admission(
+        &self,
+        owner: crate::PeerId,
+        watch: crate::wire::AdmissionWatch,
+    ) -> Result<()> {
+        let (claim, cancelled) =
+            self.claim_admission(watch.ticket, owner, Some(watch.generation))?;
+        let observation = claim.observation()?;
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
+            () = observation.released() => Ok(()),
+        };
+        drop(claim);
         result
     }
 
@@ -174,11 +234,14 @@ impl NativeSessions {
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
         let (reply, reason, owner) = match self.results.admit(trace, fingerprint, mode).await? {
-            OwnerAdmission::InFlight(producer) => (
-                NativeAdmission::InFlight { producer },
-                AdmissionReason::InFlight,
-                None,
-            ),
+            OwnerAdmission::InFlight(observation) => {
+                let reply = NativeAdmission::InFlight {
+                    generation: observation.generation,
+                    producer: observation.trace,
+                };
+                claim.observe(observation)?;
+                (reply, AdmissionReason::InFlight, None)
+            }
             OwnerAdmission::Hit(lease) => {
                 // Owner discovery already verified the full immutable
                 // manifest and its closure. Only the request's contract and
@@ -300,7 +363,7 @@ impl NativeSessions {
             ticket != reservation.comparison.ticket,
             "alternate must own a distinct ticket"
         );
-        let (claim, cancelled) = self.claim_admission(ticket, requester)?;
+        let (claim, cancelled) = self.claim_admission(ticket, requester, None)?;
         tokio::select! {
             biased;
             _ = cancelled => Err(NativeLeaseRejected::Expired.into()),

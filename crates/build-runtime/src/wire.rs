@@ -323,6 +323,7 @@ pub enum NativeAdmission {
         manifest: ResultManifest,
     },
     InFlight {
+        generation: Ticket,
         producer: Option<TraceContext>,
     },
     MissingInputs {
@@ -1027,6 +1028,13 @@ pub const MESH_WATCH_JOB: u16 = 1;
 pub const MESH_WATCH_PUBLICATION: u16 = 2;
 pub const MESH_WATCH_RECEIPTS: u16 = 10;
 pub const MESH_WATCH_DELEGATION: u16 = 11;
+pub const MESH_WATCH_ADMISSION: u16 = 12;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AdmissionWatch {
+    pub ticket: Ticket,
+    pub generation: Ticket,
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct DelegationWatch {

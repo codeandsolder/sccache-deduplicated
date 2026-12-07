@@ -730,7 +730,7 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     };
     service.verify_execution(ticket, worker, &first)?;
     assert!(service.verify_execution(ticket, worker, &second).is_err());
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             second.clone(),
@@ -738,8 +738,8 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
             ActionMode::Reuse,
             BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let output = manifest(b"object");
     let blob = output.outputs["obj"].test_file_blob();
     service.begin(ticket, worker, output.clone())?;
@@ -843,7 +843,7 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     else {
         bail!("expected compilation");
     };
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             request()?,
@@ -851,8 +851,8 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
             ActionMode::Reuse,
             std::collections::BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let output = manifest(b"object");
     let blob = output.outputs["obj"].test_file_blob();
     assert!(service.begin(ticket, other_worker, output.clone()).is_err());
@@ -2194,7 +2194,7 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     else {
         bail!("expected refresh");
     };
-    assert_eq!(
+    assert!(matches!(
         service.admit(
             None,
             request()?,
@@ -2202,8 +2202,8 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
             ActionMode::Refresh,
             std::collections::BTreeMap::new()
         )?,
-        NativeAdmission::InFlight { producer: None }
-    );
+        NativeAdmission::InFlight { producer: None, .. }
+    ));
     let NativeAdmission::Hit {
         ticket: reader,
         manifest: current,
@@ -3301,6 +3301,99 @@ async fn delegation_watch_resolves_only_after_assignment_commit() -> Result<()> 
         );
         service.close(ticket, Publisher::Client)?;
     }
+    drop(service);
+    Ok(())
+}
+
+async fn observe_producer(
+    service: &TestService,
+    ticket: Ticket,
+    owner: crate::PeerId,
+) -> Result<crate::wire::AdmissionWatch> {
+    let reply = service
+        .sessions
+        .admit(
+            ticket,
+            owner,
+            None,
+            request()?,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )
+        .await?
+        .into_reply();
+    let NativeAdmission::InFlight { generation, .. } = reply else {
+        bail!("expected an existing producer");
+    };
+    Ok(crate::wire::AdmissionWatch { ticket, generation })
+}
+
+#[tokio::test]
+async fn admission_watch_survives_idle_expiry_and_observes_exact_producer() -> Result<()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(3);
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket: producer } =
+        service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected compilation");
+    };
+    let waiter = service.open_admission(owner)?;
+    let watch = observe_producer(&service, waiter, owner).await?;
+    assert!(service.wait_admission(test_peer(4), watch).await.is_err());
+    let mut waiting = Box::pin(service.wait_admission(owner, watch));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    // Force the idle deadline past while the live watch owns admission.
+    NativeSessions::lock(&service.get(waiter)?)?.expires = Instant::now();
+    assert_eq!(service.reap()?, 0);
+    // Loss of the subscription gives the ticket a normal idle lease. The
+    // producer remains independent and a reconnect can observe it again.
+    drop(waiting);
+    let mut waiting = Box::pin(service.wait_admission(owner, watch));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.close(producer, Publisher::Client)?;
+    let NativeAdmission::Compile { ticket: successor } =
+        service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected successor compilation");
+    };
+    // The old wait must resolve even though this key is already compiling
+    // again, including a retry after the first response was lost.
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    tokio::time::timeout(Duration::from_secs(2), service.wait_admission(owner, watch)).await??;
+    let next = observe_producer(&service, waiter, owner).await?;
+    assert_ne!(watch.generation, next.generation);
+    assert!(service.wait_admission(owner, watch).await.is_err());
+    let mut waiting = Box::pin(service.wait_admission(owner, next));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    service.cancel_admission(waiter, owner)?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await?
+            .is_err()
+    );
+    assert_eq!(service.status(successor)?, NativeStatus::Compiling);
+    service.close(successor, Publisher::Client)?;
     drop(service);
     Ok(())
 }

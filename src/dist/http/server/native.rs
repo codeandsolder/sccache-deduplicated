@@ -526,7 +526,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 4],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 5],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -542,13 +542,46 @@ fn spawn_native_listener(
 fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 4]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 5]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
         register_receipt_watch(tls, sessions)?,
         register_delegation_watch(tls, sessions)?,
+        register_admission_watch(tls, sessions)?,
     ])
+}
+
+fn register_admission_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{AdmissionWatch, MESH_WATCH_ADMISSION};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_ADMISSION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Client,
+                    "admission requires client identity"
+                );
+                let watch: AdmissionWatch = sccache_cluster_identity::mesh::decode(&body)?;
+                let sessions = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?;
+                let result = sessions.wait_admission(peer.id, watch).await;
+                drop(sessions);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<NativeServiceBusy>())
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                }
+                result?;
+                sccache_cluster_identity::mesh::encode(&())
+            }
+        })
 }
 
 fn register_delegation_watch(
