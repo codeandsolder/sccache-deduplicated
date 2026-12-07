@@ -118,7 +118,7 @@ pub struct ScriptOutputs {
 
 impl ScriptOutputs {
     /// The generated directory is the only named artifact; stdout and
-    /// stderr use the ordinary ResultManifest diagnostic slots.
+    /// stderr use the ordinary `ResultManifest` diagnostic slots.
     pub const GENERATED: &'static str = "generated";
 
     /// Output declaration for isolated execution of the same script.

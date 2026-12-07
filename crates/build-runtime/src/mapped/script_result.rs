@@ -10,9 +10,10 @@ use crate::{Artifact, BlobRef, Checkpoint, ContentId, ResultManifest, ScriptComp
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, fs::File};
 
-/// Content and metadata of a completed script, using the ordinary result
-/// manifest and direct content readers. No additional cache or archive.
-/// A receiver must verify transferred bytes; a capture is not authorization
+/// Exact content and metadata of a completed script.
+///
+/// Uses the ordinary result manifest and direct content readers, without
+/// an additional cache or archive. A receiver must verify transferred bytes; a capture is not authorization
 /// to publish or reuse an action.
 pub struct PreparedScriptResult {
     manifest: ResultManifest,
@@ -200,9 +201,8 @@ mod tests {
         fs::write(root.path().join("stdout"), b"replacement")?;
         let prepared = completion.prepare_result(4096, &mut || Ok(()), |_, _| Ok(None))?;
         let manifest = prepared.manifest();
-        let tree = match &manifest.outputs[crate::ScriptOutputs::GENERATED] {
-            Artifact::Tree(tree) => tree,
-            _ => anyhow::bail!("generated output must retain exact metadata"),
+        let Artifact::Tree(tree) = &manifest.outputs[crate::ScriptOutputs::GENERATED] else {
+            anyhow::bail!("generated output must retain exact metadata");
         };
         assert_eq!(tree, &expected_tree);
         assert!(
@@ -223,8 +223,8 @@ mod tests {
         let input = expected_tree.id()?;
         let spec = ExecutionSpec {
             compiler_result: None,
-            working_inputs: Default::default(),
-            scratch: Default::default(),
+            working_inputs: std::collections::BTreeSet::new(),
+            scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"fixture"),
             root: ExecutionRoot {
                 id: input,
