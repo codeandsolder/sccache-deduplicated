@@ -10074,7 +10074,7 @@ impl AssemblerExecution<'_> {
         // scheduler's learned service time rather than its worker-wide prior.
         let remote_refresh = NativeBuildPolicy {
             mode: ActionMode::Refresh,
-            ..*policy
+            ..policy.clone()
         };
         for _ in 0..4 {
             let result = client.run_action(second, inputs, destinations, &remote_refresh)?;
