@@ -1,28 +1,14 @@
-//! Differential checks of the native metadata model against the pinned Cargo
-//! oracle. Cargo is executed only in tests, not in the native reader.
-use anyhow::{Context, Result, ensure};
-use sccache_rust_build::{Registries, WorkspaceSnapshot, workspace_metadata};
-use serde_json::Value;
+//! Workspace metadata is a consumer-facing graph, not a byte-for-byte copy of
+//! another frontend's incidental JSON layout.
+use anyhow::{Context, Result};
+use sccache_rust_build::{
+    PackageMetadata, Registries, WorkspaceMetadata, WorkspaceSnapshot, workspace_metadata,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
-
-fn cargo() -> Result<PathBuf> {
-    let output = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()?;
-    ensure!(output.status.success(), "locate pinned Cargo oracle");
-    let bin = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim()).join("bin");
-    let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
-    Ok(if real.is_file() {
-        real
-    } else {
-        bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX))
-    })
-}
 
 fn package(root: &Path, name: &str, body: &str) -> Result<()> {
     fs::create_dir_all(root.join("src"))?;
@@ -101,114 +87,211 @@ crate-type=['cdylib','rlib']
     Ok(())
 }
 
-fn normalize(value: &mut Value) -> Result<()> {
-    let packages = value
-        .get_mut("packages")
-        .and_then(Value::as_array_mut)
-        .context("packages")?;
-    let mut ids = BTreeMap::new();
-    for package in packages {
-        let id = package["id"].as_str().context("id")?.to_owned();
-        let name = package["name"].as_str().context("name")?.to_owned();
-        // Local IDs are opaque to Clippy; the native form always spells out
-        // package names, while Cargo abbreviates matching directory names.
-        ids.insert(id, name.clone());
-        package["id"] = Value::String(name);
-        let object = package.as_object_mut().context("package object")?;
-        object.remove("source_path");
-        object.remove("checksum");
-        for dependency in package["dependencies"]
-            .as_array_mut()
-            .context("dependencies")?
-        {
-            let object = dependency.as_object_mut().context("dependency object")?;
-            object.remove("source_path");
-            object.remove("git_reference");
-            if object.get("path").is_some_and(Value::is_null) {
-                object.remove("path");
-            }
-            if let Some(features) = object.get_mut("features").and_then(Value::as_array_mut) {
-                features.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
-        }
-        for target in package["targets"].as_array_mut().context("targets")? {
-            let object = target.as_object_mut().context("target object")?;
-            object.remove("source_path");
-            object.remove("harness");
-            if let Some(features) = object
-                .get_mut("required-features")
-                .and_then(Value::as_array_mut)
-            {
-                features.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            }
-            if object
-                .get("required-features")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-            {
-                object.remove("required-features");
-            }
-        }
+fn check_package_identity(metadata: &WorkspaceMetadata, root: &Path, default: &str) {
+    assert_eq!(metadata.workspace_root, root);
+    assert_eq!(metadata.target_directory, root.join("target"));
+    assert_eq!(metadata.build_directory, root.join("target"));
+    assert!(
+        metadata.resolve.is_none(),
+        "metadata must not resolve or fetch dependencies"
+    );
+    let packages = metadata
+        .packages
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(metadata.packages.len(), packages.len());
+    assert_eq!(
+        packages.keys().copied().collect::<Vec<_>>(),
+        ["a", "leaf", "root", "z"]
+    );
+    let mut ids = BTreeSet::new();
+    for (name, relative, version) in [
+        ("root", "", "1.0.0"),
+        ("a", "members/a", "1.0.0"),
+        ("z", "members/z", "1.0.0"),
+        ("leaf", "leaf", "0.0.0"),
+    ] {
+        let package = packages[name];
+        assert_eq!(package.version.to_string(), version);
+        assert_eq!(package.edition, "2024");
+        assert_eq!(
+            package.manifest_path.as_deref(),
+            Some(root.join(relative).join("Cargo.toml").as_path())
+        );
+        assert_eq!(package.source_path, Path::new("Cargo.toml"));
+        assert!(package.source.is_none());
+        assert!(
+            ids.insert(package.id.as_str()),
+            "duplicate package identity"
+        );
     }
-    for key in ["workspace_members", "workspace_default_members"] {
-        for member in value[key].as_array_mut().context("members")? {
-            *member = Value::String(
-                ids.get(member.as_str().context("member id")?)
-                    .context("known member id")?
-                    .clone(),
-            );
-        }
-    }
-    Ok(())
+    assert_eq!(metadata.workspace_members.len(), ids.len());
+    assert_eq!(
+        metadata
+            .workspace_members
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        ids
+    );
+    assert_eq!(
+        metadata.workspace_default_members,
+        [packages[default].id.clone()]
+    );
+    assert_eq!(
+        packages["a"].readme.as_deref(),
+        Some(Path::new("README.md"))
+    );
+    assert!(packages["leaf"].publish.as_ref().is_some_and(Vec::is_empty));
 }
 
-fn oracle(cwd: &Path, home: &Path) -> Result<Value> {
-    let output = Command::new(cargo()?)
-        .current_dir(cwd)
-        .env_clear()
-        .env("HOME", home)
-        .env("CARGO_HOME", home)
-        .args([
-            "metadata",
-            "--offline",
-            "--no-deps",
-            "--format-version",
-            "1",
-        ])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "Cargo oracle: {}",
-        String::from_utf8_lossy(&output.stderr)
+fn check_inherited_package(z: &PackageMetadata, root: &Path) {
+    assert_eq!(z.readme.as_deref(), Some(Path::new("../../README.txt")));
+    assert_eq!(z.license_file.as_deref(), Some(Path::new("../../LICENSE")));
+    assert_eq!(z.authors, ["A: B", "C"]);
+    assert_eq!(
+        z.keywords
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["two", "one"])
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    assert_eq!(z.categories, ["development-tools"]);
+    assert!(z.publish.as_ref().is_some_and(Vec::is_empty));
+    assert_eq!(
+        z.features,
+        BTreeMap::from([
+            ("use-it".to_owned(), vec!["optional-dep".to_owned()]),
+            ("activate".to_owned(), vec!["dep:hidden".to_owned()]),
+            (
+                "optional-dep".to_owned(),
+                vec!["dep:optional-dep".to_owned()]
+            ),
+        ])
+    );
+    let deps = z
+        .dependencies
+        .iter()
+        .map(|dep| (dep.rename.as_deref().unwrap_or(&dep.name), dep))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(z.dependencies.len(), deps.len());
+    assert_eq!(
+        deps.keys().copied().collect::<Vec<_>>(),
+        ["branch-dep", "hidden", "leaf", "optional-dep", "root"]
+    );
+    for (alias, name, relative, optional) in [
+        ("leaf", "leaf", "leaf", false),
+        ("root", "root", "", false),
+        ("optional-dep", "a", "members/a", true),
+        ("hidden", "a", "members/a", true),
+    ] {
+        let dep = deps[alias];
+        assert_eq!(dep.name, name);
+        assert_eq!(dep.path.as_deref(), Some(root.join(relative).as_path()));
+        assert_eq!(dep.optional, optional);
+        assert!(dep.source.is_none());
+        assert!(dep.uses_default_features);
+    }
+    let git = deps["branch-dep"];
+    assert_eq!(
+        git.source.as_deref(),
+        Some("git+https://example.invalid/repo?branch=feature/branch")
+    );
+    assert_eq!(
+        git.git_reference
+            .as_ref()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+        Some(("branch", "feature/branch"))
+    );
+    assert!(git.path.is_none() && !git.optional);
+}
+
+fn check_targets(z: &PackageMetadata, root: &Path) {
+    let targets = z
+        .targets
+        .iter()
+        .map(|target| (target.source_path.as_path(), target))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(z.targets.len(), targets.len());
+    assert_eq!(
+        targets.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            Path::new("src/lib.rs"),
+            Path::new("examples/sample.rs"),
+            Path::new("build.rs")
+        ])
+    );
+    let library = targets[Path::new("src/lib.rs")];
+    let kinds = BTreeSet::from(["rlib", "cdylib"]);
+    assert_eq!(
+        library
+            .kind
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        kinds
+    );
+    assert_eq!(
+        library
+            .crate_types
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        kinds
+    );
+    assert!(library.test && library.doctest && library.doc);
+    let example = targets[Path::new("examples/sample.rs")];
+    assert_eq!(example.kind, ["example"]);
+    assert_eq!(example.name, "sample");
+    assert_eq!(example.crate_types, ["bin"]);
+    let build = targets[Path::new("build.rs")];
+    assert_eq!(build.kind, ["custom-build"]);
+    assert_eq!(build.crate_types, ["bin"]);
+    for target in targets.values() {
+        assert_eq!(
+            target.src_path.as_deref(),
+            Some(root.join("members/z").join(&target.source_path).as_path())
+        );
+        assert_eq!(target.edition, "2024");
+    }
 }
 
 #[test]
-fn native_metadata_matches_pinned_workspace_oracle() -> Result<()> {
+fn native_metadata_preserves_workspace_graph_and_declared_package_behavior() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let home = root.join("home");
     fs::create_dir(&home)?;
     fixture(&root)?;
-    for cwd in [root.clone(), root.join("members/a"), root.join("members/z")] {
+    for (cwd, default) in [
+        (root.clone(), "a"),
+        (root.join("members/a"), "a"),
+        (root.join("members/z"), "z"),
+    ] {
         let snapshot = WorkspaceSnapshot::discover(None, &cwd, Some(&home), BTreeMap::new())?;
-        let mut native = serde_json::to_value(workspace_metadata(
+        let metadata = workspace_metadata(
             &snapshot.workspace,
             &root.join("target"),
             &Registries::default(),
             None,
-        )?)?;
-        let mut expected = oracle(&cwd, &home)?;
-        normalize(&mut native)?;
-        normalize(&mut expected)?;
-        assert_eq!(native, expected, "{}", cwd.display());
+        )?;
+        check_package_identity(&metadata, &root, default);
+        let z = metadata
+            .packages
+            .iter()
+            .find(|p| p.name == "z")
+            .context("missing package z")?;
+        check_inherited_package(z, &root);
+        check_targets(z, &root);
+        assert!(snapshot.inputs.validate()?);
+        // Metadata discovery depends on the presence of inherited documents.
         let files = snapshot.inputs.presence_files().collect::<BTreeSet<_>>();
-        assert!(
-            files.contains(root.join("README.txt").as_path())
-                || files.iter().any(|path| path.ends_with("README.txt"))
-        );
+        assert!(files.iter().any(|path| path.ends_with("README.txt")));
     }
+    let snapshot = WorkspaceSnapshot::discover(None, &root, Some(&home), BTreeMap::new())?;
+    fs::remove_file(root.join("README.txt"))?;
+    assert!(!snapshot.inputs.validate()?);
     Ok(())
 }
 

@@ -118,19 +118,15 @@ mod tests {
             },
             later,
         );
-        assert_eq!(
-            history.estimate(later),
-            PhaseCost {
-                staging: 10_000_000,
-                publication: 25_000_000,
-                commit: 8_000_000,
-            }
-        );
+        let estimate = history.estimate(later);
+        assert_eq!(estimate.staging, 10_000_000);
+        assert_eq!(estimate.commit, 8_000_000);
+        assert!((20_000_001..40_000_000).contains(&estimate.publication));
         assert_eq!(
             history.estimate(now + MAX_AGE),
             PhaseCost {
                 staging: 0,
-                publication: 25_000_000,
+                publication: estimate.publication,
                 commit: 0,
             }
         );

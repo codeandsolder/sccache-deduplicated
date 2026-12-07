@@ -1944,7 +1944,7 @@ fn verify_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> R
 
 fn report_compiler_phases(output: &std::process::Output) {
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if line.starts_with("compiler phase ") {
+        if line.starts_with("compiler phase ") || line.starts_with("compiler replay ") {
             eprintln!("{line}");
         }
     }
@@ -4293,6 +4293,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
             "opaque Rust lease relocation",
             native_rust_opaque_lease_relocation_contract,
         ),
+        (
+            "literal generated Rust input roots",
+            native_rust_literal_generated_root_contract,
+        ),
     ])
 }
 
@@ -5433,6 +5437,104 @@ fn compile_opaque_lease_consumer(
         action_report(&result)?,
         fs::read(directory.join("libconsumer.rmeta"))?,
     ))
+}
+
+/// A literal generated input must not make unrelated checkout and build
+/// lease names part of the link-plan or final executable identity.
+fn native_rust_literal_generated_root_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let target = fixture.root.join("literal-target");
+    let actual = target.join("debug/build/owner/real");
+    let generated = actual.with_file_name("out");
+    fs::create_dir_all(&actual)?;
+    symlink("real", &generated)?;
+    fs::write(actual.join("value.txt"), b"first")?;
+    let source = b"fn main() { print!(\"{}:{}\", env!(\"OUT_DIR\"), include_str!(concat!(env!(\"OUT_DIR\"), \"/value.txt\"))); }";
+    let compile = |name: &str| -> Result<_> {
+        let workspace = fixture.cwd.join(name);
+        let lease = fixture.root.join(format!("lease-{name}"));
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        let manifest = workspace.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            b"[package]\nname='literal_input'\nversion='0.1.0'\n",
+        )?;
+        let main = workspace.join("main.rs");
+        fs::write(&main, source)?;
+        // Exact link inputs preserve source metadata. Use the same caller
+        // metadata for these otherwise identical independent checkouts.
+        let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+        for path in [&manifest, &main] {
+            fs::File::open(path)?.set_times(times)?;
+        }
+        let result = fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--edition=2024",
+                "--crate-name=literal_input",
+                "--crate-type=bin",
+                "--emit=link,dep-info",
+                "--out-dir",
+                output.to_str().context("output path")?,
+                "main.rs",
+            ],
+            None,
+            |command| {
+                command
+                    .current_dir(&workspace)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_BUILD_BUILD_DIR", &lease)
+                    .env("CARGO_MANIFEST_DIR", &workspace)
+                    .env("CARGO_MANIFEST_PATH", &manifest)
+                    .env("OUT_DIR", &generated);
+            },
+        )?;
+        let executable = output.join("literal_input");
+        let executed = Command::new(&executable).output()?;
+        ensure!(
+            executed.status.success(),
+            "generated-input executable failed"
+        );
+        Ok((
+            action_reports(&result)?,
+            fs::read(executable)?,
+            executed.stdout,
+        ))
+    };
+    let (first, original, stdout) = compile("first")?;
+    assert_eq!(stdout, format!("{}:first", generated.display()).as_bytes());
+    assert!(first.iter().any(|(_, source)| source == "worker"));
+    let (second, restored, stdout) = compile("second")?;
+    assert_eq!(stdout, format!("{}:first", generated.display()).as_bytes());
+    assert_eq!(original, restored);
+    assert!(
+        second.iter().all(|(_, source)| source == "hit"),
+        "{second:?}"
+    );
+    assert_eq!(
+        first
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::BTreeSet<_>>(),
+        second
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::BTreeSet<_>>(),
+    );
+    fs::write(actual.join("value.txt"), b"changed")?;
+    let (changed, bytes, stdout) = compile("third")?;
+    assert_eq!(
+        stdout,
+        format!("{}:changed", generated.display()).as_bytes()
+    );
+    assert_ne!(original, bytes);
+    assert!(changed.iter().any(|(_, source)| source == "worker"));
+    Ok(())
 }
 
 /// A procedural macro observes the compiler's runtime libraries during
