@@ -61,13 +61,38 @@ struct CommandInputs {
     side_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     explicit_input_format: bool,
+    information_exit: bool,
     state: LibraryState,
+}
+
+/// Only identified GNU-compatible linkers have a known information-exit
+/// contract. In particular -v/-V may print a version and still link.
+#[derive(Clone, Copy, Default)]
+pub(super) enum InformationOptions {
+    #[default]
+    Unknown,
+    Bfd,
+    Gold,
+    Lld,
+}
+
+impl InformationOptions {
+    fn exits(self, option: &[u8]) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Bfd | Self::Lld => {
+                matches!(option, b"--version" | b"-version" | b"--help" | b"-help")
+            }
+            Self::Gold => matches!(option, b"--version" | b"--help" | b"-help"),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
     pub bfd: bool,
+    pub information: InformationOptions,
     pub coff: bool,
     pub coff_library_path: Vec<PathBuf>,
     pub native: bool,
@@ -321,10 +346,24 @@ impl CommandInputs {
                 return Ok(());
             }
         }
+        // A separate short-option operand can itself spell an information
+        // option. Do not match short prefixes against longer linker options.
+        if matches!(arg, b"-A" | b"-P" | b"-F" | b"-f" | b"-y") {
+            pending
+                .pop_front()
+                .context("missing linker option operand")?;
+            return Ok(());
+        }
         // Value-taking options that are not input files. Keep this
         // distinct from positional paths; an output might already exist.
         for (long, short) in [
             (b"--entry".as_slice(), Some(b"-e".as_slice())),
+            (b"--architecture", None),
+            (b"--audit", None),
+            (b"--depaudit", None),
+            (b"--filter", None),
+            (b"--auxiliary", None),
+            (b"--trace-symbol", None),
             (b"--undefined", Some(b"-u")),
             (b"--emulation", Some(b"-m")),
             (b"--oformat", None),
@@ -389,7 +428,7 @@ impl CommandInputs {
         Ok(true)
     }
 
-    fn parse(words: Vec<OsString>) -> Result<Self> {
+    fn parse(words: Vec<OsString>, information: InformationOptions) -> Result<Self> {
         let mut pending = VecDeque::from(words);
         let mut result = Self::default();
         let mut states = Vec::new();
@@ -400,6 +439,11 @@ impl CommandInputs {
                 result.operands.push(Operand::File(PathBuf::from(word)));
             } else if arg == b"--" {
                 end_options = true;
+            } else if information.exits(arg) {
+                // All earlier known option operands have been consumed.
+                // Keep possible outputs optional: e.g. LLD --reproduce
+                // can write its archive even for a version/help exit.
+                result.information_exit = true;
             } else if result.apply_state_option(arg, &mut states)? {
                 // State-only option; no file operand.
             } else if let Some(path) = value(arg, b"--rpath-link", None, &mut pending)?.or(value(
@@ -704,6 +748,7 @@ pub(super) struct LinkClosure {
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
+    pub information_exit: bool,
     pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
     // unchanged. Keep successful transitive lookup observations for
@@ -747,6 +792,7 @@ impl LinkClosure {
             && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
+            && self.information_exit == other.information_exit
             && self.needed == other.needed
     }
 
@@ -797,7 +843,7 @@ impl LinkClosure {
         physical: &dyn Fn(&Path) -> Result<PathBuf>,
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
-        let command = CommandInputs::parse(expanded)?;
+        let command = CommandInputs::parse(expanded, configuration.information)?;
         let paths = command.link_paths(cwd);
         let CommandInputs {
             search,
@@ -810,6 +856,7 @@ impl LinkClosure {
             side_outputs,
             allow_shlib_undefined,
             explicit_input_format,
+            information_exit,
             state,
         } = command;
         let primary_output = primary_output.unwrap_or_else(|| PathBuf::from("a.out"));
@@ -836,6 +883,7 @@ impl LinkClosure {
                     .chain(side_outputs)
                     .map(|path| cwd.join(path))
                     .collect(),
+                information_exit,
                 paths,
             },
             visited: BTreeSet::new(),
@@ -1535,21 +1583,78 @@ mod tests {
     }
 
     #[test]
+    fn linker_information_options_distinguish_operands_and_dialects() -> Result<()> {
+        for kind in [
+            InformationOptions::Bfd,
+            InformationOptions::Gold,
+            InformationOptions::Lld,
+        ] {
+            for args in [
+                &["--version"][..],
+                &["-L", "libs", "--help"],
+                &["-o", "program", "-Map", "map", "-help"],
+                &["-v", "--version"],
+            ] {
+                assert!(
+                    CommandInputs::parse(words(args), kind)?.information_exit,
+                    "{args:?}"
+                );
+            }
+            for args in [
+                &["-v"][..],
+                &["-V"],
+                &["-o", "--version"],
+                &["-Map", "--help"],
+                &["-L", "--version"],
+                &["--version-script", "--version"],
+                &["--audit", "--help"],
+                &["--filter", "--version"],
+                &["-f", "--version"],
+                &["-F", "--help"],
+                &["-flavor", "--version"],
+                &["--", "--version"],
+                &["--soname", "--version"],
+                &["-e", "--version"],
+                &["--version-script=--help"],
+            ] {
+                assert!(
+                    !CommandInputs::parse(words(args), kind)?.information_exit,
+                    "{args:?}"
+                );
+            }
+        }
+        for kind in [InformationOptions::Bfd, InformationOptions::Lld] {
+            assert!(CommandInputs::parse(words(&["-version"]), kind)?.information_exit);
+        }
+        assert!(
+            !CommandInputs::parse(words(&["-version"]), InformationOptions::Gold)?.information_exit
+        );
+        assert!(
+            !CommandInputs::parse(words(&["--version"]), InformationOptions::Unknown)?
+                .information_exit
+        );
+        Ok(())
+    }
+
+    #[test]
     fn static_state_and_exact_library_name() -> Result<()> {
-        let inputs = CommandInputs::parse(words(&[
-            "-L",
-            "a",
-            "--push-state",
-            "-Bstatic",
-            "-lfoo",
-            "--pop-state",
-            "-l:bar.so",
-            "-z",
-            "now",
-            "-o",
-            "ignored",
-            "object.o",
-        ]))?;
+        let inputs = CommandInputs::parse(
+            words(&[
+                "-L",
+                "a",
+                "--push-state",
+                "-Bstatic",
+                "-lfoo",
+                "--pop-state",
+                "-l:bar.so",
+                "-z",
+                "now",
+                "-o",
+                "ignored",
+                "object.o",
+            ]),
+            InformationOptions::Unknown,
+        )?;
         assert_eq!(inputs.search, [PathBuf::from("a")]);
         assert_eq!(
             inputs.operands,
