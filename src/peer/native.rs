@@ -73,7 +73,7 @@ pub struct NativeWorker {
     package_import: Option<PackageImportLimits>,
     package_service: Option<Arc<sccache::dist::http::PackageService>>,
     package_transfer: PackageTransportTracker,
-    owner_leases: OwnerLeases,
+    owner_leases: Arc<OwnerLeases>,
     tree_ingress: Arc<TreeIngress>,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
@@ -160,7 +160,7 @@ impl NativeWorker {
             package_import,
             package_service,
             package_transfer,
-            owner_leases,
+            owner_leases: Arc::new(owner_leases),
             tree_ingress,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
@@ -305,6 +305,7 @@ impl NativeWorker {
                 .as_deref()
                 .map(sccache::dist::http::PackageService::origin_access),
             transport: &self.package_transfer,
+            owner_leases: &self.owner_leases,
             execution_queue: queue,
             artifact_grace: &execution.artifact_grace,
         }

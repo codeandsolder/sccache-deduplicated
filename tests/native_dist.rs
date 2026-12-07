@@ -3991,6 +3991,72 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
+// Keep the expensive fleet and compiler installations alive between compatible
+// contracts, but give each stage an independent checkout and output directory.
+// These stages do not assert absolute cache counters or require a cold worker.
+type DirectCompilerStage = (&'static str, fn(&DirectCompilerFixture<'_>) -> Result<()>);
+
+fn direct_compiler_stages(stages: &[DirectCompilerStage]) -> Result<()> {
+    let setup = Instant::now();
+    direct_compiler_fixture(None, |fixture| {
+        eprintln!("shared compiler fleet setup: {:.2?}", setup.elapsed());
+        for (name, stage) in stages {
+            let start = Instant::now();
+            let sources = tempfile::Builder::new()
+                .prefix(".native-driver-sources-")
+                .tempdir_in(std::env::current_dir()?)?;
+            let cwd = sources.path().canonicalize()?;
+            let stage_fixture = DirectCompilerFixture {
+                cwd: &cwd,
+                service: fixture.service,
+                root: fixture.root,
+                rustc: fixture.rustc.clone(),
+                direct: fixture.direct.clone(),
+            };
+            eprintln!("starting compiler contract: {name}");
+            let result =
+                stage(&stage_fixture).with_context(|| format!("compiler contract: {name}"));
+            eprintln!("compiler contract {name}: {:.2?}", start.elapsed());
+            result?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_assembler_dependency_contracts() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "compound assembler dependencies",
+            native_compound_assembler_dependencies,
+        ),
+        (
+            "conditional literal inputs",
+            native_assembler_conditional_literal_inputs,
+        ),
+        (
+            "inline assembler dependencies",
+            native_inline_assembler_literal_file_dependencies,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_driver_wrapper_contracts() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "wrapper executable chain",
+            native_driver_observes_wrapper_executable_chain,
+        ),
+        (
+            "script interpreter and environment",
+            native_script_driver_retains_interpreter_and_wrapper_environment,
+        ),
+    ])
+}
+
 fn build_extern_fixture(fixture: &DirectCompilerFixture<'_>, name: &str, value: u32) -> Result<()> {
     let cwd = fixture.cwd;
     let source = format!("{name}.rs");
@@ -4834,78 +4900,70 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
 
 /// Compound driver discovery must include literal assembler inputs with
 /// the actual assembler's include order, including preprocessed assembly.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_compound_assembler_dependencies() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        for dir in ["first", "second"] {
-            fs::create_dir(cwd.join(dir))?;
-            fs::write(
-                cwd.join(dir).join("nested.s"),
-                b".incbin \"payload\\040blob.bin\"\n",
-            )?;
-            fs::write(
-                cwd.join(dir).join("payload blob.bin"),
-                if dir == "first" { b"first!" } else { b"second" },
-            )?;
-        }
+fn native_compound_assembler_dependencies(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    for dir in ["first", "second"] {
+        fs::create_dir(cwd.join(dir))?;
         fs::write(
-            cwd.join("literal.s"),
-            b".section .rodata\n.include \"nested.s\"\n",
+            cwd.join(dir).join("nested.s"),
+            b".incbin \"payload\\040blob.bin\"\n",
         )?;
         fs::write(
-            cwd.join("expanded.S"),
-            b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+            cwd.join(dir).join("payload blob.bin"),
+            if dir == "first" { b"first!" } else { b"second" },
         )?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            for source in ["literal.s", "expanded.S"] {
-                fs::write(cwd.join("second/payload blob.bin"), b"second")?;
-                let args = [
-                    "-c",
-                    "-v",
-                    "-Isecond",
-                    "-Wa,-I,first",
-                    source,
-                    "-o",
-                    "payload.o",
-                ];
-                let first = fixture.run(compiler, &args, None)?;
-                let (key, _) = action_report(&first)?;
-                let bytes = fs::read(cwd.join("payload.o"))?;
-                assert!(bytes.windows(6).any(|window| window == b"second"));
-                fs::remove_file(cwd.join("payload.o"))?;
-                let hit = fixture.run(compiler, &args, None)?;
-                assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
-                assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
-                fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
-                let changed = fixture.run(compiler, &args, None)?;
-                assert_ne!(action_report(&changed)?.0, key);
-                assert!(
-                    fs::read(cwd.join("payload.o"))?
-                        .windows(6)
-                        .any(|window| window == b"edited")
-                );
-                fs::remove_file(cwd.join("payload.o"))?;
-            }
+    }
+    fs::write(
+        cwd.join("literal.s"),
+        b".section .rodata\n.include \"nested.s\"\n",
+    )?;
+    fs::write(
+        cwd.join("expanded.S"),
+        b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+    )?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for source in ["literal.s", "expanded.S"] {
+            fs::write(cwd.join("second/payload blob.bin"), b"second")?;
+            let args = [
+                "-c",
+                "-v",
+                "-Isecond",
+                "-Wa,-I,first",
+                source,
+                "-o",
+                "payload.o",
+            ];
+            let first = fixture.run(compiler, &args, None)?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(cwd.join("payload.o"))?;
+            assert!(bytes.windows(6).any(|window| window == b"second"));
+            fs::remove_file(cwd.join("payload.o"))?;
+            let hit = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+            assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
+            fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
+            let changed = fixture.run(compiler, &args, None)?;
+            assert_ne!(action_report(&changed)?.0, key);
+            assert!(
+                fs::read(cwd.join("payload.o"))?
+                    .windows(6)
+                    .any(|window| window == b"edited")
+            );
+            fs::remove_file(cwd.join("payload.o"))?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Inactive branches and unused macros may name nonexistent files. Only
 /// the actual assembler decides whether the file is needed.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_assembler_conditional_literal_inputs() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            if compiler.is_file() {
-                verify_conditional_assembly(fixture, compiler)?;
-            }
+fn native_assembler_conditional_literal_inputs(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        if compiler.is_file() {
+            verify_conditional_assembly(fixture, compiler)?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
@@ -4960,44 +5018,42 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        fs::write(
-            cwd.join("literal.c"),
-            br#"
+fn native_inline_assembler_literal_file_dependencies(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("literal.c"),
+        br#"
 #define PART "." "incbin " "\"payload.bin\""
 asm(".section .rodata\n" PART "\n.text");
 int value;
 "#,
-        )?;
-        fs::write(
-            cwd.join("literal.cc"),
-            br#"
+    )?;
+    fs::write(
+        cwd.join("literal.cc"),
+        br#"
 asm(R"raw(.section .rodata
 .incbin "payload.bin"
 .text)raw");
 int value;
 "#,
-        )?;
-        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
-            if !compiler.is_file() {
-                continue;
-            }
-            for source in ["literal.c", "literal.cc"] {
-                for verbose in [false, true] {
-                    let mut args = vec!["-c", source, "-o", "literal.o"];
-                    if verbose {
-                        args.push("-v");
-                    }
-                    verify_inline_payload(fixture, compiler, &args)?;
+    )?;
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        if !compiler.is_file() {
+            continue;
+        }
+        for source in ["literal.c", "literal.cc"] {
+            for verbose in [false, true] {
+                let mut args = vec!["-c", source, "-o", "literal.o"];
+                if verbose {
+                    args.push("-v");
                 }
+                verify_inline_payload(fixture, compiler, &args)?;
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn verify_inline_payload(
@@ -5344,15 +5400,14 @@ fn exact_driver_positional_language(
 
 /// A compiler wrapper can exec a different driver image without opening it.
 /// Preserve the wrapper's invoked alias and the selected executable chain.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_driver_observes_wrapper_executable_chain() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let gcc = Path::new("/usr/bin/gcc");
-        fs::write(
-            cwd.join("wrapper.c"),
-            br#"
+fn native_driver_observes_wrapper_executable_chain(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let gcc = Path::new("/usr/bin/gcc");
+    fs::write(
+        cwd.join("wrapper.c"),
+        br#"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -5368,66 +5423,63 @@ int main(int argc, char **argv) {
     return 127;
 }
 "#,
-        )?;
-        fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
-        let driver = cwd.join("sdk-gcc");
-        std::os::unix::fs::symlink("wrapper", &driver)?;
-        std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
-        fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
-        for (arguments, output) in [
-            (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
-            (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
-        ] {
-            let first = fixture.run(&driver, arguments, None)?;
-            let (key, _) = action_report(&first)?;
-            let bytes = fs::read(cwd.join(output))?;
-            fs::remove_file(cwd.join(output))?;
-            let hit = fixture.run(&driver, arguments, None)?;
-            assert_eq!(action_report(&hit)?, (key, "hit".into()));
-            assert_eq!(fs::read(cwd.join(output))?, bytes);
-        }
-        assert!(Command::new(cwd.join("wrapped")).status()?.success());
-        Ok(())
-    })
+    )?;
+    fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
+    let driver = cwd.join("sdk-gcc");
+    std::os::unix::fs::symlink("wrapper", &driver)?;
+    std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
+    fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
+    for (arguments, output) in [
+        (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
+        (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
+    ] {
+        let first = fixture.run(&driver, arguments, None)?;
+        let (key, _) = action_report(&first)?;
+        let bytes = fs::read(cwd.join(output))?;
+        fs::remove_file(cwd.join(output))?;
+        let hit = fixture.run(&driver, arguments, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join(output))?, bytes);
+    }
+    assert!(Command::new(cwd.join("wrapped")).status()?.success());
+    Ok(())
 }
 
 /// A script driver is an interpreter chain, and may consume arbitrary
 /// caller environment even if the underlying GCC ignores those variables.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_script_driver_retains_interpreter_and_wrapper_environment() -> Result<()> {
+fn native_script_driver_retains_interpreter_and_wrapper_environment(
+    fixture: &DirectCompilerFixture<'_>,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let driver = cwd.join("script-gcc");
-        fs::write(
+    let cwd = fixture.cwd;
+    let driver = cwd.join("script-gcc");
+    fs::write(
+        &driver,
+        b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+    )?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+    fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
+    let compile = |value: &str| {
+        fixture.run_configured(
             &driver,
-            b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
-        )?;
-        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
-        fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
-        let compile = |value: &str| {
-            fixture.run_configured(
-                &driver,
-                &["-c", "script.c", "-o", "script.o"],
-                None,
-                |command| {
-                    command.env("WRAPPER_VALUE", value);
-                },
-            )
-        };
-        let (first, _) = action_report(&compile("17")?)?;
-        let bytes = fs::read(cwd.join("script.o"))?;
-        fs::remove_file(cwd.join("script.o"))?;
-        assert_eq!(
-            action_report(&compile("17")?)?,
-            (first.clone(), "hit".into())
-        );
-        let (changed, _) = action_report(&compile("29")?)?;
-        assert_ne!(changed, first);
-        assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
-        Ok(())
-    })
+            &["-c", "script.c", "-o", "script.o"],
+            None,
+            |command| {
+                command.env("WRAPPER_VALUE", value);
+            },
+        )
+    };
+    let (first, _) = action_report(&compile("17")?)?;
+    let bytes = fs::read(cwd.join("script.o"))?;
+    fs::remove_file(cwd.join("script.o"))?;
+    assert_eq!(
+        action_report(&compile("17")?)?,
+        (first.clone(), "hit".into())
+    );
+    let (changed, _) = action_report(&compile("29")?)?;
+    assert_ne!(changed, first);
+    assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
+    Ok(())
 }
 
 /// Native actions must deliver the complete driver output contract, including

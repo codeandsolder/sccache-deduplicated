@@ -17,7 +17,7 @@ case "$tier" in
     ;;
   release)
     args+=(--tests)
-    filter='not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)'
+    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process)'
     ignored=all
     ;;
   *) exit 2 ;;
