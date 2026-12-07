@@ -23,6 +23,19 @@ pub(super) fn early_groups(
         .collect()
 }
 
+pub(super) fn resolve_groups(
+    tokens: std::collections::BTreeSet<Ticket>,
+    registry: Option<(&Registry, u32)>,
+) -> Result<BTreeMap<Ticket, std::sync::Arc<NativeResultSession>>> {
+    tokens
+        .into_iter()
+        .map(|token| {
+            let (registry, uid) = registry.context("retention registry unavailable")?;
+            Ok((token, registry.get(uid, token)?))
+        })
+        .collect()
+}
+
 pub struct NativeResultSession {
     client: NativeCacheClient,
     group: Ticket,

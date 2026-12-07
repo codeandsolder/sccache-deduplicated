@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use futures::{StreamExt as _, stream::FuturesUnordered};
 mod staged_file;
 use staged_file::{StageDirectories, StagedFile};
 
@@ -812,22 +813,12 @@ impl NativeCacheClient {
         let destinations = super::intermediate::Destinations::new(spec, destinations)?;
         let mut inputs = LocalInputs::new(spec, inputs)?;
         retained.extend(destinations.sessions());
-        let groups = retained
-            .into_iter()
-            .map(|token| {
-                let (registry, uid) = retention.context("retention registry unavailable")?;
-                Ok((token, registry.get(uid, token)?))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        inputs.enable_early(
-            spec,
-            &destinations,
-            &groups,
-            policy,
-            self.action
-                .as_ref()
-                .context("missing native action lifetime")?,
-        )?;
+        let groups = super::result_session::resolve_groups(retained, retention)?;
+        let action = self
+            .action
+            .as_ref()
+            .context("missing native action lifetime")?;
+        inputs.enable_early(spec, &destinations, &groups, policy, action)?;
         let selected = destinations.eager.keys().cloned().collect();
         let mut outcome = self.acquire_action_checked(spec, &mut inputs, selection, &selected)?;
         loop {
@@ -893,9 +884,7 @@ impl NativeCacheClient {
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let output = staged.install_action(
-                        self.action
-                            .as_ref()
-                            .context("missing native action lifetime")?,
+                        action,
                         &destinations,
                         &manifest,
                         policy.delivery_umask,
@@ -1238,7 +1227,6 @@ impl NativeCacheClient {
         // Start watches only once input demands are serviced. Each requested
         // output is independently authorized under the exact destination mount.
         // The synchronous input provider remains the sole IPC stream owner.
-        use futures::{StreamExt as _, stream::FuturesUnordered};
         let mut early = inputs
             .early_groups()
             .into_iter()
@@ -1266,10 +1254,10 @@ impl NativeCacheClient {
             match ready {
                 std::ops::ControlFlow::Break(result) => return Ok(result),
                 std::ops::ControlFlow::Continue(Some(Ok(Some(receipt)))) => {
-                    inputs.early_artifact(receipt)?
+                    inputs.early_artifact(receipt)?;
                 }
                 std::ops::ControlFlow::Continue(Some(Err(error))) => {
-                    debug!("early output unavailable: {error:#}")
+                    debug!("early output unavailable: {error:#}");
                 }
                 std::ops::ControlFlow::Continue(_) => {}
             }

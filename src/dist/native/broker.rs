@@ -202,6 +202,34 @@ struct ActionOffer<S> {
     early: BTreeMap<String, Ticket>,
 }
 
+fn validate_offer(
+    policy: &NativeNamespacePolicy,
+    spec: &ExecutionSpec,
+    trace: Option<crate::latency_trace::TraceContext>,
+    selected: &BTreeSet<String>,
+    early: &BTreeMap<String, Ticket>,
+) -> Result<()> {
+    ensure!(
+        trace.is_none_or(crate::latency_trace::TraceContext::valid),
+        "invalid namespace trace context"
+    );
+    ensure!(
+        selected.iter().all(|name| spec.outputs.contains_key(name)),
+        "undeclared selected result output"
+    );
+    ensure!(
+        spec.platform == policy.platform,
+        "native namespace platform mismatch"
+    );
+    ensure!(
+        early
+            .keys()
+            .all(|name| spec.early_outputs.contains(name) && !selected.contains(name)),
+        "invalid early intermediate request"
+    );
+    Ok(())
+}
+
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
@@ -217,28 +245,8 @@ fn serve_inner(
         retained,
         early,
     }: ActionOffer<ExecutionSpec> = receive(stream, policy.max_metadata_bytes)?;
-    ensure!(
-        trace.is_none_or(crate::latency_trace::TraceContext::valid),
-        "invalid namespace trace context"
-    );
-    ensure!(
-        selected.iter().all(|name| spec.outputs.contains_key(name)),
-        "undeclared selected result output"
-    );
-    ensure!(
-        spec.platform == policy.platform,
-        "native namespace platform mismatch"
-    );
-    let retained = retained
-        .into_iter()
-        .map(|token| Ok((token, registry.get(uid, token)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    ensure!(
-        early
-            .keys()
-            .all(|name| spec.early_outputs.contains(name) && !selected.contains(name)),
-        "invalid early intermediate request"
-    );
+    validate_offer(policy, &spec, trace, &selected, &early)?;
+    let retained = super::result_session::resolve_groups(retained, Some((registry, uid)))?;
     let early = super::result_session::early_groups(early, &retained)?;
     let build_policy = policy.build_policy(mode);
     let mut inputs = RemoteInputs {
@@ -472,18 +480,14 @@ pub async fn run_action(
     result
 }
 
-fn run_inner(
+fn send_offer(
     stream: &mut pipe::CallerStream<'_>,
-    policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
-    build_policy: &NativeBuildPolicy,
-    inputs: &LocalInputs<'_>,
-    destinations: &BTreeMap<String, PathBuf>,
-    mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
-) -> Result<NativeBuildResult> {
-    let limit = policy.max_metadata_bytes;
-    let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
-    let delivery_umask = crate::util::current_umask();
+    mode: ActionMode,
+    destinations: &super::intermediate::Destinations,
+    mut retained: BTreeSet<Ticket>,
+    limit: u64,
+) -> Result<()> {
     let selected = destinations.eager.keys().cloned().collect::<BTreeSet<_>>();
     retained.extend(destinations.sessions());
     send(
@@ -491,11 +495,33 @@ fn run_inner(
         &ActionOffer {
             trace: crate::server::activity::trace_context(),
             spec,
-            mode: build_policy.mode,
+            mode,
             selected,
             retained,
             early: destinations.early_sessions(spec),
         },
+        limit,
+    )
+}
+
+fn run_inner(
+    stream: &mut pipe::CallerStream<'_>,
+    policy: &NativeNamespacePolicy,
+    spec: &ExecutionSpec,
+    build_policy: &NativeBuildPolicy,
+    inputs: &LocalInputs<'_>,
+    destinations: &BTreeMap<String, PathBuf>,
+    retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+) -> Result<NativeBuildResult> {
+    let limit = policy.max_metadata_bytes;
+    let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
+    let delivery_umask = crate::util::current_umask();
+    send_offer(
+        stream,
+        spec,
+        build_policy.mode,
+        &destinations,
+        retained,
         limit,
     )?;
     let mut advertised = BTreeMap::<TreeId, BTreeMap<ContentId, u64>>::new();

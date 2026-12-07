@@ -464,8 +464,11 @@ where
                 // Observation has no mandatory completion transition. A
                 // disconnected watcher must release its lane immediately.
                 if class == AdmissionClass::Watch {
-                    let request = Request::new(peer, request, Arc::clone(&permit), class);
-                    let response = handler(state, request).await;
+                    let response = handler(
+                        state,
+                        Request::new(peer, request, Arc::clone(&permit), class),
+                    )
+                    .await;
                     return track_response(peer, permit, response);
                 }
                 let task_permit = Arc::clone(&permit);

@@ -1577,6 +1577,16 @@ impl<'a> Planner<'a> {
         );
     }
 
+    fn emit_kinds(&self, index: usize, metadata: bool) -> &'static str {
+        if metadata {
+            "dep-info,metadata"
+        } else if self.early_producers.contains(&index) {
+            "dep-info,metadata,link"
+        } else {
+            "dep-info,link"
+        }
+    }
+
     fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
@@ -1616,13 +1626,7 @@ impl<'a> Planner<'a> {
         }
         args.extend([
             "--emit".into(),
-            if metadata {
-                "dep-info,metadata".into()
-            } else if self.early_producers.contains(&index) {
-                "dep-info,metadata,link".into()
-            } else {
-                "dep-info,link".into()
-            },
+            self.emit_kinds(index, metadata).into(),
             "--error-format=json".into(),
             "--json=diagnostic-rendered-ansi,artifacts".into(),
             "-C".into(),
@@ -2781,14 +2785,11 @@ default-run = "shared"
         Ok(())
     }
 
-    #[test]
-    fn library_pipeline_releases_metadata_consumers_but_not_final_links() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
+    fn write_pipeline_workspace(root: &Path) -> Result<()> {
         for (dir, manifest, source, body) in [
             (
                 "",
-                "[workspace]\nmembers=['leaf','middle']\nresolver='3'\n[package]\nname='pipeline-bin'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmiddle={path='middle'}\n",
+                "[workspace]\nmembers=['leaf','middle']\ndefault-members=['.']\nresolver='3'\n[package]\nname='pipeline-bin'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmiddle={path='middle'}\n",
                 "main.rs",
                 "fn main() { assert_eq!(middle::value(), 42); }",
             ),
@@ -2810,6 +2811,14 @@ default-run = "shared"
             fs::write(directory.join("Cargo.toml"), manifest)?;
             fs::write(directory.join("src").join(source), body)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn library_pipeline_releases_metadata_consumers_but_not_final_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_pipeline_workspace(root)?;
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
         let toolchain = crate::CompilerIdentity::discover(Path::new("."), None, None)?

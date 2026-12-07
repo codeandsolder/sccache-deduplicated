@@ -1449,7 +1449,7 @@ fn enable_rust_artifact_messages(arguments: &mut Vec<Vec<u8>>) -> bool {
             b"--error-format" => format = iter.next().map(|(_, value)| value.as_slice()),
             b"--json" => json = iter.next().map(|(index, _)| (index, false)),
             value if value.starts_with(b"--error-format=") => {
-                format = value.strip_prefix(b"--error-format=")
+                format = value.strip_prefix(b"--error-format=");
             }
             value if value.starts_with(b"--json=") => json = Some((index, true)),
             _ => {}
