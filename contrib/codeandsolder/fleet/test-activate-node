@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Transaction fixture only. Kernel scheduling, real worker registration and
+# remote execution are covered by the Rust integration tests and live smoke.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp"/{etc/sccache,etc/sccache-dist,etc/systemd/system,usr-local/libexec/sccache-bin,var-lib/sccache-autoupdate,var-tmp,run/lock,shm,bin}
+cp /etc/{passwd,group,nsswitch.conf} "$tmp/etc/"
+if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$tmp/etc/"; fi
+sha=1111111111111111111111111111111111111111
+cat > "$tmp/usr-local/libexec/sccache-bin/sccache" <<'MOCK'
+#!/bin/bash
+set -eu
+state=/var/lib/mock-systemd
+case "$*" in
+    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 ;;
+    '--peer compose-node-config '*)
+        [[ "$*" == *' --delegate-compiler-cgroup'* ]]
+        printf 'fixture node config\n' ;;
+    '--peer validate-node-config '*) printf 'submission=true worker=true\n' ;;
+    '--peer node-status '*)
+        [[ -f "$state/active-sccache-local.service" && ! -f "$state/active-sccache-dist-worker.service" ]] ;;
+    '/usr/bin/gcc -c smoke.c -o smoke.o')
+        [[ -f /etc/systemd/system/sccache-fleet-rollout-drain ]]
+        [[ ${SCCACHE_NO_AUTO_START_SERVER:-} == 1 && ${SCCACHE_SERVER_UDS:-} == /run/sccache-shared/sccache.sock ]]
+        printf 'object\n' > smoke.o
+        source=worker
+        if [[ -f "$state/compiled" ]]; then
+            source=hit
+            if [[ -f "$state/bad-hit" ]]; then printf 'wrong object\n' > smoke.o; fi
+        fi
+        touch "$state/compiled"
+        printf '[INFO  sccache::native_action] native_action fixture %064d %s reuse Compile success\n' 0 "$source" >&2 ;;
+    *) echo "Unexpected binary invocation: $*" >&2; exit 1 ;;
+esac
+MOCK
+chmod 755 "$tmp/usr-local/libexec/sccache-bin/sccache"
+printf 'old updater\n' > "$tmp/usr-local/libexec/sccache-release-update"
+printf 'original submission\n' > "$tmp/etc/sccache/client-shared.toml"
+printf 'original worker\n' > "$tmp/etc/sccache-dist/server.conf"
+hash=$(sha256sum "$tmp/usr-local/libexec/sccache-bin/sccache" | cut -d ' ' -f1)
+jq -n --arg sha "$sha" --arg hash "$hash" '{schema:2,source_sha:$sha,binary_sha256:$hash}' > "$tmp/var-lib/sccache-autoupdate/release.json"
+cat > "$tmp/bin/systemctl" <<'MOCK'
+#!/bin/bash
+set -eu
+state=/var/lib/mock-systemd
+client=sccache-local.service
+worker=sccache-dist-worker.service
+case "$1" in
+    show)
+        unit=$5
+        case "$3" in
+            MainPID) if [[ -f "$state/active-$unit" ]]; then echo 123; else echo 0; fi ;;
+            ActiveState) if [[ -f "$state/active-$unit" ]]; then echo active; else echo inactive; fi ;;
+            User) if [[ "$unit" == "$worker" && -f "$state/nonroot" ]]; then echo scheduler; else echo root; fi ;;
+            ExecStart)
+                if [[ "$unit" == "$worker" ]]; then
+                    echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf ; }'
+                else
+                    echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache ; }'
+                fi ;;
+            Type) if [[ -f /etc/systemd/system/$client.d/zz-node-daemon.conf ]]; then echo notify; else echo simple; fi ;;
+            LoadState) echo loaded ;;
+            UnitFileState) if [[ -f "$state/enabled-$unit" ]]; then echo enabled; else echo disabled; fi ;;
+            *) exit 1 ;;
+        esac ;;
+    is-active) [[ -f "$state/active-${!#}" ]] ;;
+    daemon-reload) echo reload >> "$state/changes" ;;
+    stop|start|enable|disable)
+        echo "$*" >> "$state/changes"
+        case "$1" in
+            stop)
+                if [[ "$2" == "$worker" && -f "$state/fail-worker-stop" ]]; then exit 1; fi
+                rm -f "$state/active-$2" ;;
+            start)
+                if [[ "$2" == "$client" && -f /etc/sccache/node.toml ]]; then
+                    [[ ! -f "$state/active-$worker" ]]
+                    if [[ -f "$state/fail-node-start" ]]; then exit 1; fi
+                fi
+                if [[ "$2" == "$worker" ]]; then [[ ! -f /etc/sccache/node.toml ]]; fi
+                touch "$state/active-$2" ;;
+            enable) touch "$state/enabled-$2" ;;
+            disable) rm -f "$state/enabled-$2" ;;
+        esac ;;
+    *) echo "unexpected systemctl $*" >&2; exit 1 ;;
+esac
+MOCK
+# No real daemon is launched by this transaction fixture.
+cat > "$tmp/bin/sha256sum" <<'MOCK'
+#!/bin/bash
+set -eu
+if [[ "$1" == /proc/*/exe ]]; then exec /usr/bin/sha256sum /usr/local/libexec/sccache-bin/sccache; fi
+exec /usr/bin/sha256sum "$@"
+MOCK
+# Namespace root is the only mapped identity. Simulate the account and
+# ownership boundary here; the real cutover requires a non-root smoke user.
+cat > "$tmp/bin/id" <<'MOCK'
+#!/bin/bash
+if [[ "$2" == fixture-user ]]; then echo 1000; else exec /usr/bin/id "$@"; fi
+MOCK
+cat > "$tmp/bin/install" <<'MOCK'
+#!/bin/bash
+set -eu
+if [[ "$*" == '-d -o 1000 -g 1000 -m 0700 '* ]]; then
+    exec /usr/bin/install -d -m 0700 "${!#}"
+fi
+exec /usr/bin/install "$@"
+MOCK
+cat > "$tmp/bin/chown" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ "$*" == '1000:1000 smoke.c' ]]
+MOCK
+cat > "$tmp/bin/stat" <<'MOCK'
+#!/bin/bash
+set -eu
+if [[ "$*" == '-c %u:%g:%a smoke.o' ]]; then printf '1000:1000:%s\n' "$(/usr/bin/stat -c %a smoke.o)"; else exec /usr/bin/stat "$@"; fi
+MOCK
+cat > "$tmp/bin/runuser" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ "$1 $2 $3" == '-u fixture-user --' ]]
+shift 3
+exec "$@"
+MOCK
+chmod 755 "$tmp/bin/"*
+mkdir -p "$tmp/var-lib/mock-systemd"
+bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent \
+    --ro-bind / / --proc /proc --dev /dev \
+    --bind "$tmp/run" /run --bind "$tmp/shm" /dev/shm \
+    --bind "$tmp/usr-local" /usr/local --bind "$tmp/etc" /etc \
+    --bind "$tmp/var-lib" /var/lib --bind "$tmp/var-tmp" /var/tmp \
+    --ro-bind "$tmp/bin" /run/test-bin --setenv PATH /run/test-bin:/usr/bin:/bin \
+    /bin/bash -s -- "$repo" "$sha" <<'INNER'
+set -euo pipefail
+trap 'echo "node activation assertion failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+repo=$1 sha=$2
+state=/var/lib/mock-systemd
+script=$repo/contrib/codeandsolder/fleet/activate-node
+client=sccache-local.service
+worker=sccache-dist-worker.service
+watchdog=sccache-dist-worker-watchdog.timer
+guard=/etc/systemd/system/sccache-fleet-rollout-drain
+node=/etc/sccache/node.toml
+local_override=/etc/systemd/system/$client.d/zz-node-daemon.conf
+worker_override=/etc/systemd/system/$worker.d/zz-node-retired.conf
+updater=/usr/local/libexec/sccache-release-update
+reset_fixture() {
+    rm -f "$state/"* "$node" "$local_override" "$worker_override" "$guard"
+    printf 'old updater\n' > "$updater"
+    for unit in "$client" "$worker" "$watchdog"; do
+        touch "$state/active-$unit" "$state/enabled-$unit"
+    done
+}
+assert_split() {
+    [[ ! -e "$node" && ! -e "$local_override" && ! -e "$worker_override" && ! -e "$guard" ]]
+    [[ $(cat "$updater") == 'old updater' ]]
+    for unit in "$client" "$worker" "$watchdog"; do
+        [[ -f "$state/active-$unit" && -f "$state/enabled-$unit" ]]
+    done
+}
+reset_fixture
+"$script" plan "$sha" fixture-user
+[[ ! -e "$state/changes" ]]
+assert_split
+touch "$state/nonroot"
+if "$script" apply "$sha" fixture-user; then exit 1; fi
+[[ ! -e "$state/changes" ]]
+assert_split
+reset_fixture
+touch "$state/fail-worker-stop"
+if "$script" apply "$sha" fixture-user; then exit 1; fi
+if rg -Fxq "stop $client" "$state/changes"; then exit 1; fi
+assert_split
+reset_fixture
+touch "$state/fail-node-start"
+if "$script" apply "$sha" fixture-user; then exit 1; fi
+assert_split
+reset_fixture
+touch "$state/bad-hit"
+if "$script" apply "$sha" fixture-user; then exit 1; fi
+assert_split
+reset_fixture
+"$script" apply "$sha" fixture-user
+[[ -f "$node" && -f "$local_override" && -f "$worker_override" && ! -e "$guard" ]]
+[[ $(stat -c %a "$node") == 600 ]]
+[[ -f "$state/active-$client" && ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
+[[ ! -f "$state/active-$watchdog" && ! -f "$state/enabled-$watchdog" ]]
+cmp "$updater" "$repo/contrib/codeandsolder/sccache-release-update"
+[[ $(cat /etc/sccache/client-shared.toml) == 'original submission' ]]
+[[ $(cat /etc/sccache-dist/server.conf) == 'original worker' ]]
+[[ $(find /var/lib/sccache-managed-rollout -name qualified-binary-sha256 | wc -l) == 1 ]]
+echo 'Node activation transaction verified'
+INNER

@@ -42,7 +42,7 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\nnode-config-v1\npeer-log-filter-v1\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\nnode-config-v1\nnode-compiler-cgroup-v1\nnode-ready-notify-v1\npeer-log-filter-v1\ndirect-metrics\n' ;;
     --show-stats)
         if [[ -n "${TEST_EXPECT_CLIENT_PORT:-}" ]]; then
             [[ ${SCCACHE_SERVER_PORT:-} == "$TEST_EXPECT_CLIENT_PORT" && ! -v SCCACHE_SERVER_UDS && ${SCCACHE_START_SERVER:-} == 0 ]]
@@ -110,7 +110,7 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=5
 rollout_epoch=6
 tls_backend=boringssl-static
-capabilities=peer,scheduler-config-v2,worker-config-v2,node-config-v1,peer-log-filter-v1,direct-metrics
+capabilities=peer,scheduler-config-v2,worker-config-v2,node-config-v1,node-compiler-cgroup-v1,node-ready-notify-v1,peer-log-filter-v1,direct-metrics
 EOF
 (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.

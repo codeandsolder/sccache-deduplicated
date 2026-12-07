@@ -494,6 +494,49 @@ The unified binary supports client and peer subcommands. Compute peers require
 Linux and Bubblewrap; the historical standalone archive-builder images are not
 supported.
 
+## Managed combined submission and worker node
+
+Linux nodes with both roles run the foreground
+`sccache --peer node --config /etc/sccache/node.toml` service. The scheduler
+remains independent. The node retains distinct enrolled submission and worker
+identities and the existing worker CAS and index, rather than copying content
+or enrolling a replacement worker. Authorized local CAS delivery avoids the
+local HTTP path; remote peers retain the same authenticated protocol.
+
+Compose a root-readable node configuration from the deployed role files.
+The command validates both roles and preserves their storage paths and keys.
+Conflicting trace configurations require an explicit `--traces-from
+submission` or `--traces-from worker` selection. Do not write the composed
+file into a world-readable location.
+
+The compiler execution policy is configured within the worker portion:
+
+```toml
+[worker.native_worker.execution.priority]
+nice = 10
+batch = true
+idle_io = true
+
+[worker.native_worker.execution.compiler_cgroup]
+cpu = 10
+io = 10
+```
+
+Compiler pool threads and their subprocesses inherit the configured scheduling
+attributes; the async submission and transport threads remain at normal
+priority. The optional compiler cgroup confines subprocesses to a sibling
+resource domain using systemd `Delegate=cpu io` and
+`DelegateSubgroup=sccache-daemon`. It must be explicitly configured.
+Its weights are relative to the daemon subgroup under the shared service,
+not identical to the former separate top-level worker slice. The service
+fails startup if the requested controllers or permissions are missing.
+For `Type=notify` units the node sends READY only after the submission
+listener is prepared and its worker receives an accepted scheduler heartbeat.
+
+For managed worker+submission hosts, follow the
+[one-time activation procedure](Releasing.md#combined-node-activation)
+instead of starting the node alongside the existing daemons.
+
 ## Local scheduler status dashboard
 
 The dashboard opens on Overview. The remaining tabs are Workers, Jobs, CAS,

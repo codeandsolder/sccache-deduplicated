@@ -49,3 +49,48 @@ and both build and integration execution times.
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
 rollout-epoch checks, and rollback policy.
+
+
+## Combined node activation
+
+First publish and install a release containing `node-config-v1`,
+`node-compiler-cgroup-v1`, and `node-ready-notify-v1` under the existing
+split units, following normal release qualification and rollout.
+The process-topology change itself is a same-release transaction: it does
+not change the wire protocol, scheduler service, cache epoch or stored
+content. Use the host tooling from the same reviewed release checkout.
+
+On a host with both roles and root-owned worker storage, run as root:
+
+```sh
+contrib/codeandsolder/fleet/activate-node plan RELEASE_SHA jan
+contrib/codeandsolder/fleet/activate-node apply RELEASE_SHA jan
+```
+
+Replace `RELEASE_SHA` with the full installed, qualified source SHA and
+`jan` with an authorized non-root submission user. If the role trace
+configurations differ, supply a fourth argument (`submission` or `worker`)
+to choose the shared trace configuration. The plan checks the installed
+receipt, binary, running process hashes, and composition without altering
+services. The apply transaction holds the update lock and fleet admission
+guard, disables the separate worker and its watchdog, installs the
+composed configuration, node service override and node-aware updater,
+then starts the combined unit. A successful worker/miss and byte-identical
+cache/hit from the existing managed endpoint are required before admission
+reopens. The node uses a separate delegated compiler cgroup and explicit
+systemd readiness notification.
+
+The old role files remain untouched. If any step fails, the transaction
+restores the old updater and split services, including their enablement
+and watchdog state. Failed rollback leaves admission closed and prints
+the snapshot location. Successful transaction evidence is retained under
+`/var/lib/sccache-managed-rollout/node-daemon.*`.
+
+Hosts with a non-root worker require a separate, operator-reviewed
+ownership migration of the actual dedicated CAS, index, execution scratch
+and worker identity paths before this procedure. Verify those paths from
+the worker configuration, stop the worker while changing ownership, and
+qualify the same split service as root first. Do not change scheduler-owned
+directories or guess paths from a different host. The activation script
+rejects a non-root split worker instead of performing a recursive chown.
+Submission-only hosts do not require this dual-role migration.
