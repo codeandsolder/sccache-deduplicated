@@ -215,6 +215,18 @@ fn Timeline(detail: TraceDetail, navigation: TraceNavigation) -> impl IntoView {
                 <p>{request.compiler_version}" · "{request.compiler_host}" → "{request.compiler_target}</p>
                 <p>"Revision: "<code>{request.revision}</code>" · Action key: "<code>{request.action}</code></p>
             })}
+            {detail.failure.map(|failure| view!{
+                <h3>"Failure details"</h3>
+                <p>{failure.exit_code.map(|code| format!("Exit code: {code}"))}
+                    {failure.signal.map(|signal| format!(" Signal: {signal}"))}</p>
+                {(!failure.diagnostic.is_empty()).then(|| view!{
+                    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{failure.diagnostic}</pre>
+                })}
+                {(!failure.abort_reason.is_empty()).then(|| view!{
+                    <p>"Request aborted"</p>
+                    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{failure.abort_reason}</pre>
+                })}
+            })}
             { (detail.omitted_intervals != 0).then(|| view!{<p class=styles::warning>{detail.omitted_intervals}" recorded intervals omitted by the instrumenter."</p>}) }
             <h3>"Latency attribution"</h3>
             <p class=styles::muted>"Each client or worker operation has its own wall-time partition. Overlapping diagnostic spans and remote clocks are not added to it."</p>

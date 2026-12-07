@@ -606,6 +606,73 @@ pub struct CompileActivity {
     pub trace: TraceHistory,
 }
 
+// Terminal data comes from the actual response delivered by the executor.
+// Namespace-owned requests transfer only the bounded terminal evidence in
+// their final observation, never the entire diagnostic stream.
+const DIAGNOSTIC_LIMIT: usize = 4096;
+
+fn diagnostic_excerpt(bytes: &[u8]) -> String {
+    fn clean(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(&strip_ansi_escapes::strip(bytes))
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect()
+    }
+    const OMITTED: &str = "\n[diagnostic truncated]\n";
+    // Bound processing as well as export size, including invalid UTF-8.
+    if bytes.len() <= DIAGNOSTIC_LIMIT {
+        let text = clean(bytes);
+        if text.len() <= DIAGNOSTIC_LIMIT {
+            return text;
+        }
+    }
+    let half = (DIAGNOSTIC_LIMIT - OMITTED.len()) / 2;
+    let first = clean(&bytes[..bytes.len().min(half)]);
+    let last = clean(&bytes[bytes.len().saturating_sub(half)..]);
+    format!(
+        "{}{OMITTED}{}",
+        &first[..first.floor_char_boundary(half.min(first.len()))],
+        &last[last.ceil_char_boundary(last.len().saturating_sub(half))..],
+    )
+}
+
+/// Bounded failure evidence sent once on the final observation frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalEvidence {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    diagnostic: String,
+    abort_reason: String,
+}
+
+impl TerminalEvidence {
+    fn valid(&self) -> bool {
+        [&self.diagnostic, &self.abort_reason].iter().all(|text| {
+            text.len() <= DIAGNOSTIC_LIMIT
+                && text
+                    .chars()
+                    .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        })
+    }
+
+    fn append_attributes(&self, attributes: &mut Vec<(&'static str, String)>) {
+        if let Some(code) = self.exit_code {
+            attributes.push(("sccache.exit_code", code.to_string()));
+        }
+        if let Some(signal) = self.signal {
+            attributes.push(("sccache.signal", signal.to_string()));
+        }
+        for (key, value) in [
+            ("sccache.diagnostic", &self.diagnostic),
+            ("sccache.abort_reason", &self.abort_reason),
+        ] {
+            if !value.is_empty() {
+                attributes.push((key, value.clone()));
+            }
+        }
+    }
+}
+
 struct State {
     sequence: u64,
     observed: Option<Instant>,
@@ -620,6 +687,7 @@ struct State {
     worker_id: Option<crate::build_runtime::PeerId>,
     history: TraceHistory,
     remote_history: Option<TraceHistory>,
+    terminal: TerminalEvidence,
 }
 
 pub(crate) struct Activity {
@@ -672,6 +740,7 @@ impl Activity {
                 worker_id: None,
                 history: TraceHistory::new(),
                 remote_history: None,
+                terminal: TerminalEvidence::default(),
             }),
         }
     }
@@ -734,6 +803,32 @@ impl Activity {
             "not a namespace activity"
         );
         self.apply_observation(sample)
+    }
+
+    pub(super) fn observe_finished(
+        &self,
+        sample: CompileActivity,
+        terminal: TerminalEvidence,
+    ) -> Result<()> {
+        ensure!(
+            terminal.valid()
+                && (terminal == TerminalEvidence::default()
+                    || sample.trace.outcome.is_some_and(TraceOutcome::error)),
+            "invalid terminal observation"
+        );
+        self.observe(sample)?;
+        lock(&self.state).terminal = terminal;
+        Ok(())
+    }
+
+    pub(crate) fn terminal(&self) -> TerminalEvidence {
+        lock(&self.state).terminal.clone()
+    }
+
+    pub(crate) fn failed(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        state.history.outcome = Some(TraceOutcome::Failed);
+        state.terminal.abort_reason = diagnostic_excerpt(reason.as_bytes());
     }
 
     // Only the private, daemon-spawned executor pipe calls this. The public
@@ -819,13 +914,33 @@ impl Activity {
         lock(&self.state).history.outcome = Some(outcome);
     }
 
-    pub(super) fn finished(&self, result: &CompileFinished) {
+    pub(super) fn aborted(&self, reason: &str) {
         let mut state = lock(&self.state);
-        if let Some(report) = result.native.last() {
+        state.history.outcome = Some(TraceOutcome::Abandoned);
+        state.terminal.abort_reason = diagnostic_excerpt(reason.as_bytes());
+    }
+
+    pub(super) fn finished(&self, result: &CompileFinished) {
+        self.finished_status(
+            &result.native,
+            result.retcode,
+            result.signal,
+            &result.stderr,
+        );
+    }
+
+    fn finished_status(
+        &self,
+        native: &[NativeCompileReport],
+        retcode: Option<i32>,
+        signal: Option<i32>,
+        stderr: &[u8],
+    ) {
+        let mut state = lock(&self.state);
+        if let Some(report) = native.last() {
             state.history.action = Some(report.key);
             state.history.outcome = Some(
-                if result
-                    .native
+                if native
                     .iter()
                     .any(|report| matches!(report.source, NativeBuildSource::Worker(_)))
                 {
@@ -835,8 +950,11 @@ impl Activity {
                 },
             );
         }
-        if result.retcode != Some(0) || result.signal.is_some() {
+        if retcode != Some(0) || signal.is_some() {
             state.history.outcome = Some(TraceOutcome::Failed);
+            state.terminal.exit_code = retcode;
+            state.terminal.signal = signal;
+            state.terminal.diagnostic = diagnostic_excerpt(stderr);
         } else if state.history.outcome.is_none()
             && state
                 .remote_history
@@ -872,6 +990,7 @@ impl Activity {
             ("sccache.compiler", self.compiler.clone()),
             ("sccache.outcome", outcome.name().into()),
         ];
+        state.terminal.append_attributes(&mut attributes);
         if let Some(details) = history.compiler_details.as_ref().or_else(|| {
             remote
                 .as_ref()
@@ -1239,6 +1358,18 @@ pub(crate) fn finished(result: &CompileFinished) {
     });
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(crate) fn finished_status(
+    native: &[NativeCompileReport],
+    retcode: Option<i32>,
+    signal: Option<i32>,
+    stderr: &[u8],
+) {
+    if let Some(activity) = current() {
+        activity.finished_status(native, retcode, signal, stderr);
+    }
+}
+
 #[cfg(feature = "dist-client")]
 pub fn wait_for_producer(producer: Option<TraceContext>) {
     let _ = CURRENT.try_with(|current| {
@@ -1490,6 +1621,46 @@ pub fn job(id: u64, peer: crate::build_runtime::PeerId, worker_name: Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_excerpts_preserve_ends_and_bound_binary_output() {
+        assert_eq!(diagnostic_excerpt(b"\x1b[31merror\x1b[0m\x00\n"), "error\n");
+        let mut bytes = b"first error\n".to_vec();
+        bytes.extend(std::iter::repeat_n(0xff, 8192));
+        bytes.extend_from_slice(b"\nlast error");
+        let text = diagnostic_excerpt(&bytes);
+        assert!(text.len() <= DIAGNOSTIC_LIMIT);
+        assert!(text.starts_with("first error"));
+        assert!(text.ends_with("last error"));
+        assert!(text.contains("[diagnostic truncated]"));
+    }
+
+    #[test]
+    fn final_namespace_observation_preserves_bounded_failure() -> Result<()> {
+        let identity = CompileIdentity {
+            client_pid: 7,
+            exe: "cc".into(),
+            cwd: "/build".into(),
+        };
+        let caller = Activity::new("terminal".into(), &identity, CompileOwner::Namespace);
+        let daemon = Activity::new("terminal".into(), &identity, CompileOwner::Namespace);
+        daemon.observe(caller.snapshot())?;
+        caller.finished(&CompileFinished {
+            retcode: Some(7),
+            stderr: b"\x1b[31mfailed\x1b[0m\n".to_vec(),
+            ..Default::default()
+        });
+        let mut invalid = caller.terminal();
+        invalid.diagnostic = "x".repeat(DIAGNOSTIC_LIMIT + 1);
+        assert!(daemon.observe_finished(caller.snapshot(), invalid).is_err());
+        assert_eq!(daemon.terminal(), TerminalEvidence::default());
+        daemon.observe_finished(caller.snapshot(), caller.terminal())?;
+        let mut attributes = Vec::new();
+        daemon.terminal().append_attributes(&mut attributes);
+        assert!(attributes.contains(&("sccache.exit_code", "7".into())));
+        assert!(attributes.contains(&("sccache.diagnostic", "failed\n".into())));
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_spans_link_the_actual_producer_across_retries() {

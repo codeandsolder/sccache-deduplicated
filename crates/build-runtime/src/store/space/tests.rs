@@ -76,7 +76,7 @@ fn result_usage(store: &NativeStore, action: ActionKey) -> Result<UsageRoot> {
     Ok(UsageRoot::Result(record.result))
 }
 
-fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<Root>> {
+fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<UsageRoot>> {
     Ok(store
         .eviction_candidates(count)?
         .into_iter()
@@ -130,7 +130,8 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
     assert_eq!(
         evictions,
         vec![EvictionObservation {
-            target: EvictionTarget::Action(newer, result),
+            target: EvictionTarget::Result(result),
+            action_aliases: 1,
             unreferenced_logical_bytes: 5,
         }]
     );
@@ -775,7 +776,7 @@ fn eviction_ranking_does_not_block_publication_and_revalidates_action_generation
         observed?
     })?;
     assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].root(), Root::Action(key));
+    assert_eq!(candidates[0].root(), result_usage(&store, key)?);
     let staged = store.stage(&b"new"[..])?;
     let manifest = ResultManifest {
         outputs: BTreeMap::from([(
@@ -798,7 +799,7 @@ fn eviction_ranking_does_not_block_publication_and_revalidates_action_generation
         vec![staged],
         crate::ActionMode::Refresh,
     )?;
-    assert_eq!(candidates[0].evict(&store)?, Eviction::Missing);
+    assert_eq!(candidates[0].evict(&store)?, (Eviction::Missing, 0));
     assert_eq!(
         store
             .lookup(key)?
@@ -823,14 +824,21 @@ fn bounded_eviction_selection_keeps_only_lowest_utility_roots() -> Result<()> {
     for _ in 0..8 {
         drop(store.lookup(warm)?.context("missing warm root")?);
     }
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Action(cold)]);
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, cold)?]
+    );
     assert_eq!(
         eviction_roots(&store, 2)?,
-        vec![Root::Action(cold), Root::Action(warm)]
+        vec![result_usage(&store, cold)?, result_usage(&store, warm)?]
     );
     assert_eq!(
         eviction_roots(&store, 3)?,
-        vec![Root::Action(cold), Root::Action(warm), Root::Action(hot)]
+        vec![
+            result_usage(&store, cold)?,
+            result_usage(&store, warm)?,
+            result_usage(&store, hot)?
+        ]
     );
     Ok(())
 }
@@ -888,7 +896,7 @@ fn committed_tree_releases_staging_reservations_into_resident_accounting() -> Re
 }
 
 #[test]
-fn eviction_prefers_exclusive_blobs_over_shared_result_aliases() -> Result<()> {
+fn eviction_reclaims_cold_result_group_before_hot_exclusive_result() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let first = publish(&store, "aliased-payload")?;
@@ -915,8 +923,8 @@ fn eviction_prefers_exclusive_blobs_over_shared_result_aliases() -> Result<()> {
         .publish(&fingerprint, &manifest, vec![], crate::ActionMode::Reuse)?
         .action;
     let exclusive = publish(&store, "exclusive")?;
-    // This action has more accesses but frees content; neither alias frees
-    // its own shared result until the final action reference disappears.
+    // The result group can free its content in one pass, so a hot unique
+    // result must not be sacrificed merely because the cold one has aliases.
     for _ in 0..32 {
         drop(
             store
@@ -924,20 +932,38 @@ fn eviction_prefers_exclusive_blobs_over_shared_result_aliases() -> Result<()> {
                 .context("missing exclusive result")?,
         );
     }
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Action(exclusive)]);
-    assert!(matches!(
-        store.evict(first)?,
-        Eviction::Removed {
-            unreferenced_logical_bytes: 0
-        }
-    ));
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Action(alias)]);
-    assert!(matches!(
-        store.evict(alias)?,
-        Eviction::Removed {
-            unreferenced_logical_bytes
-        } if unreferenced_logical_bytes == shared_blob.size
-    ));
+    let result = manifest.id()?;
+    assert_eq!(eviction_roots(&store, 1)?, vec![UsageRoot::Result(result)]);
+    let candidate = EvictionTarget::Result(result);
+    let pin = store.lookup(alias)?.context("missing alias")?;
+    assert_eq!(candidate.evict(&store)?, (Eviction::Pinned, 0));
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, exclusive)?]
+    );
+    drop(pin);
+    let mut evictions = Vec::new();
+    let mut limits = policy();
+    limits.max_evictions_per_pass = 1;
+    let report = store.reclaim(
+        limits,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(if store.stats()?.actions == 3 { 10 } else { 250 }),
+        |event| evictions.push(event),
+    )?;
+    assert_eq!(report.evicted_roots, 1);
+    assert_eq!(
+        evictions,
+        vec![EvictionObservation {
+            target: candidate,
+            action_aliases: 2,
+            unreferenced_logical_bytes: shared_blob.size,
+        }]
+    );
+    assert!(store.lookup(first)?.is_none());
+    assert!(store.lookup(alias)?.is_none());
+    assert!(store.lookup(exclusive)?.is_some());
     Ok(())
 }
 
@@ -985,14 +1011,14 @@ fn eviction_prefers_exclusive_tree_content_over_shared_tree_blobs() -> Result<()
                 .context("missing exclusive tree")?,
         );
     }
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Tree(exclusive)]);
+    assert_eq!(eviction_roots(&store, 1)?, vec![UsageRoot::Tree(exclusive)]);
     assert!(matches!(
         store.evict_tree(first)?,
         Eviction::Removed {
             unreferenced_logical_bytes: 0
         }
     ));
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Tree(second)]);
+    assert_eq!(eviction_roots(&store, 1)?, vec![UsageRoot::Tree(second)]);
     Ok(())
 }
 
@@ -1075,7 +1101,10 @@ fn eviction_counts_retained_package_archive_even_when_tree_files_are_shared() ->
 
     // The expanded file remains shared with sibling, but the original
     // compressed archive belongs exclusively to the package tree.
-    assert_eq!(eviction_roots(&store, 1)?, vec![Root::Tree(original_id)]);
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![UsageRoot::Tree(original_id)]
+    );
     assert!(matches!(
         store.evict_tree(original_id)?,
         Eviction::Removed {

@@ -1842,6 +1842,30 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
     artifacts
 }
 
+/// Keep typed scheduling operands distinct from similarly spelled raw
+/// filenames and values of other options. The actual dependency pass has
+/// validated these flags before the result key is constructed.
+fn execution_parallelism_argument(argument: &Argument<ArgData>) -> bool {
+    match argument.get_data() {
+        Some(PassThrough(value))
+            if matches!(
+                argument.flag_str(),
+                Some("-j" | "--jobs" | "--jobs-frontend" | "--jobs-backend" | "--jobs-linker")
+            ) =>
+        {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some()
+        }
+        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "threads") => value
+            .as_deref()
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some(),
+        _ => false,
+    }
+}
+
 fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
     arguments
         .iter()
@@ -2808,6 +2832,20 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("--forbid", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--force-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("--help", NotCompilationFlag),
+    take_arg!("--jobs", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--jobs-backend",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--jobs-frontend",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!("--jobs-linker", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--json", String, CanBeSeparated(b'='), Json),
     take_arg!("--out-dir", PathBuf, CanBeSeparated(b'='), OutDir),
     take_arg!("--pretty", OsString, CanBeSeparated(b'='), NotCompilation),
@@ -2845,6 +2883,7 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("-W", OsString, CanBeSeparated, PassThrough),
     take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
     flag!("-h", NotCompilationFlag),
+    take_arg!("-j", OsString, CanBeSeparated, PassThrough),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, OutputFile),
     flag!("-vV", NotCompilationFlag),
@@ -4821,9 +4860,18 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
+        // rustc's worker scheduling controls are not frontend result inputs.
+        // Keep the actual argv (including linker job limits) unchanged and
+        // let the independently captured linker action retain its own identity.
+        let normalize_jobs = native_discovery
+            && !opaque
+            && !is_clippy_driver(&self.executable)
+            && !self.parsed_args.exact_outputs
+            && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         let hash_os_string_arguments = effective_arguments
             .iter()
             .filter(|argument| !self.parsed_args.split_link || !native_link_only_argument(argument))
+            .filter(|argument| !normalize_jobs || !execution_parallelism_argument(argument))
             .map(|argument| {
                 let mut argument = argument.clone();
                 if let Some(paths) = &canonical_paths {
