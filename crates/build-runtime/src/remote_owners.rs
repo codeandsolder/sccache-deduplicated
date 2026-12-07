@@ -14,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, PackageIdentity, PeerId, ResultId, ResultManifest, RetainedPackage, TreeId,
-    TreeManifest,
+    BlobRef, ContentId, OwnerProjection, PackageIdentity, PeerId, ResultId, ResultManifest,
+    RetainedPackage, TreeId, TreeManifest,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket},
 };
 
@@ -315,6 +315,45 @@ impl RemoteOwnerGroup {
                 }))
             }
             OwnerLeaseReply::Unavailable => Ok(None),
+            reply => Err(self.negative(reply)),
+        }
+    }
+
+    /// Request link-facing views of already retained exact originals in one RPC.
+    /// No client-provided derivation or projected digest is accepted.
+    ///
+    /// # Errors
+    /// Invalid reply, expired lease or transport failure.
+    pub async fn project_archives(&self, originals: Vec<BlobRef>) -> Result<Vec<OwnerProjection>> {
+        self.window()?;
+        ensure!(
+            !originals.is_empty() && originals.len() <= crate::wire::MAX_ARCHIVE_PROJECTION_BATCH,
+            "invalid archive projection batch"
+        );
+        let count = originals.len();
+        match self
+            .transport
+            .request(
+                self.worker,
+                OwnerLeaseRequest::ProjectArchives {
+                    group: self.ticket,
+                    originals,
+                },
+            )
+            .await?
+        {
+            OwnerLeaseReply::Projections(outcomes) => {
+                ensure!(
+                    outcomes.len() == count,
+                    "worker projection response count mismatch"
+                );
+                if outcomes.contains(&OwnerProjection::Expired) {
+                    self.invalidate();
+                    return Err(OwnerLeaseError::Expired.into());
+                }
+                self.window()?;
+                Ok(outcomes)
+            }
             reply => Err(self.negative(reply)),
         }
     }

@@ -130,6 +130,7 @@ impl crate::TreeIngressTransport for TestWorker {
 struct TestService {
     sessions: Arc<NativeSessions>,
     worker: NativeStore,
+    transport: Arc<TestWorker>,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
     catalog_directory: std::path::PathBuf,
@@ -257,7 +258,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     )?;
     let sessions = Arc::new(NativeSessions::new(
         results,
-        transport,
+        transport.clone(),
         SessionLimits {
             idle_timeout: Duration::from_secs(10),
             max_sessions: 8,
@@ -274,6 +275,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
         catalog_directory,
         sessions,
         worker,
+        transport,
         ingress,
         _directory: directory,
     })
@@ -2838,5 +2840,121 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
             )
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn retained_archive_projection_registers_only_authorized_derived_content() -> Result<()> {
+    use crate::{
+        OwnerProjection,
+        archive::{ArchiveProjection, small_test_archive},
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let owner = test_peer(1);
+    let other = test_peer(2);
+    let group = service.open_retention(owner)?;
+    let unrelated = service.open_retention(other)?;
+    let archive = small_test_archive(b"frontend metadata")?;
+    let plain = b"ordinary content";
+    let retain = |bytes: &[u8]| -> Result<BlobRef> {
+        let result = manifest(bytes);
+        let blob = result.outputs["obj"].test_file_blob();
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request()?,
+            worker,
+            ActionMode::Refresh,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected fresh action");
+        };
+        service.begin(ticket, worker, result.clone())?;
+        service.publish_worker(ticket, &result, &[(blob, bytes)])?;
+        service.commit(ticket, worker)?;
+        service.retain_result(group, ticket, result.id()?, owner)?;
+        service.close(ticket, Publisher::Client)?;
+        Ok(blob)
+    };
+    let original = retain(&archive)?;
+    let plain = retain(plain)?;
+    let projected = ArchiveProjection::derive(original, &archive)?
+        .context("missing archive recipe")?
+        .projected();
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, other, &[original])).is_err());
+    assert!(run(service.project_retained_archives(unrelated, other, &[original])).is_err());
+    assert!(
+        run(service.project_retained_archives(
+            group,
+            owner,
+            &[
+                original,
+                BlobRef {
+                    size: plain.size + 1,
+                    ..plain
+                }
+            ]
+        ))
+        .is_err()
+    );
+    assert!(
+        service
+            .transport
+            .leases
+            .open_projected(projected)?
+            .is_none()
+    );
+
+    let batch = [plain, original, original];
+    let expected = vec![
+        OwnerProjection::Unchanged,
+        OwnerProjection::Projected(projected),
+        OwnerProjection::Projected(projected),
+    ];
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        run(service.project_retained_archives(group, owner, &batch))?,
+        expected
+    );
+    assert_eq!(
+        service.retained_sources(group, owner, &[original, projected, plain])?,
+        vec![test_peer(1); 3]
+    );
+    assert!(
+        service
+            .retained_sources(unrelated, other, &[projected])
+            .is_err()
+    );
+    assert!(run(service.project_retained_archives(group, owner, &[projected])).is_err());
+    assert!(service.worker.open_available_blob(projected)?.is_none());
+    let mut actual = Vec::new();
+    service
+        .transport
+        .leases
+        .open_projected(projected)?
+        .context("missing owner projection")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(ContentId::of(&actual), projected.id);
+    service.assert_metadata_only()?;
+    service.close_retention(group, owner)?;
+    assert!(
+        service
+            .retained_sources(group, owner, &[projected])
+            .is_err()
+    );
+    service.close_retention(unrelated, other)?;
     Ok(())
 }

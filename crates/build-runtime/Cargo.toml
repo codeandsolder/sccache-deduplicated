@@ -52,7 +52,7 @@ async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime"
 gpu-cas = ["async-io", "dep:gpu-coprocessing-nvcomp", "gpu-coprocessing/cuda"]
 mapping = ["dep:tempfile", "dep:log", "dep:libc"]
 normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
-store = ["mapping", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc"]
+store = ["archive", "mapping", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc"]
 
 [lints]
 workspace = true

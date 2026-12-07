@@ -98,6 +98,21 @@ fn wrapper(wide: bool, big: bool, metadata: &[u8], note: u32) -> Vec<u8> {
 }
 
 fn archive(wide: bool, big: bool, payload: &[u8], note: u32) -> Result<Vec<u8>> {
+    archive_with_object(wide, big, payload, note, vec![42; 256 * 1024])
+}
+
+#[cfg(all(unix, feature = "store"))]
+pub(crate) fn small_test_archive(payload: &[u8]) -> Result<Vec<u8>> {
+    archive_with_object(true, false, payload, 12, vec![42; 16])
+}
+
+fn archive_with_object(
+    wide: bool,
+    big: bool,
+    payload: &[u8],
+    note: u32,
+    object: Vec<u8>,
+) -> Result<Vec<u8>> {
     let mut metadata = b"rust\0\0\0\x0c".to_vec();
     metadata.resize(40, 0);
     metadata.extend_from_slice(payload);
@@ -107,10 +122,7 @@ fn archive(wide: bool, big: bool, payload: &[u8], note: u32) -> Result<Vec<u8>> 
             Cow::Owned(wrapper(wide, big, &metadata, note)),
         ),
         (b"lib.rmeta-link", Cow::Borrowed(b"link role metadata")),
-        (
-            b"a-very-long-object-member-name.o",
-            Cow::Owned(vec![42; 256 * 1024]),
-        ),
+        (b"a-very-long-object-member-name.o", Cow::Owned(object)),
     ];
     write_gnu_archive(&members, Some(&[(b"code", 2)]))
 }
