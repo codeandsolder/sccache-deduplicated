@@ -425,10 +425,12 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
                 "primary Cargo launcher requires an exclusive managed runtime"
             );
         }
-        with_build_intermediates(layout, |scratch, _, _| {
-            let command = cargo_command(args, Some(scratch))?;
+        with_build_namespace(layout, |namespace| {
+            namespace.content()?;
+            let command = cargo_command(args, Some(namespace.lease()))?;
             exit_code(
-                scratch
+                namespace
+                    .lease()
                     .spawn(command)?
                     .wait()
                     .context("wait for upstream Cargo")?,
@@ -442,49 +444,117 @@ fn run(layout: Option<ScratchLayout>, args: Vec<OsString>) -> Result<i32> {
     }
 }
 
-/// Own the connection, filesystem and scratch lease across one native build.
 #[cfg(feature = "dist-client")]
-pub fn with_build_intermediates<T>(
+struct MountedIntermediates {
+    // Drop the filesystem before the retention connection.
+    _filesystem: crate::build_runtime::intermediate_fs::IntermediateMount,
+    _connection: crate::client::ServerConnection,
+    content: std::sync::Arc<crate::dist::native::intermediate::Content>,
+}
+
+#[cfg(feature = "dist-client")]
+impl MountedIntermediates {
+    fn open(root: &Path, mount: &Path) -> Result<Self> {
+        // Each active FUSE inode has a backing descriptor. Match the
+        // inherited hard limit, rather than the shell's small soft limit.
+        // SAFETY: rlimit is initialized by getrlimit before being read.
+        unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == -1 {
+                return Err(std::io::Error::last_os_error()).context("query descriptor limit");
+            }
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
+                return Err(std::io::Error::last_os_error()).context("raise descriptor limit");
+            }
+        }
+        let backing = root.join("namespace");
+        let spool = root.join("spool");
+        for path in [mount, &backing, &spool] {
+            fs::create_dir(path)?;
+        }
+        let (token, connection) = crate::dist::native::intermediate::open()?;
+        let content = crate::dist::native::intermediate::content(token);
+        let filesystem = crate::build_runtime::intermediate_fs::mount_intermediates(
+            mount,
+            &backing,
+            &spool,
+            token,
+            content.clone(),
+        )
+        .context("mount leased Cargo intermediates")?;
+        Ok(Self {
+            _filesystem: filesystem,
+            _connection: connection,
+            content,
+        })
+    }
+}
+
+/// One build-scoped namespace. Logical planning and local/Git source
+/// resolution need only private scratch; the first retained registry tree
+/// or executable build action requires the authenticated FUSE namespace.
+#[cfg(feature = "dist-client")]
+pub struct BuildNamespace {
+    // Drop mount and connection before reclaiming the scratch lease.
+    mounted: std::sync::Mutex<Option<MountedIntermediates>>,
+    scratch: ScratchLease,
+    intermediate: PathBuf,
+}
+
+#[cfg(feature = "dist-client")]
+impl BuildNamespace {
+    fn new(scratch: ScratchLease) -> Self {
+        let intermediate = scratch.path.join("intermediates");
+        Self {
+            mounted: std::sync::Mutex::new(None),
+            scratch,
+            intermediate,
+        }
+    }
+
+    pub(crate) const fn lease(&self) -> &ScratchLease {
+        &self.scratch
+    }
+
+    pub(crate) fn intermediate(&self) -> &Path {
+        &self.intermediate
+    }
+
+    /// Initialize once under the ownership lock, then let independent
+    /// package projections use the shared content provider concurrently.
+    pub(crate) fn content(
+        &self,
+    ) -> Result<std::sync::Arc<crate::dist::native::intermediate::Content>> {
+        let mut mounted = self
+            .mounted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("build namespace lock poisoned"))?;
+        if mounted.is_none() {
+            *mounted = Some(MountedIntermediates::open(
+                &self.scratch.path,
+                &self.intermediate,
+            )?);
+        }
+        Ok(mounted
+            .as_ref()
+            .context("missing intermediate mount")?
+            .content
+            .clone())
+    }
+}
+
+/// Hold scratch and any lazily acquired filesystem/retention lease until
+/// all build descendants have exited.
+#[cfg(feature = "dist-client")]
+pub fn with_build_namespace<T>(
     layout: ScratchLayout,
-    execute: impl FnOnce(&ScratchLease, &Path, &crate::dist::native::intermediate::Content) -> Result<T>,
+    execute: impl FnOnce(&BuildNamespace) -> Result<T>,
 ) -> Result<T> {
-    // The launcher owns the mount and one connection-owned retention
-    // lease. It is not a compiler or another cache daemon.
-    // Each active FUSE inode has a backing descriptor. Match the
-    // inherited hard limit, rather than the shell's small soft limit.
-    // SAFETY: rlimit is initialized by getrlimit before being read.
-    unsafe {
-        let mut limit = std::mem::zeroed::<libc::rlimit>();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == -1 {
-            return Err(std::io::Error::last_os_error()).context("query descriptor limit");
-        }
-        limit.rlim_cur = limit.rlim_max;
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
-            return Err(std::io::Error::last_os_error()).context("raise descriptor limit");
-        }
-    }
-    let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
-    let mount = scratch.path.join("intermediates");
-    let backing = scratch.path.join("namespace");
-    let spool = scratch.path.join("spool");
-    for path in [&mount, &backing, &spool] {
-        fs::create_dir(path)?;
-    }
-    let (token, connection) = crate::dist::native::intermediate::open()?;
-    let content = crate::dist::native::intermediate::content(token);
-    let filesystem = crate::build_runtime::intermediate_fs::mount_intermediates(
-        &mount,
-        &backing,
-        &spool,
-        token,
-        content.clone(),
-    )
-    .context("mount leased Cargo intermediates")?;
-    let result = execute(&scratch, &mount, &content);
-    scratch.wait_for_descendants()?;
-    drop(filesystem);
-    drop(connection);
-    drop(scratch);
+    let mut namespace = BuildNamespace::new(ScratchLease::create(&scratch_base(layout)?, layout)?);
+    let result = execute(&namespace);
+    namespace.scratch.wait_for_descendants()?;
+    drop(namespace);
     result
 }
 
