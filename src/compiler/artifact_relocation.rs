@@ -13,10 +13,7 @@ use gimli::{
     RelocateReader, RunTimeEndian, SectionId, UnitHeader,
 };
 use object::{Object, ObjectSection, RelocationMap};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Debug)]
 struct Relocations(Arc<RelocationMap>);

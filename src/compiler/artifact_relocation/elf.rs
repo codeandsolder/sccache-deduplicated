@@ -280,7 +280,7 @@ impl<'a> Editor<'a> {
         let mut location = None;
         for section in self.file.sections() {
             let index = section.index().0;
-            if layout.field(self.original, index, 4, 4, 4)? != u64::from(object::elf::SHT_RELA)
+            if layout.field(self.original, index, 4, 4, 4)? != u64::from(object::elf::SHT_RELA.0)
                 || layout.field(self.original, index, 28, 44, 4)?
                     != u64::try_from(reference.section)?
             {
