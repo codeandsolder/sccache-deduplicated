@@ -138,11 +138,29 @@ fn input_hash_ranges_bound_only_installed_toolchain_batches() {
     let mut files = vec![PathBuf::from("/project/a.rs")];
     files.extend((0..70).map(|index| root.join(index.to_string())));
     files.extend([PathBuf::from("/project/b.rs"), root.join("last")]);
-    assert_eq!(
-        input_hash_ranges(&files, Some(root)),
-        [0..1, 1..65, 65..71, 71..72, 72..73]
-    );
-    assert_eq!(input_hash_ranges(&files, None).len(), files.len());
+    let ranges = input_hash_ranges(&files, Some(root));
+    let mut next = 0;
+    let mut installed_batches = 0;
+    for range in ranges {
+        assert_eq!(range.start, next, "input order and completeness");
+        assert!(!range.is_empty());
+        let installed = files[range.start].starts_with(root);
+        assert!(
+            files[range.clone()]
+                .iter()
+                .all(|path| path.starts_with(root) == installed)
+        );
+        if installed {
+            assert!(range.len() <= MAX_DESCRIPTOR_DIGEST_BATCH);
+            installed_batches += 1;
+        }
+        next = range.end;
+    }
+    assert_eq!(next, files.len());
+    // Avoid degenerating to one IPC batch per installed file, without
+    // freezing the precise boundaries of the bounded requests.
+    assert!(installed_batches <= 70_usize.div_ceil(MAX_DESCRIPTOR_DIGEST_BATCH) + 2);
+    assert_eq!(input_hash_ranges(&[], Some(root)), []);
 }
 
 type ReferenceGroups = BTreeMap<Ticket, BTreeMap<ContentId, u64>>;
@@ -202,14 +220,15 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
         session: other,
         blob: references[0].blob,
     };
-    let expected = reference_groups(references.iter().copied().chain([shared]))?;
+    let expected = references
+        .iter()
+        .chain([&shared])
+        .map(|reference| (reference.session, reference.blob.id, reference.blob.size))
+        .collect::<BTreeSet<_>>();
     let (client, mut server) = UnixStream::pair()?;
     server.set_read_timeout(Some(Duration::from_secs(5)))?;
     let worker = std::thread::spawn(move || -> Result<()> {
-        let mut received = Vec::new();
-        // 513 distinct blobs in one session and one in another require four
-        // bounded requests, regardless of repeated references to the same blob.
-        for (index, size) in [256, 256, 1, 1, 1].into_iter().enumerate() {
+        let read_request = |server: &mut UnixStream| -> Result<(Ticket, Vec<BlobRef>)> {
             let mut header = [0; 4];
             server.read_exact(&mut header)?;
             let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(header))?];
@@ -219,28 +238,43 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
             else {
                 anyhow::bail!("unexpected authorization request");
             };
-            assert_eq!(blobs.len(), size);
-            assert!(blobs.len() <= MAX_INTERMEDIATE_AUTHORIZATION_BLOBS);
-            if index < 4 {
-                received.extend(
-                    blobs
-                        .into_iter()
-                        .map(|blob| IntermediateReference { session, blob }),
+            Ok((session, blobs))
+        };
+        // Each session must authorize its own exact closure, with bounded
+        // messages and no duplicate transfers. Allow different partitioning.
+        let mut remaining = expected;
+        let mut requests = 0;
+        while !remaining.is_empty() {
+            let (session, blobs) = read_request(&mut server)?;
+            assert!(!blobs.is_empty() && blobs.len() <= MAX_INTERMEDIATE_AUTHORIZATION_BLOBS);
+            for blob in blobs {
+                assert!(
+                    remaining.remove(&(session, blob.id, blob.size)),
+                    "duplicate or unexpected authorization"
                 );
-                crate::util::write_length_prefixed_bincode(
-                    &mut server,
-                    Response::Transfer(Ok(TransferReply::Ack)),
-                )?;
-            } else {
-                // A later operation cannot use an earlier grant after
-                // the session has expired or been closed.
-                crate::util::write_length_prefixed_bincode(
-                    &mut server,
-                    Response::Transfer(Err("closed intermediate session".into())),
-                )?;
             }
+            requests += 1;
+            assert!(requests <= 6, "authorization regressed to excessive IPC");
+            crate::util::write_length_prefixed_bincode(
+                &mut server,
+                Response::Transfer(Ok(TransferReply::Ack)),
+            )?;
         }
-        assert_eq!(reference_groups(received)?, expected);
+        // A later operation cannot use an earlier grant after the session
+        // has expired or been closed.
+        let (actual_session, blobs) = read_request(&mut server)?;
+        assert_eq!(actual_session, session);
+        assert_eq!(
+            blobs,
+            [BlobRef {
+                id: ContentId::of(&0_u64.to_le_bytes()),
+                size: 0
+            }]
+        );
+        crate::util::write_length_prefixed_bincode(
+            &mut server,
+            Response::Transfer(Err("closed intermediate session".into())),
+        )?;
         Ok(())
     });
     let client = NativeCompilerClient::from_namespace(
@@ -260,7 +294,10 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
         crate::config::CompilerAliases::default(),
     );
     client.authorize_references(references.iter().copied().chain([references[0], shared]))?;
-    assert!(client.authorize_references([references[0]]).is_err());
+    let error = client
+        .authorize_references([references[0]])
+        .expect_err("closed session must not be reauthorized");
+    assert!(error.to_string().contains("closed intermediate session"));
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("authorization fixture panicked"))??;

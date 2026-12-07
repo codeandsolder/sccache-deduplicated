@@ -318,8 +318,18 @@ mod tests {
         assert_eq!(&data, b"one");
         drop((a, alias, c));
         let b = open(&cache, b"two")?;
-        assert_eq!(b.reader()?.metadata()?.len(), 3);
-        assert!(lock(&cache.state)?.entries.len() <= 2);
+        let mut bytes = [0; 3];
+        b.reader()?.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(&bytes, b"two");
+        let d = open(&cache, b"four")?;
+        assert!(
+            cache
+                .open(blob(b"five"), |_| panic!(
+                    "provider must not run with full pinned cache"
+                ))
+                .is_err()
+        );
+        drop((b, d));
         Ok(())
     }
 
@@ -341,27 +351,30 @@ mod tests {
         );
         for index in 0..128u32 {
             let bytes = index.to_le_bytes();
+            let error = cache
+                .open(blob(&bytes), |writer| {
+                    writer.write_all(&bytes[..1])?;
+                    anyhow::bail!("injected incomplete fetch")
+                })
+                .err()
+                .context("incomplete fetch was accepted")?;
             assert!(
-                cache
-                    .open(blob(&bytes), |writer| {
-                        writer.write_all(&bytes[..1])?;
-                        anyhow::bail!("injected incomplete fetch")
-                    })
-                    .is_err()
+                error.to_string().contains("injected incomplete fetch"),
+                "previous failure exhausted the cache: {error:#}"
             );
+            // Retry the same identity: a partial response must not be cached,
+            // and the entire reservation must be available again.
+            let verified = open(&cache, &bytes)?;
+            let mut actual = [0; 4];
+            verified.reader()?.read_exact_at(&mut actual, 0)?;
+            assert_eq!(actual, bytes);
         }
-        {
-            let state = lock(&cache.state)?;
-            assert!(state.entries.is_empty() && state.order.is_empty());
-            assert_eq!(
-                (state.bytes, state.pending_bytes, state.pending_files),
-                (0, 0, 0)
-            );
-        }
-        let verified = open(&cache, b"okay")?;
-        let mut data = [0; 4];
-        verified.reader()?.read_exact_at(&mut data, 0)?;
-        assert_eq!(&data, b"okay");
+        // Pending reservations represent promised physical space/inodes, not
+        // merely cached entries. They must be released even on a large disk
+        // where a small leak would not immediately reject a subsequent open.
+        let state = lock(&cache.state)?;
+        assert_eq!(state.pending_bytes, 0);
+        assert_eq!(state.pending_files, 0);
         Ok(())
     }
 
@@ -413,6 +426,23 @@ mod tests {
             assert_eq!(actual, bytes);
         }
         assert!(lock(&cache.state)?.entries.len() <= cache.limits.max_files);
+        // Exercise failed transfers under the same real descriptor limit as
+        // successful historical reads, not just the internal slot ledger.
+        for index in 384..512u32 {
+            let bytes = index.to_le_bytes();
+            let error = cache
+                .open(blob(&bytes), |writer| {
+                    writer.write_all(&bytes[..1])?;
+                    anyhow::bail!("incomplete response")
+                })
+                .err()
+                .context("partial response accepted")?;
+            assert!(error.to_string().contains("incomplete response"));
+        }
+        let verified = open(&cache, b"recovered")?;
+        let mut data = [0; 9];
+        verified.reader()?.read_exact_at(&mut data, 0)?;
+        assert_eq!(&data, b"recovered");
         Ok(())
     }
 

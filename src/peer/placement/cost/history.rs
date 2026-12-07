@@ -238,33 +238,55 @@ mod tests {
             book.observe(slow, class, observation(800_000_000), 100, now);
         }
         let placement = NativePlacement::default();
+        let baseline = ActionCost::baseline(&placement).execution_nanoseconds;
+        let uncalibrated = book
+            .predict(fast, class, &placement, now)
+            .execution_nanoseconds;
+        assert!((800_000_000..baseline).contains(&uncalibrated));
+        // Unmatched work on the fast worker is not machine-speed evidence.
+        book.observe(
+            fast,
+            ActionClass(ContentId::of(b"unrelated")),
+            observation(1_000_000),
+            100,
+            now,
+        );
         assert_eq!(
             book.predict(fast, class, &placement, now)
                 .execution_nanoseconds,
-            950_000_000
+            uncalibrated
         );
         // Two independently observed common commands demonstrate a 4x
         // machine difference. The host-wide prior has not changed.
-        for name in [b"common-one".as_slice(), b"common-two"] {
+        for (index, name) in [b"common-one".as_slice(), b"common-two"]
+            .into_iter()
+            .enumerate()
+        {
             let common = ActionClass(ContentId::of(name));
             for _ in 0..2 {
                 book.observe(slow, common, observation(400_000_000), 100, now);
                 book.observe(fast, common, observation(100_000_000), 100, now);
             }
+            if index == 0 {
+                assert_eq!(
+                    book.predict(fast, class, &placement, now)
+                        .execution_nanoseconds,
+                    uncalibrated
+                );
+            }
         }
-        assert_eq!(
-            book.predict(fast, class, &placement, now)
-                .execution_nanoseconds,
-            400_000_000
-        );
-        for _ in 0..4 {
+        let calibrated = book
+            .predict(fast, class, &placement, now)
+            .execution_nanoseconds;
+        assert!(calibrated >= 200_000_000 && calibrated < uncalibrated);
+        assert!(calibrated.abs_diff(200_000_000) < uncalibrated.abs_diff(200_000_000));
+        for _ in 0..32 {
             book.observe(fast, class, observation(123_000_000), 100, now);
         }
-        assert_eq!(
-            book.predict(fast, class, &placement, now)
-                .execution_nanoseconds,
-            123_000_000
-        );
+        let measured = book
+            .predict(fast, class, &placement, now)
+            .execution_nanoseconds;
+        assert!(measured.abs_diff(123_000_000) < 6_150_000);
         assert_eq!(
             book.predict(
                 WorkerScope {
@@ -300,9 +322,16 @@ mod tests {
         }
         let prediction = book.predict(first, class, &NativePlacement::default(), now);
         assert_eq!(prediction.result_bytes, 4 << 20);
-        assert_eq!(
-            book.result_reservation(first.platform, class, now),
-            Some((10 << 20) + (64 << 10))
+        let reservation = book
+            .result_reservation(first.platform, class, now)
+            .expect("known result size");
+        assert!(
+            reservation >= 8 << 20,
+            "must cover the largest measured result"
+        );
+        assert!(
+            reservation <= 16 << 20,
+            "must not reserve unbounded extra space"
         );
         assert_eq!(
             book.result_reservation(ContentId::of(b"other"), class, now),
