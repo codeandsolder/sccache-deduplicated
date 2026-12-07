@@ -5384,41 +5384,42 @@ mod test {
 
     #[test]
     fn c_evidence_identifies_option_changes_without_positional_noise() {
-        let fields = |args: &[OsString]| {
-            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, args, b"source")
+        let fields = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, &args, b"source")
                 .input_evidence()
                 .into_iter()
                 .collect::<BTreeMap<_, _>>()
         };
-        let base = fields(&ovec![
+        let base = fields(&[
             "-O2",
             "-Wall",
             "-D",
             "VALUE=/private/path",
             "-mavx",
-            "-mno-avx"
+            "-mno-avx",
         ]);
-        let inserted = fields(&ovec![
+        let inserted = fields(&[
             "-O2",
             "-Wextra",
             "-Wall",
             "-D",
             "VALUE=/private/path",
             "-mavx",
-            "-mno-avx"
+            "-mno-avx",
         ]);
         assert_eq!(base["option/-O"], inserted["option/-O"]);
         assert_eq!(base["option/-D"], inserted["option/-D"]);
         assert_eq!(base["option/-Wall"], inserted["option/-Wall"]);
         assert!(!base.contains_key("option/-Wextra"));
         assert!(inserted.contains_key("option/-Wextra"));
-        let changed = fields(&ovec![
+        let changed = fields(&[
             "-O3",
             "-Wall",
             "-D",
             "VALUE=/other/path",
             "-mno-avx",
-            "-mavx"
+            "-mavx",
         ]);
         for family in ["option/-O", "option/-D", "option/-mavx"] {
             assert_ne!(base[family], changed[family]);
