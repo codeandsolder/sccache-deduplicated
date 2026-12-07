@@ -1086,6 +1086,9 @@ fn capture_process_result(
         stderr,
     } = process;
     let stdout = capture.diagnostic(stdout, check)?;
+    if !spec.early_outputs.is_empty() {
+        early::strip_artifact_messages(&stderr, check)?;
+    }
     let stderr = capture.diagnostic(stderr, check)?;
     let (outputs, early_leases) = if status.success() {
         let verified = early

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     build_runtime::{
         ActionMode, BlobRef, ContentId, ExecutionSpec, PreparedTree, ResultManifest, TreeId,
-        TreeManifest, wire::NativeRunResult,
+        TreeManifest,
+        wire::{EarlyArtifactReceipt, NativeRunResult, Ticket},
     },
     client::{SharedConnection, connection_task},
     protocol::{NativeNamespacePolicy, TransferReply, TransferRequest},
@@ -28,7 +29,7 @@ use crate::{
 use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
-        BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
+        BlobDownload, EarlyGroups, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
         PhysicalDiagnosticsRequired, PreparedResult, StagedResult, failed_output, prepare_result,
         requires_physical_diagnostics, valid_result_batch, validate_manifest, verify_destinations,
     },
@@ -43,6 +44,7 @@ pub use pipe::{DaemonStream, NativeExchange};
 #[derive(Serialize, Deserialize)]
 enum Event {
     Progress(NativeProgress),
+    EarlyArtifact(EarlyArtifactReceipt),
     NeedTree(TreeId),
     NeedBlob {
         tree: TreeId,
@@ -131,6 +133,7 @@ struct RemoteInputs<'a> {
     stream: &'a mut DaemonStream,
     limit: u64,
     trace: Option<crate::latency_trace::TraceContext>,
+    early: EarlyGroups,
 }
 
 impl InputProvider for RemoteInputs<'_> {
@@ -140,6 +143,14 @@ impl InputProvider for RemoteInputs<'_> {
 
     fn progress(&mut self, progress: NativeProgress) -> Result<()> {
         send(self.stream, &Event::Progress(progress), self.limit)
+    }
+
+    fn early_groups(&self) -> EarlyGroups {
+        self.early.clone()
+    }
+
+    fn early_artifact(&mut self, receipt: EarlyArtifactReceipt) -> Result<()> {
+        send(self.stream, &Event::EarlyArtifact(receipt), self.limit)
     }
 
     fn manifest(&mut self, tree: TreeId) -> Result<TreeManifest> {
@@ -181,6 +192,16 @@ pub fn serve_action(
     serve_inner(&client, policy, &mut stream, registry, uid)
 }
 
+#[derive(Serialize, Deserialize)]
+struct ActionOffer<S> {
+    trace: Option<crate::latency_trace::TraceContext>,
+    spec: S,
+    mode: ActionMode,
+    selected: BTreeSet<String>,
+    retained: BTreeSet<Ticket>,
+    early: BTreeMap<String, Ticket>,
+}
+
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
@@ -188,13 +209,14 @@ fn serve_inner(
     registry: &super::result_session::Registry,
     uid: u32,
 ) -> Result<()> {
-    let (trace, spec, mode, selected, retained): (
-        Option<crate::latency_trace::TraceContext>,
-        ExecutionSpec,
-        ActionMode,
-        BTreeSet<String>,
-        BTreeSet<crate::build_runtime::wire::Ticket>,
-    ) = receive(stream, policy.max_metadata_bytes)?;
+    let ActionOffer {
+        trace,
+        spec,
+        mode,
+        selected,
+        retained,
+        early,
+    }: ActionOffer<ExecutionSpec> = receive(stream, policy.max_metadata_bytes)?;
     ensure!(
         trace.is_none_or(crate::latency_trace::TraceContext::valid),
         "invalid namespace trace context"
@@ -209,13 +231,21 @@ fn serve_inner(
     );
     let retained = retained
         .into_iter()
-        .map(|token| registry.get(uid, token))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|token| Ok((token, registry.get(uid, token)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    ensure!(
+        early
+            .keys()
+            .all(|name| spec.early_outputs.contains(name) && !selected.contains(name)),
+        "invalid early intermediate request"
+    );
+    let early = super::result_session::early_groups(early, &retained)?;
     let build_policy = policy.build_policy(mode);
     let mut inputs = RemoteInputs {
         stream,
         limit: policy.max_metadata_bytes,
         trace,
+        early,
     };
     let mut outcome = client.acquire_action(&spec, &mut inputs, &build_policy, &selected)?;
     loop {
@@ -284,8 +314,8 @@ fn serve_inner(
                 // Closing a connection-owned result lease is independent of local
                 // file installation. Send completion only after all transfers and
                 // their validation have finished.
-                for group in retained {
-                    delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
+                for group in retained.values() {
+                    delivery.retain(group, &manifest, build_policy.renewal_interval)?;
                 }
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
@@ -458,19 +488,26 @@ fn run_inner(
     retained.extend(destinations.sessions());
     send(
         stream,
-        &(
-            crate::server::activity::trace_context(),
+        &ActionOffer {
+            trace: crate::server::activity::trace_context(),
             spec,
-            build_policy.mode,
+            mode: build_policy.mode,
             selected,
             retained,
-        ),
+            early: destinations.early_sessions(spec),
+        },
         limit,
     )?;
     let mut advertised = BTreeMap::<TreeId, BTreeMap<ContentId, u64>>::new();
     let mut buffer = vec![0; stream.chunk_bytes()];
     let event_limit = policy.event_limit()?;
     let mut next = None;
+    let early = EarlyInstall {
+        spec,
+        destinations: &destinations,
+        umask: delivery_umask,
+        max_result_bytes: policy.max_result_bytes,
+    };
     loop {
         stream.action().check()?;
         let event = match next.take() {
@@ -482,6 +519,7 @@ fn run_inner(
                 &mut buffer,
                 limit,
                 event_limit,
+                &early,
             )?,
         };
         match event {
@@ -513,6 +551,7 @@ fn run_inner(
                         &mut buffer,
                         limit,
                         event_limit,
+                        &early,
                     )? {
                         Event::DeliveryAccepted => {}
                         replacement @ (Event::Ready {
@@ -656,6 +695,13 @@ fn download_result_run(
 }
 
 /// Drain input and progress messages until a result transition is reached.
+struct EarlyInstall<'a> {
+    spec: &'a ExecutionSpec,
+    destinations: &'a super::intermediate::Destinations,
+    umask: Option<u32>,
+    max_result_bytes: u64,
+}
+
 fn receive_result_event(
     stream: &mut pipe::CallerStream<'_>,
     inputs: &LocalInputs<'_>,
@@ -663,10 +709,23 @@ fn receive_result_event(
     buffer: &mut [u8],
     limit: u64,
     event_limit: u64,
+    early: &EarlyInstall<'_>,
 ) -> Result<Event> {
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
+            Event::EarlyArtifact(receipt) => {
+                ensure!(
+                    receipt.blob.size <= early.max_result_bytes,
+                    "early output exceeds result size limit"
+                );
+                early.destinations.install_early(
+                    early.spec,
+                    receipt,
+                    early.umask,
+                    stream.action(),
+                )?;
+            }
             Event::NeedTree(id) => {
                 let manifest = inputs.tree(id)?.manifest();
                 advertised.insert(id, manifest.blobs()?);
@@ -754,6 +813,7 @@ mod tests {
                     stream: &mut stream,
                     limit,
                     trace: None,
+                    early: BTreeMap::new(),
                 };
                 let source = inputs.open_blob(tree, blob)?.context("missing input")?;
                 let mut received = Vec::new();
@@ -802,6 +862,7 @@ mod tests {
                     stream: &mut stream,
                     limit,
                     trace: None,
+                    early: BTreeMap::new(),
                 };
                 let source_reader = inputs.open_blob(tree, source)?.context("missing input")?;
                 let mut received = Vec::new();

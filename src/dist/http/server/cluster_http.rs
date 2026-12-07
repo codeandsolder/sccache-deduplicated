@@ -461,15 +461,16 @@ where
                 let Some(permit) = pools.acquire(class) else {
                     return busy_response();
                 };
-                let request = Request::new(peer, request, Arc::clone(&permit), class);
                 // Observation has no mandatory completion transition. A
                 // disconnected watcher must release its lane immediately.
                 if class == AdmissionClass::Watch {
+                    let request = Request::new(peer, request, Arc::clone(&permit), class);
                     let response = handler(state, request).await;
                     return track_response(peer, permit, response);
                 }
                 let task_permit = Arc::clone(&permit);
                 let operation = tokio::spawn(async move {
+                    let request = Request::new(peer, request, Arc::clone(&task_permit), class);
                     let _permit = task_permit;
                     handler(state, request).await
                 });

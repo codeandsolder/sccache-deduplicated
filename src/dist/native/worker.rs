@@ -1046,11 +1046,10 @@ impl PreparedWorker {
             };
             // Keep the worker's immutable pin until scheduler acquisition
             // completes. Failure to accelerate is not compilation failure.
-            let result = self.lease.client.control_with_timeout::<_, bool>(
-                "early_artifact",
-                &(self.lease.ticket, receipt),
-                self.lease.client.timeout,
-            );
+            let result = self
+                .lease
+                .client
+                .publish_early_artifact(self.lease.ticket, receipt);
             if let Err(error) = result {
                 debug!("early artifact publication unavailable: {error:#}");
             }

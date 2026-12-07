@@ -21,6 +21,69 @@ use std::{
     sync::Arc,
 };
 
+const MAX_ARTIFACT_LINE: usize = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct ArtifactMessage<'a> {
+    #[serde(rename = "$message_type")]
+    kind: &'a str,
+    emit: &'a str,
+    artifact: std::borrow::Cow<'a, str>,
+}
+
+fn artifact_message(line: &[u8]) -> Option<ArtifactMessage<'_>> {
+    let message: ArtifactMessage<'_> = serde_json::from_slice(line).ok()?;
+    (message.kind == "artifact").then_some(message)
+}
+
+/// Remove only internally requested compiler artifact records. Preserve every
+/// other byte, including diagnostics longer than a bounded artifact record.
+pub(super) fn strip_artifact_messages(file: &File, check: &mut Checkpoint<'_>) -> Result<()> {
+    let mut read_offset = 0u64;
+    let mut write_offset = 0u64;
+    let mut line = Vec::new();
+    let mut passthrough = false;
+    let mut buffer = [0; 8192];
+    let write = |bytes: &[u8], offset: &mut u64| -> Result<()> {
+        file.write_all_at(bytes, *offset)?;
+        *offset += u64::try_from(bytes.len())?;
+        Ok(())
+    };
+    loop {
+        check()?;
+        let read = file.read_at(&mut buffer, read_offset)?;
+        if read == 0 {
+            break;
+        }
+        read_offset += u64::try_from(read)?;
+        for part in buffer[..read].split_inclusive(|&byte| byte == b'\n') {
+            let finished = part.ends_with(b"\n");
+            if passthrough {
+                write(part, &mut write_offset)?;
+            } else if line.len() + part.len() > MAX_ARTIFACT_LINE {
+                write(&line, &mut write_offset)?;
+                line.clear();
+                write(part, &mut write_offset)?;
+                passthrough = true;
+            } else {
+                line.extend_from_slice(part);
+                if finished {
+                    if artifact_message(&line).is_none() {
+                        write(&line, &mut write_offset)?;
+                    }
+                    line.clear();
+                }
+            }
+            if finished {
+                passthrough = false;
+            }
+        }
+    }
+    write(&line, &mut write_offset)?;
+    file.set_len(write_offset)?;
+    Ok(())
+}
+
 /// An independently pinned snapshot, not evidence of producer success.
 /// The tree has one entry, named "blob", containing the exact bytes.
 pub struct EarlyArtifact {
@@ -89,17 +152,10 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
     }
 
     fn line(&mut self, line: &[u8], check: &mut Checkpoint<'_>) -> Result<()> {
-        #[derive(serde::Deserialize)]
-        struct Message<'a> {
-            #[serde(rename = "$message_type")]
-            kind: &'a str,
-            emit: &'a str,
-            artifact: std::borrow::Cow<'a, str>,
-        }
-        let Ok(message) = serde_json::from_slice::<Message<'_>>(line) else {
+        let Some(message) = artifact_message(line) else {
             return Ok(());
         };
-        if message.kind != "artifact" || message.emit != "metadata" {
+        if message.emit != "metadata" {
             return Ok(());
         }
         let Some(path) = absolute_path(self.cwd, Path::new(message.artifact.as_ref())) else {
@@ -336,7 +392,7 @@ impl MetadataEvents {
                 } else if !self.discard {
                     // Enough for any Linux pathname even JSON-escaped. Long
                     // diagnostics are preserved in stderr, not buffered here.
-                    if self.line.len() == 64 * 1024 {
+                    if self.line.len() == MAX_ARTIFACT_LINE {
                         self.line.clear();
                         self.discard = true;
                     } else {
@@ -519,6 +575,32 @@ mod tests {
             assert_original(&observed)?;
             assert!(stderr.metadata()?.len() > 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn internal_artifact_records_do_not_change_user_diagnostics() -> Result<()> {
+        let file = tempfile::tempfile()?;
+        let artifact = b"{\"$message_type\":\"artifact\",\"artifact\":\"/out/lib.rmeta\",\"emit\":\"metadata\"}\n";
+        let diagnostic = b"{\"$message_type\":\"diagnostic\",\"message\":\"warning\"}\n";
+        let mut long = vec![b'x'; MAX_ARTIFACT_LINE + 9000];
+        long.push(b'\n');
+        let mut original = [
+            artifact.as_slice(),
+            diagnostic,
+            &long,
+            artifact,
+            b"trailing",
+        ]
+        .concat();
+        file.write_all_at(&original, 0)?;
+        strip_artifact_messages(&file, &mut || Ok(()))?;
+        original.clear();
+        (&file).read_to_end(&mut original)?;
+        assert_eq!(
+            original,
+            [diagnostic.as_slice(), &long, b"trailing"].concat()
+        );
         Ok(())
     }
 

@@ -978,6 +978,32 @@ impl NativeCacheClient {
         self.control("retain_open", &())
     }
 
+    /// Publish a verified immutable early output for an assigned action.
+    /// # Errors
+    /// Invalid publication authority or unavailable immutable content.
+    pub fn publish_early_artifact(
+        &self,
+        ticket: Ticket,
+        receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
+    ) -> Result<bool> {
+        self.control("early_artifact", &(ticket, receipt))
+    }
+
+    /// Retain the requested output in the build group before returning its receipt.
+    /// # Errors
+    /// Invalid action, build lease or transport failure.
+    pub async fn retain_early_artifact(
+        &self,
+        group: Ticket,
+        action: Ticket,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+        let names = std::collections::BTreeSet::from([name.to_owned()]);
+        self.control_with_timeout_async("retain_early", &(group, action, names), timeout)
+            .await
+    }
+
     /// Pin the exact committed result under the build lease.
     /// # Errors
     /// Returns an error for an expired, unauthorized, or changed result.
