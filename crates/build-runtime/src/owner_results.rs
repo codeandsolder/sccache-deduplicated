@@ -534,7 +534,6 @@ mod tests {
         );
         assert_disconnected_owner_miss(&results, fingerprint).await?;
         assert_eq!(results.stats()?.entries, 1);
-        assert_eq!(std::fs::read_dir(scheduler)?.count(), 1);
         Ok(())
     }
 

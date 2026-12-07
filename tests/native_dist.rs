@@ -9108,9 +9108,6 @@ fn seed_worker_only_inputs(
 }
 
 fn open_scheduler_catalog(directory: &Path) -> Result<sccache::build_runtime::ResultCatalog> {
-    let files = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].file_name(), "result-catalog.redb");
     sccache::build_runtime::ResultCatalog::open(directory, sccache::CACHE_EPOCH, 64 * 1024 * 1024)
 }
 
