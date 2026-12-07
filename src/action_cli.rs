@@ -76,6 +76,64 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn validate_delivery(
+    base: &Path,
+    receipt: Option<PathBuf>,
+    destinations: &BTreeMap<String, PathBuf>,
+    physical_inputs: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    let receipt = receipt.map(|path| delivery_path(base, &path)).transpose()?;
+    for destination in destinations.values().chain(receipt.iter()) {
+        ensure!(
+            !physical_inputs
+                .iter()
+                .any(|source| overlaps(source, destination)),
+            "delivery destination overlaps an immutable input"
+        );
+    }
+    if let Some(path) = &receipt {
+        ensure!(
+            matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "action receipt destination must not exist"
+        );
+        ensure!(
+            !destinations
+                .values()
+                .any(|destination| overlaps(path, destination)),
+            "action receipt overlaps a declared output"
+        );
+    }
+    Ok(receipt)
+}
+
+fn prepare_stdin(
+    base: &Path,
+    source: Option<PathBuf>,
+    inputs: &mut Vec<PreparedTree>,
+    physical_inputs: &mut Vec<PathBuf>,
+) -> Result<Option<CommandInput>> {
+    let stdin = source
+        .map(|source| -> Result<_> {
+            let path = TreePath::new(b"stdin".to_vec())?;
+            let mut input = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            let source = base.join(source).canonicalize()?;
+            physical_inputs.push(source.clone());
+            input.add_file(path.clone(), source, MappedMetadata::Preserve)?;
+            let tree = input.prepare()?;
+            let Some(TreeEntry::File { blob, .. }) = tree.manifest().entries.get(&path) else {
+                anyhow::bail!("stdin is not a regular file");
+            };
+            let stdin = CommandInput {
+                tree: tree.id(),
+                blob: *blob,
+            };
+            inputs.push(tree);
+            Ok(stdin)
+        })
+        .transpose()?;
+    Ok(stdin)
+}
+
 fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, Option<PathBuf>)> {
     ensure!(
         declaration.reproducible && !declaration.platform_contract.is_empty(),
@@ -130,26 +188,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
             },
         );
     }
-    let stdin = declaration
-        .stdin
-        .map(|source| -> Result<_> {
-            let path = TreePath::new(b"stdin".to_vec())?;
-            let mut input = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-            let source = base.join(source).canonicalize()?;
-            physical_inputs.push(source.clone());
-            input.add_file(path.clone(), source, MappedMetadata::Preserve)?;
-            let tree = input.prepare()?;
-            let Some(TreeEntry::File { blob, .. }) = tree.manifest().entries.get(&path) else {
-                anyhow::bail!("stdin is not a regular file");
-            };
-            let stdin = CommandInput {
-                tree: tree.id(),
-                blob: *blob,
-            };
-            inputs.push(tree);
-            Ok(stdin)
-        })
-        .transpose()?;
+    let stdin = prepare_stdin(base, declaration.stdin, &mut inputs, &mut physical_inputs)?;
     let root = skeleton.prepare()?;
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
@@ -179,30 +218,7 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
         outputs,
     };
     spec.validate()?;
-    let receipt = declaration
-        .receipt
-        .map(|path| delivery_path(base, &path))
-        .transpose()?;
-    for destination in destinations.values().chain(receipt.iter()) {
-        ensure!(
-            !physical_inputs
-                .iter()
-                .any(|source| overlaps(source, destination)),
-            "delivery destination overlaps an immutable input"
-        );
-    }
-    if let Some(path) = &receipt {
-        ensure!(
-            matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-            "action receipt destination must not exist"
-        );
-        ensure!(
-            !destinations
-                .values()
-                .any(|destination| overlaps(path, destination)),
-            "action receipt overlaps a declared output"
-        );
-    }
+    let receipt = validate_delivery(base, declaration.receipt, &destinations, &physical_inputs)?;
     Ok((
         ActionSubmission {
             spec,
@@ -295,7 +311,7 @@ fn run(path: &Path) -> Result<i32> {
         .unwrap_or_else(|| 128 + result.output.status.signal().unwrap_or(0)))
 }
 
-pub(crate) fn run_if_requested() -> Option<Result<i32>> {
+pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--native-action")) {
         return None;

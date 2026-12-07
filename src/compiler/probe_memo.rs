@@ -585,17 +585,21 @@ int main(int argc, char **argv) {
         let interpreter = ElfLoader::open(executable.to_owned(), root)?
             .interpreter
             .ok_or_else(|| anyhow::anyhow!("GCC has no ELF interpreter"))?;
-        let environment = [("LD_LIBRARY_PATH".into(), preferred.as_os_str().to_owned())];
-        let query = || {
-            Invocation::new(
+        let query = |checkout: &str| {
+            let environment = BTreeMap::from([
+                ("LD_LIBRARY_PATH".into(), preferred.as_os_str().to_owned()),
+                ("CARGO_MANIFEST_DIR".into(), checkout.into()),
+            ]);
+            Invocation::from_environment(
                 &interpreter,
                 root,
-                &environment,
+                super::super::dynamic_dependencies::loader_probe_environment(&environment),
                 vec!["--list".into(), executable.as_os_str().to_owned()],
                 None,
             )
         };
-        let (first, update) = ProbeMemo::query(query(), None)?;
+        assert_eq!(query("/first").key(), query("/second").key());
+        let (first, update) = ProbeMemo::query(query("/first"), None)?;
         ensure!(
             first.status.success(),
             "initial loader query: {}",
@@ -609,7 +613,7 @@ int main(int argc, char **argv) {
             "loader query did not retain a complete witness"
         );
         let expected = parse_selection(&first.stdout, root)?;
-        let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
+        let (hit, update) = ProbeMemo::query(query("/second"), Some(&bytes))?;
         assert!(matches!(update, Update::Keep));
         assert_eq!(parse_selection(&hit.stdout, root)?, expected);
         let name = b"libc.so.6".as_slice();
@@ -618,14 +622,14 @@ int main(int argc, char **argv) {
             .ok_or_else(|| anyhow::anyhow!("GCC loader did not select libc"))?;
         let candidate = preferred.join(std::ffi::OsStr::from_bytes(name));
         symlink(original, &candidate)?;
-        let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        let (changed, _) = ProbeMemo::query(query("/first"), Some(&bytes))?;
         assert!(changed.status.success());
         assert_eq!(
             parse_selection(&changed.stdout, root)?.get(name),
             Some(&candidate)
         );
         fs_err::remove_file(candidate)?;
-        let (restored, _) = ProbeMemo::query(query(), Some(&bytes))?;
+        let (restored, _) = ProbeMemo::query(query("/first"), Some(&bytes))?;
         assert_eq!(parse_selection(&restored.stdout, root)?, expected);
         Ok(())
     }

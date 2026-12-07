@@ -430,10 +430,10 @@ impl CommandInputs {
         if flag == b"--oformat" {
             self.observes_archive_layout = true;
         }
-        if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
-            if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
-                return Ok(true);
-            }
+        if (flag == b"--trace-symbol" || flag.starts_with(b"-y"))
+            && value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some()
+        {
+            return Ok(true);
         }
         Ok(false)
     }

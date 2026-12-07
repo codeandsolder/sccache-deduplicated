@@ -289,6 +289,17 @@ canonicalized too, including function-like and extended names. Recording does
 not prevent independent object output relocation. Linker diagnostic traces,
 statistics and map displays may report the logical worker namespace.
 
+Equivalent optimization/debug options use canonical frontend arguments. Clang
+command and DWARF recording use logical paths in the metadata supplied to its
+frontend; preprocessed assembly line markers are normalized in the actual
+worker input as well as its identity. Cached diagnostic streams never trigger
+an exact-identity recompilation merely because they contain messages; they
+may contain the original producer's diagnostic location.
+Named tool lookups omit unrelated frontend/diagnostic arguments and build
+orchestration environment, and ELF loader list queries use their loader
+inputs instead of arbitrary environment. Both execute the reduced command,
+not just a reduced key, and retain witnesses for selected and missing files.
+
 This policy must also be realized during dependency discovery, not merely in
 the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
 observes source mtime despite SOURCE_DATE_EPOCH, and opaque Rust procedural

@@ -3861,20 +3861,34 @@ impl CToolchainPackager {
                     Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
                 ) && !value.is_empty()
             })
-            && let Some(memo) = super::preparation::probe_memo()
+            && validate_automatic_c_toolchain(&self.executable, &self.env_vars).is_ok()
         {
-            // Revalidate the actual driver lookup, including absent candidates.
-            // Only the query output is retained: PATH resolution and the
-            // selected file's identity still belong to the current request.
-            let arguments = self.driver_args.iter().cloned().chain([argument]).collect();
-            return memo.run_sync(super::probe_memo::Invocation::new(
-                &self.executable,
-                &self.cwd,
-                &self.env_vars,
-                arguments,
-                None,
-            ));
+            let mut arguments = super::gcc::tool_lookup_arguments(&self.driver_args)?;
+            let environment = super::c_driver_environment::link_environment(
+                &arguments,
+                self.env_vars.clone(),
+                false,
+            );
+            arguments.push(argument);
+            // Execute the same reduced lookup with or without a memo. The
+            // witness still validates selected and absent search candidates.
+            if let Some(memo) = super::preparation::probe_memo() {
+                return memo.run_sync(super::probe_memo::Invocation::new(
+                    &self.executable,
+                    &self.cwd,
+                    &environment,
+                    arguments,
+                    None,
+                ));
+            }
+            return Ok(process::Command::new(&self.executable)
+                .args(arguments)
+                .current_dir(&self.cwd)
+                .env_clear()
+                .envs(environment)
+                .output()?);
         }
+
         Ok(process::Command::new(&self.executable)
             .args(&self.driver_args)
             .arg(argument)
@@ -4263,6 +4277,21 @@ mod reachable_stage_tests {
         packager.driver_args.push(prefix);
         let original = gcc_selected_tool(&packager, "cc1")?;
         let original_specs = packager.named_tool("file", "specs", CToolchainScope::Preprocessed)?;
+        let mut variant = gcc_packager(temp.path())?;
+        variant.executable = packager.executable.clone();
+        variant.driver_args.clone_from(&packager.driver_args);
+        variant.driver_args.extend(
+            [
+                "-O2",
+                "-g",
+                "-Werror",
+                "-fdebug-prefix-map=/different/checkout=/src",
+            ]
+            .map(OsString::from),
+        );
+        variant
+            .env_vars
+            .push(("CARGO_MANIFEST_DIR".into(), "/different/checkout".into()));
         let default_specs = process::Command::new(&packager.executable)
             .arg("-dumpspecs")
             .current_dir(&packager.cwd)
@@ -4292,6 +4321,11 @@ mod reachable_stage_tests {
                     assert_eq!(query()?, original);
                     assert_eq!(query_specs()?, original_specs);
                 }
+                assert_eq!(gcc_selected_tool(&variant, "cc1")?, original);
+                assert_eq!(
+                    variant.named_tool("file", "specs", CToolchainScope::Preprocessed)?,
+                    original_specs
+                );
                 std::os::unix::fs::symlink("/usr/bin/true", &candidate)?;
                 fs::write(&specs, default_specs.stdout)?;
                 assert_eq!(query()?, Path::new("/usr/bin/true").canonicalize()?);
@@ -4300,6 +4334,10 @@ mod reachable_stage_tests {
                         .context("new specs were not selected")?
                         .canonicalize()?,
                     specs.canonicalize()?
+                );
+                assert_eq!(
+                    gcc_selected_tool(&variant, "cc1")?,
+                    Path::new("/usr/bin/true").canonicalize()?
                 );
                 fs::remove_file(candidate)?;
                 fs::remove_file(specs)?;

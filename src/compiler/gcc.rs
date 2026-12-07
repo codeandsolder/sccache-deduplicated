@@ -282,6 +282,59 @@ pub(super) fn canonical_scalar_options(
     Ok(result)
 }
 
+/// A named-tool lookup selects an installation component, not a compilation.
+/// Retain target, multilib, search and extension options; strip ordinary
+/// frontend code-generation and diagnostic settings from the actual query.
+#[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu"))]
+pub(super) fn tool_lookup_arguments(arguments: &[OsString]) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    for arg in ArgsIter::new(arguments.iter().cloned(), (ARGS, clang::ARGS)).with_double_dashes() {
+        let arg = arg?;
+        let flag = arg.flag_or_raw().as_encoded_bytes();
+        let irrelevant = !matches!(arg, Argument::Raw(_))
+            && (matches!(
+                flag,
+                b"-O"
+                    | b"-O0"
+                    | b"-O1"
+                    | b"-O2"
+                    | b"-O3"
+                    | b"-Og"
+                    | b"-Os"
+                    | b"-Oz"
+                    | b"-Ofast"
+                    | b"-g"
+                    | b"-g0"
+                    | b"-g1"
+                    | b"-g2"
+                    | b"-g3"
+                    | b"-v"
+                    | b"--verbose"
+            ) || [
+                b"-fdebug-prefix-map=".as_slice(),
+                b"-ffile-prefix-map=",
+                b"-fmacro-prefix-map=",
+                b"-frandom-seed=",
+                b"-fdiagnostics-",
+                b"-frecord-",
+                b"-fno-record-",
+                b"-grecord-",
+                b"-gno-record-",
+            ]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+                || matches!(&arg, Argument::UnknownFlag(_))
+                    && flag.starts_with(b"-W")
+                    && ![b"-Wa,".as_slice(), b"-Wl,", b"-Wp,"]
+                        .iter()
+                        .any(|prefix| flag.starts_with(prefix)));
+        if !irrelevant {
+            result.extend(arg.iter_os_strings());
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn dist_common_args(
     parsed_args: &ParsedArguments,
     worker_reprocesses: bool,
