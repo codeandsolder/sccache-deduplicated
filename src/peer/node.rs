@@ -100,7 +100,9 @@ fn compose_config(
         let configured = execution.compiler_cgroup.get_or_insert(weights);
         // Keep explicit CPU and I/O weights, but the selected controller
         // profile decides whether the I/O controller is used at all.
-        configured.io = weights.io.and(configured.io.or(weights.io));
+        configured.io = weights
+            .io
+            .and_then(|default| configured.io.or(Some(default)));
     }
     let config = NodeConfig::compose(
         Submission {
