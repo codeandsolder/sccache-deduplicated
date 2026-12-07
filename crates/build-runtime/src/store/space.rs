@@ -31,14 +31,18 @@ pub(super) enum Root {
     Tree(TreeId),
 }
 
-impl Root {
+/// Reuse belongs to immutable content, not to one of its action aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum UsageRoot {
+    Result(ResultId),
+    Tree(TreeId),
+}
+
+impl UsageRoot {
     pub(super) fn key(self) -> [u8; 33] {
         let mut out = [0; 33];
         match self {
-            Self::Action(id) => {
-                out[0] = 0;
-                out[1..].copy_from_slice(&id.0);
-            }
+            Self::Result(id) => out[1..].copy_from_slice(&id.0),
             Self::Tree(id) => {
                 out[0] = 1;
                 out[1..].copy_from_slice(&id.0);
@@ -51,7 +55,7 @@ impl Root {
         let mut digest = [0; 32];
         digest.copy_from_slice(&key[1..]);
         match key[0] {
-            0 => Ok(Self::Action(ActionKey(digest))),
+            0 => Ok(Self::Result(ResultId(digest))),
             1 => Ok(Self::Tree(TreeId(digest))),
             _ => Err(anyhow!("invalid native usage root type")),
         }
@@ -77,6 +81,13 @@ impl EvictionTarget {
         match self {
             Self::Action(key, _) => Root::Action(key),
             Self::Tree(id) => Root::Tree(id),
+        }
+    }
+
+    const fn usage_root(self) -> UsageRoot {
+        match self {
+            Self::Action(_, result) => UsageRoot::Result(result),
+            Self::Tree(id) => UsageRoot::Tree(id),
         }
     }
 
@@ -319,6 +330,39 @@ impl NativeStore {
             summary.insert(ContentId(*id.value()));
         }
         Ok(Some(summary))
+    }
+
+    /// Credit a proven access only if the corresponding immutable root is
+    /// still indexed. A result can be served entirely from another root's
+    /// blobs (or from pending GC); that does not create an unowned score.
+    pub(crate) fn record_owner_usage(&self, object: crate::wire::OwnerObjectId) -> Result<()> {
+        let root = match object {
+            crate::wire::OwnerObjectId::Result(id) => UsageRoot::Result(id),
+            crate::wire::OwnerObjectId::Tree(id) => UsageRoot::Tree(id),
+            // Package lookup already credits its exact indexed tree.
+            crate::wire::OwnerObjectId::Package(_) => return Ok(()),
+        };
+        self.record_indexed_usage(root)
+    }
+
+    pub(super) fn record_indexed_usage(&self, root: UsageRoot) -> Result<()> {
+        let mut pins = self.inner.lock_pins()?;
+        // A known score belongs to a committed root; retirement removes
+        // the score under this same lock after the index transaction.
+        // This fast path avoids a database read on ordinary reuse.
+        if pins.usage.contains_key(&root) {
+            pins.touch(root);
+            return Ok(());
+        }
+        let read = self.inner.db.begin_read()?;
+        let exists = match root {
+            UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
+            UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
+        };
+        if exists {
+            pins.touch(root);
+        }
+        Ok(())
     }
 
     /// Persist only dirty usage records in one bounded write transaction,
@@ -579,7 +623,7 @@ impl NativeStore {
     ) -> Result<(u8, u128, std::cmp::Reverse<u64>, u64, EvictionTarget)> {
         // Release pins before consulting the immutable allocation snapshot.
         let pins = self.inner.lock_pins()?;
-        let usage = pins.usage.get(&candidate.root()).copied();
+        let usage = pins.usage.get(&candidate.usage_root()).copied();
         let pinned_blobs = blobs
             .keys()
             .filter(|id| pins.blobs.contains_key(*id))
@@ -731,14 +775,14 @@ impl super::Pins {
                 .is_none_or(|last| last.elapsed() >= INTERVAL)
     }
 
-    pub(super) fn usage_snapshot(&self) -> Vec<(Root, UsageRecord)> {
+    pub(super) fn usage_snapshot(&self) -> Vec<(UsageRoot, UsageRecord)> {
         self.dirty_usage
             .iter()
             .filter_map(|root| self.usage.get(root).map(|record| (*root, *record)))
             .collect()
     }
 
-    fn finish_usage_checkpoint(&mut self, records: &[(Root, UsageRecord)]) {
+    fn finish_usage_checkpoint(&mut self, records: &[(UsageRoot, UsageRecord)]) {
         for (root, record) in records {
             if self.usage.get(root) == Some(record) {
                 self.dirty_usage.remove(root);
@@ -747,7 +791,12 @@ impl super::Pins {
         self.last_usage_checkpoint = Some(super::Instant::now());
     }
 
-    pub(super) fn touch(&mut self, root: Root) {
+    pub(super) fn forget_usage(&mut self, root: UsageRoot) {
+        self.usage.remove(&root);
+        self.dirty_usage.remove(&root);
+    }
+
+    pub(super) fn touch(&mut self, root: UsageRoot) {
         let record = self.usage.entry(root).or_default();
         record.hits = record.hits.saturating_add(1);
         record.last_used_ms = now_ms();

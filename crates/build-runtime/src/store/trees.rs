@@ -14,7 +14,7 @@ use super::packages::{PackagePublication, PackageRecord, record_origin};
 use super::{
     BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins,
     Publication, StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin,
-    space::Root,
+    space::{Root, UsageRoot},
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
 
@@ -314,7 +314,9 @@ impl NativeStore {
                 let stored: TreeManifest = encoding().deserialize(stored.value())?;
                 ensure!(stored == *manifest, "conflicting native tree");
                 if self.blobs_present(&blobs)? {
-                    self.inner.lock_pins()?.touch(Root::Tree(id));
+                    self.inner
+                        .lock_pins()?
+                        .touch(UsageRoot::Tree(id));
                     return Ok(id);
                 }
             }
@@ -395,7 +397,9 @@ impl NativeStore {
             }
         }
         publication.commit(&self.inner, write)?;
-        self.inner.lock_pins()?.touch(Root::Tree(id));
+        self.inner
+            .lock_pins()?
+            .touch(UsageRoot::Tree(id));
         Ok(id)
     }
 
@@ -513,7 +517,7 @@ impl NativeStore {
         let mut pins = self.inner.lock_pins()?;
         let count = pins.trees.entry(id).or_default();
         *count = count.checked_add(1).context("tree pin count overflow")?;
-        pins.touch(Root::Tree(id));
+        pins.touch(UsageRoot::Tree(id));
         drop(pins);
         Ok(TreeLease {
             inner: Arc::clone(&self.inner),
@@ -568,7 +572,9 @@ impl NativeStore {
         if !self.blobs_present(&blobs)? {
             return Ok(None);
         }
-        self.inner.lock_pins()?.touch(Root::Tree(id));
+        self.inner
+            .lock_pins()?
+            .touch(UsageRoot::Tree(id));
         Ok(Some(TreeLease {
             inner: Arc::clone(&self.inner),
             id,
@@ -635,9 +641,11 @@ impl NativeStore {
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
         };
-        write.open_table(USAGE)?.remove(&Root::Tree(id).key())?;
+        write
+            .open_table(USAGE)?
+            .remove(&UsageRoot::Tree(id).key())?;
         write.commit()?;
-        claim.committed = true;
+        claim.retired_usage = Some(UsageRoot::Tree(id));
         drop(claim);
         Ok(Eviction::Removed {
             unreferenced_logical_bytes: bytes,

@@ -67,6 +67,14 @@ fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
         .action)
 }
 
+fn result_usage(store: &NativeStore, action: ActionKey) -> Result<UsageRoot> {
+    let read = store.inner.db.begin_read()?;
+    let actions = read.open_table(ACTIONS)?;
+    let value = actions.get(&action.0)?.context("missing action")?;
+    let record: ActionRecord = encoding().deserialize(value.value())?;
+    Ok(UsageRoot::Result(record.result))
+}
+
 fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<Root>> {
     Ok(store
         .eviction_candidates(count)?
@@ -239,7 +247,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
             .inner
             .lock_pins()?
             .dirty_usage
-            .contains(&Root::Action(key))
+            .contains(&result_usage(&store, key)?)
     );
     store.maintain_space()?;
     assert!(store.inner.lock_pins()?.dirty_usage.is_empty());
@@ -259,8 +267,8 @@ fn usage_checkpoint_preserves_touches_after_its_snapshot() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let key = publish(&store, "data")?;
-    let root = Root::Action(key);
-    let unchanged = Root::Action(publish(&store, "unchanged")?);
+    let root = result_usage(&store, key)?;
+    let unchanged = result_usage(&store, publish(&store, "unchanged")?)?;
     let snapshot = store.inner.lock_pins()?.usage_snapshot();
     let before = store.inner.lock_pins()?.usage[&root];
     drop(store.lookup(key)?.context("missing result")?);
@@ -300,15 +308,10 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
         (hot, cold)
     };
     let store = NativeStore::open(temp.path())?;
+    let hot_usage = result_usage(&store, hot)?;
+    let cold_usage = result_usage(&store, cold)?;
     let usage = store.inner.lock_pins()?;
-    assert!(
-        usage
-            .usage
-            .get(&Root::Action(hot))
-            .context("usage lost")?
-            .hits
-            > 32
-    );
+    assert!(usage.usage.get(&hot_usage).context("usage lost")?.hits > 32);
     drop(usage);
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
@@ -324,13 +327,7 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
     assert!(store.lookup(cold)?.is_none());
     drop(store);
     let restored = NativeStore::open(temp.path())?;
-    assert!(
-        !restored
-            .inner
-            .lock_pins()?
-            .usage
-            .contains_key(&Root::Action(cold))
-    );
+    assert!(!restored.inner.lock_pins()?.usage.contains_key(&cold_usage));
     Ok(())
 }
 
@@ -411,10 +408,11 @@ fn clean_shutdown_checkpoints_unflushed_accesses() -> Result<()> {
         key
     };
     let reopened = NativeStore::open(temp.path())?;
+    let root = result_usage(&reopened, hot)?;
     let pins = reopened.inner.lock_pins()?;
     assert!(
         pins.usage
-            .get(&Root::Action(hot))
+            .get(&root)
             .context("orderly shutdown lost usage")?
             .hits
             >= 7
