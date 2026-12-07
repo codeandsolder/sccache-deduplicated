@@ -1306,7 +1306,7 @@ fn verify_projected_worker_input(
     ));
     let read = worker.open_tree(ticket, id)?;
     let plans = worker.source_plans(read.ticket, &[unused, projected]);
-    assert!(plans[&unused.id].sources.is_empty());
+    assert_eq!(plans[&unused.id].sources.len(), 0);
     assert_eq!(
         plans[&projected.id].sources[0].peer,
         endpoint.worker.current()?.id()?
@@ -1321,10 +1321,11 @@ fn verify_projected_worker_input(
             .is_none()
     );
     client.close_retention(group)?;
-    assert!(
+    assert_eq!(
         worker.source_plans(read.ticket, &[projected])[&projected.id]
             .sources
-            .is_empty()
+            .len(),
+        0
     );
     worker.close(read.ticket)?;
     client.close(ticket)?;

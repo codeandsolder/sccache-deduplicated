@@ -1225,6 +1225,17 @@ impl ServerDetails {
     }
 }
 
+fn eligible_blob_source(
+    peer: ServerId,
+    requester: Option<ServerId>,
+    recipient: sccache::build_runtime::wire::BlobRecipient,
+    producer: Option<ServerId>,
+) -> bool {
+    Some(peer) != requester
+        || (producer == Some(peer)
+            && matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Worker(receiver) if receiver == peer))
+}
+
 impl Scheduler {
     #[cfg(feature = "scheduler-dashboard")]
     fn dashboard_changed(&self) {
@@ -2253,12 +2264,7 @@ impl SchedulerIncoming for Scheduler {
                             .is_some_and(|residency| residency.may_contain(blob.id)),
                     )
                 };
-                ((Some(*id) != requester
-                    || (producer == Some(*id)
-                        && matches!(
-                            recipient,
-                            sccache::build_runtime::wire::BlobRecipient::Worker(_)
-                        )))
+                (eligible_blob_source(*id, requester, recipient, producer)
                     && (producer == Some(*id)
                         || (details.last_seen.elapsed() < Duration::from_secs(20)
                             && details.last_error.is_none()))
@@ -3010,21 +3016,7 @@ mod scheduler_tests {
         )?;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].server, peer);
-        // A proven logical owner can serve its own missing physical blob.
-        let local = scheduler.native_blob_sources(
-            blob,
-            Some(requester),
-            sccache::build_runtime::wire::BlobRecipient::Worker(requester),
-            Some(requester),
-            None,
-        )?;
-        assert_eq!(
-            local
-                .first()
-                .context("missing local retained source")?
-                .server,
-            requester
-        );
+        verify_local_retained_source(&scheduler, blob, requester)?;
         let recovery = scheduler.native_blob_sources(
             blob,
             None,
@@ -3076,6 +3068,28 @@ mod scheduler_tests {
         for server in [requester, peer, empty] {
             assert_no_assigned_jobs(&scheduler, &server);
         }
+        Ok(())
+    }
+
+    fn verify_local_retained_source(
+        scheduler: &Scheduler,
+        blob: sccache::build_runtime::BlobRef,
+        requester: ServerId,
+    ) -> Result<()> {
+        let local = scheduler.native_blob_sources(
+            blob,
+            Some(requester),
+            sccache::build_runtime::wire::BlobRecipient::Worker(requester),
+            Some(requester),
+            None,
+        )?;
+        assert_eq!(
+            local
+                .first()
+                .context("missing local retained source")?
+                .server,
+            requester
+        );
         Ok(())
     }
 
