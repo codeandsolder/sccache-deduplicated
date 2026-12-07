@@ -108,6 +108,16 @@ impl<'a> SourceRequest<'a> {
         })
     }
 
+    /// Cargo metadata uses the display representation, not the lock codec.
+    pub(super) fn metadata_source(&self) -> String {
+        let mut source = format!("git+{}", self.repository);
+        if let Some((key, value)) = self.reference.pair() {
+            use std::fmt::Write as _;
+            let _ = write!(source, "?{key}={value}");
+        }
+        source
+    }
+
     pub(super) fn prefix(&self) -> String {
         let mut encoded = self.repository.clone();
         if let Some((key, value)) = self.reference.pair() {
@@ -746,14 +756,6 @@ mod tests {
         let app = &fixture.workspace.root;
         let home = fixture.temp.path().join("oracle-home");
         fs::create_dir(&home)?;
-        let sysroot = Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()?;
-        ensure!(sysroot.status.success(), "locate pinned Cargo oracle");
-        let bin = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin");
-        let cargo = bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-        let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
-        let cargo = if real.is_file() { real } else { cargo };
         let mut sources = Sources::new(
             &fixture.workspace,
             Lockfile::default(),
@@ -783,15 +785,7 @@ mod tests {
             if lock_path.exists() {
                 fs::remove_file(&lock_path)?;
             }
-            let output = Command::new(&cargo)
-                .current_dir(app)
-                .env_clear()
-                .env("HOME", &home)
-                .env("CARGO_HOME", &home)
-                .env(
-                    "RUSTC",
-                    bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
-                )
+            let output = crate::test_support::cargo_oracle(app, &home)?
                 .arg("generate-lockfile")
                 .output()?;
             ensure!(
@@ -809,6 +803,19 @@ mod tests {
             assert_eq!(
                 expected,
                 format!("git+{}?branch={encoded}#{}", fixture.url, fixture.second)
+            );
+            let output = crate::test_support::cargo_oracle(app, &home)?
+                .args(["metadata", "--no-deps", "--format-version", "1"])
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Cargo metadata oracle: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                metadata["packages"][0]["dependencies"][0]["source"],
+                super::super::git_metadata_source(&dependency)?
             );
             sources.replace_lock(Lockfile::default());
             let actual = sources.git_source(&dependency)?;

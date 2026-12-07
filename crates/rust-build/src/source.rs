@@ -920,6 +920,10 @@ impl<'a> Sources<'a> {
     }
 }
 
+pub fn git_metadata_source(dep: &Dependency) -> Result<String> {
+    Ok(git::SourceRequest::from_dependency(dep)?.metadata_source())
+}
+
 pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
     Ok(git::SourceRequest::from_dependency(dep)?.prefix())
 }
