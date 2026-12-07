@@ -63,17 +63,24 @@ mod tests {
 
     #[test]
     fn large_ordered_roles_remain_bounded_and_cover_every_input() {
+        let count = MAX_PER_ROLE + 1;
         let fields = |changed| {
             indexed_fields(
                 "arguments",
-                (0..1000).map(|index| {
+                (0..count).map(|index| {
                     ContentId::of(&(index + usize::from(index == changed)).to_le_bytes())
                 }),
             )
         };
         let original = fields(usize::MAX);
         assert!(original.len() <= MAX_PER_ROLE);
-        assert_ne!(original, fields(999));
+        for changed in 0..count {
+            assert_ne!(
+                original,
+                fields(changed),
+                "argument {changed} was discarded"
+            );
+        }
         assert_eq!(original, fields(usize::MAX));
     }
 }

@@ -79,7 +79,9 @@ enum ExecutorEvent {
 pub(super) struct SharedExecutor {
     pub(super) policy: SharedDaemonConfig,
     jobserver: Client,
-    executors: tokio::sync::Semaphore,
+    executors: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "direct-metrics")]
+    admission_lanes: Vec<crate::telemetry::AdmissionLane>,
     #[cfg(feature = "dist-client")]
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
@@ -255,12 +257,33 @@ impl SharedExecutor {
             );
             Arc::new(tokio::sync::Semaphore::new(limit))
         };
+        let executors = Arc::new(tokio::sync::Semaphore::new(capacity));
+        #[cfg(feature = "direct-metrics")]
+        let admission_lanes = {
+            use crate::telemetry::AdmissionLane;
+            let lanes = std::iter::once(AdmissionLane {
+                class: "executor",
+                capacity,
+                permits: Arc::clone(&executors),
+            });
+            // No permits have been handed out yet; capture the immutable
+            // configured preparation capacity before publishing the service.
+            #[cfg(feature = "dist-client")]
+            let lanes = lanes.chain(std::iter::once(AdmissionLane {
+                class: "preparation",
+                capacity: preparations.available_permits(),
+                permits: Arc::clone(&preparations),
+            }));
+            lanes.collect()
+        };
         Ok(Self {
             policy,
             jobserver,
             #[cfg(feature = "dist-client")]
             preparations,
-            executors: tokio::sync::Semaphore::new(capacity),
+            executors,
+            #[cfg(feature = "direct-metrics")]
+            admission_lanes,
             aliases: config.compiler_aliases.clone(),
             #[cfg(feature = "dist-client")]
             attestations: Arc::new(digests::Catalogs::new(
@@ -277,6 +300,14 @@ impl SharedExecutor {
             #[cfg(feature = "dist-client")]
             probe_store: Arc::default(),
         })
+    }
+
+    #[cfg(feature = "direct-metrics")]
+    pub(super) fn register_admission_metrics(&self) -> Option<crate::telemetry::Registration> {
+        crate::telemetry::register_admission(
+            crate::telemetry::RuntimeRole::Submission,
+            self.admission_lanes.iter().cloned(),
+        )
     }
 
     pub(super) fn capacity(&self) -> usize {

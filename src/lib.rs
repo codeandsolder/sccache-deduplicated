@@ -56,7 +56,8 @@ mod net;
 mod protocol;
 pub mod server;
 #[cfg(feature = "direct-metrics")]
-mod telemetry;
+#[doc(hidden)]
+pub mod telemetry;
 #[doc(hidden)]
 pub mod util;
 

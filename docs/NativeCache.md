@@ -668,6 +668,14 @@ does not change that contract. Actual changes in selected helpers or shared
 libraries remain inputs. Opaque compiler extensions retain exact execution
 identity; arbitrary loader injection is not automatically distributed.
 
+GCC driver links include the selected LTO wrapper and its deferred LTRANS
+compiler and assembler runtime when the linker can claim IR inputs, including
+ordinary and thin archives or IR generated in a compound compiler action.
+The actual driver search context determines these helpers and their ELF
+dependencies. Parallel LTRANS also retains its selected make and recipe
+runtime. Ordinary ELF inputs can prove the deferred compilation stage inactive
+without reading entire archive members.
+
 The dashboard's Cache hits tab includes durable counters of successful new-key
 reuse-mode publications whose artifacts match another known action, and the
 subset whose complete results (including diagnostics) match. Existing live
@@ -1686,6 +1694,10 @@ directory and retains materialized intermediates.
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
+The owning connection can remain silent for the entire build; it is
+exempt from request-idle expiration and keeps the daemon alive while other
+connections read, authorize, or publish references. Independent builds
+release only their own leases.
 Scratch creation and reclamation serialize on the private parent directory;
 a separate launcher-owned lock protects the root while the launcher waits
 for all inherited descendant descriptors to close. Commands are consumed by

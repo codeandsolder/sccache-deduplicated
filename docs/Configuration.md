@@ -190,9 +190,12 @@ The idle request deadline applies while waiting for a complete next request
 frame, including the first frame. Partial data does not renew the deadline.
 Active compile and control operations use their existing phase deadlines;
 private shared-daemon executor connections remain owned by their parent
-compile and do not consume public connection slots. The daemon-wide idle
-shutdown timer starts a fresh idle window after the last active request
-finishes. On explicit shutdown, the listener stops accepting, idle public
+compile and do not consume public connection slots. A public connection
+that successfully opens an intermediate retention lease remains admitted
+until its owner disconnects, even if it sends no further requests; it
+continues to consume a connection slot. The daemon-wide idle shutdown timer
+starts a fresh idle window only after the last active request and
+intermediate lease finish. On explicit shutdown, the listener stops accepting, idle public
 connections close, and already active work has the existing shutdown grace
 period.
 
