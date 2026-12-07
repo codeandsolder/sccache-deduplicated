@@ -44,6 +44,27 @@
       "groupName": "native transport stack",
       "groupSlug": "native-transport-stack",
       "automerge": true
+    },
+    {
+      "description": "Native Clippy compiler ABI must be independently qualified against the exact upstream patch and standalone lock",
+      "matchManagers": [
+        "rust-toolchain"
+      ],
+      "matchFileNames": [
+        "contrib/codeandsolder/native-clippy/rust-toolchain.toml"
+      ],
+      "matchDatasources": [
+        "rust-version"
+      ],
+      "matchCurrentValue": "/^nightly-\\d{4}-\\d{2}-\\d{2}$/",
+      "allowedVersions": "/^nightly-\\d{4}-\\d{2}-\\d{2}$/",
+      "groupName": "Native Clippy compiler",
+      "minimumReleaseAge": "4 days",
+      "minimumReleaseAgeBehaviour": "timestamp-required",
+      "schedule": [
+        "* * * * 1"
+      ],
+      "automerge": false
     }
   ]
 }

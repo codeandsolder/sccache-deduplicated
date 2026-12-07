@@ -15,7 +15,7 @@ for file in clippy-driver elf.txt build.txt; do
 done
 expected=$(cd "$bundle"; sha256sum clippy-driver elf.txt build.txt)
 [[ $expected == "$(cat "$bundle/SHA256SUMS")" ]] || fail 'Native Clippy bundle checksum mismatch'
-revision=$(cat "$here/upstream-revision")
+revision=$( "$here/revision" )
 version=$("$root/bin/rustc" -vV)
 [[ $(sed -n 's/^commit-hash: //p' <<< "$version") == "$revision" ]] || fail 'Selected rustc revision does not match the pinned driver'
 [[ $(sed -n 's/^rust_revision=//p' "$bundle/build.txt") == "$revision" ]] || fail 'Driver receipt revision mismatch'
