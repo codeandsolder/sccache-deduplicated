@@ -9,7 +9,7 @@ use super::Language;
 use super::c::{CCompilerKind, ParsedArguments, inline_assembly_matches};
 use super::c_tokens::word_len;
 use super::canonical_paths::{env_value, target_root_from_out_dir_path};
-use crate::util::Digest;
+use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
@@ -242,13 +242,13 @@ impl NativeCargoPaths {
         preprocessed: &[u8],
         relocatable_output: bool,
     ) -> String {
-        let mut digest = Digest::audited("c-path-context");
+        let mut digest = CompilerKeyHasher::audited("c-path-context");
         digest.audit_field("sccache.key.schema");
         digest.update(b"sccache-cargo-native-paths-v1\0");
         digest.audit_field("sccache.key.output_paths");
         if relocatable_output {
             digest.update(b"relocatable-single-artifact-v2\0");
-            return digest.finish();
+            return digest.finish_key();
         }
         let input = cwd.join(&args.input);
         digest.audit_field("sccache.key.cwd");
@@ -299,10 +299,10 @@ impl NativeCargoPaths {
                 digest.update(b"\0");
             }
         }
-        digest.finish()
+        digest.finish_key()
     }
 
-    fn hash_path(&self, digest: &mut Digest, path: &Path) {
+    fn hash_path(&self, digest: &mut CompilerKeyHasher, path: &Path) {
         // Use the lexical spelling the driver receives, not realpath:
         // symlinks and relative spellings can affect the debug filename.
         digest.update(&self.map_bytes(path.as_os_str().as_encoded_bytes()));

@@ -93,7 +93,7 @@ mod linux {
     use super::{DlltoolPlan, OsString, Path, PathBuf};
     use crate::{
         errors::{Context, Result, bail},
-        util::Digest,
+        util::CompilerKeyHasher,
     };
     use anyhow::ensure;
     use std::{
@@ -236,7 +236,7 @@ mod linux {
                 cwd,
             )?);
         }
-        let mut identity = Digest::new();
+        let mut identity = CompilerKeyHasher::new();
         identity.delimiter(b"rust-dlltool-codegen-closure-v2");
         identity.delimiter(invocation.as_os_str().as_encoded_bytes());
         for (name, value) in environment
@@ -250,7 +250,8 @@ mod linux {
             identity.delimiter(file.as_os_str().as_encoded_bytes());
             identity.delimiter(file.canonicalize()?.as_os_str().as_encoded_bytes());
             identity.update(&[u8::from(file.metadata()?.mode() & 0o100 != 0)]);
-            identity.delimiter(Digest::reader_sync(fs_err::File::open(file)?)?.as_bytes());
+            identity
+                .delimiter(CompilerKeyHasher::reader_sync(fs_err::File::open(file)?)?.as_bytes());
         }
         #[cfg(feature = "dist-client")]
         let search_dirs = {
@@ -269,7 +270,7 @@ mod linux {
             #[cfg(feature = "dist-client")]
             search_dirs,
             files: files.into_iter().collect(),
-            identity: identity.finish(),
+            identity: identity.finish_key(),
         })
     }
 

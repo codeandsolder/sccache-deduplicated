@@ -32,6 +32,27 @@ also produces different identities for different write chunk boundaries.
 Do not shrink or replace the stored hash without an explicit format
 revision and measured end-to-end benefit.
 
+### Digest representation boundaries
+
+The compiler frontend's existing semantic-key schema serializes BLAKE3
+digests with low nibble first, inherited from upstream sccache. That
+serialization is confined to the typed compiler-key hashing interface
+(`CompilerKeyHasher::finish_key`, `CompilerKeyDigest::key_text`).
+It is a key-schema detail, not a general hexadecimal encoding. Native
+content and action IDs use raw digest bytes and standard hexadecimal when
+rendered. Package checksums use the explicit SHA-256 representation. The
+raw compiler-key digest is retained through diagnostic emission; newly
+versioned compiler trace kinds use standard lowercase hexadecimal for both
+the digest and its components. Rust selected extern evidence converts the
+explicit key-schema encoding back to its ordinary BLAKE3 content ID, and
+pathless or unselected operands are separate semantic markers.
+
+The representation cleanup does not change existing compiler-key bytes,
+action fingerprints, cache epoch or wire schema. Replacing the actual
+compiler-key serialization would instead require an explicit semantic-key
+schema revision and a coordinated migration; it is not a formatting-only
+change. Compare trace components only within the same evidence kind.
+
 ## Persistent cache epoch and rollout lifetime
 
 The scheduler metadata catalog and independent peer CAS stores use the cache

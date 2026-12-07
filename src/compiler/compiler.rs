@@ -39,7 +39,7 @@ use crate::server;
 use crate::server::activity::{self, Phase};
 use crate::session::CompilationSession;
 use crate::util::{
-    Digest, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
+    CompilerKeyHasher, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
 };
 use async_trait::async_trait;
 use fs::File;
@@ -914,11 +914,11 @@ impl CompilerDiscovery {
             return pool
                 .spawn_blocking(move || {
                     let blob = cache.file_digest(&path)?;
-                    Ok(crate::util::hex(&blob.id.0))
+                    Ok(crate::util::CompilerKeyDigest::from_content(blob.id).key_text())
                 })
                 .await?;
         }
-        Digest::file(path, pool).await
+        CompilerKeyHasher::file(path, pool).await
     }
 
     pub async fn hash_toolchain_files(
@@ -935,7 +935,9 @@ impl CompilerDiscovery {
                     Ok(cache
                         .file_digests(&files, None)?
                         .into_iter()
-                        .map(|blob| crate::util::hex(&blob.id.0))
+                        .map(|blob| {
+                            crate::util::CompilerKeyDigest::from_content(blob.id).key_text()
+                        })
                         .collect())
                 })
                 .await?;
@@ -1381,10 +1383,10 @@ where
     }
     debug!("Found assembler {version:?} at {path:?}");
 
-    let mut m = Digest::new();
+    let mut m = CompilerKeyHasher::new();
     m.update(version.unwrap_or_default().as_bytes());
     m.update(contents.unwrap_or_default().as_bytes());
-    Some(m.finish())
+    Some(m.finish_key())
 }
 
 #[expect(

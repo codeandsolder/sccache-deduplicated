@@ -131,23 +131,29 @@ struct DigestAudit {
 impl DigestAudit {
     fn finish_field(&mut self) {
         if let Some((name, digest)) = self.field.take() {
-            self.fields.push((name, hex(digest.finalize().as_bytes())));
+            self.fields
+                .push((name, digest.finalize().to_hex().to_string()));
         }
     }
 
-    fn emit(mut self, key: &str) {
+    fn emit(mut self, key: CompilerKeyDigest) {
         self.finish_field();
-        crate::server::activity::key_evidence(self.kind, key, self.fields);
+        crate::server::activity::key_evidence(
+            &format!("{}-canonical-hex-v1", self.kind),
+            &key.canonical_hex(),
+            self.fields,
+        );
     }
 }
 
+/// Hasher for the compiler semantic-key schema.
 #[derive(Clone)]
-pub struct Digest {
+pub struct CompilerKeyHasher {
     inner: blake3_Hasher,
     audit: Option<Box<DigestAudit>>,
 }
 
-impl Digest {
+impl CompilerKeyHasher {
     #[must_use = "the returned hasher must receive the bytes to be hashed"]
     pub fn new() -> Self {
         Self {
@@ -181,7 +187,7 @@ impl Digest {
         }
     }
 
-    /// Calculate the BLAKE3 digest of the contents of `path`, running
+    /// Calculate the compiler-key encoding of the BLAKE3 digest of the contents of `path`, running
     /// the actual hash computation on a background thread in `pool`.
     pub async fn file<T>(path: T, pool: &tokio::runtime::Handle) -> Result<String>
     where
@@ -190,12 +196,12 @@ impl Digest {
         Self::reader(path.as_ref().to_owned(), pool).await
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`.
+    /// Calculate the compiler-key encoding of the BLAKE3 digest of the contents read from `reader`.
     pub fn reader_sync<R: Read>(reader: R) -> Result<String> {
-        Self::reader_sync_with(reader, |_| {}).map(Self::finish)
+        Self::reader_sync_with(reader, |_| {}).map(Self::finish_key)
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`, calling
+    /// Stream the contents of `reader` into a compiler-key hasher, calling
     /// `each` before each time the digest is updated.
     pub fn reader_sync_with<R: Read, F: FnMut(&[u8])>(mut reader: R, mut each: F) -> Result<Self> {
         let mut m = Self::default();
@@ -206,19 +212,19 @@ impl Digest {
         Ok(m)
     }
 
-    /// Calculate the BLAKE3 digest of the contents read from `reader`, while
+    /// Calculate the compiler-key encoding of the BLAKE3 digest of the contents read from `reader`, while
     /// also checking for the presence of time macros.
     /// See [`TimeMacroFinder`] for more details.
     pub fn reader_sync_time_macros<R: Read>(reader: R) -> Result<(String, TimeMacroFinder)> {
         let mut finder = TimeMacroFinder::new();
 
         Ok((
-            Self::reader_sync_with(reader, |visit| finder.find_time_macros(visit))?.finish(),
+            Self::reader_sync_with(reader, |visit| finder.find_time_macros(visit))?.finish_key(),
             finder,
         ))
     }
 
-    /// Calculate the BLAKE3 digest of the contents of `path`, running
+    /// Calculate the compiler-key encoding of the BLAKE3 digest of the contents of `path`, running
     /// the actual hash computation on a background thread in `pool`.
     pub async fn reader(path: PathBuf, pool: &tokio::runtime::Handle) -> Result<String> {
         pool.spawn_blocking(move || Self::path_sync(&path)).await?
@@ -271,7 +277,7 @@ impl Digest {
         } else {
             digest.update_from_file(path)?;
         }
-        Ok(digest.finish())
+        Ok(digest.finish_key())
     }
 
     /// Open `path` and stream its contents into `self`.
@@ -364,17 +370,29 @@ impl Digest {
         self.update(b"\0");
     }
 
-    #[must_use = "the returned digest is the calculated content identifier"]
-    pub fn finish(self) -> String {
-        let key = hex(self.inner.finalize().as_bytes());
+    /// Serialize the digest into the existing compiler semantic-key schema.
+    /// This deliberately preserves the bytes of all existing semantic keys.
+    #[must_use = "the returned text is an input to the compiler key schema"]
+    pub fn finish_key(self) -> String {
+        self.finish_digest().key_text()
+    }
+
+    /// Retain the raw digest until the key and trace serialization boundary.
+    pub(crate) fn finish_digest(self) -> CompilerKeyDigest {
+        let key = CompilerKeyDigest(self.inner.finalize());
         if let Some(audit) = self.audit {
-            audit.emit(&key);
+            audit.emit(key);
         }
         key
     }
+
+    /// Diagnostic-only standard hexadecimal, never key-schema serialization.
+    pub(crate) fn finish_evidence(self) -> String {
+        self.finish_digest().canonical_hex()
+    }
 }
 
-impl Default for Digest {
+impl Default for CompilerKeyHasher {
     fn default() -> Self {
         Self::new()
     }
@@ -480,23 +498,37 @@ impl TimeMacroFinder {
     }
 }
 
-const fn hex_nibble(byte: u8) -> char {
-    match byte {
-        0..=9 => (b'0' + byte) as char,
-        _ => (b'a' + byte - 10) as char,
-    }
-}
+/// A BLAKE3 digest used in the existing compiler semantic-key schema.
+///
+/// The raw digest and standard hex are ordinary BLAKE3. Only serialization
+/// into the existing compiler key schema swaps the nibbles of each byte.
+/// Never use that serialization for package checksums, CAS IDs or trace
+/// evidence. Restrict the conversion to a typed, fixed-width BLAKE3 digest
+/// rather than exposing a generic byte-slice hex encoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompilerKeyDigest(blake3::Hash);
 
-/// Historical sccache key encoding: low nibble precedes high nibble.
-/// This is not standard hexadecimal and must not encode external checksums.
-#[must_use = "the encoded hexadecimal text is returned rather than modifying the bytes"]
-pub fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        s.push(hex_nibble(byte & 0xf));
-        s.push(hex_nibble((byte >> 4) & 0xf));
+impl CompilerKeyDigest {
+    pub(crate) const fn from_content(id: crate::build_runtime::ContentId) -> Self {
+        Self(blake3::Hash::from_bytes(id.0))
     }
-    s
+
+    pub(crate) fn from_key_text(text: &str) -> Option<Self> {
+        let encoded = blake3::Hash::from_hex(text).ok()?;
+        Some(Self(blake3::Hash::from_bytes(
+            encoded.as_bytes().map(|byte| byte.rotate_left(4)),
+        )))
+    }
+
+    pub(crate) fn key_text(self) -> String {
+        blake3::Hash::from_bytes(self.0.as_bytes().map(|byte| byte.rotate_left(4)))
+            .to_hex()
+            .to_string()
+    }
+
+    pub(crate) fn canonical_hex(self) -> String {
+        self.0.to_hex().to_string()
+    }
 }
 
 /// Native preparation may own a remote admission across blocking work.
@@ -569,7 +601,7 @@ where
 pub async fn hash_all(files: &[PathBuf], pool: &tokio::runtime::Handle) -> Result<Vec<String>> {
     let start = time::Instant::now();
     let count = files.len();
-    let hashes = hash_input_batch(files, pool, |path| Digest::path_sync(path)).await?;
+    let hashes = hash_input_batch(files, pool, |path| CompilerKeyHasher::path_sync(path)).await?;
     trace!(
         "Hashed {count} files in {}",
         fmt_duration_as_secs(&start.elapsed())
@@ -1086,7 +1118,7 @@ impl MetadataCtimeExt for std::fs::Metadata {
 }
 
 pub struct HashToDigest<'a> {
-    pub digest: &'a mut Digest,
+    pub digest: &'a mut CompilerKeyHasher,
 }
 
 impl Hasher for HashToDigest<'_> {
@@ -1096,7 +1128,7 @@ impl Hasher for HashToDigest<'_> {
 
     fn finish(&self) -> u64 {
         // This adapter forwards Hash writes into the BLAKE3 digest; callers
-        // obtain the real result from Digest. A deterministic sentinel
+        // obtain the real result from CompilerKeyHasher. A deterministic sentinel
         // satisfies Hasher without inventing a second unrelated hash.
         0
     }
@@ -1698,7 +1730,7 @@ pub fn resolve_compiler_avoiding_wrapper(
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
+    use super::{CompilerKeyHasher, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
@@ -1792,7 +1824,7 @@ mod tests {
         let pool = tokio::runtime::Handle::current();
         let expected = files
             .iter()
-            .map(|path| Digest::path_sync(path))
+            .map(|path| CompilerKeyHasher::path_sync(path))
             .collect::<anyhow::Result<Vec<_>>>()?;
         assert_eq!(super::hash_all(&files, &pool).await?, expected);
         assert_eq!(
@@ -1815,16 +1847,21 @@ mod tests {
         for boundary in boundaries {
             for len in [boundary - 1, boundary, boundary + 1] {
                 let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
-                let mut expected = Digest::new();
+                let mut expected = CompilerKeyHasher::new();
                 expected.update(&data);
-                let expected = expected.finish();
-                assert_eq!(Digest::reader_sync(data.as_slice()).unwrap(), expected);
+                let expected = expected.finish_key();
+                assert_eq!(
+                    CompilerKeyHasher::reader_sync(data.as_slice()).unwrap(),
+                    expected
+                );
             }
             // A time macro split by the chunk boundary is still found.
             let mut data = vec![0u8; boundary + HASH_BUFFER_SIZE];
             let start = boundary - b"__TIME__".len() / 2;
             data[start..][..b"__TIME__".len()].copy_from_slice(b"__TIME__");
-            let finder = Digest::reader_sync_time_macros(data.as_slice()).unwrap().1;
+            let finder = CompilerKeyHasher::reader_sync_time_macros(data.as_slice())
+                .unwrap()
+                .1;
             assert!(finder.found_time());
         }
     }
@@ -2529,20 +2566,61 @@ mod tests {
         assert_eq!(normalized, b"");
     }
 
+    #[test]
+    fn compiler_key_encoding_is_explicit_and_preserves_every_historical_byte() {
+        use super::CompilerKeyDigest;
+        for offset in 0..8_u8 {
+            let mut raw = [0; 32];
+            for (index, byte) in (0..32_u8).zip(&mut raw) {
+                *byte = offset * 32 + index;
+            }
+            let expected: String = raw
+                .iter()
+                .map(|byte| format!("{:x}{:x}", byte & 15, byte >> 4))
+                .collect();
+            let canonical: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+            let digest = CompilerKeyDigest::from_content(crate::build_runtime::ContentId(raw));
+            assert_eq!(digest.key_text(), expected);
+            assert_eq!(digest.canonical_hex(), canonical);
+            assert_eq!(CompilerKeyDigest::from_key_text(&expected), Some(digest));
+        }
+        assert_eq!(CompilerKeyDigest::from_key_text("not a digest"), None);
+    }
+
+    #[test]
+    fn package_checksum_is_standard_and_not_a_compiler_key() {
+        use sha2::{Digest as _, Sha256};
+        let raw: [u8; 32] = Sha256::digest(b"abc").into();
+        assert_eq!(
+            crate::build_runtime::sha256_hex(&raw),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn semantic_key_and_canonical_evidence_have_distinct_serialization() {
+        let mut digest = CompilerKeyHasher::new();
+        digest.update(b"abc");
+        let standard = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+        let historical = "46733bca83641533ff6bb35772a3d85b845c8564d597bd30df53c9c65ddbd958";
+        assert_eq!(digest.clone().finish_key(), historical);
+        assert_eq!(digest.finish_evidence(), standard);
+    }
+
     #[tokio::test]
     async fn test_digest_reader_hashes_file() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("hello.txt");
         std::fs::write(&path, b"hello, world").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let hash = Digest::reader(path, &pool).await.unwrap();
+        let hash = CompilerKeyHasher::reader(path, &pool).await.unwrap();
         assert_eq!(hash.len(), 64, "blake3 hex digest is 64 chars");
     }
 
     // Regression for https://github.com/mozilla/sccache/issues/2653: rustc's
     // dep-info may list a directory path (e.g. from a proc macro that calls
     // `proc_macro::tracked_path::path()` on a directory). The four tests below
-    // exercise Digest::reader against directories.
+    // exercise CompilerKeyHasher::reader against directories.
 
     #[tokio::test]
     async fn test_digest_reader_hashes_directory() {
@@ -2554,7 +2632,9 @@ mod tests {
         std::fs::write(dir.join("nested/deeper/deep.txt"), b"deep").unwrap();
 
         let pool = tokio::runtime::Handle::current();
-        let hash = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let hash = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_eq!(hash.len(), 64);
     }
 
@@ -2573,10 +2653,10 @@ mod tests {
         populate(t1.path());
         populate(t2.path());
         let pool = tokio::runtime::Handle::current();
-        let h1 = Digest::reader(t1.path().to_path_buf(), &pool)
+        let h1 = CompilerKeyHasher::reader(t1.path().to_path_buf(), &pool)
             .await
             .unwrap();
-        let h2 = Digest::reader(t2.path().to_path_buf(), &pool)
+        let h2 = CompilerKeyHasher::reader(t2.path().to_path_buf(), &pool)
             .await
             .unwrap();
         assert_eq!(h1, h2);
@@ -2589,9 +2669,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/data.txt"), b"before").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let before = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let before = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         std::fs::write(dir.join("sub/data.txt"), b"after").unwrap();
-        let after = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let after = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(before, after);
     }
 
@@ -2607,10 +2691,10 @@ mod tests {
         std::fs::write(t1.path().join("sub/a.txt"), b"x").unwrap();
         std::fs::write(t2.path().join("sub/b.txt"), b"x").unwrap();
         let pool = tokio::runtime::Handle::current();
-        let h1 = Digest::reader(t1.path().to_path_buf(), &pool)
+        let h1 = CompilerKeyHasher::reader(t1.path().to_path_buf(), &pool)
             .await
             .unwrap();
-        let h2 = Digest::reader(t2.path().to_path_buf(), &pool)
+        let h2 = CompilerKeyHasher::reader(t2.path().to_path_buf(), &pool)
             .await
             .unwrap();
         assert_ne!(h1, h2);
@@ -2624,9 +2708,9 @@ mod tests {
         std::fs::write(&empty_file, []).unwrap();
         std::fs::create_dir(&empty_dir).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let empty_dir_digest = Digest::reader(empty_dir, &pool).await.unwrap();
+        let empty_dir_digest = CompilerKeyHasher::reader(empty_dir, &pool).await.unwrap();
         assert_ne!(
-            Digest::reader(empty_file, &pool).await.unwrap(),
+            CompilerKeyHasher::reader(empty_file, &pool).await.unwrap(),
             empty_dir_digest,
         );
 
@@ -2635,15 +2719,17 @@ mod tests {
         let forged = temp.path().join("forged-directory");
         std::fs::write(&forged, b"\0SCCACHE\0directory-tree-v2\0").unwrap();
         assert_ne!(
-            Digest::reader(forged, &pool).await.unwrap(),
+            CompilerKeyHasher::reader(forged, &pool).await.unwrap(),
             empty_dir_digest,
         );
 
         let tree = temp.path().join("tracked");
         std::fs::create_dir(&tree).unwrap();
-        let before = Digest::reader(tree.clone(), &pool).await.unwrap();
+        let before = CompilerKeyHasher::reader(tree.clone(), &pool)
+            .await
+            .unwrap();
         std::fs::create_dir(tree.join("new-empty-directory")).unwrap();
-        let after = Digest::reader(tree, &pool).await.unwrap();
+        let after = CompilerKeyHasher::reader(tree, &pool).await.unwrap();
         assert_ne!(before, after);
     }
 
@@ -2658,10 +2744,10 @@ mod tests {
         std::fs::write(split.path().join("b"), b"y").unwrap();
         let pool = tokio::runtime::Handle::current();
         assert_ne!(
-            Digest::reader(single.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(single.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
-            Digest::reader(split.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(split.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
         );
@@ -2688,10 +2774,10 @@ mod tests {
         }
         let pool = tokio::runtime::Handle::current();
         assert_ne!(
-            Digest::reader(left.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(left.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
-            Digest::reader(right.path().to_path_buf(), &pool)
+            CompilerKeyHasher::reader(right.path().to_path_buf(), &pool)
                 .await
                 .unwrap(),
         );
@@ -2708,14 +2794,20 @@ mod tests {
         std::fs::write(dir.join("second"), b"same").unwrap();
         symlink("first", dir.join("alias")).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let first = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let first = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         std::fs::remove_file(dir.join("alias")).unwrap();
         symlink("second", dir.join("alias")).unwrap();
-        let second = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let second = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(first, second);
 
         std::fs::write(dir.join("second"), b"changed").unwrap();
-        let third = Digest::reader(dir.to_path_buf(), &pool).await.unwrap();
+        let third = CompilerKeyHasher::reader(dir.to_path_buf(), &pool)
+            .await
+            .unwrap();
         assert_ne!(second, third);
     }
 
@@ -2727,7 +2819,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         symlink(".", temp.path().join("loop")).unwrap();
         let pool = tokio::runtime::Handle::current();
-        let error = Digest::reader(temp.path().to_path_buf(), &pool)
+        let error = CompilerKeyHasher::reader(temp.path().to_path_buf(), &pool)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("Recursive directory symlink"));

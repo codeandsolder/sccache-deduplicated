@@ -1,5 +1,8 @@
 //! Bounded compiler-input trace evidence, independent of cache identity.
-use crate::{server::activity, util::Digest};
+use crate::{
+    server::activity,
+    util::{CompilerKeyDigest, CompilerKeyHasher},
+};
 use std::{collections::BTreeMap, ffi::OsStr};
 
 // Keep independent identities for each role even for large input sets.
@@ -16,7 +19,7 @@ pub(super) fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec
     }
     // A deterministic partition, not a truncated sample: every selected
     // input contributes even when there are more than 128 distinct names.
-    let mut buckets = BTreeMap::<u8, Digest>::new();
+    let mut buckets = BTreeMap::<u8, CompilerKeyHasher>::new();
     for (name, digest) in records {
         let bucket = blake3::hash(name.as_bytes()).as_bytes()[0] % 128;
         let target = buckets.entry(bucket).or_default();
@@ -25,7 +28,12 @@ pub(super) fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec
     }
     buckets
         .into_iter()
-        .map(|(bucket, digest)| (format!("{role}-bucket/{bucket:02x}"), digest.finish()))
+        .map(|(bucket, digest)| {
+            (
+                format!("{role}-bucket/{bucket:02x}"),
+                digest.finish_evidence(),
+            )
+        })
         .collect()
 }
 
@@ -42,8 +50,8 @@ pub(super) fn indexed_fields(
     )
 }
 
-pub(super) fn emit(kind: &str, digest: &str, fields: Vec<(String, String)>) {
-    activity::key_evidence(kind, digest, fields);
+pub(super) fn emit(kind: &str, digest: CompilerKeyDigest, fields: Vec<(String, String)>) {
+    activity::key_evidence(kind, &digest.canonical_hex(), fields);
 }
 
 #[cfg(test)]
