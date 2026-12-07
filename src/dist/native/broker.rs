@@ -503,28 +503,19 @@ fn run_inner(
                         _ => bail!("unexpected result comparison decision"),
                     }
                 }
-                let staged = download_result_bytes(stream, prepared, limit)?;
-                let complete = {
-                    let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
-                    receive(stream, limit)?
-                };
-                match complete {
-                    Event::Done => {
-                        let _interval = TraceInterval::new(IntervalKind::ResultInstall);
-                        let output = staged.install_action(
-                            stream.action(),
-                            &destinations,
-                            &manifest,
-                            delivery_umask,
-                        )?;
-                        return Ok(NativeBuildResult {
-                            source,
-                            output,
-                            manifest: Some(manifest),
-                        });
-                    }
-                    _ => bail!("unexpected native result completion"),
-                }
+                let output = finish_result(
+                    stream,
+                    prepared,
+                    limit,
+                    &destinations,
+                    &manifest,
+                    delivery_umask,
+                )?;
+                return Ok(NativeBuildResult {
+                    source,
+                    output,
+                    manifest: Some(manifest),
+                });
             }
             Event::Failed { source, failure } => {
                 return Ok(NativeBuildResult {
@@ -536,6 +527,26 @@ fn run_inner(
             _ => bail!("unexpected native action completion"),
         }
     }
+}
+
+fn finish_result(
+    stream: &mut pipe::CallerStream<'_>,
+    prepared: PreparedResult<'_>,
+    limit: u64,
+    destinations: &super::intermediate::Destinations,
+    manifest: &ResultManifest,
+    delivery_umask: Option<u32>,
+) -> Result<std::process::Output> {
+    let staged = download_result_bytes(stream, prepared, limit)?;
+    {
+        let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
+        ensure!(
+            matches!(receive(stream, limit)?, Event::Done),
+            "unexpected native result completion"
+        );
+    }
+    let _interval = TraceInterval::new(IntervalKind::ResultInstall);
+    staged.install_action(stream.action(), destinations, manifest, delivery_umask)
 }
 
 fn download_result_bytes(
