@@ -26,7 +26,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 ## Fleet release promotion
 
 Ordinary commits to `main` and pull requests are tested but **never published
-as fleet releases**. After the CI, Strict Rust, duplicate-code and distributed-runtime push checks pass for
+as fleet releases**. After the routine CI, Strict Rust and duplicate-code push checks pass for
 current `main`, explicitly run:
 
 ```sh
@@ -36,7 +36,7 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow rechecks every required push gate on the exact selected commit
-in main's history, then builds and verifies the matching Linux peer and
+in main's history, runs the full native integration test suite only for that selected release revision, then builds and verifies the matching Linux peer and
 dashboard bundle. A successful build creates an immutable
 `sccache-ci-<full source SHA>` GitHub Release. Explicitly selecting a previously
 verified main ancestor is supported; if main advances during packaging, the

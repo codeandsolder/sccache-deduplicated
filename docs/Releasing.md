@@ -1,8 +1,10 @@
 # Native release process
 
-Ordinary main commits and pull requests run the required validation gates;
-they do not automatically publish deployable fleet bundles. Publish an exact
-CI-verified main revision using the repository's workflow:
+Ordinary main commits and pull requests run strict lint, host/Windows checks,
+duplicate-code checks and the uninstrumented routine Linux unit-test gate.
+Real distributed compiler, ignored, browser and expensive integration tests
+run only during explicit release qualification. Neither gate collects coverage.
+Publish an exact CI-verified main revision using the repository's workflow:
 
 ```sh
 gh workflow run publish-ci-client.yml \
@@ -10,8 +12,10 @@ gh workflow run publish-ci-client.yml \
   --ref main -f ref=main
 ```
 
-The workflow rechecks the required push gates, builds the native Linux peer
-and scheduler-dashboard bundles using the pinned nightly, verifies the
+The workflow verifies the required routine push gates for the selected
+immutable main revision, runs its full Linux integration inventory, then
+builds the native Linux peer and scheduler-dashboard bundles using the pinned
+nightly, verifies the
 embedded source revision, ABI, capabilities and asset generation, and
 publishes an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
 current main revision is promoted automatically; historical candidates are
