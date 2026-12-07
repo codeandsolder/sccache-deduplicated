@@ -363,6 +363,7 @@ impl NativeStore {
         if exists {
             pins.touch(root);
         }
+        drop(pins);
         Ok(())
     }
 

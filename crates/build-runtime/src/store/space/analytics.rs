@@ -63,6 +63,46 @@ fn record_eviction_summary(
     }
 }
 
+fn observe_roots(
+    pins: &super::super::Pins,
+    roots: &[(UsageRoot, Root)],
+    root_summaries: &mut BTreeMap<Root, RootSummary>,
+    id: ContentId,
+    logical: u64,
+    physical: Option<(u64, u64)>,
+) -> UsageRecord {
+    let mut usage = UsageRecord::default();
+    let reclaimable = roots.len() == 1 && !pins.blobs.contains_key(&id);
+    let mut previous_usage = None;
+    for (usage_root, root) in roots {
+        let summary = root_summaries.entry(*root).or_insert_with(|| RootSummary {
+            usage: pins.usage.get(usage_root).copied(),
+            pinned: match root {
+                Root::Action(action) => pins.actions.contains_key(action),
+                Root::Tree(tree) => pins.trees.contains_key(tree),
+            },
+            ..Default::default()
+        });
+        summary.bytes = summary.bytes.saturating_add(logical);
+        if reclaimable {
+            summary.logical = summary.logical.saturating_add(logical);
+            if let Some((_, allocated)) = physical {
+                summary.allocated = summary.allocated.saturating_add(allocated);
+            } else {
+                summary.unmeasured = true;
+            }
+        }
+        if previous_usage != Some(*usage_root)
+            && let Some(record) = summary.usage
+        {
+            usage.hits = usage.hits.saturating_add(record.hits);
+            usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
+        }
+        previous_usage = Some(*usage_root);
+    }
+    usage
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
@@ -138,39 +178,13 @@ impl NativeStore {
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));
-            let mut usage = UsageRecord::default();
-            {
+            let usage = {
                 let pins = self.inner.lock_pins()?;
-                let reclaimable = roots.len() == 1 && !pins.blobs.contains_key(&id);
-                let mut previous_usage = None;
-                for (usage_root, root) in &roots {
-                    let summary = root_summaries.entry(*root).or_insert_with(|| RootSummary {
-                        usage: pins.usage.get(usage_root).copied(),
-                        pinned: match root {
-                            Root::Action(action) => pins.actions.contains_key(action),
-                            Root::Tree(tree) => pins.trees.contains_key(tree),
-                        },
-                        ..Default::default()
-                    });
-                    summary.bytes = summary.bytes.saturating_add(logical);
-                    if reclaimable {
-                        summary.logical = summary.logical.saturating_add(logical);
-                        if let Some((_, allocated)) = physical {
-                            summary.allocated = summary.allocated.saturating_add(allocated);
-                        } else {
-                            summary.unmeasured = true;
-                        }
-                    }
-                    if previous_usage != Some(*usage_root)
-                        && let Some(record) = summary.usage
-                    {
-                        usage.hits = usage.hits.saturating_add(record.hits);
-                        usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
-                    }
-                    previous_usage = Some(*usage_root);
-                }
+                let usage =
+                    observe_roots(&pins, &roots, &mut root_summaries, id, logical, physical);
                 drop(pins);
-            }
+                usage
+            };
             let age = (usage.last_used_ms != 0)
                 .then(|| observed.saturating_sub(usage.last_used_ms) / 1000);
             report.record(
