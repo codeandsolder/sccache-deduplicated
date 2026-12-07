@@ -3311,7 +3311,10 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
         for version in ["-gdwarf-4", "-gdwarf-5"] {
-            for compression in ["-gz=none", "-gz=zlib"] {
+            // Keep the checkout coordinates representable by both compilers'
+            // prefix-map grammar; the compression option itself contains `=`.
+            for compression in ["none", "zlib"] {
+                let compression_option = format!("-gz={compression}");
                 zero_stats();
                 for root in ["first", "second"] {
                     let cwd = case
@@ -3336,7 +3339,7 @@ fn verify_native_absolute_dwo_relocation(fixture: &mut WarmDistFixture) -> anyho
                             "-O0",
                             "-gsplit-dwarf",
                             version,
-                            compression,
+                            compression_option.as_str(),
                             "-c",
                             "unit.c",
                             "-o",
