@@ -457,8 +457,17 @@ mod tests {
         };
         delta.cache_hits.counts.insert("Rust".into(), u64::MAX);
         delta.cache_hits.adv_counts.insert("rust".into(), u64::MAX);
+        delta
+            .cache_misses
+            .counts
+            .insert("Rust".into(), u64::MAX / 2);
+        delta
+            .cache_misses
+            .adv_counts
+            .insert("rust".into(), u64::MAX / 2);
         delta.validate_delta()?;
         apply(&mut state, delta);
+        assert_rust_hit_rate(&state.lifetime, "66.67 %");
         let mut next = ServerStats {
             compile_requests: 1,
             cache_write_duration: Duration::from_nanos(1),
@@ -466,17 +475,41 @@ mod tests {
         };
         next.cache_hits
             .increment(&CompilerKind::Rust, Language::Rust);
-        next.cache_misses
-            .increment(&CompilerKind::Rust, Language::Rust);
+        next.cache_misses.counts.insert("Rust".into(), u64::MAX);
+        next.cache_misses.adv_counts.insert("rust".into(), u64::MAX);
+        next.validate_delta()?;
         apply(&mut state, next);
         assert_eq!(state.current.compile_requests, u64::MAX);
         assert_eq!(state.lifetime.compile_requests, u64::MAX);
         assert_eq!(state.lifetime.cache_write_duration, Duration::MAX);
         assert_eq!(state.lifetime.cache_hits.all(), u64::MAX);
-        let mut rows = Vec::new();
-        state.lifetime.set_percentage_stats(&mut rows, false);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(state.lifetime.cache_misses.all(), u64::MAX);
+        assert_rust_hit_rate(&state.current, "50.00 %");
+        assert_rust_hit_rate(&state.lifetime, "50.00 %");
+        state.current = ServerStats::default();
+        let mut miss = ServerStats::default();
+        miss.cache_misses
+            .increment(&CompilerKind::Rust, Language::Rust);
+        apply(&mut state, miss);
+        assert_rust_hit_rate(&state.current, "0.00 %");
+        assert_rust_hit_rate(&state.lifetime, "50.00 %");
         Ok(())
+    }
+
+    fn assert_rust_hit_rate(stats: &ServerStats, expected: &str) {
+        for (advanced, language) in [(false, "Rust"), (true, "rust")] {
+            let rows = stats.stats_rows(advanced);
+            let rates = rows
+                .iter()
+                .filter(|(label, _, _)| label.starts_with("Cache hits rate"))
+                .map(|(label, value, _)| (label.as_str(), value.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            let label = format!("Cache hits rate ({language})");
+            assert_eq!(
+                rates,
+                BTreeMap::from([("Cache hits rate", expected), (label.as_str(), expected)])
+            );
+        }
     }
 
     #[test]
