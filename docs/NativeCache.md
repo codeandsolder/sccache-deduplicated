@@ -1821,10 +1821,10 @@ compiler-semantic fingerprint or an automatic shell cache. For example:
   "environment": {"LC_ALL": "C", "PATH": "/usr/bin"},
   "umask": 18,
   "mounts": {
-    "/usr": "toolchain/usr",
-    "/lib": "toolchain/lib",
-    "/lib64": "toolchain/lib64",
-    "/src": "source"
+    "/usr": {"source": "toolchain/usr"},
+    "/lib": {"source": "toolchain/lib"},
+    "/lib64": {"source": "toolchain/lib64"},
+    "/src": {"source": "source", "timestamps": "normalize"}
   },
   "directories": ["/out"],
   "scratch": ["/scratch"],
@@ -1842,8 +1842,11 @@ illustrative and must match the selected toolchain. All physical paths are
 relative to the manifest's parent unless absolute. The logical mount paths,
 tree contents, permissions, timestamps, symlinks, environment, executable,
 arguments, cwd, stdin, umask, platform and output contract identify the action.
-Identical snapshots can be relocated without changing the action key; checkout
-metadata changes are deliberately observable. Output paths and the receipt
+Each mount normalizes modification timestamps by default, including directory
+and symlink timestamps, in the actual worker tree. Independently created
+checkouts with the same contents, topology and permissions can share results.
+Specify `"timestamps": "preserve"` for mounts whose original modification
+times are semantic inputs. Permission bits remain exact in both modes. Output paths and the receipt
 destination are delivery coordinates, not action inputs. Create destination
 parents first; tree outputs and receipts require absent destination paths.
 A verified successful result produces a receipt with action and result digest

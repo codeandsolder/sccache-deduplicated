@@ -15,7 +15,7 @@ use crate::{
     build_runtime::{
         ActionMode, BuildPath, CommandInput, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
         MappedMetadata, MappedTree, OutputKind, OutputSpec, PreparedTree, TreeEntry, TreeMetadata,
-        TreePath, TreeRecipe,
+        TreePath, TreeRecipe, TreeTimestamp,
     },
     client::{CompileObserver, connect_to_server},
     dist::native::{NativeBuildSource, broker::ActionSubmission},
@@ -34,12 +34,28 @@ struct Declaration {
     cwd: String,
     environment: BTreeMap<String, String>,
     umask: u32,
-    mounts: BTreeMap<String, PathBuf>,
+    mounts: BTreeMap<String, DeclaredMount>,
     directories: Vec<String>,
     scratch: Vec<String>,
     stdin: Option<PathBuf>,
     outputs: BTreeMap<String, DeclaredOutput>,
     receipt: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredMount {
+    source: PathBuf,
+    #[serde(default)]
+    timestamps: TimestampPolicy,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TimestampPolicy {
+    #[default]
+    Normalize,
+    Preserve,
 }
 
 #[derive(Deserialize)]
@@ -157,16 +173,20 @@ fn prepare(declaration: Declaration, base: &Path) -> Result<(ActionSubmission, O
     let mut inputs = Vec::new();
     let mut physical_inputs = Vec::new();
     let mut mounts = BTreeMap::new();
-    for (target, source) in declaration.mounts {
+    for (target, mount) in declaration.mounts {
         let target = sandbox_path(target)?;
         directory(&mut skeleton, &target)?;
-        let source = base.join(source).canonicalize()?;
+        let source = base.join(mount.source).canonicalize()?;
         physical_inputs.push(source.clone());
         let tree = PreparedTree::capture_directory(
             &File::open(&source).with_context(|| format!("open input {}", source.display()))?,
             &mut || Ok(()),
             |_, _| Ok(None),
         )?;
+        let tree = match mount.timestamps {
+            TimestampPolicy::Normalize => tree.with_timestamp(TreeTimestamp::COMPILER)?,
+            TimestampPolicy::Preserve => tree,
+        };
         mounts.insert(target, tree.id());
         inputs.push(tree);
     }
@@ -339,7 +359,7 @@ mod tests {
             "cwd": "/src",
             "environment": {"LC_ALL":"C","PREFIX":"one"},
             "umask": 23,
-            "mounts": {"/src": input},
+            "mounts": {"/src": {"source":input}},
             "directories": ["/out"],
             "scratch": ["/scratch"],
             "stdin": "stdin",
@@ -368,10 +388,25 @@ mod tests {
         fs::write(source.join("input"), b"one")?;
         fs::write(base.join("stdin"), b"stdin")?;
         let first = key(declaration("source", "result")?, base)?;
+        let exact = |name| -> Result<_> {
+            let mut action = declaration(name, "different-output")?;
+            action
+                .mounts
+                .get_mut("/src")
+                .context("source mount")?
+                .timestamps = TimestampPolicy::Preserve;
+            key(action, base)
+        };
+        let original_exact = exact("source")?;
         let relocated = base.join("relocated");
         fs::rename(&source, &relocated)?;
         let baseline = || key(declaration("relocated", "different-output")?, base);
         assert_eq!(baseline()?, first);
+        assert_eq!(exact("relocated")?, original_exact);
+        File::open(relocated.join("input"))?
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+        assert_eq!(baseline()?, first);
+        assert_ne!(exact("relocated")?, original_exact);
         let mut changed = declaration("relocated", "different-output")?;
         changed.environment.insert("PREFIX".into(), "two".into());
         assert_ne!(key(changed, base)?, first);

@@ -10385,7 +10385,7 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
     // Each first-level directory is a separate immutable mount.
     let toolchain = root.join("toolchain");
     let mut files = std::collections::BTreeSet::new();
-    for executable in ["/usr/bin/sh", "/usr/bin/touch"] {
+    for executable in ["/usr/bin/sh", "/usr/bin/touch", "/usr/bin/stat"] {
         files.insert(PathBuf::from(executable));
         let ldd = Command::new("ldd").arg(executable).output()?;
         ensure!(ldd.status.success(), "fixture toolchain discovery failed");
@@ -10406,18 +10406,21 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
         let destination = toolchain.join(relative);
         fs::create_dir_all(destination.parent().context("missing tool parent")?)?;
         fs::copy(&file, destination)?;
-        mounts.insert(format!("/{}", top.to_string_lossy()), toolchain.join(top));
+        mounts.insert(
+            format!("/{}", top.to_string_lossy()),
+            serde_json::json!({"source":toolchain.join(top)}),
+        );
     }
     let source = root.join("source");
     fs::create_dir(&source)?;
     fs::write(source.join("input"), b"fixture\n")?;
     fs::write(root.join("stdin"), b"declared stdin\n")?;
-    mounts.insert("/src".into(), source.clone());
+    mounts.insert("/src".into(), serde_json::json!({"source":source}));
     let mut manifest = serde_json::json!({
         "reproducible": true,
         "platform_contract": PLATFORM,
         "executable": "/usr/bin/sh",
-        "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/touch -d @12345 /out/generated /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
+        "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/stat -c %Y input > /out/timestamp; if test -x input; then printf executable > /out/mode; else printf ordinary > /out/mode; fi; /usr/bin/touch -d @12345 /out/generated /out/timestamp /out/mode /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
         "cwd": "/src",
         "environment": {"LC_ALL":"C", "PREFIX":"generated"},
         "umask": 23,
@@ -10454,8 +10457,13 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
         b"generated:fixture:declared stdin"
     );
     let relocated = root.join("relocated");
-    fs::rename(source, &relocated)?;
-    manifest["mounts"]["/src"] = serde_json::to_value(&relocated)?;
+    fs::create_dir(&relocated)?;
+    fs::copy(source.join("input"), relocated.join("input"))?;
+    // Independent checkouts need not have the same source or directory mtime.
+    let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+    fs::File::open(relocated.join("input"))?.set_times(times)?;
+    fs::File::open(&relocated)?.set_times(times)?;
+    manifest["mounts"]["/src"]["source"] = serde_json::to_value(&relocated)?;
     manifest["outputs"]["tree"]["destination"] = "second".into();
     manifest["receipt"] = "second.json".into();
     let hit = run(&manifest)?;
@@ -10474,15 +10482,101 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
         capture_exact_directory(&root.join("first"))?.id(),
         capture_exact_directory(&root.join("second"))?.id()
     );
+    verify_declared_command_input_changes(root, &relocated, &mut manifest, &first, &cold, run)?;
+    service.stop()?;
+    Ok(())
+}
+
+fn verify_declared_command_input_changes(
+    root: &Path,
+    relocated: &Path,
+    manifest: &mut serde_json::Value,
+    first: &serde_json::Value,
+    cold: &std::process::Output,
+    run: impl Fn(&serde_json::Value) -> Result<std::process::Output>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+    let execute = |manifest: &mut serde_json::Value,
+                   name: &str,
+                   expected: &[u8],
+                   mode: &[u8],
+                   timestamp: i64|
+     -> Result<()> {
+        manifest["outputs"]["tree"]["destination"] = name.into();
+        manifest["receipt"] = format!("{name}.json").into();
+        let output = run(manifest)?;
+        ensure!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, cold.stdout);
+        assert_eq!(output.stderr, cold.stderr);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
+        assert_eq!(receipt["cache_hit"], false);
+        assert_ne!(receipt["action"], first["action"]);
+        assert_eq!(fs::read(root.join(name).join("generated"))?, expected);
+        assert_eq!(fs::read(root.join(name).join("mode"))?, mode);
+        assert_eq!(
+            fs::read_to_string(root.join(name).join("timestamp"))?,
+            format!("{timestamp}\n")
+        );
+        Ok(())
+    };
+    // Change one semantic input at a time; each real execution must observe
+    // it and retain the normalized timestamp even on a separate cold worker.
+    let stable = sccache::build_runtime::TreeTimestamp::COMPILER.seconds;
+    manifest["environment"]["PREFIX"] = "changed".into();
+    execute(
+        manifest,
+        "environment",
+        b"changed:fixture:declared stdin",
+        b"ordinary",
+        stable,
+    )?;
+    fs::set_permissions(relocated.join("input"), fs::Permissions::from_mode(0o755))?;
+    execute(
+        manifest,
+        "permissions",
+        b"changed:fixture:declared stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::write(relocated.join("input"), b"new data\n")?;
+    execute(
+        manifest,
+        "data",
+        b"changed:new data:declared stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::write(root.join("stdin"), b"new stdin\n")?;
+    execute(
+        manifest,
+        "stdin-change",
+        b"changed:new data:new stdin",
+        b"executable",
+        stable,
+    )?;
+    fs::File::open(relocated.join("input"))?.set_times(times)?;
+    manifest["mounts"]["/src"]["timestamps"] = "preserve".into();
+    execute(
+        manifest,
+        "exact-time",
+        b"changed:new data:new stdin",
+        b"executable",
+        0,
+    )?;
     fs::write(relocated.join("optional"), b"present")?;
     manifest["outputs"]["tree"]["destination"] = "failed".into();
     manifest["receipt"] = "failed.json".into();
-    let failure = run(&manifest)?;
+    let failure = run(manifest)?;
     assert_eq!(failure.status.code(), Some(7));
     assert_eq!(failure.stderr, b"failed\n");
     assert!(!root.join("failed").exists());
     assert!(!root.join("failed.json").exists());
-    service.stop()?;
     Ok(())
 }
 
