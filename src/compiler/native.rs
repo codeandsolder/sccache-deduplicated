@@ -3085,6 +3085,7 @@ mod tests {
             "fixture object compilation failed"
         );
         std::fs::copy(first.join("lib/main.o"), second.join("lib/main.o"))?;
+        let digests = SourceDigestCache::default();
         let plan = |base: &Path, args: &[OsString]| -> Result<CompilerPlan> {
             let cwd = base.join("build");
             let env = vec![
@@ -3096,7 +3097,7 @@ mod tests {
                 ),
             ];
             let hash = hash_test_invocation(&rt, &creator, &compiler, &cwd, args, &env, &config)?;
-            Ok(plan_fixture_compilation(hash, &cwd, &config, false)?.0)
+            Ok(plan_fixture_compilation(hash, &cwd, &config, false, &digests)?.0)
         };
         let args = ["../lib/main.o", "-L../missing", "-o", "program"].map(OsString::from);
         let left = plan(&first, &args)?;
