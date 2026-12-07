@@ -431,6 +431,29 @@ mod target {
             .then_some(groups)
     }
 
+    #[test]
+    fn target_selection_does_not_remove_forwarded_assembler_operands() -> anyhow::Result<()> {
+        let arguments = [
+            "-Xassembler",
+            "-march=armv8-a",
+            "-march=x86-64",
+            "-mno-avx",
+            "-mavx",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let groups = target_groups(&arguments)
+            .ok_or_else(|| anyhow::anyhow!("could not parse driver options"))?;
+        let remaining = groups
+            .into_iter()
+            .filter(|argument| argument.family.is_none())
+            .flat_map(|argument| argument.tokens)
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, arguments[..2]);
+        Ok(())
+    }
+
     /// The original preprocessing has already succeeded. Reduce only the
     /// worker's post-preprocessing driver command, using its actual selected
     /// assembler plan. Try the entire group first (common for GNU as), then
@@ -480,35 +503,35 @@ mod target {
                 .flat_map(|argument| argument.tokens.iter().cloned())
                 .collect::<Vec<_>>()
         };
-        let query = |common: Vec<OsString>| {
+        let query = |common: Vec<OsString>| async move {
+            // Use the ordinary worker command builder, with inert fixed
+            // input/output operands so the witness can be reused by other
+            // translation units. No compiler or assembler stage is run.
             let mut probe = args.clone();
             probe.common_args = common;
-            let mut arguments = [
-                "-###",
-                "-x",
-                "assembler",
-                "-c",
-                "/dev/null",
-                "-o",
-                "/dev/null",
-            ]
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-            if kind == super::CCompilerKind::Gcc {
-                arguments.push("-fpreprocessed".into());
-            }
-            arguments.extend(super::super::gcc::dist_common_args(&probe, false));
-            arguments.extend(
-                super::super::c::assembler_include_dirs(&probe, cwd)
-                    .into_iter()
-                    .map(|path| {
-                        let mut option = OsString::from("-I");
-                        option.push(path);
-                        option
-                    }),
-            );
-            run_query(creator, executable, cwd, environment, arguments, pool)
+            probe.input = "/dev/null".into();
+            probe
+                .outputs
+                .get_mut("obj")
+                .ok_or_else(|| anyhow::anyhow!("missing assembler output"))?
+                .path = "/out/object.o".into();
+            let command = super::super::gcc::generate_native_command(
+                super::super::c::CCompileContext {
+                    path_transformer: &mut crate::dist::PathTransformer::new(),
+                    executable,
+                    parsed_args: &probe,
+                    cwd,
+                    env_vars: environment,
+                    native_resolution: None,
+                    native_source: false,
+                },
+                kind,
+                super::Language::to_gcc_arg,
+            )?;
+            let arguments = std::iter::once(OsString::from("-###"))
+                .chain(command.arguments.into_iter().map(OsString::from))
+                .collect();
+            run_query(creator, executable, cwd, environment, arguments, pool).await
         };
         let original = query(args.common_args.clone()).await.ok()?;
         let plan = assembler_plan(&original)?;
