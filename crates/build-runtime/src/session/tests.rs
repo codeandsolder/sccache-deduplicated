@@ -3253,7 +3253,7 @@ async fn delegation_watch_resolves_only_after_assignment_commit() -> Result<()> 
         else {
             bail!("expected compilation");
         };
-        let SchedulePreparation::Reserve(reservation) =
+        let SchedulePreparation::Dispatch(reservation) =
             service.prepare_schedule(ticket, &action, test_peer(9), selection())?
         else {
             bail!("expected allocation reservation");
