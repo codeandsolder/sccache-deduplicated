@@ -1050,6 +1050,8 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
     /// Install the process-owned live transport before accepting registrations.
+    /// # Errors
+    /// The scheduler already owns another transport.
     fn install_worker_visibility(
         &self,
         _mesh: std::sync::Arc<sccache_cluster_identity::mesh::Mesh>,

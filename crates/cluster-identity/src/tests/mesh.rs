@@ -139,6 +139,27 @@ async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn large_rpc_does_not_prevent_independent_small_rpc() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let endpoint = Endpoint::start(&b).await?;
+    let mesh = b.mesh()?;
+    let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let link = client.mesh_link().await?;
+    let payload = vec![0xa5; 2 * 1024 * 1024 + 19];
+    let (large, small) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(link.call(7, payload.clone()), link.call(7, vec![42]))
+    })
+    .await??;
+    assert_eq!(large, payload);
+    assert_eq!(small, [42]);
+    Ok(())
+}
+
 struct Exit(Option<oneshot::Sender<()>>);
 impl Drop for Exit {
     fn drop(&mut self) {

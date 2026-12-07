@@ -10,6 +10,8 @@ pub const PROTOCOL: &str = "sccache-mesh-v1";
 pub const PATH: &str = "/api/v1/cluster/mesh";
 pub const MAX_FRAME: usize = 256 * 1024;
 pub(super) const MAX_BODY: usize = MAX_FRAME - 4096;
+pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+pub(super) const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Hello {
@@ -28,13 +30,41 @@ pub(super) enum Fault {
 
 pub(super) type Reply = std::result::Result<Vec<u8>, Fault>;
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum FragmentKind {
+    Call(u16),
+    Reply,
+}
+impl FragmentKind {
+    pub const fn reply(self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum Frame {
-    Call { id: u64, method: u16, body: Vec<u8> },
-    Reply { id: u64, reply: Reply },
+    Call {
+        id: u64,
+        method: u16,
+        body: Vec<u8>,
+    },
+    Reply {
+        id: u64,
+        reply: Reply,
+    },
     Cancel(u64),
     Ping(u64),
     Pong(u64),
+    Start {
+        id: u64,
+        kind: FragmentKind,
+        length: u32,
+    },
+    Part {
+        id: u64,
+        reply: bool,
+        bytes: Vec<u8>,
+    },
 }
 
 fn codec() -> impl Options {

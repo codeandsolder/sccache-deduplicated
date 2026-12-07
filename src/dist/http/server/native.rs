@@ -521,6 +521,14 @@ where
     drop(commit_routes);
     info!("Native cache listening on {bound}");
     spawn_maintenance(Arc::downgrade(&retained_sessions), &gate)?;
+    spawn_native_listener(server, watch_registrations)?;
+    Ok((bound, retained_sessions, gate))
+}
+
+fn spawn_native_listener(
+    server: Listener,
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 2],
+) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
@@ -529,7 +537,7 @@ where
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;
-    Ok((bound, retained_sessions, gate))
+    Ok(())
 }
 
 fn register_native_watches(

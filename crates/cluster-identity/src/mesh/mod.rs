@@ -14,10 +14,12 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod fragments;
 mod link;
 mod session;
 mod wire;
 pub use link::Link;
+pub use wire::MAX_MESSAGE;
 pub(crate) use wire::{MAX_FRAME, PATH, PROTOCOL};
 
 /// The two authenticated interfaces, excluding ephemeral TCP ports and

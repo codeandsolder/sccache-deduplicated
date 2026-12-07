@@ -1,7 +1,8 @@
 use super::{
     Link, Mesh, Policy, RemotePeer,
+    fragments::{Body, Fragments},
     link::{MAX_CALLS, Queues},
-    wire::{self, Fault, Frame, Hello, MAX_BODY, WireMessage},
+    wire::{self, Fault, FragmentKind, Frame, Hello, MAX_BODY, MAX_MESSAGE, WireMessage},
 };
 use crate::{NetworkPath, PeerId, Role};
 use anyhow::{Result, ensure};
@@ -252,12 +253,14 @@ impl Heartbeat {
 struct Incoming {
     calls: HashMap<u64, CancellationToken>,
     tasks: JoinSet<u64>,
+    fragments: Fragments,
 }
 impl Incoming {
     fn new() -> Self {
         Self {
             calls: HashMap::new(),
             tasks: JoinSet::new(),
+            fragments: Fragments::default(),
         }
     }
     fn start(
@@ -266,10 +269,10 @@ impl Incoming {
         link: &Arc<Link>,
         id: u64,
         method: u16,
-        body: Vec<u8>,
+        body: Body,
     ) -> Result<()> {
         ensure!(
-            !self.calls.contains_key(&id) && body.len() <= MAX_BODY,
+            !self.calls.contains_key(&id) && body.bytes.len() <= MAX_MESSAGE,
             "invalid mesh RPC request"
         );
         if self.calls.len() >= MAX_CALLS {
@@ -287,9 +290,10 @@ impl Incoming {
         let link = Arc::clone(link);
         self.tasks.spawn(async move {
             let operation = async {
+                let Body { bytes, budget } = body;
                 let reply = match handler {
-                    Some(handler) => match handler(link.remote, body).await {
-                        Ok(bytes) if bytes.len() <= MAX_BODY => Ok(bytes),
+                    Some(handler) => match handler(link.remote, bytes).await {
+                        Ok(bytes) if bytes.len() <= MAX_MESSAGE => Ok(bytes),
                         Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
                         Err(error)
                             if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -306,11 +310,56 @@ impl Incoming {
                     },
                     None => Err(Fault::Rejected("unknown mesh RPC method".to_owned())),
                 };
-                let _ = link.out.send(Frame::Reply { id, reply }).await;
+                drop(budget);
+                if link.send_reply(id, reply).await.is_err() {
+                    // A completed mutation with a lost reply is ambiguous, not
+                    // a refusal. Close the transport so its caller reconciles.
+                    link.close();
+                }
             };
             tokio::select! { () = cancel.cancelled() => {}, () = operation => {} }
             id
         });
+        Ok(())
+    }
+    fn dispatch(&mut self, mesh: &Weak<Mesh>, link: &Arc<Link>, frame: Frame) -> Result<()> {
+        match frame {
+            Frame::Call { id, method, body } => {
+                ensure!(
+                    body.len() <= MAX_BODY && !self.fragments.contains(id, false),
+                    "invalid single-frame mesh call"
+                );
+                self.start(mesh, link, id, method, body.into())?;
+            }
+            Frame::Reply { id, reply } => {
+                ensure!(!self.fragments.contains(id, true), "conflicting mesh reply");
+                link.reply(id, reply);
+            }
+            Frame::Start { id, kind, length } => {
+                ensure!(
+                    kind.reply() || !self.calls.contains_key(&id),
+                    "duplicate mesh call"
+                );
+                self.fragments.start(link, id, kind, length)?;
+            }
+            Frame::Part { id, reply, bytes } => {
+                if let Some((kind, body)) = self.fragments.part(link, id, reply, &bytes)? {
+                    match kind {
+                        FragmentKind::Call(method) => self.start(mesh, link, id, method, body)?,
+                        FragmentKind::Reply => link.reply(id, Ok(body.bytes)),
+                    }
+                }
+            }
+            Frame::Cancel(id) => {
+                self.fragments.cancel(id);
+                if let Some(cancel) = self.calls.get(&id) {
+                    cancel.cancel();
+                }
+            }
+            Frame::Ping(_) | Frame::Pong(_) => {
+                anyhow::bail!("heartbeat dispatched as application message")
+            }
+        }
         Ok(())
     }
 }
@@ -335,6 +384,7 @@ where
         ensure!(authorized(), "mesh authorization expired or revoked");
         tokio::select! {
             _ = ticker.tick() => heartbeat.tick(link, policy)?,
+            () = link.pending_changed.notified() => incoming.fragments.prune_replies(link),
             done = incoming.tasks.join_next(), if !incoming.tasks.is_empty() => {
                 if let Some(done) = done { incoming.calls.remove(&done?); }
             }
@@ -347,9 +397,7 @@ where
                             mesh.changed();
                         }
                     },
-                    Frame::Call { id, method, body } => incoming.start(&mesh, link, id, method, body)?,
-                    Frame::Reply { id, reply } => link.reply(id, reply),
-                    Frame::Cancel(id) => if let Some(cancel) = incoming.calls.get(&id) { cancel.cancel(); },
+                    frame => incoming.dispatch(&mesh, link, frame)?,
                 }
             }
         }

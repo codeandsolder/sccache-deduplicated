@@ -126,7 +126,9 @@ impl Topology {
                 observations.insert(peer, links.as_slice());
             }
         }
-        confirmed(&observations)
+        let result = confirmed(&observations);
+        drop(reports);
+        result
     }
 }
 
@@ -300,14 +302,15 @@ mod tests {
             ..forward
         };
         let first = [forward];
-        assert!(confirmed(&BTreeMap::from([(a, first.as_slice())])).is_empty());
+        assert_eq!(confirmed(&BTreeMap::from([(a, first.as_slice())])).len(), 0);
         back.connection = [4; 16];
-        assert!(
+        assert_eq!(
             confirmed(&BTreeMap::from([
                 (a, first.as_slice()),
                 (b, [back].as_slice())
             ]))
-            .is_empty()
+            .len(),
+            0
         );
         back.connection = forward.connection;
         assert_eq!(
@@ -318,12 +321,13 @@ mod tests {
             [(a, forward)]
         );
         back.remote.remote_path = path_b;
-        assert!(
+        assert_eq!(
             confirmed(&BTreeMap::from([
                 (a, first.as_slice()),
                 (b, [back].as_slice())
             ]))
-            .is_empty()
+            .len(),
+            0
         );
         Ok(())
     }
