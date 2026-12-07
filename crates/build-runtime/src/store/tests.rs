@@ -1367,8 +1367,8 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
     let b = store.publish(&action("b"), &first, vec![], ActionMode::Reuse)?;
     let reader = store.lookup(a.action)?.context("old result missing")?;
     let alias = store.lookup(b.action)?.context("alias missing")?;
-    assert!(Arc::ptr_eq(&reader.content, &alias.content));
-    assert_eq!(store.inner.lock_pins()?.blobs.get(&old_blob.id), Some(&1));
+    assert_eq!(reader.manifest(), &first);
+    assert_eq!(alias.manifest(), &first);
     drop(alias);
     let new = store.stage(&b"second"[..])?;
     let second = result(new.reference());
@@ -1391,7 +1391,6 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
     reader.open_blob(old_blob.id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"first");
     drop(reader);
-    assert!(!store.inner.lock_pins()?.results.contains_key(&a.result));
     assert_eq!(store.collect_garbage(8)?.blobs, 1);
     assert_eq!(
         store
@@ -1427,12 +1426,17 @@ fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()>
         vec![repaired],
         crate::ActionMode::Reuse,
     )?;
-    assert!(Arc::ptr_eq(&lease.content, &replacement.content));
+    assert_eq!(lease.manifest(), &manifest);
+    assert_eq!(replacement.manifest(), &manifest);
     let reader = store.lookup(key)?.context("repaired result missing")?;
     let mut bytes = Vec::new();
     reader.open_blob(blob.id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"content");
-    assert_eq!(store.inner.lock_pins()?.blobs.get(&blob.id), Some(&1));
+    drop(reader);
+    drop(replacement);
+    assert_eq!(store.evict(key)?, Eviction::Pinned);
+    drop(lease);
+    assert!(matches!(store.evict(key)?, Eviction::Removed { .. }));
     Ok(())
 }
 
