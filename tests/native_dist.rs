@@ -4415,6 +4415,10 @@ fn native_assembler_dependency_contracts() -> Result<()> {
             "inline assembler dependencies",
             native_inline_assembler_literal_file_dependencies,
         ),
+        (
+            "effective assembler target selection",
+            native_effective_assembler_targets,
+        ),
     ])
 }
 
@@ -5561,6 +5565,74 @@ fn native_null_source_and_assembly_output_contract(
         assert_ne!(regular_bytes, null_bytes);
 
         assembly_output_contract(fixture, compiler)?;
+    }
+    Ok(())
+}
+
+/// The same resolved assembler invocation shares across explicit target
+/// defaults, while a changed assembler mode or preprocessor macro does not.
+fn native_effective_assembler_targets(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(());
+    }
+    fs::write(fixture.cwd.join("target.s"), ".text\n.byte 0x11\n")?;
+    fs::write(
+        fixture.cwd.join("target.S"),
+        ".text\n#ifdef __AVX2__\n.byte 0x22\n#else\n.byte 0x11\n#endif\n",
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let compiler = Path::new(compiler);
+        for source in ["target.s", "target.S"] {
+            let run = |flags: &[&str], refresh| {
+                let mut args = vec!["-c", source, "-o", "target.o"];
+                args.extend_from_slice(flags);
+                fixture.run_configured(compiler, &args, None, |command| {
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })
+            };
+            let first = action_report(&run(&[], false)?)?;
+            assert_eq!(first.1, "worker");
+            let original = fs::read(fixture.cwd.join("target.o"))?;
+            // An explicit width is equivalent on this host. The baseline ISA
+            // itself may be x86-64-v3, not x86-64: do not change the
+            // preprocessor's target macros in the equivalence case.
+            let explicit: &[&str] = if source == "target.s" && compiler.ends_with("gcc") {
+                &["-march=x86-64", "-m64"]
+            } else {
+                &["-m64"]
+            };
+            assert_eq!(
+                action_report(&run(explicit, false)?)?,
+                (first.0.clone(), "hit".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
+            assert_eq!(
+                action_report(&run(explicit, true)?)?,
+                (first.0.clone(), "worker".into())
+            );
+            assert_eq!(fs::read(fixture.cwd.join("target.o"))?, original);
+            let changed = action_report(&run(&["-m32"], false)?)?;
+            assert_ne!(changed.0, first.0);
+            assert_eq!(changed.1, "worker");
+            assert_ne!(fs::read(fixture.cwd.join("target.o"))?, original);
+            if compiler.ends_with("gcc") {
+                let other = fs::read(fixture.cwd.join("target.o"))?;
+                assert_eq!(
+                    action_report(&run(&["-m32", "-mtune=generic"], false)?)?,
+                    (changed.0, "hit".into())
+                );
+                assert_eq!(fs::read(fixture.cwd.join("target.o"))?, other);
+            }
+            if source == "target.S" {
+                let disabled = action_report(&run(&["-mno-avx2"], false)?)?;
+                let without_avx2 = fs::read(fixture.cwd.join("target.o"))?;
+                let enabled = action_report(&run(&["-mavx2"], false)?)?;
+                assert_ne!(enabled.0, disabled.0);
+                assert_ne!(fs::read(fixture.cwd.join("target.o"))?, without_avx2);
+            }
+        }
     }
     Ok(())
 }
