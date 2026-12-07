@@ -214,7 +214,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
-            key: String::new(),
+            key: crate::build_runtime::ContentId::of(b"native-direct-link-v1"),
             compilation: Box::new(compilation),
         })
     }

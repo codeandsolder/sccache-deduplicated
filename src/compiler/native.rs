@@ -103,7 +103,7 @@ impl NativePreparation {
 }
 
 enum InputIdentity {
-    Digest(String),
+    Digest(ContentId),
     Retained(IntermediateReference),
 }
 
@@ -492,7 +492,7 @@ impl NativePreparation {
         &self,
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ContentId>> {
         self.hash_inputs(files, None, pool).await
     }
 
@@ -504,7 +504,7 @@ impl NativePreparation {
         files: &[PathBuf],
         sysroot: &Path,
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ContentId>> {
         self.hash_inputs(files, Some(sysroot.canonicalize()?), pool)
             .await
     }
@@ -537,9 +537,7 @@ impl NativePreparation {
                     .toolchain_digests
                     .file_digests(&toolchain, Some(&self.observed))?,
             ) {
-                digests[position] = Some(InputIdentity::Digest(
-                    crate::util::CompilerKeyDigest::from_content(blob.id).key_text(),
-                ));
+                digests[position] = Some(InputIdentity::Digest(blob.id));
             }
             return digests
                 .into_iter()
@@ -561,9 +559,7 @@ impl NativePreparation {
                 // Mature observations are reused only inside this request.
                 // Recent files are re-read; no cross-invocation source memo.
                 let blob = self.observed.digest_input(&file)?;
-                Ok(InputIdentity::Digest(
-                    crate::util::CompilerKeyDigest::from_content(blob.id).key_text(),
-                ))
+                Ok(InputIdentity::Digest(blob.id))
             })
             .collect()
     }
@@ -573,7 +569,7 @@ impl NativePreparation {
         files: &[PathBuf],
         sysroot: Option<PathBuf>,
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ContentId>> {
         let client = self.clone();
         let hashing = TraceInterval::new(IntervalKind::InputHashBatch);
         let ranges = input_hash_ranges(files, sysroot.as_deref());
@@ -591,7 +587,7 @@ impl NativePreparation {
                 InputIdentity::Digest(digest) => digest,
                 InputIdentity::Retained(reference) => {
                     references.push(reference);
-                    crate::util::CompilerKeyDigest::from_content(reference.blob.id).key_text()
+                    reference.blob.id
                 }
             })
             .collect();
@@ -1092,7 +1088,7 @@ fn additional_stage_identity(
         return Ok(None);
     }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-additional-driver-stages-v1");
+    digest.delimiter(b"native-additional-driver-stages-v2");
     for path in paths {
         let path = TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
         let entry = manifest
@@ -1111,7 +1107,7 @@ fn additional_stage_identity(
         };
         digest.update(&blob.id.0);
     }
-    Ok(Some(ContentId::of(digest.finish_key().as_bytes())))
+    Ok(Some(digest.finish()))
 }
 
 fn extend_compiler_identity(
@@ -1120,10 +1116,10 @@ fn extend_compiler_identity(
 ) -> CompilerResultIdentity {
     if let Some(additional) = additional {
         let mut digest = crate::util::CompilerKeyHasher::new();
-        digest.delimiter(b"native-extended-compiler-identity-v1");
+        digest.delimiter(b"native-extended-compiler-identity-v2");
         digest.update(&identity.semantic.0);
         digest.update(&additional.0);
-        identity.semantic = ContentId::of(digest.finish_key().as_bytes());
+        identity.semantic = digest.finish();
     }
     identity
 }
@@ -1180,7 +1176,7 @@ struct CompilerPlan {
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
 
 fn source_replay_identity(
-    key: &str,
+    key: &ContentId,
     manifest: &TreeManifest,
     maps: &SourcePrefixMaps,
 ) -> Result<ContentId> {
@@ -1217,7 +1213,7 @@ fn source_replay_identity(
     }
     let mut digest = crate::util::CompilerKeyHasher::audited("c-source-replay");
     digest.audit_field("source-replay/frontend");
-    digest.delimiter(b"native-original-source-v1");
+    digest.delimiter(b"native-original-source-v2");
     super::c::hash_length_prefixed(&mut digest, key.as_bytes());
     digest.audit_field("source-replay/selected-sources");
     digest.update(&(files.len() as u128).to_le_bytes());
@@ -1227,7 +1223,7 @@ fn source_replay_identity(
         super::c::hash_length_prefixed(&mut digest, &content);
         digest.update(&mode.to_le_bytes());
     }
-    Ok(ContentId::of(digest.finish_key().as_bytes()))
+    Ok(digest.finish())
 }
 
 #[cfg(test)]
@@ -1260,7 +1256,7 @@ fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> 
             ]),
         };
         source_replay_identity(
-            "same effective expansion",
+            &ContentId::of(b"same effective expansion"),
             &manifest,
             &[(format!("/{root}").into_bytes(), b"/canonical".to_vec())],
         )
@@ -1547,7 +1543,7 @@ impl CompilerPlan {
         outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
         packagers: NativePackaging,
-        identity: (ContentId, &str),
+        identity: (ContentId, &ContentId),
         preparation: (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
@@ -2150,7 +2146,7 @@ pub(super) async fn compile(
     preparation: super::preparation::Admission,
     cwd: PathBuf,
     compilation: Box<dyn Compilation>,
-    identity: (ActionMode, &str),
+    identity: (ActionMode, &ContentId),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
@@ -2160,7 +2156,7 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
     let (requested_mode, key) = identity;
-    let key = key.to_owned();
+    let key = *key;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;

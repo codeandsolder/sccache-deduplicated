@@ -1,5 +1,6 @@
 //! Resolve the target tuple and selected custom specification, never the
 //! contents of all directories searched by rustc.
+use crate::build_runtime::ContentId;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::run_input_output;
 
 const TARGET_PATH: &str = "RUST_TARGET_PATH";
-type TargetListKey = (PathBuf, Vec<String>);
+type TargetListKey = (PathBuf, Vec<ContentId>);
 type TargetListCache = HashMap<TargetListKey, Arc<BTreeSet<String>>>;
 static TARGET_LISTS: LazyLock<Mutex<TargetListCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -54,7 +55,7 @@ pub(super) struct TargetQuery<'a, T> {
     pub creator: &'a T,
     pub executable: &'a Path,
     pub target: &'a str,
-    pub compiler_digests: &'a [String],
+    pub compiler_digests: &'a [ContentId],
     pub cwd: &'a Path,
     pub environment: &'a [(OsString, OsString)],
     pub sysroot: Option<&'a Path>,

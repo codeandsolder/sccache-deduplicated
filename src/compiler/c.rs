@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::{
     ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
@@ -53,7 +54,7 @@ where
     I: CCompilerImpl,
 {
     executable: PathBuf,
-    executable_digest: String,
+    executable_digest: ContentId,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     script_driver: bool,
     compiler: I,
@@ -70,7 +71,7 @@ where
     original_arguments: Vec<OsString>,
     stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
-    executable_digest: String,
+    executable_digest: ContentId,
     compiler: I,
 }
 
@@ -180,7 +181,7 @@ fn native_codegen_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
 /// that received the compile request, independent of its chosen worker.
 #[derive(Debug, Clone)]
 pub struct NativeCodegenResolution {
-    fingerprint: String,
+    fingerprint: ContentId,
     /// Exact compiler-observed target state, not merely a CPU model name.
     /// Apply after the original non-native options so user overrides survive
     /// Clang's driver-to-cc1 argument reordering.
@@ -1079,7 +1080,7 @@ where
         digest.delimiter(flag.as_encoded_bytes());
     }
     Ok(Some(NativeCodegenResolution {
-        fingerprint: digest.finish_key(),
+        fingerprint: digest.finish(),
         explicit_args: flags,
     }))
 }
@@ -1252,7 +1253,7 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn version(&self) -> Option<String>;
     /// Return the identity of the assembler the compiler would run, when it
     /// runs one at all.
-    fn assembler_digest(&self) -> Option<String> {
+    fn assembler_digest(&self) -> Option<ContentId> {
         None
     }
     /// Determine whether `arguments` are supported by this compiler.
@@ -1297,7 +1298,7 @@ where
                     let mut m = CompilerKeyHasher::new();
                     m.update(digest.as_bytes());
                     m.update(version.as_bytes());
-                    m.finish_key()
+                    m.finish()
                 } else {
                     digest
                 }
@@ -1704,7 +1705,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                     original_arguments: arguments.to_vec(),
                     stdin: None,
                     executable: self.executable.clone(),
-                    executable_digest: self.executable_digest.clone(),
+                    executable_digest: self.executable_digest,
                     compiler: self.compiler.clone(),
                 }))
             }
@@ -1875,7 +1876,7 @@ where
         let (compiler_digest, assembler_digest) = native_toolchain.map_or_else(
             || {
                 (
-                    Cow::Borrowed(self.executable_digest.as_str()),
+                    self.executable_digest,
                     parsed_args
                         .uses_external_assembler
                         .then(|| self.compiler.assembler_digest())
@@ -1884,7 +1885,7 @@ where
             },
             |identity| {
                 extra_hashes.extend(identity.implementation);
-                (Cow::Owned(identity.driver), identity.assembler)
+                (identity.driver, identity.assembler)
             },
         );
         let native_resolution = native_codegen_resolution(
@@ -1899,7 +1900,7 @@ where
         let mut eligibility = NativeEligibility::Ready;
         if let Ok(Some(resolution)) = &native_resolution {
             if !native_identity {
-                extra_hashes.push(resolution.fingerprint.clone());
+                extra_hashes.push(resolution.fingerprint);
             }
         } else if let Err(error) = &native_resolution {
             warn!(
@@ -2061,7 +2062,7 @@ where
             if let Some(stdin) = &self.stdin {
                 hash_length_prefixed(&mut digest, stdin);
             }
-            extra_hashes.push(digest.finish_key());
+            extra_hashes.push(digest.finish());
             (
                 Some(output),
                 Some((opaque_executable, paths, absolute_identity)),
@@ -2393,9 +2394,7 @@ where
         });
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
-            if relocate_native_object {
-                extra_hashes.push("native-relocatable-object-v2".into());
-            } else {
+            if !relocate_native_object {
                 // Some outputs reference a companion by name, or encode the
                 // runtime profiling destination. Preserve only that actual
                 // relationship, never arbitrary source/debug directories.
@@ -2416,10 +2415,7 @@ where
                     };
                     digest.delimiter(path.as_os_str().as_encoded_bytes());
                 }
-                extra_hashes.push(digest.finish_key());
-            }
-            if canonical_assembly.is_some() {
-                extra_hashes.push("native-empty-assembly-v1".into());
+                extra_hashes.push(digest.finish());
             }
             canonical_assembly.as_deref().map_or_else(
                 || {
@@ -2449,7 +2445,7 @@ where
         };
 
         let key = HashKeyParams::new(
-            &compiler_digest,
+            compiler_digest,
             parsed_args.language,
             &common_and_arch_args,
             &key_input,
@@ -2458,7 +2454,10 @@ where
         .with_env_vars(&env_vars)
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(basedirs)
-        .with_assembler_digest(assembler_digest.as_deref())
+        .with_assembler_digest(assembler_digest)
+        .with_native_output_policy(
+            native_identity.then_some((relocate_native_object, canonical_section_assembly)),
+        )
         .with_input_file_name(if canonical_section_assembly {
             None
         } else {
@@ -3492,9 +3491,9 @@ impl CInputsPackager {
 struct CCompilerIdentity {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     executables: HashSet<PathBuf>,
-    driver: String,
-    implementation: Vec<String>,
-    assembler: Option<String>,
+    driver: ContentId,
+    implementation: Vec<ContentId>,
+    assembler: Option<ContentId>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3615,7 +3614,7 @@ impl CToolchainPackager {
             .into_iter()
             .next()
             .context("missing driver digest")?;
-        let driver = crate::util::CompilerKeyDigest::from_content(driver.id).key_text();
+        let driver = driver.id;
         let mut executables = HashSet::from([self.executable.canonicalize()?]);
         let mut files = super::c_toolchain::selected_compiler_libraries(
             &self.executable,
@@ -3667,7 +3666,7 @@ impl CToolchainPackager {
         let implementation = preparation
             .installed_file_digests(&selected)?
             .into_iter()
-            .map(|blob| crate::util::CompilerKeyDigest::from_content(blob.id).key_text())
+            .map(|blob| blob.id)
             .collect();
         let assembler = if external_assembler {
             let path = self
@@ -3684,13 +3683,9 @@ impl CToolchainPackager {
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
             for blob in preparation.installed_file_digests(&selected)? {
-                identity.update(
-                    crate::util::CompilerKeyDigest::from_content(blob.id)
-                        .key_text()
-                        .as_bytes(),
-                );
+                identity.update(blob.id.as_bytes());
             }
-            Some(identity.finish_key())
+            Some(identity.finish())
         } else {
             None
         };
@@ -4308,7 +4303,7 @@ pub(super) fn hashed_input_file_name(language: Language, input: &Path) -> Option
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"19";
+pub const CACHE_VERSION: &[u8] = b"20";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -4344,10 +4339,10 @@ pub(super) fn hash_length_prefixed(m: &mut CompilerKeyHasher, bytes: &[u8]) {
 /// the optional external assembler. They may coincidentally have equal digests.
 pub(super) fn hash_auxiliary_inputs(
     m: &mut CompilerKeyHasher,
-    extra_hashes: &[String],
-    assembler_digest: Option<&str>,
+    extra_hashes: &[ContentId],
+    assembler_digest: Option<ContentId>,
 ) {
-    m.delimiter(b"c-auxiliary-inputs-v1");
+    m.delimiter(b"c-auxiliary-inputs-v2");
     m.update(&(extra_hashes.len() as u128).to_le_bytes());
     for hash in extra_hashes {
         hash_length_prefixed(m, hash.as_bytes());
@@ -4395,7 +4390,7 @@ pub(super) fn hash_cached_env_vars(
 /// # Example
 /// ```ignore
 /// let hash = HashKeyParams::new(
-///     "abc123",          // compiler_digest
+///     ContentId::of(b"compiler"),          // compiler_digest
 ///     Language::C,        // language
 ///     &args,             // arguments
 ///     output             // preprocessor_output
@@ -4406,15 +4401,16 @@ pub(super) fn hash_cached_env_vars(
 /// ```
 #[derive(Debug, Clone)]
 pub struct HashKeyParams<'a> {
-    compiler_digest: &'a str,
+    compiler_digest: ContentId,
     language: Language,
     arguments: &'a [OsString],
-    extra_hashes: &'a [String],
+    extra_hashes: &'a [ContentId],
     env_vars: &'a [(OsString, OsString)],
     preprocessor_output: &'a [u8],
     plusplus: bool,
     basedirs: &'a [Vec<u8>],
-    assembler_digest: Option<&'a str>,
+    assembler_digest: Option<ContentId>,
+    native_output_policy: Option<(bool, bool)>,
     input_file_name: Option<&'a OsStr>,
     debug_compilation_dir: Option<&'a [u8]>,
 }
@@ -4430,7 +4426,7 @@ impl<'a> HashKeyParams<'a> {
     /// * `arguments` - Compiler arguments
     /// * `preprocessor_output` - Preprocessed source to hash
     pub const fn new(
-        compiler_digest: &'a str,
+        compiler_digest: ContentId,
         language: Language,
         arguments: &'a [OsString],
         preprocessor_output: &'a [u8],
@@ -4445,13 +4441,14 @@ impl<'a> HashKeyParams<'a> {
             plusplus: false,
             basedirs: &[],
             assembler_digest: None,
+            native_output_policy: None,
             input_file_name: None,
             debug_compilation_dir: None,
         }
     }
 
     /// Sets additional hash data to include in the cache key.
-    pub const fn with_extra_hashes(mut self, extra_hashes: &'a [String]) -> Self {
+    pub const fn with_extra_hashes(mut self, extra_hashes: &'a [ContentId]) -> Self {
         self.extra_hashes = extra_hashes;
         self
     }
@@ -4475,8 +4472,14 @@ impl<'a> HashKeyParams<'a> {
     }
 
     /// Sets the identity of the assembler the compiler will run, if any.
-    pub const fn with_assembler_digest(mut self, assembler_digest: Option<&'a str>) -> Self {
+    pub const fn with_assembler_digest(mut self, assembler_digest: Option<ContentId>) -> Self {
         self.assembler_digest = assembler_digest;
+        self
+    }
+
+    /// Distinguish native output policies from real auxiliary file identities.
+    const fn with_native_output_policy(mut self, policy: Option<(bool, bool)>) -> Self {
+        self.native_output_policy = policy;
         self
     }
 
@@ -4501,7 +4504,7 @@ impl<'a> HashKeyParams<'a> {
     ///
     /// # Note
     /// If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
-    pub fn compute(&self) -> String {
+    pub fn compute(&self) -> ContentId {
         let mut m = CompilerKeyHasher::audited("c-frontend");
         m.audit_field("sccache.key.compiler");
         m.update(self.compiler_digest.as_bytes());
@@ -4517,6 +4520,12 @@ impl<'a> HashKeyParams<'a> {
         hash_arguments(&mut m, self.arguments, self.basedirs);
         m.audit_field("sccache.key.auxiliary");
         hash_auxiliary_inputs(&mut m, self.extra_hashes, self.assembler_digest);
+        m.audit_field("sccache.key.native_output_policy");
+        if let Some((relocatable, canonical_assembly)) = self.native_output_policy {
+            m.update(&[1, u8::from(relocatable), u8::from(canonical_assembly)]);
+        } else {
+            m.update(&[0]);
+        }
         // The compiler writes the source's file name into the object (the
         // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
         // output, so two sources that preprocess the same would share an
@@ -4546,27 +4555,24 @@ impl<'a> HashKeyParams<'a> {
 
         m.audit_field("sccache.key.preprocessed");
         m.update(&preprocessor_output_to_hash);
-        let digest = m.finish_digest();
+        let digest = m.finish();
         if crate::server::activity::trace_context().is_some() {
             let fields = self.input_evidence();
-            super::input_evidence::emit("c-input-details-v2", digest, fields);
+            super::input_evidence::emit("c-input-details-v3", digest, fields);
         }
-        digest.key_text()
+        digest
     }
 
-    fn input_evidence(&self) -> Vec<(String, String)> {
+    fn input_evidence(&self) -> Vec<(String, ContentId)> {
         use super::input_evidence::indexed_fields;
-        let digest = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+        let digest = ContentId::of;
         let arguments = self.arguments.iter().map(|argument| {
             digest(&strip_basedirs_from_arg(
                 argument.as_encoded_bytes(),
                 self.basedirs,
             ))
         });
-        let auxiliary = self
-            .extra_hashes
-            .iter()
-            .map(|value| digest(value.as_bytes()));
+        let auxiliary = self.extra_hashes.iter().copied();
         indexed_fields("arguments", arguments)
             .into_iter()
             .chain(indexed_fields("auxiliary", auxiliary))
@@ -4584,10 +4590,10 @@ mod test {
     fn c_evidence_separates_argument_and_auxiliary_changes() {
         let arguments = ovec!["-Wall", "-O2"];
         let changed_arguments = ovec!["-Wall", "-O3"];
-        let auxiliary = vec!["source".to_owned()];
-        let changed_auxiliary = vec!["header".to_owned()];
-        let evidence = |args: &[OsString], aux: &[String]| {
-            HashKeyParams::new("gcc", Language::C, args, b"source")
+        let auxiliary = [ContentId::of(b"source")];
+        let changed_auxiliary = [ContentId::of(b"header")];
+        let evidence = |args: &[OsString], aux: &[ContentId]| {
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, args, b"source")
                 .with_extra_hashes(aux)
                 .input_evidence()
         };
@@ -4669,7 +4675,7 @@ mod test {
                     original_arguments: arguments,
                     stdin: None,
                     executable: compiler_path.clone(),
-                    executable_digest: "same-compiler".into(),
+                    executable_digest: ContentId::of(b"same-compiler"),
                     compiler: compiler.clone(),
                 };
                 let hash = runtime.block_on(
@@ -4708,7 +4714,7 @@ mod test {
         Ok(crate::compiler::gcc::Gcc {
             gplusplus: true,
             version: Some(version),
-            assembler_digest: Some("same-assembler".into()),
+            assembler_digest: Some(ContentId::of(b"same-assembler")),
         })
     }
 
@@ -5425,7 +5431,7 @@ asm(".incbin \"payload.bin\"");
             },
         );
         let resolution = NativeCodegenResolution {
-            fingerprint: "test-native".to_owned(),
+            fingerprint: ContentId::of(b"test-native"),
             explicit_args: ovec!["-march=znver2", "-mno-avx2", "-mno-xsaves", "-mtune=znver2"],
         };
         let mut transformer = dist::PathTransformer::new();
@@ -5460,8 +5466,9 @@ asm(".incbin \"payload.bin\"");
             "-mno-xsaves",
             "-mtune=znver2"
         ];
-        let key =
-            |args: &[OsString]| HashKeyParams::new("gcc", Language::C, args, b"input").compute();
+        let key = |args: &[OsString]| {
+            HashKeyParams::new(ContentId::of(b"gcc"), Language::C, args, b"input").compute()
+        };
         assert_eq!(key(&lowered), key(&explicit));
         let mut different = explicit;
         different.push("-mavx2".into());
@@ -5481,7 +5488,7 @@ asm(".incbin \"payload.bin\"");
             },
         );
         let resolution = NativeCodegenResolution {
-            fingerprint: "clang-native".to_owned(),
+            fingerprint: ContentId::of(b"clang-native"),
             explicit_args: ovec![
                 "-march=znver2",
                 "-Xclang",
@@ -5555,7 +5562,7 @@ asm(".incbin \"payload.bin\"");
 
     #[test]
     fn test_native_codegen_fingerprint_tracks_effective_cpu_state() {
-        fn fingerprint(driver_line: &str) -> String {
+        fn fingerprint(driver_line: &str) -> ContentId {
             let creator = new_creator();
             next_command(
                 &creator,
@@ -5782,31 +5789,45 @@ asm(".incbin \"payload.bin\"");
     fn debug_compilation_directory_changes_only_debug_dependent_cache_keys() {
         let args = ovec!["-g"];
         let key = |directory: Option<&[u8]>| {
-            HashKeyParams::new("cc", Language::C, &args, b"same-preprocessed-source")
-                .with_debug_compilation_dir(directory)
-                .compute()
+            HashKeyParams::new(
+                ContentId::of(b"cc"),
+                Language::C,
+                &args,
+                b"same-preprocessed-source",
+            )
+            .with_debug_compilation_dir(directory)
+            .compute()
         };
         assert_ne!(key(Some(b"/build/a")), key(Some(b"/build/b")));
         assert_eq!(key(Some(b"/virtual")), key(Some(b"/virtual")));
         assert_eq!(
             key(None),
-            HashKeyParams::new("cc", Language::C, &args, b"same-preprocessed-source").compute(),
+            HashKeyParams::new(
+                ContentId::of(b"cc"),
+                Language::C,
+                &args,
+                b"same-preprocessed-source"
+            )
+            .compute(),
         );
     }
 
     #[test]
     fn test_same_content() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
         assert_eq!(h1, h2);
     }
 
     #[test]
     fn test_plusplus_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_plusplus(true)
             .compute();
         assert_neq!(h1, h2);
@@ -5815,18 +5836,19 @@ asm(".incbin \"payload.bin\"");
     #[test]
     fn test_assembler_digest_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
-            .with_assembler_digest(Some("abcd"))
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .compute();
-        let h3 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
-            .with_assembler_digest(Some("efgh"))
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .with_assembler_digest(Some(ContentId::of(b"abcd")))
+            .compute();
+        let h3 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .with_assembler_digest(Some(ContentId::of(b"efgh")))
             .compute();
         assert_neq!(h1, h2);
         assert_neq!(h2, h3);
         // Not knowing the assembler must keep the key the compiler alone would give,
         // so that caches predating assembler tracking stay usable.
-        let h4 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h4 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_assembler_digest(None)
             .compute();
         assert_eq!(h1, h4);
@@ -5836,7 +5858,7 @@ asm(".incbin \"payload.bin\"");
     fn test_input_file_name_differs() {
         let args = ovec!["a", "b", "c"];
         let hash_for = |input: &str| {
-            HashKeyParams::new("abcd", Language::C, &args, b"")
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"")
                 .with_input_file_name(Path::new(input).file_name())
                 .compute()
         };
@@ -5849,7 +5871,7 @@ asm(".incbin \"payload.bin\"");
     fn test_device_code_input_file_name_ignored() {
         let args = ovec!["a", "b", "c"];
         let hash_for = |language: Language, input: &str| {
-            HashKeyParams::new("abcd", language, &args, b"device code")
+            HashKeyParams::new(ContentId::of(b"abcd"), language, &args, b"device code")
                 .with_input_file_name(hashed_input_file_name(language, Path::new(input)))
                 .compute()
         };
@@ -5881,28 +5903,42 @@ asm(".incbin \"payload.bin\"");
     #[test]
     fn test_header_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::CHeader, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::CHeader,
+            &args,
+            b"hello world",
+        )
+        .compute();
         assert_neq!(h1, h2);
     }
 
     #[test]
     fn test_plusplus_header_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::Cxx, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::Cxx, &args, b"hello world")
             .with_plusplus(true)
             .compute();
-        let h2 = HashKeyParams::new("abcd", Language::CxxHeader, &args, b"hello world")
-            .with_plusplus(true)
-            .compute();
+        let h2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::CxxHeader,
+            &args,
+            b"hello world",
+        )
+        .with_plusplus(true)
+        .compute();
         assert_neq!(h1, h2);
     }
 
     #[test]
     fn test_hash_key_executable_contents_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("wxyz", Language::C, &args, b"hello world").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"wxyz"), Language::C, &args, b"hello world")
+            .compute();
         assert_neq!(h1, h2);
     }
 
@@ -5913,10 +5949,14 @@ asm(".incbin \"payload.bin\"");
         let ab = ovec!["a", "b"];
         let a = ovec!["a"];
 
-        let h_abc = HashKeyParams::new("abcd", Language::C, &abc, b"hello world").compute();
-        let h_xyz = HashKeyParams::new("abcd", Language::C, &xyz, b"hello world").compute();
-        let h_ab = HashKeyParams::new("abcd", Language::C, &ab, b"hello world").compute();
-        let h_a = HashKeyParams::new("abcd", Language::C, &a, b"hello world").compute();
+        let h_abc =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &abc, b"hello world").compute();
+        let h_xyz =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &xyz, b"hello world").compute();
+        let h_ab =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &ab, b"hello world").compute();
+        let h_a =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &a, b"hello world").compute();
 
         assert_neq!(h_abc, h_xyz);
         assert_neq!(h_abc, h_ab);
@@ -5928,7 +5968,7 @@ asm(".incbin \"payload.bin\"");
         let key = |args: &[&str]| {
             let arguments: Vec<_> = args.iter().map(OsString::from).collect();
             HashKeyParams::new(
-                "gcc-toolchain-digest",
+                ContentId::of(b"gcc-toolchain-digest"),
                 Language::C,
                 &arguments,
                 b"same preprocessed C source",
@@ -5954,13 +5994,18 @@ asm(".incbin \"payload.bin\"");
                 digest.update(arg.as_encoded_bytes());
                 digest.update(&[0xff]);
             }
-            digest.finish_key()
+            digest.finish()
         };
         assert_eq!(old_hash(&merged), old_hash(&split));
 
         let key = |args: &[OsString]| {
-            HashKeyParams::new("compiler", Language::C, args, b"same preprocessed content")
-                .compute()
+            HashKeyParams::new(
+                ContentId::of(b"compiler"),
+                Language::C,
+                args,
+                b"same preprocessed content",
+            )
+            .compute()
         };
         assert_ne!(key(&merged), key(&split));
     }
@@ -5968,22 +6013,32 @@ asm(".incbin \"payload.bin\"");
     #[test]
     fn test_hash_key_separates_auxiliary_hashes_from_external_assembler() {
         let compiler_args = [OsString::from("-c")];
-        let digest = "1234567890abcdef".repeat(4);
-        let hashes = [digest.clone()];
+        let digest = ContentId::of(b"shared digest");
+        let hashes = [digest];
         // The former raw-concatenation scheme cannot tell these apart:
         // a single extra input and the same digest for the assembler.
         let mut old_extra = CompilerKeyHasher::new();
         old_extra.update(digest.as_bytes());
         let mut old_assembler = CompilerKeyHasher::new();
         old_assembler.update(digest.as_bytes());
-        assert_eq!(old_extra.finish_key(), old_assembler.finish_key());
+        assert_eq!(old_extra.finish(), old_assembler.finish());
 
-        let extra = HashKeyParams::new("compiler", Language::C, &compiler_args, b"input")
-            .with_extra_hashes(&hashes)
-            .compute();
-        let assembler = HashKeyParams::new("compiler", Language::C, &compiler_args, b"input")
-            .with_assembler_digest(Some(&digest))
-            .compute();
+        let extra = HashKeyParams::new(
+            ContentId::of(b"compiler"),
+            Language::C,
+            &compiler_args,
+            b"input",
+        )
+        .with_extra_hashes(&hashes)
+        .compute();
+        let assembler = HashKeyParams::new(
+            ContentId::of(b"compiler"),
+            Language::C,
+            &compiler_args,
+            b"input",
+        )
+        .with_assembler_digest(Some(digest))
+        .compute();
         assert_ne!(extra, assembler);
     }
 
@@ -6001,7 +6056,7 @@ asm(".incbin \"payload.bin\"");
         let split = [(name, OsString::from("a")), (other, OsString::from("b"))];
         let args = [OsString::from("-c")];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &args, b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &args, b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -6021,7 +6076,7 @@ asm(".incbin \"payload.bin\"");
             base[0].clone(),
         ];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &[], b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &[], b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -6037,7 +6092,7 @@ asm(".incbin \"payload.bin\"");
             OsString::from("arbitrary"),
         )];
         let key = |env: &[(OsString, OsString)]| {
-            HashKeyParams::new("compiler", Language::C, &[], b"input")
+            HashKeyParams::new(ContentId::of(b"compiler"), Language::C, &[], b"input")
                 .with_env_vars(env)
                 .compute()
         };
@@ -6047,8 +6102,10 @@ asm(".incbin \"payload.bin\"");
     #[test]
     fn test_hash_key_preprocessed_content_differs() {
         let args = ovec!["a", "b", "c"];
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"goodbye").compute();
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
+        let h2 =
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"goodbye").compute();
         assert_neq!(h1, h2);
     }
 
@@ -6056,15 +6113,16 @@ asm(".incbin \"payload.bin\"");
     fn test_hash_key_env_var_differs() {
         let args = ovec!["a", "b", "c"];
         for var in CACHED_ENV_VARS.iter() {
-            let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+            let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+                .compute();
 
             let vars1 = vec![(OsString::from(var), OsString::from("something"))];
-            let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+            let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
                 .with_env_vars(&vars1)
                 .compute();
 
             let vars2 = vec![(OsString::from(var), OsString::from("something else"))];
-            let h3 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+            let h3 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
                 .with_env_vars(&vars2)
                 .compute();
 
@@ -6076,12 +6134,13 @@ asm(".incbin \"payload.bin\"");
     #[test]
     fn test_extra_hash_data() {
         let args = ovec!["a", "b", "c"];
-        let extra_data = stringvec!["hello", "world"];
+        let extra_data = [ContentId::of(b"hello"), ContentId::of(b"world")];
 
-        let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world")
+        let h1 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
             .with_extra_hashes(&extra_data)
             .compute();
-        let h2 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
+        let h2 = HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"hello world")
+            .compute();
 
         assert_neq!(h1, h2);
     }
@@ -6098,7 +6157,7 @@ asm(".incbin \"payload.bin\"");
 
         // Helper to compute with basedirs
         let hash_with_basedirs = |output: &[u8], dirs: &[Vec<u8>]| {
-            HashKeyParams::new("abcd", Language::C, &args, output)
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, output)
                 .with_basedirs(dirs)
                 .compute()
         };
@@ -6116,8 +6175,8 @@ asm(".incbin \"payload.bin\"");
 
         // Test 3: Different hashes without basedir
         assert_neq!(
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed1).compute(),
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed2).compute()
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed1).compute(),
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed2).compute()
         );
 
         // Test 4: Works for C++ files too
@@ -6125,14 +6184,24 @@ asm(".incbin \"payload.bin\"");
             b"# 1 \"/home/user1/project/src/main.cpp\"\nint main() { return 0; }";
         let preprocessed_cpp2 =
             b"# 1 \"/home/user2/project/src/main.cpp\"\nint main() { return 0; }";
-        let h_cpp1 = HashKeyParams::new("abcd", Language::Cxx, &args, preprocessed_cpp1)
-            .with_plusplus(true)
-            .with_basedirs(&basedirs)
-            .compute();
-        let h_cpp2 = HashKeyParams::new("abcd", Language::Cxx, &args, preprocessed_cpp2)
-            .with_plusplus(true)
-            .with_basedirs(&basedirs)
-            .compute();
+        let h_cpp1 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::Cxx,
+            &args,
+            preprocessed_cpp1,
+        )
+        .with_plusplus(true)
+        .with_basedirs(&basedirs)
+        .compute();
+        let h_cpp2 = HashKeyParams::new(
+            ContentId::of(b"abcd"),
+            Language::Cxx,
+            &args,
+            preprocessed_cpp2,
+        )
+        .with_plusplus(true)
+        .with_basedirs(&basedirs)
+        .compute();
         assert_eq!(h_cpp1, h_cpp2);
 
         // Test 5: Doesn't work with trailing slash in basedir, they must be normalized in config
@@ -6167,7 +6236,7 @@ asm(".incbin \"payload.bin\"");
         ];
 
         let hash_with_basedirs = |output: &[u8], dirs: &[Vec<u8>]| {
-            HashKeyParams::new("abcd", Language::C, &args, output)
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, output)
                 .with_basedirs(dirs)
                 .compute()
         };
@@ -6179,8 +6248,8 @@ asm(".incbin \"payload.bin\"");
 
         // Different hashes without basedirs
         assert_neq!(
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed1).compute(),
-            HashKeyParams::new("abcd", Language::C, &args, preprocessed2).compute()
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed1).compute(),
+            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, preprocessed2).compute()
         );
     }
 

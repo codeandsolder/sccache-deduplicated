@@ -14,6 +14,17 @@ impl ContentId {
     pub fn of(data: &[u8]) -> Self {
         Self(*blake3::hash(data).as_bytes())
     }
+    /// The fixed-width binary digest, suitable for hashing into another identity.
+    #[must_use = "the digest bytes identify the content"]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Canonical lowercase hexadecimal for textual presentation only.
+    #[must_use = "the text represents the digest"]
+    pub fn to_hex(self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
 }
 
 /// Identifies an action's semantic inputs, not its resulting bytes.

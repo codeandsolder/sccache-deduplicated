@@ -9,6 +9,7 @@ use super::Language;
 use super::c::{CCompilerKind, ParsedArguments, inline_assembly_matches};
 use super::c_tokens::word_len;
 use super::canonical_paths::{env_value, target_root_from_out_dir_path};
+use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -241,14 +242,14 @@ impl NativeCargoPaths {
         cwd: &Path,
         preprocessed: &[u8],
         relocatable_output: bool,
-    ) -> String {
+    ) -> ContentId {
         let mut digest = CompilerKeyHasher::audited("c-path-context");
         digest.audit_field("sccache.key.schema");
         digest.update(b"sccache-cargo-native-paths-v1\0");
         digest.audit_field("sccache.key.output_paths");
         if relocatable_output {
             digest.update(b"relocatable-single-artifact-v2\0");
-            return digest.finish_key();
+            return digest.finish();
         }
         let input = cwd.join(&args.input);
         digest.audit_field("sccache.key.cwd");
@@ -299,7 +300,7 @@ impl NativeCargoPaths {
                 digest.update(b"\0");
             }
         }
-        digest.finish_key()
+        digest.finish()
     }
 
     fn hash_path(&self, digest: &mut CompilerKeyHasher, path: &Path) {

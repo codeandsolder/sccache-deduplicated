@@ -1,6 +1,7 @@
 //! Selected native archive inputs and deterministic worker serialization.
 //! All uses share the same member and index semantics; only the bytes actually
 //! consumed by the compiler determine the identity.
+use crate::build_runtime::ContentId;
 use crate::errors::{Context, Result};
 use crate::util::{CompilerKeyHasher, debug_display, fmt_duration_as_secs, hash_input_batch};
 use fs_err as fs;
@@ -22,7 +23,7 @@ pub struct ThinArchiveMember {
 
 #[derive(Debug)]
 pub struct ArchiveIdentity {
-    pub digest: String,
+    pub digest: ContentId,
     pub external_members: Vec<ThinArchiveMember>,
     /// If present, these exact canonical bytes replace the original in the worker.
     pub generated: Option<Vec<u8>>,
@@ -118,7 +119,7 @@ fn hash_archive(
                 Vec::new()
             };
         return Ok(ArchiveIdentity {
-            digest: digest.finish_key(),
+            digest: digest.finish(),
             external_members,
             generated: changed.then_some(archive),
         });
@@ -292,7 +293,7 @@ fn hash_fat_archive<A: FatArch>(
         external_members.extend(slice.external_members);
     }
     Ok(ArchiveIdentity {
-        digest: digest.finish_key(),
+        digest: digest.finish(),
         external_members,
         generated: None,
     })
@@ -332,7 +333,7 @@ fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
         digest.update(content.as_bytes());
     }
     Ok(ArchiveIdentity {
-        digest: digest.finish_key(),
+        digest: digest.finish(),
         external_members,
         generated: None,
     })
@@ -364,7 +365,7 @@ mod tests {
     #[test]
     fn archive_identity_frames_members_and_ignores_timestamps() -> anyhow::Result<()> {
         let path = Path::new("/lib.a");
-        let digest = |name: &[u8], data: &[u8], time| -> anyhow::Result<String> {
+        let digest = |name: &[u8], data: &[u8], time| -> anyhow::Result<ContentId> {
             Ok(super::hash_regular_archive(path, &archive_bytes(name, data, time)?)?.digest)
         };
         assert_eq!(digest(b"a", b"bc", 1)?, digest(b"a", b"bc", 2)?);

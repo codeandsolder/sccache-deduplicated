@@ -556,7 +556,7 @@ mod tests {
         let key = |inputs: &Inputs| {
             let mut digest = CompilerKeyHasher::new();
             inputs.hash_identity(&mut digest, None, None);
-            digest.finish_key()
+            digest.finish()
         };
         let before = key(&inputs);
         fs::write(&target, b"pub fn second() {}")?;

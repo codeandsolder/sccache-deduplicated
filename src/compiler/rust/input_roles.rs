@@ -3,6 +3,7 @@
 //! and exclusion from the generic source fingerprint.
 
 use super::{ArgData, ArgExtern, Argument, CanonicalRustPaths};
+use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -11,14 +12,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Keep pathless search distinct from an explicitly supplied but unselected
-// crate: rustc's unused-crate-dependencies lint treats them differently.
-pub(super) const UNSELECTED_EXTERN: &str = "unselected-explicit-extern-v1";
+/// Rustc distinguishes pathless lookup, an unused explicit operand, and
+/// selected content. They are semantic variants, not magic digest strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum ExternIdentity {
+    Pathless,
+    Unselected,
+    Selected(ContentId),
+}
+
+impl ExternIdentity {
+    pub(super) fn hash(self, digest: &mut CompilerKeyHasher) {
+        match self {
+            Self::Pathless => digest.update(&[0]),
+            Self::Unselected => digest.update(&[1]),
+            Self::Selected(id) => {
+                digest.update(&[2]);
+                digest.update(id.as_bytes());
+            }
+        }
+    }
+}
 
 pub(super) struct ExternOperand<'a> {
     name: &'a str,
     path: Option<&'a Path>,
-    digest: &'a str,
+    digest: Option<ContentId>,
 }
 
 /// Resolve each typed explicit extern operand once, preserving its name,
@@ -27,7 +46,7 @@ pub(super) fn extern_operands<'a>(
     args: &'a [Argument<ArgData>],
     cwd: &Path,
     paths: &'a [PathBuf],
-    hashes: &'a [String],
+    hashes: &'a [Option<ContentId>],
 ) -> Result<Vec<ExternOperand<'a>>> {
     ensure!(paths.len() == hashes.len(), "missing Rust extern digest");
     let by_path = paths
@@ -46,9 +65,9 @@ pub(super) fn extern_operands<'a>(
                 let (&path, &digest) = by_path
                     .get_key_value(absolute.as_path())
                     .context("missing explicit Rust extern digest")?;
-                (Some(path), digest.as_str())
+                (Some(path), *digest)
             } else {
-                (None, "")
+                (None, None)
             };
             Ok(ExternOperand { name, path, digest })
         })
@@ -56,24 +75,24 @@ pub(super) fn extern_operands<'a>(
 }
 
 /// Bind selected contents to their logical extern names and modifiers.
-pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, String)> {
+pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, ExternIdentity)> {
     let selected_names = operands
         .iter()
-        .filter(|op| !op.digest.is_empty())
+        .filter(|op| op.digest.is_some())
         .map(|op| op.name)
         .collect::<HashSet<_>>();
     let mut bindings = operands
         .iter()
-        .filter(|op| {
-            !op.digest.is_empty() || op.path.is_none() || !selected_names.contains(op.name)
-        })
+        .filter(|op| op.digest.is_some() || op.path.is_none() || !selected_names.contains(op.name))
         .map(|op| {
-            let digest = if op.path.is_some() && op.digest.is_empty() {
-                UNSELECTED_EXTERN
-            } else {
-                op.digest
-            };
-            (op.name.to_owned(), digest.to_owned())
+            (
+                op.name.to_owned(),
+                match (op.path, op.digest) {
+                    (_, Some(id)) => ExternIdentity::Selected(id),
+                    (None, None) => ExternIdentity::Pathless,
+                    (Some(_), None) => ExternIdentity::Unselected,
+                },
+            )
         })
         .collect::<Vec<_>>();
     bindings.sort_unstable();
@@ -87,12 +106,12 @@ pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, St
 /// their contents. Preserve the explicit name-to-coordinate association as
 /// well as compiler-reported paths (including transitive crates and visualizers).
 pub(super) fn split_link_coordinate_identity(
-    sources: (&[PathBuf], &[String]),
+    sources: (&[PathBuf], &[ContentId]),
     externs: &[ExternOperand<'_>],
     arguments: &[Argument<ArgData>],
     cwd: &Path,
     canonical: Option<&CanonicalRustPaths>,
-) -> Result<String> {
+) -> Result<ContentId> {
     ensure!(
         sources.0.len() == sources.1.len(),
         "missing split-link source digest"
@@ -109,7 +128,7 @@ pub(super) fn split_link_coordinate_identity(
         }
     };
     let mut digest = CompilerKeyHasher::new();
-    digest.delimiter(b"rust-split-link-coordinates-v2");
+    digest.delimiter(b"rust-split-link-coordinates-v3");
     // Serialized codegen-unit and output paths can be relative to the
     // execution cwd. The generated tree's absolute destination alone does
     // not identify their spelling or the base used to resolve them.
@@ -145,8 +164,8 @@ pub(super) fn split_link_coordinate_identity(
         .iter()
         .filter_map(|op| {
             op.path
-                .filter(|_| !op.digest.is_empty())
-                .map(|path| (op.name, coordinate(path), op.digest))
+                .zip(op.digest)
+                .map(|(path, digest)| (op.name, coordinate(path), digest))
         })
         .collect::<BTreeSet<_>>();
     digest.update(&(bindings.len() as u128).to_le_bytes());
@@ -155,22 +174,18 @@ pub(super) fn split_link_coordinate_identity(
         super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
         super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
     }
-    Ok(digest.finish_key())
+    Ok(digest.finish())
 }
 
 pub(super) fn hash_rust_extern_bindings(
     digest: &mut CompilerKeyHasher,
-    bindings: &[(String, String)],
+    bindings: &[(String, ExternIdentity)],
 ) {
-    // The binding is the input, not the physical file's position in a
-    // sorted list of paths. Names and modifiers retain their meaning.
-    digest.delimiter(b"rust-extern-bindings-v1");
+    digest.delimiter(b"rust-extern-bindings-v2");
     digest.update(&(bindings.len() as u128).to_le_bytes());
-    for (name, hash) in bindings {
-        for field in [name, hash] {
-            digest.update(&(field.len() as u128).to_le_bytes());
-            digest.update(field.as_bytes());
-        }
+    for (name, identity) in bindings {
+        super::super::c::hash_length_prefixed(digest, name.as_bytes());
+        identity.hash(digest);
     }
 }
 
@@ -182,7 +197,7 @@ pub(super) struct RustInputRoles {
 impl RustInputRoles {
     pub(super) fn new(
         sources: &[PathBuf],
-        hashes: &[String],
+        hashes: &[ContentId],
         externs: &[PathBuf],
         other_explicit: &[PathBuf],
     ) -> Result<Self> {
@@ -254,11 +269,11 @@ impl RustInputRoles {
         &self.explicit_sources
     }
 
-    /// An empty digest denotes an operand whose contents rustc did not select.
-    pub(super) fn selected_extern_hashes(&self, hashes: &[String]) -> Vec<String> {
+    /// None denotes an operand whose contents rustc did not select.
+    pub(super) fn selected_extern_hashes(&self, hashes: &[ContentId]) -> Vec<Option<ContentId>> {
         self.selected_externs
             .iter()
-            .map(|index| index.map_or_else(String::new, |index| hashes[index].clone()))
+            .map(|index| index.map(|index| hashes[index]))
             .collect()
     }
 
@@ -270,12 +285,12 @@ impl RustInputRoles {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) async fn complete_extern_hashes(
         &self,
-        source_hashes: &[String],
+        source_hashes: &[ContentId],
         externs: &[PathBuf],
         opaque: bool,
         native: &super::super::native::NativePreparation,
         pool: &tokio::runtime::Handle,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<Option<ContentId>>> {
         let mut hashes = self.selected_extern_hashes(source_hashes);
         let indices = required_unselected_externs(externs, &hashes, opaque);
         if !indices.is_empty() {
@@ -289,7 +304,7 @@ impl RustInputRoles {
                 "missing Rust extern digest"
             );
             for (index, digest) in indices.into_iter().zip(additional) {
-                hashes[index] = digest;
+                hashes[index] = Some(digest);
             }
         }
         Ok(hashes)
@@ -297,13 +312,17 @@ impl RustInputRoles {
 }
 
 #[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
-fn required_unselected_externs(externs: &[PathBuf], hashes: &[String], opaque: bool) -> Vec<usize> {
+fn required_unselected_externs(
+    externs: &[PathBuf],
+    hashes: &[Option<ContentId>],
+    opaque: bool,
+) -> Vec<usize> {
     externs
         .iter()
         .zip(hashes)
         .enumerate()
         .filter_map(|(index, (path, hash))| {
-            (hash.is_empty()
+            (hash.is_none()
                 && (opaque
                     || !path
                         .extension()
@@ -422,7 +441,7 @@ mod tests {
             "macro.so",
         ]
         .map(PathBuf::from);
-        let hashes = ["used", "", "", "", ""].map(String::from);
+        let hashes = [Some(ContentId::of(b"used")), None, None, None, None];
         assert_eq!(required_unselected_externs(&paths, &hashes, false), [3, 4]);
         assert_eq!(
             required_unselected_externs(&paths, &hashes, true),
@@ -446,12 +465,16 @@ mod tests {
         std::os::unix::fs::symlink(&actual, &alias)?;
         std::os::unix::fs::symlink(&actual, &another)?;
         let paths = [source, alias, actual, target.clone()];
-        let hashes = ["source", "metadata", "metadata", "target"].map(String::from);
+        let hashes = [b"source".as_slice(), b"metadata", b"metadata", b"target"].map(ContentId::of);
         let externs = [another, root.join("unused.rlib")];
         let roles = RustInputRoles::new(&paths, &hashes, &externs, &[target])?;
         assert_eq!(roles.explicit_sources(), [false, true, true, true]);
-        assert_eq!(roles.selected_extern_hashes(&hashes), ["metadata", ""]);
-        let inconsistent = ["source", "metadata", "different", "target"].map(String::from);
+        assert_eq!(
+            roles.selected_extern_hashes(&hashes),
+            [Some(ContentId::of(b"metadata")), None]
+        );
+        let inconsistent =
+            [b"source".as_slice(), b"metadata", b"different", b"target"].map(ContentId::of);
         assert!(RustInputRoles::new(&paths, &inconsistent, &externs, &[]).is_err());
         Ok(())
     }
