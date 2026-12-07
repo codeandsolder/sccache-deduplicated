@@ -1369,7 +1369,7 @@ impl CompilerPlan {
             link_projection::ArchiveRoles::new(native.is_some() && !self.link_archives.is_empty());
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
-            let captured = inputs.prepare_captured(
+            let prepared = inputs.prepare_captured(
                 &invocation,
                 &generated,
                 cache,
@@ -1379,12 +1379,12 @@ impl CompilerPlan {
                     archives: archives.enabled(),
                 },
             )?;
-            project_metadata &= captured.metadata_projection;
-            archives.observe(&captured);
-            for tree in &captured.trees {
+            project_metadata &= prepared.metadata_projection;
+            archives.observe(&prepared);
+            for tree in &prepared.trees {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
-            self.extend_inputs(captured.trees)?;
+            self.extend_inputs(prepared.trees)?;
         }
         if !self.spec.command.arguments.iter().any(|arg| {
             arg.windows(b"codegen-backend".len())

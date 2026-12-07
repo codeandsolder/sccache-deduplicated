@@ -314,36 +314,8 @@ impl CommandInputs {
             self.operands.push(Operand::Plugin(plugin));
             return Ok(());
         }
-        let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
-        // Reports and explicit output formats may expose original archive
-        // offsets, sizes, headers or excluded sections. Preserve exact bytes.
-        if matches!(
-            flag,
-            b"-M"
-                | b"--print-map"
-                | b"-t"
-                | b"--trace"
-                | b"--stats"
-                | b"--verbose"
-                | b"--print-memory-usage"
-                | b"--print-gc-sections"
-                | b"--cref"
-                | b"--oformat"
-                | b"--trace-symbol"
-                | b"-y"
-                | b"--print-archive-stats"
-                | b"--print-symbol-order"
-                | b"--print-map-discarded"
-                | b"--print-map-locals"
-                | b"-tt"
-        ) {
-            self.observes_archive_layout = true;
-        }
-        if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
-            self.observes_archive_layout = true;
-            if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
-                return Ok(());
-            }
+        if self.observe_archive_layout(arg, pending)? {
+            return Ok(());
         }
         let mut consumed = false;
         for option in [
@@ -436,6 +408,45 @@ impl CommandInputs {
             }
         }
         Ok(())
+    }
+
+    fn observe_archive_layout(
+        &mut self,
+        arg: &[u8],
+        pending: &mut VecDeque<OsString>,
+    ) -> Result<bool> {
+        let flag = arg.split(|byte| *byte == b'=').next().unwrap_or(arg);
+        // Reports and explicit output formats may expose original archive
+        // offsets, sizes, headers or excluded sections. Preserve exact bytes.
+        if matches!(
+            flag,
+            b"-M"
+                | b"--print-map"
+                | b"-t"
+                | b"--trace"
+                | b"--stats"
+                | b"--verbose"
+                | b"--print-memory-usage"
+                | b"--print-gc-sections"
+                | b"--cref"
+                | b"--oformat"
+                | b"--trace-symbol"
+                | b"-y"
+                | b"--print-archive-stats"
+                | b"--print-symbol-order"
+                | b"--print-map-discarded"
+                | b"--print-map-locals"
+                | b"-tt"
+        ) {
+            self.observes_archive_layout = true;
+        }
+        if flag == b"--trace-symbol" || flag == b"-y" || flag.starts_with(b"-y") {
+            self.observes_archive_layout = true;
+            if value(arg, b"--trace-symbol", Some(b"-y"), pending)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Handle mode and output policy independently of file operands.

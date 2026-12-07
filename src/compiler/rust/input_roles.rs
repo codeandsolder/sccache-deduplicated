@@ -319,10 +319,10 @@ pub(super) fn exclusive_compiler_paths(
     explicit_externs: &[PathBuf],
     independent: &BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
     if metadata.is_empty() {
         return metadata;
     }
-    use std::os::unix::fs::MetadataExt;
     let inode = |path: &Path| {
         std::fs::metadata(path)
             .ok()

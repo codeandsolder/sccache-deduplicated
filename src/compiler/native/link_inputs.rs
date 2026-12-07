@@ -214,7 +214,7 @@ pub(super) struct DirectDriverPlan {
     pub environment: BTreeMap<OsString, OsString>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ProjectionRequest {
     pub metadata: bool,
     pub archives: bool,
