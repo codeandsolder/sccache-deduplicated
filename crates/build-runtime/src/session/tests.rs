@@ -77,6 +77,7 @@ struct TestWorker {
     ingress: Arc<crate::TreeIngress>,
     store: NativeStore,
     other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
+    stalled_retirement: Mutex<Option<crate::PeerId>>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -124,6 +125,19 @@ impl crate::TreeIngressTransport for TestWorker {
         request: crate::wire::TreeIngressRequest,
     ) -> crate::TreeIngressFuture<'_> {
         Box::pin(async move {
+            let stalled = *self
+                .stalled_retirement
+                .lock()
+                .map_err(|_| anyhow!("test routes poisoned"))?
+                == Some(worker);
+            if stalled
+                && matches!(
+                    &request,
+                    crate::wire::TreeIngressRequest::IncrementalRetire { .. }
+                )
+            {
+                std::future::pending::<()>().await;
+            }
             let ingress = if worker == self.peer {
                 Arc::clone(&self.ingress)
             } else {
@@ -254,6 +268,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
         ingress: Arc::clone(&ingress),
         store: worker.clone(),
         other_workers: Mutex::default(),
+        stalled_retirement: Mutex::default(),
     });
     let sessions = test_sessions(&catalog_directory, &transport)?;
     Ok(TestService {
@@ -3506,7 +3521,25 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
         .lock()
         .map_err(|_| anyhow!("test routes poisoned"))?
         .insert(producer, disconnected);
+    // The target returns but its retirement RPC stalls. Its inability to
+    // acknowledge cannot prevent the producer's durable announcement ACK.
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .insert(target, Arc::clone(&predecessor_ingress));
+    *service
+        .transport
+        .stalled_retirement
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))? = Some(target);
     run(service.reconcile_incremental(producer, true))?;
+    *service
+        .transport
+        .stalled_retirement
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))? = None;
     assert!(!successor_store.has_incremental_announcements());
     assert_eq!(
         predecessor_store.incremental_head(identity.family)?,

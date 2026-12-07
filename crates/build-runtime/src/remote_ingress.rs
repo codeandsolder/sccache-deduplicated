@@ -425,6 +425,31 @@ impl RemoteTreeOffers {
         budget: Duration,
     ) -> Result<usize> {
         let deadline = tokio::time::Instant::now() + budget;
+        let Some(notice) = self
+            .record_incremental_publication(producer, notice, deadline)
+            .await?
+        else {
+            return Ok(0);
+        };
+        self.dispatch_incremental_retirements(producer, notice, deadline)
+            .await
+    }
+
+    async fn record_incremental_publication(
+        &self,
+        producer: PeerId,
+        notice: crate::IncrementalSupersession,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<crate::IncrementalSupersession>> {
+        let unique: std::collections::BTreeSet<_> = notice
+            .predecessors
+            .iter()
+            .map(|previous| previous.worker)
+            .collect();
+        ensure!(
+            unique.len() == notice.predecessors.len() && !unique.contains(&producer),
+            "invalid incremental predecessor list"
+        );
         let reply = tokio::time::timeout_at(
             deadline,
             self.transport.ingress(
@@ -434,14 +459,22 @@ impl RemoteTreeOffers {
         )
         .await??;
         if reply != TreeIngressReply::IncrementalStamp(Some(notice.successor)) {
-            return Ok(0);
+            return Ok(None);
         }
         let catalog = Arc::clone(&self.catalog);
-        let notice = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             catalog.incremental_publish(producer, &notice)?;
-            Ok::<_, anyhow::Error>(notice)
+            Ok(Some(notice))
         })
-        .await??;
+        .await?
+    }
+
+    async fn dispatch_incremental_retirements(
+        &self,
+        producer: PeerId,
+        notice: crate::IncrementalSupersession,
+        deadline: tokio::time::Instant,
+    ) -> Result<usize> {
         let retirements = notice
             .predecessors
             .into_iter()
@@ -527,12 +560,9 @@ impl RemoteTreeOffers {
             // Do not acknowledge until the scheduler has durably processed
             // the notice. If the source has already changed, its compare-
             // and-ack will preserve the newer notice.
-            self.supersede_incremental(
-                worker,
-                notice,
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await?;
+            let recorded = self
+                .record_incremental_publication(worker, notice, deadline)
+                .await?;
             let reply = tokio::time::timeout_at(
                 deadline,
                 self.transport.ingress(
@@ -545,6 +575,10 @@ impl RemoteTreeOffers {
                 reply == TreeIngressReply::IncrementalAnnounced,
                 "unexpected incremental acknowledgement reply"
             );
+            if let Some(recorded) = recorded {
+                self.dispatch_incremental_retirements(worker, recorded, deadline)
+                    .await?;
+            }
         }
     }
 
@@ -605,10 +639,7 @@ impl RemoteTreeOffers {
                 let TreeIngressReply::IncrementalStamp(Some(head)) = source else {
                     return Ok(false);
                 };
-                if head != retirement.successor
-                    && (head.incarnation != retirement.successor.incarnation
-                        || head.generation <= retirement.successor.generation)
-                {
+                if head != retirement.successor {
                     return Ok(false);
                 }
                 let reply = self

@@ -1485,15 +1485,6 @@ impl NativeSessions {
         let Publisher::Worker { peer, .. } = producer else {
             bail!("incremental supersession requires a worker");
         };
-        let unique: BTreeSet<_> = notice
-            .predecessors
-            .iter()
-            .map(|previous| previous.worker)
-            .collect();
-        ensure!(
-            unique.len() == notice.predecessors.len() && !unique.contains(&peer),
-            "invalid incremental predecessor list"
-        );
         self.tree_offers
             .supersede_incremental(
                 peer,
