@@ -33,7 +33,8 @@ pub struct NextestRun {
 impl NextestRun {
     #[must_use = "preserve the authoritative Nextest process status"]
     pub fn exit_code(&self) -> i32 {
-        self.status.unwrap_or(128 + self.signal.unwrap_or(1))
+        self.status
+            .unwrap_or_else(|| 128 + self.signal.unwrap_or(1))
     }
 }
 
@@ -61,9 +62,11 @@ pub fn observe_nextest(
     let observer = parsed
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error:#}"))
-        .and_then(|listing| match inventory {
-            Some(inventory) => NextestObserver::bound(listing, inventory),
-            None => NextestObserver::new(listing),
+        .and_then(|listing| {
+            inventory.map_or_else(
+                || NextestObserver::new(listing),
+                |inventory| NextestObserver::bound(listing, inventory),
+            )
         });
     let mut child = command
         .stdout(Stdio::piped())
@@ -76,8 +79,8 @@ pub fn observe_nextest(
         .context("missing Nextest event stream")?;
     let observer = consume(BufReader::new(stdout), output, observer, max_event_bytes);
     let status = child.wait().context("wait for Nextest")?;
-    let observed = observer.and_then(|observer| observer.finish(status.success()));
-    let (observation, observation_error) = match observed {
+    let outcome = observer.and_then(|observer| observer.finish(status.success()));
+    let (observation, observation_error) = match outcome {
         Ok(value) => (Some(value), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
@@ -139,7 +142,7 @@ fn report(
 }
 
 /// Explicit command-line entry point for the observation phase.
-pub(crate) fn run_if_requested() -> Option<Result<i32>> {
+pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = std::env::args_os().skip(1);
     if args.next()? != "--native-nextest-observe" {
         return None;
