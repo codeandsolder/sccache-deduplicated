@@ -26,6 +26,10 @@ pub(super) struct Capture {
     coordinates: CoordinateMappings,
     rust: bool,
     codegen: bool,
+    archive_projections: std::collections::BTreeMap<
+        crate::build_runtime::TreePath,
+        crate::build_runtime::provenance::ArchiveInputProjection,
+    >,
 }
 
 impl Capture {
@@ -38,6 +42,7 @@ impl Capture {
             coordinates: plan.coordinates.clone(),
             rust: plan.rust_provenance,
             codegen: plan.codegen_provenance,
+            archive_projections: plan.archive_projections.clone(),
         }
     }
 
@@ -57,6 +62,7 @@ impl Capture {
             FrontendEvidence::default()
         };
         frontend.coordinates = self.coordinates;
+        frontend.archive_projections = self.archive_projections;
         if self.codegen {
             for (name, output) in &self.spec.outputs {
                 if output.kind == crate::build_runtime::OutputKind::GeneratedTree {

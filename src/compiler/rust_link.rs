@@ -209,6 +209,7 @@ pub struct NativeLinkLayout {
     pub(crate) environment: Vec<(OsString, OsString)>,
     pub(crate) codegen_only: std::collections::BTreeSet<PathBuf>,
     pub(crate) link_metadata: std::collections::BTreeSet<PathBuf>,
+    pub(crate) link_archives: std::collections::BTreeSet<PathBuf>,
     pub(crate) external_linkers: usize,
 }
 
@@ -219,6 +220,7 @@ impl NativeLinkLayout {
         environment: Vec<(OsString, OsString)>,
         codegen_only: std::collections::BTreeSet<PathBuf>,
         link_metadata: std::collections::BTreeSet<PathBuf>,
+        link_archives: std::collections::BTreeSet<PathBuf>,
         external_linkers: usize,
     ) -> Self {
         Self {
@@ -226,6 +228,7 @@ impl NativeLinkLayout {
             environment,
             codegen_only,
             link_metadata,
+            link_archives,
             external_linkers,
         }
     }

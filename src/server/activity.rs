@@ -194,6 +194,7 @@ pub(crate) enum IntervalKind {
     NativeLoaderSearch,
     CToolchainInventory,
     ToolchainDigestCapture,
+    RetainedArchiveProjection,
 }
 
 impl IntervalKind {
@@ -223,6 +224,7 @@ impl IntervalKind {
             Self::NativeLoaderSearch => "native_loader_search",
             Self::CToolchainInventory => "c_toolchain_inventory",
             Self::ToolchainDigestCapture => "toolchain_digest_capture",
+            Self::RetainedArchiveProjection => "retained_archive_projection",
         }
     }
 }

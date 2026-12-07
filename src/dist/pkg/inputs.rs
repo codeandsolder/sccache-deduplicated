@@ -18,6 +18,7 @@ use crate::{
 pub enum InputRole {
     CodegenOnly,
     RustMetadata,
+    RustArchive,
     Shared,
 }
 
@@ -25,7 +26,11 @@ impl InputRole {
     const fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Shared, _) | (_, Self::Shared) => Self::Shared,
+            (Self::RustMetadata, Self::RustArchive) | (Self::RustArchive, Self::RustMetadata) => {
+                Self::Shared
+            }
             (Self::RustMetadata, _) | (_, Self::RustMetadata) => Self::RustMetadata,
+            (Self::RustArchive, _) | (_, Self::RustArchive) => Self::RustArchive,
             (Self::CodegenOnly, Self::CodegenOnly) => Self::CodegenOnly,
         }
     }
@@ -194,6 +199,7 @@ impl CompilerInputs {
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
         let mut link_metadata = std::collections::BTreeSet::new();
+        let mut link_archives = std::collections::BTreeSet::new();
         let relative = |path: &Path| -> Result<TreePath> {
             TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())
         };
@@ -206,6 +212,9 @@ impl CompilerInputs {
                 }
                 InputRole::RustMetadata => {
                     link_metadata.insert(path.clone());
+                }
+                InputRole::RustArchive => {
+                    link_archives.insert(path.clone());
                 }
                 InputRole::Shared => {}
             }
@@ -231,6 +240,7 @@ impl CompilerInputs {
             mapping,
             codegen_only,
             link_metadata,
+            link_archives,
             source_prefix_maps: None,
         })
     }
@@ -285,6 +295,32 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn independently_declared_native_input_overrides_rust_archive_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let archive = root.join("lib.rlib");
+        let ordinary = root.join("ordinary.rlib");
+        let alias = root.join("alias");
+        fs::write(&archive, b"same")?;
+        fs::write(&ordinary, b"same")?;
+        std::os::unix::fs::symlink(&archive, &alias)?;
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        inputs.file_with_role(&archive, |_| None, InputRole::RustArchive)?;
+        inputs.file_with_role(&ordinary, |_| None, InputRole::RustArchive)?;
+        inputs.file(&alias, None)?;
+        let plan = inputs.into_native_input_plan()?;
+        let path = TreePath::new(
+            ordinary
+                .strip_prefix("/")?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )?;
+        assert_eq!(plan.link_archives, std::collections::BTreeSet::from([path]));
+        Ok(())
+    }
+
     #[test]
     fn relocated_inputs_preserve_unmapped_symlink_topology() -> Result<()> {
         let temp = tempfile::tempdir()?;

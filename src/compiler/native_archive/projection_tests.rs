@@ -2,7 +2,12 @@
 use anyhow::{Context, Result, ensure};
 use fs_err as fs;
 use sccache_build::{BlobRef, ContentId, archive::ArchiveProjection};
-use std::{io::Cursor, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn run(rustc: &Path, root: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new(rustc).current_dir(root).args(args).output()?;
@@ -59,13 +64,43 @@ fn build_dependency(
     Ok((bytes, metadata, recipe))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LinkObservation {
+    generated: BTreeMap<PathBuf, BlobRef>,
+    executable: BlobRef,
+}
+
+fn generated_inputs(root: &Path) -> Result<BTreeMap<PathBuf, BlobRef>> {
+    let output = root.join("out");
+    walkdir::WalkDir::new(&output)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok(entry) if entry.file_type().is_dir() => None,
+            entry => Some(entry),
+        })
+        .map(|entry| {
+            let entry = entry?;
+            ensure!(
+                entry.file_type().is_file(),
+                "unexpected compiler-generated input"
+            );
+            Ok((
+                entry.path().strip_prefix(&output)?.to_path_buf(),
+                reference(&fs::read(entry.path())?)?,
+            ))
+        })
+        .collect()
+}
+
 fn verify_link(
     rustc: &Path,
     root: &Path,
     archive: &[u8],
     recipe: &ArchiveProjection,
     lto: &str,
-) -> Result<()> {
+) -> Result<LinkObservation> {
+    fs::remove_dir_all(root.join("out"))?;
+    fs::create_dir(root.join("out"))?;
     let args = [
         "--edition=2024",
         "--crate-name=projection_consumer",
@@ -81,6 +116,7 @@ fn verify_link(
     let mut codegen = args.to_vec();
     codegen.extend(["-Zno-link", "consumer.rs"]);
     run(rustc, root, &codegen)?;
+    let generated = generated_inputs(root)?;
     let mut link = args.to_vec();
     link.extend([
         "-Csave-temps",
@@ -102,7 +138,10 @@ fn verify_link(
     let output = Command::new(root.join("out/projection_consumer")).output()?;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"42\n");
-    Ok(())
+    Ok(LinkObservation {
+        generated,
+        executable: reference(&expected)?,
+    })
 }
 
 fn oracle_rustc() -> Result<std::path::PathBuf> {
@@ -145,12 +184,29 @@ fn native_rust_archive_projection_preserves_real_link_outputs() -> Result<()> {
         )?;
         assert_ne!(a.original(), b.original());
         assert_eq!(a.projected(), b.projected());
+        let (same_length, same_metadata, same_recipe) =
+            build_dependency(&rustc, root, "other documentation", embed, 42)?;
+        assert_ne!(a.original(), same_recipe.original());
+        assert_eq!(a.projected(), same_recipe.projected());
         let (_, _, changed) = build_dependency(&rustc, root, "first documentation", embed, 43)?;
         assert_ne!(changed.projected(), a.projected());
         for lto in ["-Clto=off", "-Clto=thin", "-Clto=fat"] {
             fs::write(root.join("deps/libprojection_dependency.rlib"), &first)?;
             fs::write(root.join("deps/libprojection_dependency.rmeta"), &metadata)?;
-            verify_link(&rustc, root, &first, &a, lto)?;
+            let baseline = verify_link(&rustc, root, &first, &a, lto)?;
+            fs::write(
+                root.join("deps/libprojection_dependency.rlib"),
+                &same_length,
+            )?;
+            fs::write(
+                root.join("deps/libprojection_dependency.rmeta"),
+                &same_metadata,
+            )?;
+            let equivalent = verify_link(&rustc, root, &same_length, &same_recipe, lto)?;
+            assert_eq!(
+                baseline, equivalent,
+                "same-length metadata-only change: {lto}, embedded={embed}"
+            );
         }
         assert_ne!(first, second);
     }

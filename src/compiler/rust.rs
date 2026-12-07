@@ -4264,8 +4264,12 @@ where
             source_files.extend(binary_inputs.companions);
             #[cfg(feature = "dist-client")]
             let mut link_metadata = binary_inputs.metadata;
+            #[cfg(feature = "dist-client")]
+            let mut link_archives = binary_inputs.archives;
             #[cfg(not(feature = "dist-client"))]
             let link_metadata = BTreeSet::<PathBuf>::new();
+            #[cfg(not(feature = "dist-client"))]
+            let link_archives = BTreeSet::<PathBuf>::new();
             source_files.extend(clippy_response_inputs.iter().cloned());
             if let Some(policy) = &clippy_policy {
                 source_files.extend(policy.files.iter().cloned());
@@ -4285,9 +4289,13 @@ where
                 // Installed toolchain inputs are captured separately and
                 // never projected from the mutable compiler input layer.
                 #[cfg(feature = "dist-client")]
-                link_metadata.retain(|path| {
-                    !path.starts_with(&self.sysroot) && !path.starts_with(&physical_sysroot)
-                });
+                {
+                    let mutable = |path: &PathBuf| {
+                        !path.starts_with(&self.sysroot) && !path.starts_with(&physical_sysroot)
+                    };
+                    link_metadata.retain(mutable);
+                    link_archives.retain(mutable);
+                }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             let workspace_inputs = if native_discovery
@@ -4345,6 +4353,7 @@ where
                 workspace_inputs,
                 linked_outputs,
                 link_metadata,
+                link_archives,
             ))
         };
 
@@ -4438,6 +4447,7 @@ where
                 workspace_inputs,
                 linked_outputs,
                 link_metadata,
+                link_archives,
             ),
             extern_hashes,
             target_json_hash,
@@ -4453,7 +4463,7 @@ where
             .context("missing rustc output names")?;
 
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let _ = (workspace_inputs, link_metadata);
+        let _ = (workspace_inputs, link_metadata, link_archives);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let mut observed_dirs = observed_dirs;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5315,14 +5325,35 @@ where
                     independent.insert(cwd.join(value));
                 }
             }
-            let link_metadata =
-                if binary_dependencies && !custom_backend && !is_clippy_driver(&self.executable) {
-                    input_roles::link_metadata_only(link_metadata, &abs_externs, &independent)
-                } else {
-                    BTreeSet::new()
-                };
+            let (link_metadata, link_archives) = if binary_dependencies
+                && !custom_backend
+                && !is_clippy_driver(&self.executable)
+            {
+                (
+                    input_roles::exclusive_compiler_paths(
+                        link_metadata,
+                        &abs_externs,
+                        &independent,
+                    ),
+                    // A single -Zlink-only invocation can also assemble
+                    // an archive; the external linker closure does not
+                    // prove that internal archive writer's input roles.
+                    if self.parsed_args.crate_types.rlib || self.parsed_args.crate_types.staticlib {
+                        BTreeSet::new()
+                    } else {
+                        input_roles::exclusive_compiler_paths(
+                            link_archives,
+                            &abs_externs,
+                            &independent,
+                        )
+                    },
+                )
+            } else {
+                (BTreeSet::new(), BTreeSet::new())
+            };
             retained.extend(independent);
             retained.extend(link_metadata.iter().cloned());
+            retained.extend(link_archives.iter().cloned());
             let codegen_only = source_files
                 .iter()
                 .chain(workspace_presence)
@@ -5338,6 +5369,7 @@ where
                 env_vars.clone(),
                 codegen_only,
                 link_metadata,
+                link_archives,
                 external_linkers,
             )
         });
@@ -5607,15 +5639,21 @@ impl Compilation for RustCompilation {
             environment: env_vars,
             preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         };
-        let (codegen_only, link_metadata) = native_link.map_or_else(Default::default, |layout| {
-            (layout.codegen_only, layout.link_metadata)
-        });
+        let (codegen_only, link_metadata, link_archives) =
+            native_link.map_or_else(Default::default, |layout| {
+                (
+                    layout.codegen_only,
+                    layout.link_metadata,
+                    layout.link_archives,
+                )
+            });
         let inputs_packager = RustInputsPackager {
             input_dirs,
 
             inputs,
             codegen_only,
             link_metadata,
+            link_archives,
             generated_files,
             path_transformer,
         };
@@ -5733,6 +5771,7 @@ pub(super) struct RustInputsPackager {
     inputs: Vec<PathBuf>,
     codegen_only: std::collections::BTreeSet<PathBuf>,
     link_metadata: std::collections::BTreeSet<PathBuf>,
+    link_archives: std::collections::BTreeSet<PathBuf>,
     generated_files: BTreeMap<PathBuf, Vec<u8>>,
     path_transformer: dist::PathTransformer,
 }
@@ -5780,6 +5819,7 @@ inputs = ["wayland.xml"]
     let packager = RustInputsPackager {
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
+        link_archives: std::collections::BTreeSet::new(),
         generated_files: BTreeMap::new(),
         inputs,
         path_transformer,
@@ -5831,6 +5871,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let packager = RustInputsPackager {
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
+            link_archives: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
 
@@ -5954,6 +5995,7 @@ fn wasm_wrapped_rust_metadata_retains_exact_companion() -> Result<()> {
 struct RustBinaryInputs {
     companions: BTreeSet<PathBuf>,
     metadata: BTreeSet<PathBuf>,
+    archives: BTreeSet<PathBuf>,
 }
 
 #[cfg(feature = "dist-client")]
@@ -5966,6 +6008,9 @@ fn rust_selected_binary_inputs(
     for input in inputs {
         match input.extension().and_then(OsStr::to_str) {
             Some("rlib") => {
+                if include_linkable_companions {
+                    result.archives.insert(input.clone());
+                }
                 if let Cow::Owned(path) = dependency_probe_input(input, search_paths)? {
                     result.metadata.insert(path.clone());
                     result.companions.insert(path);
@@ -5990,6 +6035,7 @@ fn rust_selected_binary_inputs(
                                 .flatten()
                                 .is_some_and(|(_, candidate_hash)| candidate_hash == hash)
                         {
+                            result.archives.insert(candidate.clone());
                             result.companions.insert(candidate);
                             break;
                         }
@@ -6070,6 +6116,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let packager = RustInputsPackager {
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
+        link_archives: std::collections::BTreeSet::new(),
         generated_files: BTreeMap::new(),
         input_dirs: Vec::new(),
 
@@ -6136,6 +6183,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         let packager = RustInputsPackager {
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
+            link_archives: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             input_dirs: Vec::new(),
 
@@ -6208,6 +6256,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
         let packager = RustInputsPackager {
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
+            link_archives: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
             input_dirs: Vec::new(),
@@ -6252,6 +6301,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
         let packager = RustInputsPackager {
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
+            link_archives: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             inputs: inputs.clone(),
             input_dirs: Vec::new(),
@@ -6288,6 +6338,7 @@ impl RustInputsPackager {
             inputs,
             codegen_only,
             link_metadata,
+            link_archives,
             generated_files,
             path_transformer,
             input_dirs,
@@ -6298,6 +6349,8 @@ impl RustInputsPackager {
             let source_only = codegen_only.contains(&input_path);
             let role = if link_metadata.contains(&input_path) {
                 pkg::InputRole::RustMetadata
+            } else if link_archives.contains(&input_path) {
+                pkg::InputRole::RustArchive
             } else if source_only {
                 pkg::InputRole::CodegenOnly
             } else {

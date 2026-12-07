@@ -112,6 +112,7 @@ impl NativePackaging {
                     mapping,
                     codegen_only: std::collections::BTreeSet::new(),
                     link_metadata: std::collections::BTreeSet::new(),
+                    link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
                 },
                 DeferredToolchain::DirectDriver(toolchain),

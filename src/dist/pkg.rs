@@ -54,6 +54,7 @@ pub struct NativeInputPlan {
     pub mapping: crate::build_runtime::MappedTree,
     pub codegen_only: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
+    pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
 }
 
@@ -340,6 +341,24 @@ mod toolchain_imp {
                 self.add_file(entry.path().to_owned())?;
             }
             Ok(())
+        }
+
+        /// The exact regular-file placements for selected physical inputs.
+        /// Generated replacements have already chosen a different content role.
+        pub(crate) fn selected_native_files(
+            &self,
+            selected: &BTreeSet<PathBuf>,
+        ) -> Result<BTreeSet<crate::build_runtime::TreePath>> {
+            use std::os::unix::ffi::OsStrExt;
+            self.file_set
+                .iter()
+                .filter(|(_, file)| {
+                    file.generated.is_none() && selected.contains(&file.source.resolved)
+                })
+                .map(|(destination, _)| {
+                    crate::build_runtime::TreePath::new(destination.as_os_str().as_bytes().to_vec())
+                })
+                .collect()
         }
 
         /// Convert discovered toolchain paths directly into native CAS inputs.

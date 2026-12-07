@@ -45,6 +45,7 @@ enum EntryIdentity<'a> {
     Source(&'a TreePath, InputKind, TreeMetadata),
     Directory(&'a TreePath, TreeMetadata),
     Generated(TreeMetadata),
+    ProjectedArchive(TreeMetadata),
     Opaque(&'a TreeEntry, Option<BlobRef>),
 }
 
@@ -193,11 +194,15 @@ fn project_node(
                 EntryIdentity::Directory(path, metadata)
             }
             Role::Generated => {
-                let TreeEntry::File { blob, metadata } = input.entry else {
+                let TreeEntry::File { metadata, .. } = input.entry else {
                     anyhow::bail!("generated role requires a regular file");
                 };
                 let producers = graph
-                    .producers(blob)
+                    .producers(
+                        action
+                            .producer_blob(&input)
+                            .context("missing generated blob")?,
+                    )
                     .context("missing generated input producer")?;
                 let candidates = producers
                     .iter()
@@ -209,7 +214,11 @@ fn project_node(
                     "generated input lacks independent producer"
                 );
                 edges.insert(input.location.clone(), candidates);
-                EntryIdentity::Generated(metadata)
+                if action.archive_projection(&input).is_some() {
+                    EntryIdentity::ProjectedArchive(metadata)
+                } else {
+                    EntryIdentity::Generated(metadata)
+                }
             }
             Role::Opaque => EntryIdentity::Opaque(&input.entry, input.blob),
         };

@@ -440,6 +440,26 @@ impl NativeCompilerClient {
         }
     }
 
+    fn project_archive_batch(
+        &self,
+        session: Ticket,
+        originals: &[BlobRef],
+    ) -> Result<Vec<crate::build_runtime::OwnerProjection>> {
+        let _interval = TraceInterval::new(IntervalKind::RetainedArchiveProjection);
+        match &self.endpoint {
+            Endpoint::Direct(endpoint) => {
+                // SAFETY: geteuid only queries process credentials.
+                let group = endpoint
+                    .intermediates
+                    .get(unsafe { libc::geteuid() }, session)?;
+                group.project_archives(originals)
+            }
+            Endpoint::Namespace { .. } => {
+                crate::dist::native::intermediate::project_archives(session, originals.to_vec())
+            }
+        }
+    }
+
     /// The mapping reads reference attributes from pinned descriptors, but
     /// does not read their data. Authenticate every observed identity before
     /// returning the finished tree to any cache or execution caller.
@@ -1143,6 +1163,9 @@ struct CompilerPlan {
     destinations: BTreeMap<String, PathBuf>,
     codegen_only: BTreeSet<TreePath>,
     link_metadata: BTreeSet<TreePath>,
+    link_archives: BTreeSet<TreePath>,
+    archive_projections:
+        BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_provenance: bool,
     codegen_provenance: bool,
@@ -1344,26 +1367,56 @@ impl CompilerPlan {
     ) -> Result<()> {
         let mut required = BTreeSet::new();
         let mut project_metadata = !self.link_metadata.is_empty();
+        let mut archives =
+            link_projection::ArchiveRoles::new(native.is_some() && !self.link_archives.is_empty());
         for invocation in captures {
             let generated = self.generated_paths(&invocation)?;
-            let (additional, compatible) = inputs.prepare_captured(
+            let prepared = inputs.prepare_captured(
                 &invocation,
                 &generated,
                 cache,
                 native,
-                project_metadata,
+                link_inputs::ProjectionRequest {
+                    metadata: project_metadata,
+                    archives: archives.enabled(),
+                },
             )?;
-            project_metadata &= compatible;
-            for tree in &additional {
+            project_metadata &= prepared.metadata_projection;
+            archives.observe(&prepared);
+            for tree in &prepared.trees {
                 required.extend(tree.manifest().entries.keys().cloned());
             }
-            self.extend_inputs(additional)?;
+            self.extend_inputs(prepared.trees)?;
         }
         if !self.spec.command.arguments.iter().any(|arg| {
             arg.windows(b"codegen-backend".len())
                 .any(|part| part == b"codegen-backend")
         }) {
             self.project_link_sources(&required, project_metadata)?;
+            if let Some(native) = native {
+                let paths = archives.selected(&self.link_archives, &self.inputs);
+                let replacements = link_projection::derive(
+                    &self.inputs[1],
+                    &paths,
+                    |session, originals| native.client.project_archive_batch(session, originals),
+                    |reference| native.client.reference_provider(reference),
+                )?;
+                if !replacements.is_empty() {
+                    self.archive_projections.extend(replacements.iter().map(
+                        |(path, replacement)| {
+                            (
+                                path.clone(),
+                                crate::build_runtime::provenance::ArchiveInputProjection {
+                                    original: replacement.original,
+                                    projected: replacement.projected,
+                                },
+                            )
+                        },
+                    ));
+                    let projected = self.inputs[1].replace_file_references(replacements)?;
+                    self.replace_link_source(projected)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1380,7 +1433,6 @@ impl CompilerPlan {
             return Ok(());
         }
         let source = &self.inputs[1];
-        let previous = source.id();
         let paths = source
             .manifest()
             .entries
@@ -1392,7 +1444,11 @@ impl CompilerPlan {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let projected = source.select_paths(paths)?;
+        self.replace_link_source(source.select_paths(paths)?)
+    }
+
+    fn replace_link_source(&mut self, projected: PreparedTree) -> Result<()> {
+        let previous = self.inputs[1].id();
         if previous == projected.id() {
             return Ok(());
         }
@@ -1511,6 +1567,7 @@ impl CompilerPlan {
             mapping: mapped,
             codegen_only,
             link_metadata,
+            link_archives,
             source_prefix_maps,
         } = inputs;
         let inputs = if let Some(native) = native {
@@ -1559,6 +1616,8 @@ impl CompilerPlan {
             destinations,
             codegen_only,
             link_metadata,
+            link_archives,
+            archive_projections: BTreeMap::new(),
             coordinates,
             rust_provenance,
             codegen_provenance: false,
@@ -1629,6 +1688,7 @@ pub(super) mod direct_link;
 /// of all of those key fields.
 mod link_capture;
 mod link_inputs;
+mod link_projection;
 
 struct NativeLink {
     inputs: Arc<link_inputs::LinkInputs>,
