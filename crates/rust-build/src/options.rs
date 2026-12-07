@@ -32,13 +32,28 @@ pub enum TargetSelection {
     Named(BTreeSet<String>),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct PlanOptions {
     pub mode: BuildMode,
+    /// The caller's observed process mask, bound before action lowering.
+    pub umask: u32,
     pub flags: BTreeSet<PlanFlag>,
     pub profile: Option<String>,
     pub targets: BTreeMap<TargetKind, TargetSelection>,
     pub trailing: Vec<OsString>,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        Self {
+            mode: BuildMode::default(),
+            umask: 0o022,
+            flags: BTreeSet::new(),
+            profile: None,
+            targets: BTreeMap::new(),
+            trailing: Vec::new(),
+        }
+    }
 }
 
 impl PlanOptions {

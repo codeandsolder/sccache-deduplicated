@@ -3,12 +3,11 @@
 //! compiler's own discovery tracer. The parent retains its existing jobserver
 //! token and scratch lease until this supervisor reports completion.
 use std::{
-    ffi::OsStr,
     fs::{self, File},
     io::{Seek, Write},
     os::{
         fd::{AsRawFd as _, FromRawFd as _},
-        unix::{ffi::OsStrExt as _, process::CommandExt as _},
+        unix::process::CommandExt as _,
     },
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -39,7 +38,7 @@ const COMMAND_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::SEAL);
 
 pub fn command(spec: &sccache_build::CommandSpec, timeout_secs: u64) -> Result<Command> {
-    validate_script_command(spec)?;
+    spec.validate_plan()?;
     let mut payload = File::from(memfd_create(
         "sccache-script-command",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -76,18 +75,6 @@ pub fn command(spec: &sccache_build::CommandSpec, timeout_secs: u64) -> Result<C
     Ok(command)
 }
 
-fn validate_script_command(spec: &sccache_build::CommandSpec) -> Result<()> {
-    spec.validate()?;
-    ensure!(spec.stdin.is_none(), "build script must have empty stdin");
-    ensure!(
-        sccache_build::PLAN_JOBSERVER_ENV
-            .iter()
-            .all(|name| !spec.environment.contains_key(name.as_bytes())),
-        "script command must not declare jobserver resources"
-    );
-    Ok(())
-}
-
 fn read_command(fd: i32) -> Result<sccache_build::CommandSpec> {
     ensure!(fd > 2, "invalid command payload descriptor");
     // SAFETY: at this fresh executable entry, the private launcher transfers
@@ -101,12 +88,12 @@ fn read_command(fd: i32) -> Result<sccache_build::CommandSpec> {
         fcntl_get_seals(&payload)?.contains(COMMAND_SEALS),
         "unsealed script command payload"
     );
-    let spec = crate::ipc::read_sync(&mut payload)?;
+    let spec: sccache_build::CommandSpec = crate::ipc::read_sync(&mut payload)?;
     ensure!(
         payload.stream_position()? == payload.metadata()?.len(),
         "trailing script command payload bytes"
     );
-    validate_script_command(&spec)?;
+    spec.validate_plan()?;
     Ok(spec)
 }
 
@@ -269,23 +256,12 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
         "build script launcher exited before supervision"
     );
     let events = SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
-    let mut command = Command::new(spec.executable.as_path());
-    command
-        .args(spec.arguments.iter().map(|arg| OsStr::from_bytes(arg)))
-        .current_dir(spec.cwd.as_path())
-        .env_clear()
-        .envs(
-            spec.environment
-                .iter()
-                .map(|(name, value)| (OsStr::from_bytes(name), OsStr::from_bytes(value))),
-        )
-        .stdin(Stdio::null());
+    let mut command = crate::build_plan::local_command(spec, false);
     for name in sccache_build::PLAN_JOBSERVER_ENV {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
-    let mask = spec.umask;
     // SAFETY: restore the inherited signal mask in the child with an
     // async-signal-safe syscall, before executing the actual build script.
     unsafe {
@@ -293,7 +269,6 @@ fn supervise(parent: Pid, timeout: Duration, spec: &sccache_build::CommandSpec) 
             if libc::sigprocmask(libc::SIG_SETMASK, previous.as_ref(), std::ptr::null_mut()) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            libc::umask(mask);
             Ok(())
         });
     }

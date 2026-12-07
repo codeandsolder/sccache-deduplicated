@@ -178,6 +178,7 @@ impl RustBuildArgs {
         .collect();
         Ok(PlanOptions {
             mode,
+            umask: crate::util::current_umask().context("read native plan process umask")?,
             flags,
             profile: self.profile.clone(),
             targets,

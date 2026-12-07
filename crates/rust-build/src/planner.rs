@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
-    ArtifactPublication, BuildGraph, BuildPath, PLAN_JOBSERVER_ENV, PlanAction, PlanCommand,
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, PLAN_JOBSERVER_ENV, PlanAction,
     PlanCompletion, PlanNode, ScriptOutputs,
 };
 use std::{
@@ -262,25 +262,28 @@ fn envify(value: &str) -> String {
     value.replace('-', "_").to_uppercase()
 }
 
-fn command(
-    exe: &Path,
-    cwd: &Path,
-    args: Vec<OsString>,
-    env: BTreeMap<OsString, OsString>,
-) -> Result<PlanCommand> {
-    Ok(PlanCommand {
-        executable: path(exe)?,
-        cwd: path(cwd)?,
-        arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
-        environment: env
-            .into_iter()
-            .filter(|(name, _)| !PLAN_JOBSERVER_ENV.iter().any(|key| name == OsStr::new(key)))
-            .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
-            .collect(),
-    })
-}
-
 impl<'a> Planner<'a> {
+    fn command(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        args: Vec<OsString>,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<CommandSpec> {
+        Ok(CommandSpec {
+            umask: self.options.umask,
+            stdin: None,
+            executable: path(exe)?,
+            cwd: path(cwd)?,
+            arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
+            environment: env
+                .into_iter()
+                .filter(|(name, _)| !PLAN_JOBSERVER_ENV.iter().any(|key| name == OsStr::new(key)))
+                .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
+                .collect(),
+        })
+    }
+
     /// Select logical actions and validate the dependency closure, without compiler filename queries.
     ///
     /// # Errors
@@ -294,6 +297,7 @@ impl<'a> Planner<'a> {
         intermediate: PathBuf,
         final_root: PathBuf,
     ) -> Result<SelectedPlan<'a>> {
+        ensure!(options.umask <= 0o777, "invalid plan command umask");
         if options.mode == Mode::Clippy {
             validate_compiler_flags(&options.trailing)?;
         }
@@ -1488,7 +1492,7 @@ impl<'a> Planner<'a> {
         // Canonical path policy is frontend-owned, even after script directives.
         env.insert("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into());
         Ok(PlanAction::Compile {
-            command: command(exe, &manifest.root, args, env)?,
+            command: self.command(exe, &manifest.root, args, env)?,
         })
     }
 
@@ -1653,7 +1657,7 @@ impl<'a> Planner<'a> {
             self.toolchain.explicit_target.is_some(),
         )?);
         Ok(PlanAction::Process {
-            command: command(
+            command: self.command(
                 self.rustdoc.as_deref().context("missing rustdoc")?,
                 &manifest.root,
                 args,
@@ -1841,7 +1845,7 @@ impl<'a> Planner<'a> {
             .first()
             .context("build script has no executable")?;
         Ok(PlanAction::BuildScript {
-            command: command(executable, &manifest.root, vec![], env)?,
+            command: self.command(executable, &manifest.root, vec![], env)?,
             outputs: ScriptOutputs {
                 tree: path(out)?,
                 stdout: path(stdout)?,
@@ -1886,7 +1890,7 @@ impl<'a> Planner<'a> {
                 (executable.clone(), self.options.trailing.clone())
             };
         Ok(PlanAction::Process {
-            command: command(&executable, cwd, arguments, env)?,
+            command: self.command(&executable, cwd, arguments, env)?,
             inherit_stdin: self.options.mode == Mode::Run,
         })
     }
@@ -2379,7 +2383,7 @@ default-run = "shared"
     fn assert_script_consumer(
         planner: &Planner<'_>,
         index: usize,
-        command: &PlanCommand,
+        command: &CommandSpec,
     ) -> Result<()> {
         let Action::Compile {
             unit,
@@ -2442,6 +2446,13 @@ default-run = "shared"
             }
             let prepared = planner.prepare(index)?;
             prepared.validate()?;
+            if let PlanAction::Compile { command }
+            | PlanAction::BuildScript { command, .. }
+            | PlanAction::Process { command, .. } = &prepared.action
+            {
+                assert_eq!(command.umask, planner.options.umask);
+                assert!(command.stdin.is_none());
+            }
             if let PlanAction::Compile { command } = &prepared.action {
                 assert_script_consumer(planner, index, command)?;
                 assert!(
@@ -2583,6 +2594,7 @@ default-run = "shared"
             let final_root = temp.path().join("target");
             let options = PlanOptions {
                 mode,
+                umask: 0o027,
                 flags: if mode == Mode::Check {
                     BTreeSet::from([crate::PlanFlag::NoDoc, crate::PlanFlag::AllTargets])
                 } else {
