@@ -1047,10 +1047,10 @@ impl NativeCacheClient {
             let cpu = thread_cpu_ns();
             match content {
                 WorkerBlobSource::Physical(file, encoding) => {
-                    verify_into(file, encoding, blob, &destination)?
+                    verify_into(file, encoding, blob, &destination)?;
                 }
                 WorkerBlobSource::Logical(reader) => {
-                    verify_into(reader, BlobEncoding::Raw, blob, &destination)?
+                    verify_into(reader, BlobEncoding::Raw, blob, &destination)?;
                 }
             }
             Ok(Some(DecodeTiming {
@@ -1231,17 +1231,18 @@ mod tests {
     use super::*;
     use std::ops::Bound;
 
-    // The local path must work without any listening worker network endpoint,
-    // yet still reject a wrong grant or corrupted stored content.
     #[cfg(feature = "dist-server")]
-    #[tokio::test]
-    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
-        use crate::build_runtime::wire::BlobRecipient;
-        use crate::dist::{WorkerBlobSource, native::LocalContent};
+    async fn local_delivery_identity() -> Result<(
+        tempfile::TempDir,
+        std::net::TcpListener,
+        std::net::SocketAddr,
+        std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+        crate::build_runtime::PeerId,
+    )> {
         use sccache_cluster_identity::{
             ClusterCa, Identity, PeerConfig, PeerCredentials, TlsCredentials,
         };
-        use std::{io::Write, sync::Arc};
+        use std::sync::Arc;
         let root = tempfile::tempdir()?;
         let ca = ClusterCa::open(&root.path().join("ca-key.pem"))?;
         let ca_path = root.path().join("trust.pem");
@@ -1271,6 +1272,18 @@ mod tests {
             )
             .await?,
         );
+        Ok((root, unavailable, address, peer, client_id))
+    }
+
+    // The local path must work without any listening worker network endpoint,
+    // yet still reject a wrong grant or corrupted stored content.
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn local_result_delivery_verifies_content_without_a_network_route() -> Result<()> {
+        use crate::build_runtime::wire::BlobRecipient;
+        use crate::dist::{WorkerBlobSource, native::LocalContent};
+        use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
+        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
         let peer_id = crate::build_runtime::PeerId::from_digest([7; 32]);
         let contents = b"exact worker-owned result bytes";
         let blob = BlobRef {
@@ -1324,7 +1337,6 @@ mod tests {
                 )
                 .await;
             assert!(result.is_some(), "authorized local content did not resolve");
-            use std::os::unix::fs::FileExt;
             let mut bytes = vec![0; contents.len()];
             destination.read_exact_at(&mut bytes, 0)?;
             assert_eq!(bytes, contents);
