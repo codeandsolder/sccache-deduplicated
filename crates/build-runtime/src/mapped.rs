@@ -269,7 +269,14 @@ impl MappedTree {
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
     pub fn prepare(self) -> Result<PreparedTree> {
-        self.prepare_inner(None, None, None)
+        self.prepare_checked(&mut || Ok(()))
+    }
+
+    /// Prepare a mapped tree with cooperative cancellation during file reads.
+    /// # Errors
+    /// Invalid or changed inputs, or an aborted checkpoint.
+    pub fn prepare_checked(self, check: &mut crate::Checkpoint<'_>) -> Result<PreparedTree> {
+        self.prepare_inner(None, None, None, check)
     }
 
     /// Capture a trusted installed toolchain using a process-local digest
@@ -282,7 +289,7 @@ impl MappedTree {
         cache: &SourceDigestCache,
         observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
-        self.prepare_inner(Some(cache), None, observed)
+        self.prepare_inner(Some(cache), None, observed, &mut || Ok(()))
     }
 
     /// Prepare mixed local and immutable reference inputs using the same tree
@@ -294,7 +301,7 @@ impl MappedTree {
         resolver: &ReferenceResolver<'_>,
         observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
-        self.prepare_inner(None, Some(resolver), observed)
+        self.prepare_inner(None, Some(resolver), observed, &mut || Ok(()))
     }
 
     fn prepare_inner(
@@ -302,13 +309,16 @@ impl MappedTree {
         cache: Option<&SourceDigestCache>,
         resolver: Option<&ReferenceResolver<'_>>,
         observed: Option<&InvocationDigests>,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<PreparedTree> {
+        check()?;
         self.add_parents()?;
         let mut entries = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let mut references = BTreeMap::new();
         let mut cached_files = Vec::new();
         for (path, source) in self.entries {
+            check()?;
             let entry = match source {
                 Source::Directory(metadata) => TreeEntry::Directory(metadata),
                 Source::Symlink { target, modified } => TreeEntry::Symlink { target, modified },
@@ -363,6 +373,7 @@ impl MappedTree {
                         observed,
                         &mut sources,
                         &mut references,
+                        check,
                     )?
                 }
             };
@@ -377,6 +388,7 @@ impl MappedTree {
                 &mut sources,
             )?;
         }
+        check()?;
         let manifest = TreeManifest {
             root: self.directories,
             entries,
@@ -444,6 +456,7 @@ fn prepare_file(
     observed: Option<&InvocationDigests>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
     references: &mut References,
+    check: &mut crate::Checkpoint<'_>,
 ) -> Result<TreeEntry> {
     let input = if resolver.is_some() {
         PinnedInput::open(&path, false)?
@@ -461,10 +474,19 @@ fn prepare_file(
         *blob
     } else if let Some(memo) = observed {
         memo.digest_input(&input)?
-    } else if resolver.is_some() {
-        hash_open_source(&input.open_data()?, &stat)?
     } else {
-        hash_open_source(input.file(), &stat)?
+        let opened;
+        let data = if resolver.is_some() {
+            opened = input.open_data()?;
+            &opened
+        } else {
+            input.file()
+        };
+        hash_source(
+            data,
+            &stat,
+            crate::checkpoint::CheckedReader::new(data, check),
+        )?
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
@@ -1082,6 +1104,40 @@ mod tests {
         io::Read,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn mapped_input_capture_can_abort_during_large_file_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("input");
+        let data = vec![37; 4 * 1024 * 1024];
+        fs::write(&source, &data)?;
+        let mapping = || -> Result<MappedTree> {
+            let mut mapped = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapped.add_file(
+                TreePath::new(b"input".to_vec())?,
+                source.clone(),
+                MappedMetadata::Preserve,
+            )?;
+            Ok(mapped)
+        };
+        let mut budget = 10;
+        let error = mapping()?
+            .prepare_checked(&mut || {
+                anyhow::ensure!(budget > 0, "input capture cancelled");
+                budget -= 1;
+                Ok(())
+            })
+            .err()
+            .context("cancelled capture returned a prepared tree")?;
+        assert!(format!("{error:#}").contains("input capture cancelled"));
+        let prepared = mapping()?.prepare()?;
+        let mut actual = Vec::new();
+        prepared
+            .open_blob(ContentId::of(&data))?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, data);
+        Ok(())
+    }
 
     #[test]
     fn exact_directory_capture_preserves_tree_and_pins_source_root() -> Result<()> {

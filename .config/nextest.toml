@@ -2,7 +2,9 @@ experimental = ["wrapper-scripts"]
 
 # Test daemons are independent of the managed compiler cache.
 [scripts.wrapper.isolate-cache-daemon]
-command = ["env", "-u", "SCCACHE_SERVER_UDS", "-u", "SCCACHE_SERVER_PORT"]
+# The hosted upstream compiler cache also exports its storage configuration.
+# Neither that daemon nor its retired cache settings belong to the test subject.
+command = ["env", "-u", "SCCACHE_SERVER_UDS", "-u", "SCCACHE_SERVER_PORT", "-u", "SCCACHE_DIR", "-u", "SCCACHE_CACHE_SIZE"]
 target-runner = "within-wrapper"
 
 [profile.ci-isolated]

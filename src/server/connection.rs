@@ -25,7 +25,7 @@ impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
             max_connections: None,
-            idle_request_timeout_secs: NonZeroU64::MIN.saturating_add(89),
+            idle_request_timeout_secs: NonZeroU64::MIN.saturating_add(29),
         }
     }
 }

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 sccache-peer-identity = { path = "../peer-identity" }
+sccache-timing = { path = "../timing" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tower = { version = "0.5", features = ["util"] }

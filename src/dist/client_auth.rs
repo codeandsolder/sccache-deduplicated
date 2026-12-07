@@ -210,7 +210,7 @@ mod code_grant_pkce {
         let res = http_client::io_runtime()?.block_on(
             client
                 .post(token_url)
-                .timeout(http_client::AUTH_REQUEST_TIMEOUT)
+                .timeout(sccache_timing::timeouts().auth_request())
                 .json(&token_request)
                 .send(),
         )?;
@@ -451,7 +451,9 @@ async fn serve_callback(
     // Flush the callback response before dropping the current-thread runtime.
     // A peer that never finishes reading must not block authentication indefinitely.
     shutdown.cancel();
-    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+    if let Ok(Err(error)) =
+        tokio::time::timeout(sccache_timing::timeouts().oauth_shutdown(), &mut server).await
+    {
         warn!("OAuth client auth web server failed during shutdown: {error}");
     }
     value

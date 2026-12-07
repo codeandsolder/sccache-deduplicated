@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Match the library crate: native staging futures are instantiated by the
+// peer binary too, including its test codegen.
+#![recursion_limit = "256"]
+
 extern crate sccache;
 
 #[cfg(feature = "dist-server")]

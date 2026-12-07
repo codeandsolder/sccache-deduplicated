@@ -53,7 +53,11 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
         NodeCommand::Status {
             config,
             maintenance,
-        } => super::cluster_status_with_config(*config, maintenance),
+            timeouts,
+        } => {
+            sccache::config::configure_timeouts(timeouts.as_deref())?;
+            super::cluster_status_with_config(*config, maintenance)
+        }
     }
 }
 
@@ -127,6 +131,7 @@ fn compose_config(
 #[cfg(feature = "dist-client")]
 fn start(config: NodeConfig, activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
+        timeouts,
         submission,
         worker,
         cas_codec,
@@ -136,6 +141,7 @@ fn start(config: NodeConfig, activation: ListenerActivation) -> Result<i32> {
         submission.map(Submission::into_config).transpose()?,
         worker,
         activation,
+        timeouts.as_ref(),
         cas_codec.as_deref(),
         traces.as_ref(),
     )
@@ -145,12 +151,14 @@ pub(super) fn start_worker(
     mut worker: server::Config,
     activation: ListenerActivation,
 ) -> Result<i32> {
+    let timeouts = worker.timeouts.take();
     let cas_codec = worker.cas_codec.take();
     let traces = worker.traces.take();
     start_services(
         None,
         Some(worker),
         activation,
+        timeouts.as_ref(),
         cas_codec.as_deref(),
         traces.as_ref(),
     )
@@ -160,6 +168,7 @@ fn start_services(
     submission: Option<(PathBuf, Config)>,
     worker: Option<server::Config>,
     mut activation: ListenerActivation,
+    timeouts: Option<&sccache_timing::Timeouts>,
     cas_codec: Option<&Path>,
     traces: Option<&sccache::latency_trace::TraceConfig>,
 ) -> Result<i32> {
@@ -172,6 +181,7 @@ fn start_services(
         .as_ref()
         .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
     activation.finish()?;
+    sccache::config::configure_timeouts(timeouts)?;
     sccache::config::configure_cas_codec(cas_codec)?;
     sccache::latency_trace::configure(traces)?;
     // The existing network runtime also drives the node listeners, worker

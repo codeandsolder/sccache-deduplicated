@@ -385,7 +385,7 @@ secret_key = "my secret key"
 [native_cache]
 public_addr = "127.0.0.1:10602"
 index_directory = "/var/lib/sccache-native-index/scheduler"
-idle_timeout_secs = 120
+idle_timeout_secs = 300
 max_sessions = 128
 max_result_bytes = 1073741824
 max_result_blobs = 1024

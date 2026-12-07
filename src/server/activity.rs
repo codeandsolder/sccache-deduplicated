@@ -24,9 +24,6 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-pub const IPC_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
-
 /// Separate budgets for preparation/publication and potentially long execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -38,8 +35,8 @@ pub struct CompileLimits {
 impl Default for CompileLimits {
     fn default() -> Self {
         Self {
-            phase_timeout_secs: 1800,
-            execution_timeout_secs: 7200,
+            phase_timeout_secs: 900,
+            execution_timeout_secs: 3600,
         }
     }
 }
@@ -1460,6 +1457,27 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
             }
         }
     });
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) fn record_action_fingerprint(
+    spec: &crate::build_runtime::ExecutionSpec,
+) -> Result<(
+    crate::build_runtime::ActionFingerprint,
+    crate::build_runtime::ActionKey,
+)> {
+    let fingerprint = spec.action_request()?.action_fingerprint()?;
+    let key = fingerprint.key()?;
+    key_evidence(
+        &fingerprint.schema,
+        blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
+        fingerprint
+            .components
+            .iter()
+            .map(|(name, digest)| (name.as_str(), digest.to_hex()))
+            .collect(),
+    );
+    Ok((fingerprint, key))
 }
 
 /// Retain the completed stage in the executor's bounded observation history,
