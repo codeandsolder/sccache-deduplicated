@@ -133,7 +133,11 @@ fn candidates(local: PeerId, peers: &[Advertisement], sources: &[IpAddr]) -> Has
     result
 }
 
-async fn maintain_path(routes: Arc<ClusterRoutes>, candidate: Candidate) {
+async fn maintain_path(
+    routes: Arc<ClusterRoutes>,
+    candidate: Candidate,
+    mut interface_changes: watch::Receiver<()>,
+) {
     let mut delay = Duration::from_millis(100);
     loop {
         let connection = async {
@@ -167,8 +171,17 @@ async fn maintain_path(routes: Arc<ClusterRoutes>, candidate: Candidate) {
             Err(error) => trace!("mesh path {candidate:?} unavailable: {error:#}"),
         }
         let jitter = delay.mul_f64(rand::random::<f64>().mul_add(0.5, 0.5));
-        tokio::time::sleep(jitter).await;
-        delay = (delay * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            () = tokio::time::sleep(jitter) => {
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+            result = interface_changes.changed() => {
+                if result.is_err() { return; }
+                delay = Duration::from_millis(100);
+                // Coalesce a burst of routing notifications before retrying.
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 }
 
@@ -189,17 +202,22 @@ async fn maintain(
     let local = credential.id()?;
     let mut tasks: HashMap<Candidate, PathTask> = HashMap::new();
     let mut interfaces = InterfaceEvents::new();
+    let (interface_changes, _) = watch::channel(());
     loop {
         let desired = candidates(local, &roster.borrow_and_update(), &local_addresses());
         tasks.retain(|candidate, task| desired.contains(candidate) && !task.0.is_finished());
         for candidate in desired {
             tasks.entry(candidate).or_insert_with(|| {
-                PathTask(tokio::spawn(maintain_path(Arc::clone(&routes), candidate)))
+                PathTask(tokio::spawn(maintain_path(
+                    Arc::clone(&routes),
+                    candidate,
+                    interface_changes.subscribe(),
+                )))
             });
         }
         tokio::select! {
             result = roster.changed() => result?,
-            () = interfaces.changed() => {}
+            () = interfaces.changed() => { interface_changes.send_replace(()); }
         }
     }
 }
