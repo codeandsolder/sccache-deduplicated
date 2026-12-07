@@ -1401,7 +1401,7 @@ mod result_staging;
 #[cfg(test)]
 use result_staging::fetch_result;
 pub(super) use result_staging::{
-    PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
+    ArtifactDelivery, PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
 };
 
 /// Delivery can restrict canonical artifact access but must never grant

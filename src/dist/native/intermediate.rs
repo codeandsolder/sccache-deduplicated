@@ -240,7 +240,7 @@ impl Destinations {
     pub(super) fn new(
         spec: &ExecutionSpec,
         destinations: BTreeMap<String, PathBuf>,
-        delivery: super::client::result_staging::ArtifactDelivery<'_>,
+        delivery: super::client::ArtifactDelivery<'_>,
     ) -> Result<Self> {
         let mut result = Self {
             eager: BTreeMap::new(),
