@@ -177,7 +177,13 @@ mod tests {
             + Duration::from_secs(2)
             + sccache_timing::timeouts().scheduler_live_trace_lifetime();
         assert_eq!(
-            registry.snapshot(expiry - Duration::from_millis(1))?.active,
+            registry
+                .snapshot(
+                    expiry
+                        .checked_sub(Duration::from_millis(1))
+                        .ok_or_else(|| anyhow::anyhow!("expiry must follow the test instant"))?
+                )?
+                .active,
             2
         );
         assert_eq!(
