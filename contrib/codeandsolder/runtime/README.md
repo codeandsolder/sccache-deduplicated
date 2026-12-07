@@ -130,6 +130,42 @@ image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
 are not silently injected; additional system packages belong in an immutable package profile, not
 in the common base or host library mounts.
 
+## Host worker integration tests
+
+Run tests that launch real native workers on the Linux host, not inside the
+managed compiler container. Docker's default seccomp policy rejects the
+worker's nested Bubblewrap pivot_root; masked procfs mounts also prevent a
+fresh procfs in the nested user namespace. Neither relaxing the managed build
+container nor changing the host's namespace policy is necessary. First
+compile the integration executable and its subject through the normal managed
+Cargo launcher, then run that exact executable on the host. The fixture
+owns its isolated scheduler and worker stores; it does not replace the site
+compiler daemon.
+
+From the sccache checkout, with a working managed Cargo launcher, Bubblewrap,
+FUSE, jq and the fixture's host tools installed:
+
+```sh
+mkdir -p "$HOME/build"
+scratch=$(mktemp -d "$HOME/build/sccache-worker-test.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+cargo test --locked -p sccache --no-default-features --features dist-tests \
+    --test native_dist --no-run \
+    --config "build.build-dir=\"$scratch/intermediates\"" \
+    --target-dir "$scratch/target" --message-format=json > "$scratch/artifacts.jsonl"
+exe=$(jq -er 'select(.reason=="compiler-artifact" and .target.name=="native_dist" and .executable!=null)|.executable' "$scratch/artifacts.jsonl")
+"$exe" --exact native_exact_script_replays_verified_tree_and_diagnostics --ignored --nocapture
+```
+
+Use the selected checkout's pinned toolchain for both phases. The explicit
+build directory keeps the test executable reachable after the managed
+container exits; Cargo's final subject executable remains in the same scoped
+target directory. The explicit directories do not change compiler routing.
+The host must be ABI-compatible with the built executable. The example uses
+an exact test filter rather than running all integration fixtures, some of
+which need additional host tools. Keep this scratch directory only for the
+lifetime of the test transaction; never use it as a persistent compiler cache.
+
 ## Acceptance
 
 Run the exact image from the same absent output directory on two hosts:
