@@ -13,9 +13,7 @@
 // limitations under the License.
 
 #[cfg(feature = "dist-server")]
-pub use self::server::{
-    ClientAuthCheck, ClientVisibleMsg, HEARTBEAT_TIMEOUT, Scheduler, ServerAuthCheck,
-};
+pub use self::server::{ClientAuthCheck, ClientVisibleMsg, Scheduler, ServerAuthCheck};
 #[cfg(feature = "dist-server")]
 pub use self::server::{PackageService, Server, WorkerService};
 
@@ -118,11 +116,6 @@ mod server {
     mod revocations;
     mod worker_report;
     pub use native::PackageService;
-
-    pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
-    // Allocating a job is a control-plane operation, not a toolchain upload.
-    // A hung worker must never permanently occupy a scheduler HTTP thread.
-    const ASSIGN_JOB_TIMEOUT: Duration = Duration::from_secs(20);
 
     struct LoadAwareCapacity {
         previous_cpu_times: Option<(u64, u64)>,
@@ -1576,7 +1569,9 @@ mod server {
                 .addresses
                 .lock()
                 .map_err(|_| anyhow!("worker routes poisoned"))?;
-            addresses.retain(|_, (_, updated)| updated.elapsed() < HEARTBEAT_TIMEOUT);
+            addresses.retain(|_, (_, updated)| {
+                updated.elapsed() < sccache_timing::timeouts().cluster_peer_expiry()
+            });
             addresses.insert(id, (routes.clone(), Instant::now()));
             drop(addresses);
             self.routes.prime(id, Role::Node, routes);
@@ -1588,7 +1583,9 @@ mod server {
                 .lock()
                 .map_err(|_| anyhow!("worker routes poisoned"))?
                 .get(&id)
-                .filter(|(_, updated)| updated.elapsed() < HEARTBEAT_TIMEOUT)
+                .filter(|(_, updated)| {
+                    updated.elapsed() < sccache_timing::timeouts().cluster_peer_expiry()
+                })
                 .map(|(routes, _)| routes.clone())
                 .context("worker route unavailable")
         }
@@ -1620,23 +1617,28 @@ mod server {
             use crate::build_runtime::{NativeLeaseRejected, wire::LeaseRenewalFailure};
             use sccache_cluster_identity::mesh::{decode, encode};
             let body = encode(&request)?;
-            let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |_| async {
-                let link = if let Some(link) = self.routes.existing_mesh_link(worker, Role::Node)? {
-                    link
-                } else {
-                    let routes = self.addresses(worker).map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                    })?;
-                    self.routes
-                        .mesh_link(worker, Role::Node, &routes)
-                        .await
-                        .map_err(|error| {
-                            std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                        })?
-                };
-                let bytes = link.call_control(method, body.clone()).await?;
-                decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
-            })
+            let result = transport::replay_control(
+                sccache_timing::timeouts().cluster_assignment(),
+                |_| async {
+                    let link =
+                        if let Some(link) = self.routes.existing_mesh_link(worker, Role::Node)? {
+                            link
+                        } else {
+                            let routes = self.addresses(worker).map_err(|error| {
+                                std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                            })?;
+                            self.routes
+                                .mesh_link(worker, Role::Node, &routes)
+                                .await
+                                .map_err(|error| {
+                                    std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                                })?
+                        };
+                    let bytes = link.call_control(method, body.clone()).await?;
+                    decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?
+                        .map_err(Into::into)
+                },
+            )
             .await;
             result.map_err(|error| match error.downcast_ref::<LeaseRenewalFailure>() {
                 Some(LeaseRenewalFailure::Expired) => error.context(NativeLeaseRejected::Expired),
@@ -1655,8 +1657,13 @@ mod server {
             path: &str,
             request: &T,
         ) -> Result<R> {
-            self.worker_control_until(worker, path, request, Instant::now() + ASSIGN_JOB_TIMEOUT)
-                .await
+            self.worker_control_until(
+                worker,
+                path,
+                request,
+                Instant::now() + sccache_timing::timeouts().cluster_assignment(),
+            )
+            .await
         }
 
         async fn worker_control_until<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
@@ -1818,7 +1825,9 @@ mod server {
                 .map_err(|_| anyhow!("worker routes poisoned"))?;
             Ok(addresses
                 .iter()
-                .filter(|(_, (_, updated))| updated.elapsed() < HEARTBEAT_TIMEOUT)
+                .filter(|(_, (_, updated))| {
+                    updated.elapsed() < sccache_timing::timeouts().cluster_peer_expiry()
+                })
                 .map(|(&id, (routes, _))| (id, routes.clone()))
                 .collect())
         }
@@ -1944,37 +1953,40 @@ mod server {
                 let addresses = self.endpoints(server_id)?;
                 anyhow::ensure!(!addresses.is_empty(), "worker has no route");
                 let mut next = 0;
-                transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
-                    let address = addresses[next];
-                    next = (next + 1) % addresses.len();
-                    let data = data.clone();
-                    async move {
-                        let client = self.endpoint(server_id, address)?;
-                        let result = async {
-                            let response = client
-                                .request(http::Method::POST, path)?
-                                .timeout(timeout)
-                                .header("Content-Type", "application/octet-stream")
-                                .body(data)
-                                .send()
-                                .await?
-                                .error_for_status()?;
-                            crate::dist::native::decode_response_async(
-                                response,
-                                transport::CONTROL_RESPONSE_LIMIT as u64,
-                            )
-                            .await
+                transport::replay_control(
+                    sccache_timing::timeouts().cluster_assignment(),
+                    |timeout| {
+                        let address = addresses[next];
+                        next = (next + 1) % addresses.len();
+                        let data = data.clone();
+                        async move {
+                            let client = self.endpoint(server_id, address)?;
+                            let result = async {
+                                let response = client
+                                    .request(http::Method::POST, path)?
+                                    .timeout(timeout)
+                                    .header("Content-Type", "application/octet-stream")
+                                    .body(data)
+                                    .send()
+                                    .await?
+                                    .error_for_status()?;
+                                crate::dist::native::decode_response_async(
+                                    response,
+                                    transport::CONTROL_RESPONSE_LIMIT as u64,
+                                )
+                                .await
+                            }
+                            .await;
+                            if result
+                                .as_ref()
+                                .is_err_and(transport::control_transport_failed)
+                            {
+                                self.failed(server_id, address);
+                            }
+                            result
                         }
-                        .await;
-                        if result
-                            .as_ref()
-                            .is_err_and(transport::control_transport_failed)
-                        {
-                            self.failed(server_id, address);
-                        }
-                        result
-                    }
-                })
+                    },
+                )
                 .await
                 .context("worker owner lease request failed")
             })
@@ -1995,31 +2007,34 @@ mod server {
             let addresses = self.endpoints(server_id)?;
             anyhow::ensure!(!addresses.is_empty(), "worker has no route");
             let mut next = 0;
-            let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
-                let address = addresses[next];
-                next = (next + 1) % addresses.len();
-                let body = body.clone();
-                let auth = &auth;
-                async move {
-                    let client = self.endpoint(server_id, address)?;
-                    let result = send_control(
-                        client
-                            .request(http::Method::POST, &paths::worker_assignment(job_id))?
-                            .bearer_auth(auth)
-                            .timeout(timeout)
-                            .header("Content-Type", "application/octet-stream")
-                            .body(body),
-                    )
-                    .await;
-                    if result
-                        .as_ref()
-                        .is_err_and(transport::control_transport_failed)
-                    {
-                        self.failed(server_id, address);
+            let result = transport::replay_control(
+                sccache_timing::timeouts().cluster_assignment(),
+                |timeout| {
+                    let address = addresses[next];
+                    next = (next + 1) % addresses.len();
+                    let body = body.clone();
+                    let auth = &auth;
+                    async move {
+                        let client = self.endpoint(server_id, address)?;
+                        let result = send_control(
+                            client
+                                .request(http::Method::POST, &paths::worker_assignment(job_id))?
+                                .bearer_auth(auth)
+                                .timeout(timeout)
+                                .header("Content-Type", "application/octet-stream")
+                                .body(body),
+                        )
+                        .await;
+                        if result
+                            .as_ref()
+                            .is_err_and(transport::control_transport_failed)
+                        {
+                            self.failed(server_id, address);
+                        }
+                        result
                     }
-                    result
-                }
-            })
+                },
+            )
             .await;
             if result
                 .as_ref()
@@ -2353,7 +2368,8 @@ mod server {
             job_id: JobId,
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
-            let deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+            let deadline =
+                tokio::time::Instant::now() + sccache_timing::timeouts().cluster_state_update();
             let body = sccache_cluster_identity::mesh::encode(&(job_id, state))?;
             let scheduler = self.peer.scheduler_id();
             let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);

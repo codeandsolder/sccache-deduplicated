@@ -656,7 +656,6 @@ fn verify_stale_heartbeat_delegation(
         dispatcher.poll(second, NativeRunRequest::Poll)?,
         NativeRunResult::JobNotFound
     );
-    dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
     Ok(())
 }
 
@@ -666,6 +665,10 @@ fn verify_scheduler_replacement(
     verification_rx: &mpsc::Receiver<JobId>,
     states: &mpsc::Receiver<(JobId, JobState)>,
 ) -> Result<()> {
+    assert!(matches!(
+        dispatcher.poll(JobId(3), NativeRunRequest::Poll)?,
+        NativeRunResult::InfrastructureFailure { .. }
+    ));
     let active = JobId(4);
     dispatcher.assign(active, assignment(4)?, Arc::clone(requester))?;
     assert_eq!(
@@ -696,7 +699,7 @@ fn verify_terminal_ownership(
         matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
     );
     let old = Instant::now()
-        .checked_sub(Duration::from_secs(3600))
+        .checked_sub(sccache_timing::timeouts().worker_result_replay() + Duration::from_secs(1))
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();

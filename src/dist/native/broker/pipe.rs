@@ -188,15 +188,15 @@ impl NativeExchange {
             !bytes.is_empty() && bytes.len() <= self.chunk_bytes,
             "invalid native stream chunk"
         );
-        if tokio::time::timeout_at(
-            self.control.deadline().into(),
-            self.outgoing
-                .as_ref()
-                .context("native action input closed")?
-                .send(bytes),
-        )
-        .await?
-        .is_err()
+        let outgoing = self
+            .outgoing
+            .as_ref()
+            .context("native action input closed")?;
+        if self
+            .control
+            .run(async { Ok(outgoing.send(bytes).await) })
+            .await?
+            .is_err()
         {
             self.incoming.close();
             self.join().await?;
@@ -206,8 +206,10 @@ impl NativeExchange {
     }
 
     pub async fn read(&mut self) -> Result<Vec<u8>> {
-        if let Some(bytes) =
-            tokio::time::timeout_at(self.control.deadline().into(), self.incoming.recv()).await?
+        if let Some(bytes) = self
+            .control
+            .run(async { Ok(self.incoming.recv().await) })
+            .await?
         {
             return Ok(bytes);
         }
@@ -339,6 +341,47 @@ mod tests {
         output.extend(exchange.read().await?);
         assert_eq!(output, b"fedcba");
         exchange.finish().await
+    }
+
+    #[tokio::test]
+    async fn cancelled_exchange_interrupts_pending_read_and_backpressured_write() -> Result<()> {
+        for write in [false, true] {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let mut exchange =
+                NativeExchange::start(8, Duration::from_secs(30), None, move |_stream| {
+                    started
+                        .send(())
+                        .map_err(|()| anyhow::anyhow!("test owner missing"))?;
+                    blocked.recv_timeout(Duration::from_secs(5))?;
+                    Ok(())
+                })?;
+            running.await?;
+            if write {
+                exchange.write(vec![1]).await?;
+                exchange.write(vec![2]).await?;
+            }
+            let control = exchange.control.clone();
+            let cancel = async {
+                tokio::task::yield_now().await;
+                control.cancellation().cancel();
+            };
+            let operation = async {
+                if write {
+                    exchange.write(vec![3]).await
+                } else {
+                    exchange.read().await.map(drop)
+                }
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(operation, cancel)
+            })
+            .await;
+            release.send(())?;
+            let (result, ()) = outcome?;
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+        }
+        Ok(())
     }
 
     #[tokio::test]

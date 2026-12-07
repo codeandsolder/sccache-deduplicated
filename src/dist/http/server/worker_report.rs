@@ -27,7 +27,6 @@ use queue::QueuePatch;
 pub(super) use receive::register;
 
 const REPORT: u16 = 8;
-const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 const COALESCE: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize)]
@@ -108,7 +107,7 @@ impl<S: ServerIncoming> Publisher<S> {
             if let Err(error) = result {
                 debug!("worker report interrupted: {error:#}");
             }
-            if started.elapsed() >= SAMPLE_PERIOD {
+            if started.elapsed() >= sccache_timing::timeouts().cluster_heartbeat() {
                 delay = Duration::from_millis(100);
             }
             tokio::time::sleep(delay).await;
@@ -124,7 +123,7 @@ impl<S: ServerIncoming> Publisher<S> {
         changes: &mut Option<watch::Receiver<()>>,
     ) -> Result<()> {
         let mut baseline: Option<Baseline> = None;
-        let mut samples = tokio::time::interval(SAMPLE_PERIOD);
+        let mut samples = tokio::time::interval(sccache_timing::timeouts().cluster_heartbeat());
         samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let sample = tokio::select! {
@@ -166,8 +165,11 @@ impl<S: ServerIncoming> Publisher<S> {
             };
             let bytes = sccache_cluster_identity::mesh::encode(&update)?;
             drop(update);
-            let reply =
-                tokio::time::timeout(super::HEARTBEAT_TIMEOUT, link.call(REPORT, bytes)).await??;
+            let reply = tokio::time::timeout(
+                sccache_timing::timeouts().cluster_heartbeat_request(),
+                link.call(REPORT, bytes),
+            )
+            .await??;
             let Reply {
                 scheduler_incarnation,
                 result,

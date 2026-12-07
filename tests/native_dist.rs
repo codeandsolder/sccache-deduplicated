@@ -187,6 +187,7 @@ fn native_worker_config(
     transfer: sccache::build_runtime::PackageTransferCost,
 ) -> server::Config {
     server::Config {
+        timeouts: None,
         cas_codec: None,
         traces: None,
         cluster,
@@ -10676,6 +10677,7 @@ fn fixture_scheduler_config(
     native_cache: scheduler::NativeCacheConfig,
 ) -> scheduler::Config {
     scheduler::Config {
+        timeouts: None,
         cas_codec: None,
         traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
         cluster_directory,

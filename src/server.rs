@@ -165,10 +165,6 @@ fn append_noncacheable_record(
     }
 }
 
-/// If the server is idle for this many seconds, shut down.
-const DEFAULT_IDLE_TIMEOUT: u64 = 600;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerStartup {
@@ -182,13 +178,16 @@ pub enum ServerStartup {
     Err { reason: String },
 }
 
-/// Get the time the server should idle for before shutting down, in seconds.
-fn get_idle_timeout() -> u64 {
+/// Get the duration the server should idle for before shutting down.
+fn get_idle_timeout() -> Duration {
     // A value of 0 disables idle shutdown entirely.
     env::var("SCCACHE_IDLE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_IDLE_TIMEOUT)
+        .map_or_else(
+            || sccache_timing::timeouts().daemon_idle(),
+            Duration::from_secs,
+        )
 }
 
 fn notify_server_startup_internal<W: Write>(mut w: W, status: ServerStartup) -> Result<()> {
@@ -580,7 +579,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         config,
         addr,
         &runtime,
-        Duration::from_secs(get_idle_timeout()),
+        get_idle_timeout(),
         notify.as_ref(),
         NativeClient::default(),
     )?;
@@ -670,7 +669,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             listener,
             rx,
             service,
-            timeout: Duration::from_secs(get_idle_timeout()),
+            timeout: get_idle_timeout(),
             wait,
             connection_capacity: ConnectionLimits::default().capacity(client.capacity()),
             #[cfg(target_os = "linux")]
@@ -830,7 +829,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         info!(
             "moving into the shutdown phase now, waiting at most {} seconds \
              for all client requests to complete",
-            SHUTDOWN_TIMEOUT.as_secs()
+            sccache_timing::timeouts().daemon_shutdown().as_secs()
         );
 
         // Once our server has shut down either due to inactivity or a manual
@@ -840,7 +839,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         //
         // Note that we cap the amount of time this can take, however, as we
         // don't want to wait *too* long.
-        let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
+        let drained = time::timeout(sccache_timing::timeouts().daemon_shutdown(), async {
             connections.drain().await;
             wait.await;
         })
@@ -1341,7 +1340,7 @@ where
         )
         .await?;
         while let Some(request) =
-            time::timeout(activity::IPC_INACTIVITY_TIMEOUT, requests.recv()).await?
+            time::timeout(sccache_timing::timeouts().ipc_inactivity(), requests.recv()).await?
         {
             drop(self.tx.clone().start_send(ServerMessage::Request));
             let done = match request {
@@ -1518,8 +1517,8 @@ where
         S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
     {
         let mut ticker = time::interval_at(
-            time::Instant::now() + activity::HEARTBEAT_INTERVAL,
-            activity::HEARTBEAT_INTERVAL,
+            time::Instant::now() + sccache_timing::timeouts().ipc_heartbeat(),
+            sccache_timing::timeouts().ipc_heartbeat(),
         );
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let deadline = time::sleep(budget);
@@ -1553,8 +1552,8 @@ where
         S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
     {
         let mut ticker = time::interval_at(
-            time::Instant::now() + activity::HEARTBEAT_INTERVAL,
-            activity::HEARTBEAT_INTERVAL,
+            time::Instant::now() + sccache_timing::timeouts().ipc_heartbeat(),
+            sccache_timing::timeouts().ipc_heartbeat(),
         );
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         tokio::pin!(work);
@@ -2503,10 +2502,13 @@ async fn send_ipc_frame<S>(sink: &mut S, frame: Frame<Response, Response>) -> Re
 where
     S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
 {
-    time::timeout(activity::IPC_INACTIVITY_TIMEOUT, sink.send(frame))
-        .await
-        .context(IpcSendFailure)?
-        .context(IpcSendFailure)
+    time::timeout(
+        sccache_timing::timeouts().ipc_inactivity(),
+        sink.send(frame),
+    )
+    .await
+    .context(IpcSendFailure)?
+    .context(IpcSendFailure)
 }
 
 async fn send_compile_output<S>(
@@ -3110,22 +3112,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn control_rpc_heartbeats_do_not_extend_deadline() -> Result<()> {
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let budget = heartbeat * 2 + heartbeat / 2;
+        let started = time::Instant::now();
         let (tx, mut rx) = mpsc::unbounded();
         let mut sink = tx.sink_err_into::<Error>();
         let monitor = SccacheService::<ProcessCommandCreator>::monitor_control(
             &mut sink,
             future::pending::<Result<()>>(),
-            Duration::from_secs(31),
+            budget,
         );
         tokio::pin!(monitor);
         let result = async {
-            for _ in 0..2 {
+            for tick in 1..=2 {
                 assert!(matches!(
                     rx.next().await,
                     Some(Frame::Message {
                         message: Response::Heartbeat
                     })
                 ));
+                assert_eq!(started.elapsed(), heartbeat * tick);
             }
             assert!(matches!(
                 rx.next().await,
@@ -3133,6 +3139,7 @@ mod tests {
                     message: Response::RequestAborted(_)
                 })
             ));
+            assert_eq!(started.elapsed(), budget);
             Ok::<_, Error>(())
         };
         let (error, received) = tokio::join!(monitor, result);
@@ -3144,6 +3151,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeat_reports_age_without_resetting_phase_deadline() -> Result<()> {
         let (service, request) = watchdog_fixture(31);
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let budget = service.compile_limits.budget(Phase::DetectCompiler);
         let registration = service.activities.begin(&request);
         let activity = Arc::clone(&registration.activity);
         let (tx, mut rx) = mpsc::unbounded();
@@ -3151,7 +3160,8 @@ mod tests {
         let monitor =
             service.monitor_compile(&activity, &mut sink, future::pending::<Result<()>>());
         tokio::pin!(monitor);
-        for elapsed in [15_000, 30_000] {
+        let mut elapsed = heartbeat;
+        while elapsed < budget {
             let frame = tokio::select! {
                 message = rx.next() => message.context("heartbeat channel closed")?,
                 result = &mut monitor => bail!("premature watchdog completion: {result:?}"),
@@ -3163,11 +3173,13 @@ mod tests {
                 bail!("not a progress notification");
             };
             assert_eq!(snapshot.phase, Phase::DetectCompiler);
-            assert_eq!(snapshot.phase_age_ms, elapsed);
+            assert_eq!(Duration::from_millis(snapshot.phase_age_ms), elapsed);
+            elapsed += heartbeat;
         }
         let error = monitor.await.expect_err("stranded phase must expire");
         assert!(error.to_string().contains("DetectCompiler phase deadline"));
-        assert_eq!(activity.snapshot().phase_age_ms, 45_000);
+        let age = Duration::from_millis(activity.snapshot().phase_age_ms);
+        assert!(age >= budget && age < budget + heartbeat);
         drop(registration);
         assert_eq!(
             service.activities.snapshots(),
@@ -3179,19 +3191,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn real_phase_transition_allows_long_compilation_and_completion() -> Result<()> {
         let (service, request) = watchdog_fixture(20);
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let transition = Duration::from_secs(11);
+        let execution = Duration::from_secs(60);
         let registration = service.activities.begin(&request);
         let activity = &registration.activity;
         let (tx, mut rx) = mpsc::unbounded();
         let mut sink = tx.sink_err_into::<Error>();
         let work = activity::scope(activity, async {
-            time::sleep(Duration::from_secs(10)).await;
+            time::sleep(transition).await;
             activity::phase(Phase::CompilerQuery);
-            time::sleep(Duration::from_secs(60)).await;
+            time::sleep(execution).await;
             Ok::<_, Error>(42)
         });
         let monitor = service.monitor_compile(activity, &mut sink, work);
         tokio::pin!(monitor);
-        for age in [5_000, 20_000, 35_000, 50_000] {
+        let mut elapsed = heartbeat;
+        while elapsed < transition + execution {
             let frame = tokio::select! {
                 message = rx.next() => message.context("heartbeat channel closed")?,
                 result = &mut monitor => bail!("premature watchdog completion: {result:?}"),
@@ -3202,8 +3218,19 @@ mod tests {
             else {
                 bail!("not a progress notification");
             };
-            assert_eq!(snapshot.phase, Phase::CompilerQuery);
-            assert_eq!(snapshot.phase_age_ms, age);
+            let (phase, age) = if elapsed < transition {
+                (Phase::DetectCompiler, elapsed)
+            } else {
+                (
+                    Phase::CompilerQuery,
+                    elapsed
+                        .checked_sub(transition)
+                        .context("transition has not elapsed")?,
+                )
+            };
+            assert_eq!(snapshot.phase, phase);
+            assert_eq!(Duration::from_millis(snapshot.phase_age_ms), age);
+            elapsed += heartbeat;
         }
         assert_eq!(monitor.await?, 42);
         Ok(())

@@ -17,6 +17,7 @@ ssr = ["dep:object", "dep:tar", "dep:sha2", "dep:serde_json", "ui", "leptos/ssr"
 hydrate = ["dep:serde_json", "ui", "leptos/hydrate", "dep:wasm-bindgen", "dep:gloo-events", "dep:web-sys", "dep:send_wrapper", "dep:serde_urlencoded"]
 
 [dependencies]
+sccache-timing = { path = "../timing" }
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
 tar = { version = "0.4.40", optional = true }
 sha2 = { version = "0.11", optional = true }

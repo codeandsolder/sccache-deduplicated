@@ -242,7 +242,7 @@ pub(in crate::dist::http) fn enrich(
         .lock()
         .map_err(|_| anyhow::anyhow!("worker routes poisoned"))?;
     for (id, (routes, updated)) in routes.iter() {
-        if updated.elapsed() >= super::super::HEARTBEAT_TIMEOUT {
+        if updated.elapsed() >= sccache_timing::timeouts().cluster_peer_expiry() {
             continue;
         }
         let id = id.to_string();

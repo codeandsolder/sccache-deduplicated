@@ -53,7 +53,9 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
         NodeCommand::Status {
             config,
             maintenance,
+            timeouts,
         } => {
+            sccache::config::configure_timeouts(timeouts.as_deref())?;
             let peer = super::open_worker_peer(
                 config.cluster,
                 &config.scheduler_url,
@@ -133,6 +135,7 @@ fn compose_config(
 
 fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
+        timeouts,
         submission,
         worker,
         cas_codec,
@@ -141,6 +144,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
     let (socket, submission_config) = submission.into_config()?;
     let worker_socket = activation.take_data(worker.public_addr, worker.bind_address);
     activation.finish()?;
+    sccache::config::configure_timeouts(timeouts.as_ref())?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     let blocking = sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads();

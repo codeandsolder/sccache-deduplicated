@@ -43,6 +43,8 @@ impl Submission {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub submission: Submission,
     pub worker: server::Config,
     pub cas_codec: Option<PathBuf>,
@@ -66,6 +68,14 @@ impl NodeConfig {
         trace_source: Option<TraceSource>,
     ) -> Result<Self> {
         Self::unify_identity(&mut submission, &worker)?;
+        let client_timeouts = submission.config.timeouts.take();
+        let worker_timeouts = worker.timeouts.take();
+        anyhow::ensure!(
+            client_timeouts.is_none()
+                || worker_timeouts.is_none()
+                || client_timeouts == worker_timeouts,
+            "submission and worker specify different process timeout policies; set them at node scope"
+        );
         let client_codec = submission.config.dist.cas_codec.take();
         let worker_codec = worker.cas_codec.take();
         anyhow::ensure!(
@@ -97,6 +107,7 @@ impl NodeConfig {
                 .get_or_insert(server::ExecutionPriority::BACKGROUND);
         }
         let node = Self {
+            timeouts: client_timeouts.or(worker_timeouts),
             submission,
             worker,
             cas_codec: client_codec.or(worker_codec),
@@ -153,12 +164,14 @@ impl NodeConfig {
     /// # Errors
     /// Invalid or incompatible capability settings.
     pub fn validate(&self) -> Result<()> {
+        super::validate_timeouts(self.timeouts.as_ref())?;
         self.submission.clone().into_config()?;
         anyhow::ensure!(
             self.submission.config.traces.is_none()
                 && self.submission.config.dist.cas_codec.is_none()
                 && self.submission.config.dist.cluster.is_none()
-                && self.submission.config.dist.auth == super::DistAuth::default(),
+                && self.submission.config.dist.auth == super::DistAuth::default()
+                && self.submission.config.timeouts.is_none(),
             "configure identity, authorization, traces and CAS codec at node scope"
         );
         anyhow::ensure!(
@@ -167,7 +180,9 @@ impl NodeConfig {
         );
         self.worker.validate_native_store()?;
         anyhow::ensure!(
-            self.worker.traces.is_none() && self.worker.cas_codec.is_none(),
+            self.worker.traces.is_none()
+                && self.worker.cas_codec.is_none()
+                && self.worker.timeouts.is_none(),
             "configure traces and CAS codec at node scope, not worker scope"
         );
         Ok(())
@@ -223,6 +238,7 @@ max_result_bytes = 1073741824
         let identity = worker.cluster.clone();
         let store = worker.native_worker.directory.clone();
         let legacy = NodeConfig {
+            timeouts: None,
             submission,
             worker,
             cas_codec: None,

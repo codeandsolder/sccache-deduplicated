@@ -175,7 +175,7 @@ impl ArtifactGrace {
         store: NativeStore,
         fingerprint: ActionFingerprint,
         captured: &mut CapturedExecution,
-        timeout: Duration,
+        publication_deadline: Instant,
         check: &super::LeaseCheck<'_>,
     ) -> Result<RetainedOutput> {
         let manifest = captured
@@ -189,10 +189,13 @@ impl ArtifactGrace {
         })
         .await??;
         let mut staged = captured.seal_staged(existing.missing()).await?;
-        let start = Instant::now();
         let mut delay = Duration::from_millis(10);
         loop {
             check()?;
+            ensure!(
+                Instant::now() < publication_deadline,
+                "worker result resident admission deadline exceeded"
+            );
             let admission_store = store.clone();
             let (pins, staged_group, admitted) = tokio::task::spawn_blocking(move || {
                 let admitted = admission_store.admit_captured_group(&mut existing, &mut staged);
@@ -207,7 +210,7 @@ impl ArtifactGrace {
                     if error.is::<crate::build_runtime::StageSpaceExhausted>()
                         || error.is::<crate::build_runtime::NativeServiceBusy>() =>
                 {
-                    let remaining = timeout.saturating_sub(start.elapsed());
+                    let remaining = publication_deadline.saturating_duration_since(Instant::now());
                     ensure!(
                         !remaining.is_zero(),
                         "worker result resident admission deadline exceeded"

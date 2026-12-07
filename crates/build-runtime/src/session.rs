@@ -810,7 +810,11 @@ impl NativeSessions {
                 allocating: None,
                 allocation: None,
                 expires: if admission_owner.is_some() {
-                    Instant::now() + self.limits.idle_timeout.min(Duration::from_secs(30))
+                    Instant::now()
+                        + self
+                            .limits
+                            .idle_timeout
+                            .min(sccache_timing::timeouts().scheduler_admission_idle())
                 } else {
                     self.deadline()
                 },
@@ -1552,9 +1556,13 @@ impl NativeSessions {
     /// Advisory package coverage from worker indexes. No body I/O or
     /// storage ownership on the scheduler.
     pub async fn placement_package_catalog(&self, missing: &[BlobRef]) -> PackageCatalog {
-        self.collect_package_catalog(None, missing, Duration::from_secs(1))
-            .await
-            .0
+        self.collect_package_catalog(
+            None,
+            missing,
+            sccache_timing::timeouts().scheduler_package_placement(),
+        )
+        .await
+        .0
     }
 
     /// Discover verified package coverage without selecting or pinning a source.
@@ -1586,7 +1594,11 @@ impl NativeSessions {
             drop(state);
         }
         let (catalog, mut owners) = self
-            .collect_package_catalog(Some(peer), missing, Duration::from_secs(2))
+            .collect_package_catalog(
+                Some(peer),
+                missing,
+                sccache_timing::timeouts().scheduler_package_discovery(),
+            )
             .await;
         let mut routes = self.tree_offers.workers()?;
         for candidates in owners.values_mut() {
@@ -1641,7 +1653,8 @@ impl NativeSessions {
             validate_archive_selections(delivery, selected)?;
             drop(state);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline =
+            tokio::time::Instant::now() + sccache_timing::timeouts().scheduler_package_pin();
         let mut pins = Vec::new();
         for selection in selected {
             if let Ok(Ok(Some(pin))) = tokio::time::timeout_at(

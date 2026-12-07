@@ -139,7 +139,7 @@ impl ProxyTokenCheck {
                 self.client
                     .get(self.url.as_str())
                     .bearer_auth(token)
-                    .timeout(http_client::AUTH_REQUEST_TIMEOUT)
+                    .timeout(sccache_timing::timeouts().auth_request())
                     .send(),
             )
             .context("Failed to make request to proxying url")?;
@@ -193,7 +193,7 @@ impl ValidJWTCheck {
             .block_on(
                 client
                     .get(jwks_url)
-                    .timeout(http_client::AUTH_REQUEST_TIMEOUT)
+                    .timeout(sccache_timing::timeouts().auth_request())
                     .send(),
             )
             .context("Failed to make request to JWKs url")?;

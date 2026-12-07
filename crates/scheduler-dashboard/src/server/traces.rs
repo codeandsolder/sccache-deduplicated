@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt as _;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Semaphore;
 
 use crate::traces::{
@@ -17,7 +17,7 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const PARTITION_ROWS: u64 = 100_000;
 const MAX_PARTITIONS: usize = 128;
 const MAX_PROBES: usize = 512;
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 const FLEET_FILTER: &str =
     r#""resource_attr:service.name":in(sccache-client,sccache-scheduler,sccache-worker)"#;
 mod histogram;
@@ -99,10 +99,13 @@ impl TraceService {
         let window = Window::recent(search.lookback_secs);
         let (roots, phases) = tokio::join!(
             tokio::time::timeout(
-                SEARCH_TIMEOUT,
+                sccache_timing::timeouts().dashboard_trace_search(),
                 source.roots(&filter, window, search.slowest)
             ),
-            tokio::time::timeout(SEARCH_TIMEOUT, source.phases(window)),
+            tokio::time::timeout(
+                sccache_timing::timeouts().dashboard_trace_search(),
+                source.phases(window)
+            ),
         );
         let (traces, trace_error) = search_result(roots);
         let (phases, phase_error) = search_result(phases);

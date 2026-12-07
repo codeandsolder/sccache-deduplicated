@@ -338,7 +338,7 @@ add to the scheduler control configuration in [Distributed.md](Distributed.md)):
 [native_cache]
 public_addr = "127.0.0.1:10502"
 index_directory = "/var/lib/sccache-native-index/scheduler"
-idle_timeout_secs = 120
+idle_timeout_secs = 300
 max_sessions = 128
 max_result_bytes = 1073741824
 max_result_blobs = 1024
@@ -370,7 +370,7 @@ failed compilation results.
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
-request_timeout_secs = 120
+request_timeout_secs = 180
 max_metadata_bytes = 67108864
 # Omit to use detected CPUs; set zero to disable compiler execution.
 execution_cores = 8
@@ -379,8 +379,8 @@ execution_cores = 8
 scratch = "/var/lib/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "site-defined-linux-execution-contract-v1"
-renewal_interval_secs = 15
-execution_timeout_secs = 600
+renewal_interval_secs = 10
+execution_timeout_secs = 2700
 max_result_bytes = 1073741824
 
 [native_worker.space]
@@ -644,9 +644,9 @@ scheduler_id = "<64-digit scheduler peer ID>"
 [dist.native]
 endpoint = "https://127.0.0.1:10502"
 platform_contract = "site-defined-linux-execution-contract-v1"
-request_timeout_secs = 120
-build_timeout_secs = 600
-renewal_interval_secs = 15
+request_timeout_secs = 180
+build_timeout_secs = 3600
+renewal_interval_secs = 10
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 ```
@@ -679,7 +679,8 @@ The caller alone discovers sources and installs outputs. The daemon verifies wor
 streams, the caller independently verifies them, and final completion
 precedes publication. No client or daemon archive staging is required.
 The stream has bounded queues, frame limits and an absolute deadline;
-disconnect releases or expires the native action pins.
+all channel and actor-join waits observe the action cancellation token.
+Disconnect releases or expires the native action pins.
 
 ## Toolchain discovery and mapped trees
 
@@ -1242,12 +1243,24 @@ those transfers complete (counting shared content once).
 Concurrent acquisitions of an identical missing tree share one transfer and
 its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
+The staging deadline and lease cancellation apply to producers as well as
+followers, including advisory source discovery. An abandoned producer
+releases its known scheduler tree ticket independently of the staging deadline.
+Worker authorization (30 seconds by default), input pinning, tree acquisition
+and the input-ready acknowledgement share one 15-minute staging deadline;
+retries do not reset it. These caps are independent of compiler execution. Cleanup
+of a known worker assignment is also independent of cancellation.
 
 Every successful native result is first durably published in the executing
 worker's CAS. Captured bytes are verified and synced, the complete closure
 is admitted against allocated resident capacity atomically, and independently
 published duplicates are pinned instead of charged twice. Transient
 resident pressure is retryable without recompiling or re-encoding outputs.
+Local sealing, resident admission, durable CAS publication and scheduler
+commit use the same publication deadline (five minutes by default) and observe
+lease cancellation.
+An already queued durable CAS transaction retains its own resources until
+completion, even when the action stops waiting.
 An impossible closure or a worker storage failure is an infrastructure
 failure, not permission to publish from unowned scratch bytes. Failed
 compiler processes still return their diagnostics without publishing a result.

@@ -18,7 +18,7 @@ use sccache_cluster_identity::{
 
 pub use super::cluster_routes::Route;
 use super::cluster_routes::{
-    ConnectionPath, MeasuredReader, PROBE_PATH, PROBE_TIMEOUT, Probe, RouteBook, Transfer,
+    ConnectionPath, MeasuredReader, PROBE_PATH, Probe, RouteBook, Transfer,
 };
 use sccache_peer_identity::RouteSet;
 
@@ -215,7 +215,7 @@ impl ClusterRoutes {
             let client = self.endpoint(peer, role, address)?;
             let response = client
                 .request(http::Method::GET, PROBE_PATH)?
-                .timeout(PROBE_TIMEOUT)
+                .timeout(sccache_timing::timeouts().peer_probe())
                 .send()
                 .await?;
             Ok::<_, anyhow::Error>((

@@ -320,8 +320,8 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     snapshot.totals.draining = draining;
     snapshot.totals.allocated_ids = scheduler.job_count.load(Ordering::Relaxed);
     for (&id, details) in servers.iter() {
-        let stale =
-            now.saturating_duration_since(details.last_seen) > dist::http::HEARTBEAT_TIMEOUT;
+        let stale = now.saturating_duration_since(details.last_seen)
+            > sccache_timing::timeouts().cluster_peer_expiry();
         if stale
             && !details.jobs_assigned.keys().any(|job| {
                 jobs.get(job)
@@ -352,7 +352,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     drop(jobs);
     let clients = snapshot_lock(&scheduler.dashboard_clients, "client registry")?;
     for (&id, (seen, rates)) in clients.iter() {
-        if now.saturating_duration_since(*seen) > dist::http::HEARTBEAT_TIMEOUT {
+        if now.saturating_duration_since(*seen) > sccache_timing::timeouts().cluster_peer_expiry() {
             continue;
         }
         let identity = id.to_string();

@@ -194,6 +194,7 @@ async fn compile(
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
     let Job {
+        timeouts: _,
         activity_id: _,
         mut compile,
         aliases,
@@ -303,6 +304,7 @@ pub(super) fn run() -> Result<()> {
     drop(root);
     // Only now is the user-provided compiler request decoded.
     let job: Job = read_sync_frame(&mut input)?;
+    crate::config::configure_timeouts(Some(&job.timeouts))?;
     drop(input);
     // SAFETY: stdin is a live descriptor duplicated from the authenticated peer.
     checked(unsafe { libc::dup2(stdin.as_raw_fd(), libc::STDIN_FILENO) })?;

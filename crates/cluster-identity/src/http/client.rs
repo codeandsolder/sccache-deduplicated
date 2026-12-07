@@ -19,7 +19,7 @@ use wreq::tls::{
     trust::{CertStore, Identity as HttpIdentity},
 };
 
-use super::{CONTROL_LIMIT, CONTROL_TIMEOUT, ENROLL_NODE, RENEW, codec};
+use super::{CONTROL_LIMIT, ENROLL_NODE, RENEW, codec};
 use crate::{
     EnrollmentRequest, EnrollmentResponse, Identity, NetworkPath, PeerId, Role, TlsCredentials,
     mesh::{Link, Mesh, PATH, PROTOCOL, RemotePeer},
@@ -120,10 +120,10 @@ impl ClusterHttpClient {
             .no_proxy()
             .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_ROUTE)
             // Retire idle pooled connections before the server's header timer.
-            .pool_idle_timeout(CONTROL_TIMEOUT.saturating_sub(std::time::Duration::from_secs(5)))
+            .pool_idle_timeout(sccache_timing::timeouts().cluster_pool_idle())
             .redirect(wreq::redirect::Policy::none())
-            .connect_timeout(CONTROL_TIMEOUT)
-            .read_timeout(std::time::Duration::from_secs(90));
+            .connect_timeout(sccache_timing::timeouts().cluster_connect())
+            .read_timeout(sccache_timing::timeouts().cluster_body_idle());
         if let Trust::Member(credentials) = trust {
             builder = builder.tls_identity(HttpIdentity::from_parts(
                 credentials.identity.private_key().to_owned(),
@@ -390,7 +390,7 @@ impl EnrollmentClient {
         role: Role,
     ) -> Result<TlsCredentials> {
         let reply = request
-            .timeout(CONTROL_TIMEOUT)
+            .timeout(sccache_timing::timeouts().cluster_control())
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .body(codec().serialize(&EnrollmentRequest::new(&identity)?)?)
             .send()

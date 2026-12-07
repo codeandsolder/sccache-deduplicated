@@ -37,9 +37,6 @@ lto = "off"
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
-backon = { version = "1", default-features = false, features = [
-  "std-blocking-sleep",
-] }
 base64 = "0.23"
 bincode = "1"
 blake3 = "1"
@@ -73,6 +70,7 @@ regex = "1.10.3"
 percent-encoding = "2.3"
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
+sccache-timing = { path = "crates/timing" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
 sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
@@ -105,8 +103,7 @@ walkdir = "2"
 which = { version = "8", default-features = false, features = ["real-sys"] }
 zlib-rs-fast = { package = "zlib-rs", version = "0.6.8", optional = true, default-features = false, features = ["std"] }
 
-# dist-server only
-socket2 = { version = "0.6", optional = true }
+socket2 = "0.6"
 
 [build-dependencies]
 sha2 = "0.11"
@@ -186,7 +183,6 @@ dist-client = [
 # Enables peer service and administration commands in sccache
 dist-server = [
   "dep:rustix",
-  "dep:socket2",
   "dep:sccache-cluster-identity",
   "native-store",
   "url/serde",
@@ -205,7 +201,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
 
 [workspace.package]
 edition = "2024"

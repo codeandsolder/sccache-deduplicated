@@ -55,7 +55,63 @@ pub use package::{
 ))]
 pub use package::{PackageUpstreams, ResolvedPackageOrigin};
 
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+struct TreeReadGuard {
+    client: NativeCacheClient,
+    ticket: Ticket,
+}
+
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+impl Drop for TreeReadGuard {
+    fn drop(&mut self) {
+        let client = self.client.clone();
+        let ticket = self.ticket;
+        if let Ok(runtime) = crate::http_client::io_runtime() {
+            runtime.spawn(async move {
+                if let Err(error) = client
+                    .cleanup_control_async::<_, ()>(
+                        "close",
+                        &CloseRequest {
+                            ticket,
+                            delivery: None,
+                        },
+                    )
+                    .await
+                {
+                    debug!("native tree ticket cleanup failed: {error:#}");
+                }
+            });
+        }
+    }
+}
+
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
+
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn wait_for_worker_phase<T>(
+    (deadline, check): (Instant, &LeaseCheck<'_>),
+    phase: &str,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + '_>>,
+) -> Result<T> {
+    check()?;
+    ensure!(
+        Instant::now() < deadline,
+        "native {phase} deadline exceeded"
+    );
+    let cancelled = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            check()?;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = cancelled => result,
+        result = tokio::time::timeout_at(deadline.into(), work) => {
+            result.with_context(|| format!("native {phase} deadline exceeded"))?
+        }
+    }
+}
 
 /// A busy response is an explicit refusal of admission, not an uncertain
 /// completion. Do not retry connection loss for non-idempotent operations.
@@ -321,12 +377,29 @@ impl NativeCacheClient {
         value: &T,
     ) -> Result<R> {
         let timeout = if self.action.is_some() {
-            self.timeout.min(Duration::from_secs(5))
+            self.timeout
+                .min(sccache_timing::timeouts().native_cleanup())
         } else {
             self.timeout
         };
         self.unscoped()
             .control_with_timeout(operation, value, timeout)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn cleanup_control_async<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
+        self.unscoped()
+            .control_with_timeout_async(
+                operation,
+                value,
+                self.timeout
+                    .min(sccache_timing::timeouts().native_cleanup()),
+            )
+            .await
     }
 
     /// Reuse a configured HTTP client for one authenticated worker job.
@@ -411,8 +484,12 @@ impl NativeCacheClient {
         &self,
         report: &crate::build_runtime::wire::LiveTraceBatch,
     ) -> Result<()> {
-        self.control_with_timeout_async("trace_live", report, Duration::from_secs(2))
-            .await
+        self.control_with_timeout_async(
+            "trace_live",
+            report,
+            sccache_timing::timeouts().native_trace_report(),
+        )
+        .await
     }
 
     #[cfg(all(test, feature = "dist-server"))]
@@ -693,7 +770,11 @@ impl NativeCacheClient {
         })
         .await?;
         let ticket = read.ticket;
-        let result = async {
+        let _guard = TreeReadGuard {
+            client: self.clone(),
+            ticket,
+        };
+        async {
             let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
 
             let check = &|| { action_check()?; renewals.check() };
@@ -728,18 +809,7 @@ impl NativeCacheClient {
             let tree = store.publish_tree_pinned_async(std::sync::Arc::unwrap_or_clone(manifest), Vec::new(), (acquired, packages, updated)).await?;
             renewals.finish_async().await?;
             Ok(tree)
-        }.await;
-        let _ = self
-            .control_with_timeout_async::<_, ()>(
-                "close",
-                &CloseRequest {
-                    ticket,
-                    delivery: None,
-                },
-                self.timeout,
-            )
-            .await;
-        result
+        }.await
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -769,7 +839,7 @@ impl NativeCacheClient {
                 .filter(|blob| !local.contains(&blob.id))
                 .collect::<Vec<_>>();
             let plans = self
-                .source_plans_async("blob_sources", ticket, &remote)
+                .source_plans_until("blob_sources", ticket, &remote, Some(staging.0))
                 .await;
             let prefetch = self.plan_prefetch(&plans, &remote);
             if !prefetch.is_empty() {
@@ -884,7 +954,7 @@ impl NativeCacheClient {
                 // and staging. Rediscover ordinary exact sources before
                 // requesting any origin backfill.
                 rediscovered = self
-                    .source_plans_async("blob_sources", ticket, &[blob])
+                    .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
                     .await;
                 rediscovered.get(&blob.id)
             } else {
@@ -921,7 +991,7 @@ impl NativeCacheClient {
                     "native input staging deadline exceeded for {blob:?}"
                 );
                 let plans = self
-                    .source_plans_async("blob_sources", ticket, &[blob])
+                    .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
                     .await;
                 if let Some(staged) = Box::pin(self.fetch_peer_input(
                     blob,
@@ -1324,28 +1394,57 @@ pub(super) fn retryable_transport_error(error: &anyhow::Error) -> bool {
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 async fn retry_input_prefetch<F, Fut>(
-    (deadline, check): (Instant, &LeaseCheck<'_>),
+    staging: (Instant, &LeaseCheck<'_>),
     request_timeout: Duration,
-    mut send: F,
+    send: F,
 ) -> Result<()>
 where
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    retry_staging_control(staging, request_timeout, send)
+        .await
+        .map(|_| ())
+}
+
+/// Idempotent staging declarations may be replayed, but every attempt and
+/// backoff shares the caller's staging deadline. True means no retry was needed.
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_staging_control<F, Fut>(
+    (deadline, check): (Instant, &LeaseCheck<'_>),
+    request_timeout: Duration,
+    mut send: F,
+) -> Result<bool>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut warm = true;
     let mut delay = Duration::from_millis(10);
     loop {
         check()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             !remaining.is_zero(),
-            "native input prefetch staging deadline exceeded"
+            "native staging control deadline exceeded"
         );
-        match send(request_timeout.min(remaining)).await {
-            Ok(()) => return Ok(()),
+        let attempt_timeout = request_timeout.min(remaining);
+        let attempt = tokio::time::timeout(attempt_timeout, send(attempt_timeout))
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "native staging control request timed out",
+                )
+                .into())
+            });
+        match attempt {
+            Ok(()) => return Ok(warm),
             Err(error) if retryable_transport_error(&error) => {
+                warm = false;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(error).context("native input prefetch staging deadline exceeded");
+                    return Err(error).context("native staging control deadline exceeded");
                 }
                 tokio::time::sleep(delay.min(remaining)).await;
                 delay = (delay * 2).min(Duration::from_millis(200));
@@ -1390,6 +1489,89 @@ async fn input_prefetch_retries_only_replayable_transport_failures() -> Result<(
     )
     .await;
     assert!(result.is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-store"))]
+#[tokio::test]
+async fn staging_control_bounds_stalled_attempts_and_reports_recovery() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attempts = 0;
+    let warm = retry_staging_control((deadline, &|| Ok(())), Duration::from_millis(20), |_| {
+        attempts += 1;
+        let first = attempts == 1;
+        async move {
+            if first {
+                std::future::pending().await
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    assert!(!warm);
+    assert_eq!(attempts, 2);
+    let warm = retry_staging_control((deadline, &|| Ok(())), Duration::from_millis(20), |_| {
+        std::future::ready(Ok(()))
+    })
+    .await?;
+    assert!(warm);
+
+    // A long per-RPC configuration cannot extend a short staging deadline.
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        retry_staging_control((deadline, &|| Ok(())), Duration::from_secs(60), |_| {
+            std::future::pending()
+        }),
+    )
+    .await?;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("deadline exceeded")
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-store"))]
+#[tokio::test]
+async fn worker_phase_interrupts_stalled_work_on_lease_cancellation() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancelled = AtomicBool::new(false);
+    let check = || {
+        ensure!(!cancelled.load(Ordering::Acquire), "worker lease cancelled");
+        Ok(())
+    };
+    for phase in ["input staging", "result publication"] {
+        cancelled.store(false, Ordering::Release);
+        let work = wait_for_worker_phase::<()>(
+            (Instant::now() + Duration::from_secs(30), &check),
+            phase,
+            Box::pin(std::future::pending()),
+        );
+        let cancel = async {
+            tokio::task::yield_now().await;
+            cancelled.store(true, Ordering::Release);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(work, cancel) })
+                .await?;
+        assert_eq!(result.unwrap_err().to_string(), "worker lease cancelled");
+    }
+    let result = wait_for_worker_phase::<()>(
+        (Instant::now() + Duration::from_millis(20), &|| Ok(())),
+        "result publication",
+        Box::pin(std::future::pending()),
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("result publication deadline exceeded")
+    );
     Ok(())
 }
 

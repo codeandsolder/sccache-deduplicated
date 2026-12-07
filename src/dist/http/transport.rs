@@ -4,7 +4,7 @@
 //! Build artifacts travel through the native content store.
 use crate::errors::{Context, Result};
 use bincode::Options;
-#[cfg(any(feature = "dist-client", feature = "dist-server", test))]
+#[cfg(any(feature = "dist-server", test))]
 use std::time::Duration;
 
 /// Maximum encoded control-plane response size.
@@ -76,7 +76,7 @@ impl std::error::Error for BoundedReadError {
 
 #[cfg(feature = "dist-client")]
 pub async fn send_async<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
-    send(req.timeout(Duration::from_secs(90))).await
+    send(req.timeout(sccache_timing::timeouts().legacy_control())).await
 }
 
 #[cfg(feature = "dist-server")]
