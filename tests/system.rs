@@ -219,163 +219,74 @@ fn copy_to_tempdir(inputs: &[&str], tempdir: &Path) {
     }
 }
 
-fn test_basic_compile(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile: {name}");
-    // Compile a source file.
+// A single cold compilation supplies the reference for all three replay
+// destinations. Each distinct delivery mode is exercised once; repeating a
+// successful discard or stream request cannot test a new cache transition.
+fn test_basic_output_replay(compiler: &Compiler, tempdir: &Path) {
+    let name = compiler.name;
+    println!("test_basic_output_replay: {name}");
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
+    let compile = |destination| {
+        sccache_command()
+            .args(compile_cmdline(
+                name,
+                &compiler.exe,
+                INPUT,
+                destination,
+                Vec::new(),
+            ))
+            .current_dir(tempdir)
+            .envs(compiler.env_vars.clone())
+            .assert()
+            .success()
+    };
+    compile(OUTPUT);
     let out_file = tempdir.join(OUTPUT);
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(0, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_key).unwrap());
-    });
-    trace!("compile");
+    let expected = fs::read(&out_file).unwrap();
+    assert_ne!(expected, [] as [u8; 0]);
+    verify_basic_output_stats(name, 0);
+
     fs::remove_file(&out_file).unwrap();
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, OUTPUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("C/C++").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("C/C++").unwrap());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_key).unwrap());
-    });
+    compile(OUTPUT);
+    assert_eq!(fs::read(&out_file).unwrap(), expected);
+    verify_basic_output_stats(name, 1);
+
+    // Discard must not create or alter any caller-owned regular output.
+    compile(NULL_PATH);
+    assert_eq!(fs::read(&out_file).unwrap(), expected);
+    verify_basic_output_stats(name, 2);
+
+    #[cfg(unix)]
+    {
+        compile(DEV_STDOUT).stdout(expected);
+        verify_basic_output_stats(name, 3);
+    }
 }
 
-fn test_basic_compile_into_null(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_null: {name}");
-    zero_stats();
-    // Compile a source file.
-    copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
+fn verify_basic_output_stats(compiler: &'static str, hits: u64) {
+    get_stats(move |info| {
+        let stats = info.stats;
+        assert_eq!(hits + 1, stats.compile_requests);
+        assert_eq!(hits + 1, stats.requests_executed);
+        assert_eq!(hits, stats.cache_hits.all());
+        assert_eq!(1, stats.cache_misses.all());
+        assert_eq!(Some(&1), stats.cache_misses.get("C/C++"));
+        let advanced = adv_key_kind("c", compiler);
+        assert_eq!(Some(&1), stats.cache_misses.get_adv(&advanced));
+        assert_eq!(
+            hits,
+            stats.cache_hits.get("C/C++").copied().unwrap_or_default()
+        );
+        assert_eq!(
+            hits,
+            stats
+                .cache_hits
+                .get_adv(&advanced)
+                .copied()
+                .unwrap_or_default()
+        );
+        assert_eq!(0, stats.dist_errors);
     });
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, NULL_PATH, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success();
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(2, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert_eq!(&2, info.stats.cache_hits.get("C/C++").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-}
-
-#[cfg(unix)]
-fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_basic_compile_into_dev_stdout: {name}");
-    let expected = fs::read(tempdir.join(OUTPUT)).unwrap();
-    zero_stats();
-    // Compile a source file.
-    copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
-
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success()
-        .stdout(expected.clone());
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-    trace!("compile");
-    sccache_command()
-        .args(compile_cmdline(name, &exe, INPUT, DEV_STDOUT, Vec::new()))
-        .current_dir(tempdir)
-        .envs(env_vars)
-        .assert()
-        .success()
-        .stdout(expected);
-    trace!("request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(2, info.stats.requests_executed);
-        assert_eq!(2, info.stats.cache_hits.all());
-        assert_eq!(0, info.stats.cache_misses.all());
-        assert_eq!(&2, info.stats.cache_hits.get("C/C++").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_key = adv_key_kind("c", compiler.name);
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_key).unwrap());
-        assert!(info.stats.cache_misses.get_adv(&adv_key).is_none());
-    });
-}
-
-#[cfg(not(unix))]
-fn test_basic_compile_into_dev_stdout(_: Compiler, _: &Path) {
-    info!("Not unix, skipping tests with /dev/stdout");
 }
 
 fn test_msvc_deps(compiler: Compiler, tempdir: &Path) {
@@ -714,9 +625,7 @@ fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
 
 fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
     if compiler.name != "clang++" {
-        test_basic_compile(compiler.clone(), tempdir);
-        test_basic_compile_into_null(compiler.clone(), tempdir);
-        test_basic_compile_into_dev_stdout(compiler.clone(), tempdir);
+        test_basic_output_replay(&compiler, tempdir);
     }
     test_compile_with_define(compiler.clone(), tempdir);
     if compiler.name == "cl.exe" {
@@ -1621,10 +1530,8 @@ fn find_hip_compiler() -> Option<Compiler> {
     None
 }
 
-// TODO: This runs multiple test cases, for multiple compilers. It should be
-// split up to run them individually. In the current form, it is hard to see
-// which sub test cases are executed, and if one fails, the remaining tests
-// are not run.
+// Retain the warm worker across the compiler matrix and report each
+// compiler's execution time. Each compiler starts with fresh counters.
 #[test]
 #[serial]
 #[cfg(any(unix, target_env = "msvc"))]
@@ -1655,7 +1562,10 @@ fn test_sccache_command() {
             &sccache_cached_cfg_path,
         );
         for compiler in compilers {
+            let start = std::time::Instant::now();
+            let name = compiler.name;
             run_sccache_command_tests(compiler, tempdir.path());
+            eprintln!("system compiler {name}: {:.2?}", start.elapsed());
             zero_stats();
         }
         let _ = stop_local_daemon();
