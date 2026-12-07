@@ -669,6 +669,23 @@ fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
     }
 }
 
+fn fixture_result_observer(observations: Arc<Observations>) -> Arc<ResultObserver<'static>> {
+    Arc::new(move |server, job, event| {
+        let result = match event {
+            crate::dist::NativeLifecycleEvent::Delivered(_)
+            | crate::dist::NativeLifecycleEvent::Renewed => return,
+            crate::dist::NativeLifecycleEvent::InputsStaged => Observation::Staged,
+            crate::dist::NativeLifecycleEvent::Negotiated => Observation::Negotiated,
+            crate::dist::NativeLifecycleEvent::Committed {
+                manifest,
+                retained_after_begin,
+                ..
+            } => Observation::Committed(manifest.clone(), retained_after_begin),
+        };
+        observations.lock().unwrap().push((server, job, result));
+    })
+}
+
 fn fixture_native_router(
     sessions: &Arc<NativeSessions>,
     network: &Arc<NetworkMeter>,
@@ -691,20 +708,7 @@ fn fixture_native_router(
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
     let quote_network = Arc::clone(&network);
-    let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
-        let result = match event {
-            crate::dist::NativeLifecycleEvent::Delivered(_)
-            | crate::dist::NativeLifecycleEvent::Renewed => return,
-            crate::dist::NativeLifecycleEvent::InputsStaged => Observation::Staged,
-            crate::dist::NativeLifecycleEvent::Negotiated => Observation::Negotiated,
-            crate::dist::NativeLifecycleEvent::Committed {
-                manifest,
-                retained_after_begin,
-                ..
-            } => Observation::Committed(manifest.clone(), retained_after_begin),
-        };
-        observations.lock().unwrap().push((server, job, result));
-    });
+    let observe_result = fixture_result_observer(observations);
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(move |blob, recipient, producer| {
         let known = sources.lock().unwrap().get(&blob.id).cloned();
         if let Some(sources) = known {

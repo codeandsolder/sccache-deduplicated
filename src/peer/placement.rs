@@ -22,10 +22,7 @@ use sccache::{
     },
     dist::{self, ServerId},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Exact missing content union for a worker, excluding advisory resident blobs.
 /// A warm new action does not depend on the unrelated backlog.
@@ -885,6 +882,7 @@ mod tests {
     };
     use sccache::build_runtime::PeerCapacity;
     use sccache::build_runtime::wire::EndpointFlow;
+    use std::time::Duration;
 
     fn worker(port: u16) -> Peer {
         Peer::Worker(ServerId::from_digest(std::array::from_fn(|index| {
