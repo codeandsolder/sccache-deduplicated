@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn only_typed_paths_relocate_and_non_unicode_bytes_survive() -> anyhow::Result<()> {
         let original = PathBuf::from(OsString::from_vec(b"/work/nonunicode-\xff.rs".to_vec()));
-        let mut source = Argument::Raw(original.clone().into_os_string());
+        let mut source = Argument::Raw(original.into_os_string());
         map_paths(&mut source, |_, path| {
             Some(Path::new("/build").join(path.strip_prefix("/work").ok()?))
         })
