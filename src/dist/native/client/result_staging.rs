@@ -530,6 +530,7 @@ mod tests {
             directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
+            split_dwarf: None,
         };
         copy_aliases(&mut file, &[FileTarget::New(alias.clone())], &plan)?;
         assert_eq!(fs::read(&alias)?, b"verified output");
