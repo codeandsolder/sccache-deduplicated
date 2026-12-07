@@ -6151,7 +6151,7 @@ fn verify_linker_information(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> 
     let first = fixture.run(cc, &args, None)?;
     let (key, origin) = action_report(&first)?;
     assert_eq!(origin, "worker");
-    assert!(!first.stdout.is_empty());
+    assert_ne!(first.stdout, [] as [u8; 0]);
     assert!(!cwd.join("a.out").exists());
     let hit = fixture.run(cc, &args, None)?;
     assert_eq!(action_report(&hit)?, (key, "hit".into()));
@@ -6169,7 +6169,7 @@ fn verify_linker_information(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> 
     );
     let help = fixture.run(cc, &["-Wl,--help", "-o", "help-output"], None)?;
     action_report(&help)?;
-    assert!(!help.stdout.is_empty());
+    assert_ne!(help.stdout, [] as [u8; 0]);
     assert!(!cwd.join("help-output").exists());
 
     // A non-terminating linker version flag must still capture a real link.
