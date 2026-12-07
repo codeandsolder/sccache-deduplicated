@@ -261,7 +261,7 @@ impl NativeCacheClient {
     async fn routes_after_failure(&self, deadline: RequestDeadline) -> Result<RouteSet> {
         if let Some(mut roster) = self.routes.roster_routes() {
             let _ = deadline
-                .capped(DISCOVERY_TIMEOUT)
+                .capped(sccache_timing::timeouts().native_route_discovery())
                 .run(async {
                     drop(roster.wait_for(Option::is_some).await?);
                     Ok(())

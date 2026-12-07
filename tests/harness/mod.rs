@@ -652,6 +652,20 @@ impl DistSystem {
         })
     }
 
+    /// Terminate a worker through the service manager's normal signal.
+    /// # Panics
+    /// Panics if the process cannot be signalled or does not exit successfully.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub fn terminate_worker(&mut self, handle: &ServerHandle) {
+        let pid = self.servers[handle.index].child.id();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        self.wait_service_exit(handle);
+    }
+
     /// Start a single process exposing both submission and worker services.
     /// # Panics
     /// Panics if startup fails or the submission socket belongs to a different process.
@@ -734,21 +748,21 @@ impl DistSystem {
         handle
     }
 
-    /// Verify that stopping submission also terminates the worker process.
+    /// Verify that the service terminates successfully.
     /// # Panics
     /// Panics if the process cannot be reaped or fails to exit successfully in time.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    pub fn wait_node_exit(&mut self, handle: &ServerHandle) {
+    pub fn wait_service_exit(&mut self, handle: &ServerHandle) {
         let child = &mut self.servers[handle.index].child;
         let deadline = Instant::now() + MAX_STARTUP_WAIT;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "node failed: {status}");
+                assert!(status.success(), "service failed: {status}");
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "node did not exit after shutdown"
+                "service did not exit after shutdown"
             );
             thread::sleep(Duration::from_millis(100));
         }

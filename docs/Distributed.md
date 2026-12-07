@@ -618,8 +618,11 @@ local HTTP path; remote peers retain the same authenticated protocol.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
 revokes local content admission, and drains worker dispatch and maintenance
-before destroying the reactor. Compiler execution and specialized disk and
-trace executors remain separate from this asynchronous service pool.
+before destroying the reactor. Compute-only services (including `sccache --peer server`) use the same
+supervisor, reactor, readiness and signal-driven shutdown. Submission-only
+daemon processes also share their listener and outbound networking reactor.
+Compiler execution and specialized disk and trace executors remain separate
+from this asynchronous service pool.
 
 Compose a root-readable node configuration from the deployed role files.
 The command validates both roles and preserves their storage paths and keys.

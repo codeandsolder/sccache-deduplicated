@@ -1912,6 +1912,32 @@ where
             .await;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && self.compiler.kind() == CCompilerKind::Clang
+            && matches!(
+                parsed_args.language,
+                Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+            )
+            && parsed_args
+                .common_args
+                .iter()
+                .any(|arg| arg.as_encoded_bytes().starts_with(b"-m"))
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+            && let Some(lowered) = super::c_reproducibility::normalize_driver_target(
+                creator,
+                &self.executable,
+                self.compiler.kind(),
+                &parsed_args,
+                &cwd,
+                &env_vars,
+                pool,
+            )
+            .await
+        {
+            parsed_args.common_args = lowered;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity && self.compiler.kind() == CCompilerKind::Clang {
             super::c_reproducibility::normalize_codeview(
                 &self.executable,
@@ -2501,7 +2527,7 @@ where
                         .all(|tool| validate_automatic_c_toolchain(tool, &env_vars).is_ok())
                 })
                 && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
-                && let Some(lowered) = super::c_reproducibility::normalize_assembler_target(
+                && let Some(lowered) = super::c_reproducibility::normalize_driver_target(
                     creator,
                     &self.executable,
                     self.compiler.kind(),

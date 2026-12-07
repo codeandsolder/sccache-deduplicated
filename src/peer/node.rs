@@ -1,9 +1,14 @@
 //! Foreground node supervision. The central scheduler is still a separate service.
 use anyhow::{Context, Result};
+#[cfg(feature = "dist-client")]
 use sccache::{
     config::node::{NodeConfig, Submission},
+    server::SocketAddr,
+};
+use sccache::{
+    config::{Config, server},
     dist::http::{WorkerService, activation::ListenerActivation},
-    server::{SocketAddr, SubmissionService},
+    server::SubmissionService,
 };
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +19,7 @@ mod notify;
 
 type Worker = WorkerService<NativeDispatcher>;
 
+#[cfg(feature = "dist-client")]
 pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     use super::cmdline::NodeCommand;
     match command {
@@ -66,6 +72,7 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     }
 }
 
+#[cfg(feature = "dist-client")]
 fn storage_plan(
     submission: &Path,
     worker: &Path,
@@ -97,6 +104,7 @@ fn storage_plan(
     Ok(0)
 }
 
+#[cfg(feature = "dist-client")]
 fn compose_config(
     submission: &Path,
     socket: PathBuf,
@@ -133,7 +141,8 @@ fn compose_config(
     Ok(0)
 }
 
-fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> {
+#[cfg(feature = "dist-client")]
+fn start(config: NodeConfig, activation: ListenerActivation) -> Result<i32> {
     let NodeConfig {
         timeouts,
         submission,
@@ -141,37 +150,99 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         cas_codec,
         traces,
     } = config;
-    let (socket, submission_config) = submission.into_config()?;
+    start_services(
+        Some(submission.into_config()?),
+        worker,
+        activation,
+        timeouts.as_ref(),
+        cas_codec.as_deref(),
+        traces.as_ref(),
+    )
+}
+
+pub(super) fn start_worker(
+    mut worker: server::Config,
+    activation: ListenerActivation,
+) -> Result<i32> {
+    let timeouts = worker.timeouts.take();
+    let cas_codec = worker.cas_codec.take();
+    let traces = worker.traces.take();
+    start_services(
+        None,
+        worker,
+        activation,
+        timeouts.as_ref(),
+        cas_codec.as_deref(),
+        traces.as_ref(),
+    )
+}
+
+fn start_services(
+    submission: Option<(PathBuf, Config)>,
+    worker: server::Config,
+    mut activation: ListenerActivation,
+    timeouts: Option<&sccache_timing::Timeouts>,
+    cas_codec: Option<&Path>,
+    traces: Option<&sccache::latency_trace::TraceConfig>,
+) -> Result<i32> {
+    #[cfg(not(feature = "dist-client"))]
+    anyhow::ensure!(
+        submission.is_none(),
+        "submission capability requires dist-client"
+    );
     let worker_socket = activation.take_data(worker.public_addr, worker.bind_address);
     activation.finish()?;
-    sccache::config::configure_timeouts(timeouts.as_ref())?;
-    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
-    sccache::latency_trace::configure(traces.as_ref())?;
+    sccache::config::configure_timeouts(timeouts)?;
+    sccache::config::configure_cas_codec(cas_codec)?;
+    sccache::latency_trace::configure(traces)?;
+    // The existing network runtime also drives the node listeners, worker
+    // dispatch stages and submission brokers. Reserve the former separate
+    // network and listener blocking budgets, without a second async reactor.
     let blocking = sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads();
     let runtime = sccache::http_client::initialize_node_runtime(
-        std::cmp::max(20, 2 * sccache::util::num_cpus()),
-        blocking.saturating_add(1024),
+        blocking.saturating_add(if submission.is_some() { 1024 } else { 512 }),
     )?;
     let stop = CancellationToken::new();
     let mut worker = worker_server(worker)?.prepare(worker_socket, stop.clone())?;
     #[cfg(feature = "direct-metrics")]
-    let _runtime_metrics = sccache::telemetry::register_runtime(
-        sccache::telemetry::RuntimeRole::Node,
-        runtime.handle(),
-    );
-    let submission = sccache::server::prepare_managed_submission(
-        &submission_config,
-        &SocketAddr::Unix(socket),
-        &runtime,
-        worker.peer(),
-        worker.local_content(),
-    )?;
-    info!("Node submission listening on {}", submission.bound_addr());
+    let _runtime_metrics = {
+        use sccache::telemetry::{RuntimeRole, register_runtime};
+        let role = if submission.is_some() {
+            RuntimeRole::Node
+        } else {
+            RuntimeRole::Worker
+        };
+        register_runtime(role, runtime.handle())
+    };
+    #[cfg(feature = "direct-metrics")]
+    let _worker_metrics = if submission.is_none() {
+        sccache::telemetry::spawn_runtime_only(runtime.handle())
+    } else {
+        None
+    };
+    #[cfg(feature = "dist-client")]
+    let submission = submission
+        .map(|(socket, config)| {
+            sccache::server::prepare_managed_submission(
+                &config,
+                &SocketAddr::Unix(socket),
+                &runtime,
+                worker.peer(),
+                worker.local_content(),
+            )
+        })
+        .transpose()?;
+    #[cfg(not(feature = "dist-client"))]
+    let submission: Option<SubmissionService> = None;
+    if let Some(submission) = &submission {
+        info!("Node submission listening on {}", submission.bound_addr());
+    }
     let result = runtime.block_on(supervise(submission, &mut worker, stop));
     // The process-wide runtime must remain alive while the worker's
     // synchronous destructor drains staging, compilers and publication.
     // The listener has joined admitted HTTP operations; also revoke local
     // content admission before dropping the final dispatcher owner.
+    #[cfg(feature = "dist-client")]
     worker.close_local_content();
     drop(worker);
     drop(runtime);
@@ -181,7 +252,7 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
 }
 
 async fn supervise(
-    submission: SubmissionService,
+    submission: Option<SubmissionService>,
     worker: &mut Worker,
     stop: CancellationToken,
 ) -> Result<()> {
@@ -193,12 +264,19 @@ async fn supervise(
         registration
             .wait_for(|registered| *registered)
             .await
-            .context("node stopped before registration")?;
+            .context("worker stopped before registration")?;
         notify::ready()?;
         stop.cancelled().await;
         Ok::<(), anyhow::Error>(())
     };
-    let submission = submission.run(stop.clone());
+    let submission = async {
+        if let Some(submission) = submission {
+            submission.run(stop.clone()).await
+        } else {
+            stop.cancelled().await;
+            Ok(())
+        }
+    };
     let worker = worker.run();
     tokio::pin!(submission, worker, readiness);
     tokio::select! {

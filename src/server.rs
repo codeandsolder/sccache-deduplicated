@@ -556,7 +556,11 @@ pub fn prepare_managed_submission(
 ///
 /// Returns an error if session initialization, listener setup, or the
 /// server runtime fails.
-pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
+pub fn start_server(
+    config: &Config,
+    addr: &crate::net::SocketAddr,
+    runtime: &Runtime,
+) -> Result<()> {
     anyhow::ensure!(
         config.dist.native.is_none(),
         "native submission requires a unified node (--peer node)"
@@ -565,10 +569,6 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
     crate::latency_trace::configure(config.traces.as_ref())?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(std::cmp::max(20, 2 * util::num_cpus()))
-        .build()?;
     #[cfg(feature = "direct-metrics")]
     let _runtime_metrics = crate::telemetry::register_runtime(
         crate::telemetry::RuntimeRole::Submission,
@@ -578,7 +578,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     let service = prepare_submission(
         config,
         addr,
-        &runtime,
+        runtime,
         get_idle_timeout(),
         notify.as_ref(),
         NativeClient::default(),
@@ -3346,7 +3346,10 @@ mod tests {
             // Occupy the endpoint so a regression cannot leave a daemon running.
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let addr = crate::net::SocketAddr::with_port(listener.local_addr()?.port());
-            start_server(&config, &addr)
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            start_server(&config, &addr, &runtime)
         })
         .await?
         .expect_err("native standalone daemon must be rejected");
