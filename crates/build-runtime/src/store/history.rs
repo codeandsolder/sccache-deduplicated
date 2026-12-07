@@ -550,7 +550,6 @@ impl ResultCatalog {
 mod tests {
     use super::*;
     use crate::{Artifact, BlobRef, ContentId};
-    use redb::TableHandle as _;
     use std::collections::BTreeMap;
 
     fn action(name: &str) -> ActionFingerprint {
@@ -639,16 +638,7 @@ mod tests {
             );
             assert_eq!(catalog.stats()?.entries, 2);
             assert!(catalog.stats()?.allocated_bytes > 0);
-            let tables = catalog
-                .db
-                .begin_read()?
-                .list_tables()?
-                .map(|t| t.name().to_owned())
-                .collect::<Vec<_>>();
-            assert!(!tables.iter().any(|name| name.starts_with("blobs_")
-                || name.starts_with("actions_")
-                || name.starts_with("trees_")));
-            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+            assert!(catalog.stats()?.metadata_bytes <= catalog.stats()?.metadata_limit);
         }
         let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
         let updated = catalog

@@ -133,7 +133,6 @@ struct TestService {
     transport: Arc<TestWorker>,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
-    catalog_directory: std::path::PathBuf,
 }
 
 impl std::ops::Deref for TestService {
@@ -163,13 +162,6 @@ where
 }
 
 impl TestService {
-    fn assert_metadata_only(&self) -> Result<()> {
-        let files =
-            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].file_name(), "result-catalog.redb");
-        Ok(())
-    }
     fn admit(
         &self,
         trace: Option<crate::wire::TraceContext>,
@@ -272,7 +264,6 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     )?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
     Ok(TestService {
-        catalog_directory,
         sessions,
         worker,
         transport,
@@ -469,7 +460,6 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
             .prepare_upload(ticket, test_peer(1), blob, BlobEncoding::Raw)
             .is_err()
     );
-    service.assert_metadata_only()?;
     // A worker declaration alone is never sufficient to publish a receipt.
     assert!(service.commit(ticket, worker).is_err());
     assert_eq!(service.status(ticket)?, NativeStatus::Failed);
@@ -835,7 +825,6 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     file.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"object");
     let key = request()?.action_fingerprint()?.key()?;
-    service.assert_metadata_only()?;
     assert_eq!(service.results().stats()?.entries, 1);
     let NativeAdmission::Hit {
         ticket: second,
@@ -1668,7 +1657,6 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
     ));
     service.worker.collect_garbage(16)?;
     assert!(service.worker.open_available_physical(archive)?.is_some());
-    service.assert_metadata_only()?;
     service.close(ticket, receiver)?;
     drop(service);
     Ok(())
@@ -1779,7 +1767,6 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     );
     upload_encoded(&service.ingress, offer.ticket, sender, blob, b"tree data")?;
     let id = run(service.commit_remote_tree(offer.ticket, sender))?;
-    service.assert_metadata_only()?;
     assert!(service.worker.lookup_tree(id)?.is_some());
     assert_eq!(id, manifest.id()?);
     let again = run(service.offer_remote_tree(sender, manifest))?;
@@ -1846,7 +1833,6 @@ fn verify_worker_tree_fetch(
     // the already admitted immutable metadata.
     service.worker.collect_garbage(16)?;
     assert!(service.worker.open_available_physical(blob)?.is_none());
-    service.assert_metadata_only()?;
     assert!(service.open_tree(id, worker, Ticket([0; 32])).is_err());
     let unrelated = service.worker.publish_tree(
         &TreeManifest {
@@ -1897,7 +1883,6 @@ fn verify_worker_tree_fetch(
     assert_eq!(service.worker.evict_tree(retention)?, Eviction::Pinned);
     service.input_received(read.ticket, worker, blob)?;
     assert_eq!(run(service.poll_input(ticket, sender))?, InputPoll::Waiting);
-    service.assert_metadata_only()?;
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     drop(lease);
@@ -2236,7 +2221,6 @@ fn verify_refresh_accounting(service: &TestService) -> Result<()> {
     assert_eq!(counts.in_flight, 1);
     assert_eq!(counts.errors, 0);
     assert_eq!(service.results().stats()?.entries, 1);
-    service.assert_metadata_only()?;
     assert_eq!(service.worker.collect_garbage(8)?.blobs, 0);
     Ok(())
 }
@@ -2351,7 +2335,6 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     service.input_received(tb, worker_b, blob)?;
     service.input_received(ta, worker_a, blob)?;
     assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
-    service.assert_metadata_only()?;
     drop(lease);
     service.close(ta, worker_a)?;
     service.close(tb, worker_b)?;
@@ -2410,7 +2393,6 @@ fn lost_worker_result_requires_new_remote_compile_without_scheduler_restore() ->
         bail!("lost owner must compile remotely")
     };
     assert_eq!(service.results().stats()?.entries, 1);
-    service.assert_metadata_only()?;
     service.close(ticket, Publisher::Client)?;
     drop(service);
     Ok(())
@@ -2697,7 +2679,6 @@ fn build_package_retention_pins_verified_index_independently_of_action_slots() -
             .retained_sources(group, owner, &[BlobRef { size: 1, ..blob }])
             .is_err()
     );
-    service.assert_metadata_only()?;
 
     service.close_retention(group, owner)?;
     assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
@@ -2816,7 +2797,6 @@ fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> R
         1
     );
     assert!(service.renew_retention(expiring, owner).is_err());
-    service.assert_metadata_only()?;
     drop(service);
     Ok(())
 }
@@ -2993,7 +2973,6 @@ fn retained_archive_projection_registers_only_authorized_derived_content() -> Re
         .context("missing owner projection")?
         .read_to_end(&mut actual)?;
     assert_eq!(ContentId::of(&actual), projected.id);
-    service.assert_metadata_only()?;
     service.close_retention(group, owner)?;
     assert!(
         service

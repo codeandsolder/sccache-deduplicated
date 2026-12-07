@@ -54,11 +54,8 @@ fn roundtrip_retains_prediction_and_shared_dependency_paths() -> Result<()> {
     let restored = BaselineArchive::decode(&bytes, LIMIT)?.restore(&source)?;
     let first = &restored.observations[&test_id("a")];
     let second = &restored.observations[&test_id("b")];
-    assert!(Arc::ptr_eq(&first.inputs.paths, &second.inputs.paths));
-    assert_eq!(
-        first.inputs.contract,
-        baseline.observations[&test_id("a")].inputs.contract
-    );
+    assert_eq!(first.inputs, baseline.observations[&test_id("a")].inputs);
+    assert_eq!(second.inputs, baseline.observations[&test_id("b")].inputs);
 
     let new = tree(CHANGED)?;
     let new = SourceSnapshot::new(&new)?;

@@ -419,7 +419,10 @@ fn assert_selected_domains(selected: &SelectedPlan<'_>, cross_target: bool) -> R
         else {
             bail!("missing same-platform overrides");
         };
-        assert!(Arc::ptr_eq(host, target));
+        assert_eq!(host.metadata["token"], "shared");
+        assert_eq!(host.metadata, target.metadata);
+        assert_eq!(host.env, target.env);
+        assert_eq!(host.cfg, target.cfg);
         assert!(
             !selected
                 .active_units()

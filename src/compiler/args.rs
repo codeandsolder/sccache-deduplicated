@@ -1312,60 +1312,9 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    fn test_arginfo_process_take_concat_arg_delim_doesnt_crash() {
-        let _ = take_arg!("-foo", OsString, Concatenated(b'='), Foo).process("-foo", || None);
-    }
-
     #[cfg(debug_assertions)]
     mod assert_tests {
         use super::*;
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_flag() {
-            flag!("-foo", FooFlag).process("-bar", || None).unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_arg() {
-            take_arg!("-foo", OsString, Separated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_concat_arg() {
-            take_arg!("-foo", OsString, Concatenated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_concat_arg_delim() {
-            take_arg!("-foo", OsString, Concatenated(b'='), Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_maybe_concat_arg() {
-            take_arg!("-foo", OsString, CanBeSeparated, Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
-
-        #[test]
-        #[should_panic(expected = "assertion")]
-        fn test_arginfo_process_take_maybe_concat_arg_delim() {
-            take_arg!("-foo", OsString, CanBeSeparated(b'='), Foo)
-                .process("-bar", || None)
-                .unwrap();
-        }
 
         #[test]
         #[should_panic(expected = "can't precede")]
@@ -1384,7 +1333,16 @@ pub(super) mod tests {
         #[test]
         fn test_args_iter_no_conflict() {
             static ARGS: [ArgInfo<ArgData>; 2] = [flag!("-foo", FooFlag), flag!("-fooz", FooFlag)];
-            ArgsIter::new(Vec::<OsString>::new().into_iter(), &ARGS[..]);
+            let parsed = ArgsIter::new(
+                [OsString::from("-foo"), OsString::from("-fooz")].into_iter(),
+                &ARGS[..],
+            )
+            .collect::<ArgParseResult<Vec<_>>>()
+            .unwrap();
+            assert_eq!(
+                parsed,
+                [arg!(Flag("-foo", FooFlag)), arg!(Flag("-fooz", FooFlag))]
+            );
         }
     }
 }

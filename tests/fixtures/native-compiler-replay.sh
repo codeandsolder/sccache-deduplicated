@@ -34,13 +34,25 @@ run_cached() {
         }
     ' "$report"
 }
+# Catalog attestation changes only compiler input discovery. Replay the
+# same ordinary Rust library and a path-observing proc-macro consumer
+# from the preceding namespace run; repeating the whole C/link matrix
+# would test the same behavior without exercising additional catalog entries.
+if [ "$4" = catalog ]; then
+    unset SCCACHE_RECACHE
+    rm -f build/libprobe.rlib build/probe.d build/consumer
+    run_cached hit "$1" "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link,dep-info --out-dir build probe.rs
+    cmp rust-reference.rlib build/libprobe.rlib >&2
+    test -s build/probe.d
+    run_cached hit "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
+    test "$(build/consumer)" = "$PWD"
+    exit 0
+fi
 "$2" -c probe.c -o build/probe.o -MMD -MF build/probe-c.d
 "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link --out-dir build --remap-path-prefix="$PWD=/sccache/cwd" probe.rs
 cp build/probe.o gcc-reference.o
 cp build/libprobe.rlib rust-reference.rlib
-passes="1 2"
-if [ "$4" != warm ]; then passes="$passes 3 4"; fi
-for i in $passes; do
+for i in 1 2 3 4; do
     expectation=hit
     if [ "$i" = 1 ] && [ "$4" = cold ]; then expectation=worker; fi
     if [ "$i" = 3 ]; then
@@ -70,7 +82,6 @@ for value in 17 42; do
     expectation=any
     case "$4" in
         cold) expectation=worker ;;
-        warm) expectation=hit ;;
     esac
     run_cached "$expectation" "$1" "$3" --crate-name linked --crate-type bin --edition=2024 --emit=link,metadata,dep-info --out-dir build -Cextra-filename=-stage -Cdebuginfo=2 -Csplit-debuginfo=packed -Lnative=. -lstatic=native -Clink-arg=@native.rsp "-Clink-arg=-Wl,--defsym,live_marker=$value" linked.rs
     test "$(build/linked-stage)" = "$value"
@@ -86,7 +97,7 @@ for i in 1 2; do
     rm -f build/testcase-stage build/testcase-stage.d
     expectation=any
     if [ "$4" = cold ]; then expectation=worker; fi
-    if [ "$i" = 2 ] || [ "$4" = warm ]; then expectation=hit; fi
+    if [ "$i" = 2 ]; then expectation=hit; fi
     run_cached "$expectation" "$1" "$3" --crate-name testcase --crate-type lib --test --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage testcase.rs
     build/testcase-stage --quiet
     test ! -e build/testcase-stage.rlink
@@ -97,7 +108,7 @@ for i in 1 2; do
     rm -f build/libidentity-stage.so build/libintermediate.rlib build/consumer
     expectation=any
     if [ "$4" = cold ]; then expectation=worker; fi
-    if [ "$i" = 2 ] || [ "$4" = warm ]; then expectation=hit; fi
+    if [ "$i" = 2 ]; then expectation=hit; fi
     run_cached "$expectation" "$1" "$3" --crate-name identity --crate-type proc-macro --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage identity.rs
     run_cached "$expectation" "$1" "$3" --crate-name intermediate --crate-type rlib --edition=2024 --emit=link,dep-info --extern identity=build/libidentity-stage.so intermediate.rs --out-dir build
     if [ "$i" = 1 ]; then

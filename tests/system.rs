@@ -243,7 +243,7 @@ fn test_basic_output_replay(compiler: &Compiler, tempdir: &Path) {
     compile(OUTPUT);
     let out_file = tempdir.join(OUTPUT);
     let expected = fs::read(&out_file).unwrap();
-    assert!(!expected.is_empty());
+    assert_ne!(expected, [] as [u8; 0]);
     verify_basic_output_stats(name, 0);
 
     fs::remove_file(&out_file).unwrap();
