@@ -3133,7 +3133,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         ));
         let read = worker.open_tree(ticket, id)?;
         verify_pending_prefetch(url, read.ticket, missing)?;
-        let InputPoll::Demand { input, offer } = client.poll_input(ticket)? else {
+        let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
             anyhow::bail!("missing routed origin input");
         };
         assert_eq!(
@@ -3191,7 +3191,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 (owner, JobId(42), Observation::Staged),
             ]
         );
-        assert_eq!(client.poll_input(ticket)?, InputPoll::Complete);
+        assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
         Ok(())

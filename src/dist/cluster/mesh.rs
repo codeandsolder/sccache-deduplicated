@@ -2,7 +2,7 @@
 //! Discovery is only a hint: the authenticated duplex connection is the
 //! authority for visibility. Subscriptions are resumed after reconnect.
 use super::{ClusterRoutes, Route};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sccache_cluster_identity::{PeerCredentials, PeerId, Role};
 use sccache_peer_identity::RouteSet;
 use serde::{Deserialize, Serialize};

@@ -571,6 +571,7 @@ pub struct NativeDispatcher {
     maintenance_stop: CancellationToken,
     maintenance_task: tokio::task::JoinHandle<()>,
     placement_task: tokio::task::JoinHandle<()>,
+    completion_stop: CancellationToken,
     completion_task: tokio::task::JoinHandle<()>,
 }
 
@@ -689,13 +690,15 @@ impl NativeDispatcher {
         let maintenance_stop = CancellationToken::new();
         let maintenance_task = spawn_maintenance(runtime, &shared, maintenance_stop.clone());
         let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
-        let completion_task = spawn_completion_reporter(runtime, &shared, maintenance_stop.clone());
+        let completion_stop = CancellationToken::new();
+        let completion_task = spawn_completion_reporter(runtime, &shared, completion_stop.clone());
         Ok(Self {
             shared,
             compute,
             maintenance_stop,
             maintenance_task,
             placement_task,
+            completion_stop,
             completion_task,
         })
     }
@@ -950,6 +953,7 @@ impl Drop for NativeDispatcher {
         // owners when the dispatcher releases it.
         join_async_stage(&mut self.placement_task);
         join_async_stage(&mut self.maintenance_task);
+        self.completion_stop.cancel();
         join_async_stage(&mut self.completion_task);
     }
 }

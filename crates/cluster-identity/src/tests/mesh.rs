@@ -65,9 +65,7 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
     let link = client.mesh_link().await?;
     let another = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
     assert!(Arc::ptr_eq(&link, &another.mesh_link().await?));
-    let remote = b_mesh
-        .find(a.id()?, Role::Worker, endpoint.address.ip(), None)
-        .context("missing reverse link on accepting endpoint")?;
+    let remote = await_link(&b_mesh, a.id()?).await?;
     let (a_reply, b_reply) =
         tokio::try_join!(link.call(7, vec![1, 2, 3]), remote.call(7, vec![4, 5, 6]))?;
     assert_eq!(a_reply, [1, 2, 3]);
@@ -89,8 +87,8 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
             link.info().remote.local_path.local
         );
         assert_eq!(a_mesh.links().len(), 2);
-        assert_eq!(b_mesh.links().len(), 2);
         assert_eq!(second.call(7, vec![8]).await?, [8]);
+        assert_eq!(b_mesh.links().len(), 2);
     }
     // Established channels are not a way to bypass revocation.
     endpoint.permitted.store(false, Ordering::Release);
@@ -99,6 +97,45 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
             .await?
             .is_err()
     );
+    Ok(())
+}
+
+async fn await_link(mesh: &crate::mesh::Mesh, peer: PeerId) -> Result<Arc<crate::mesh::Link>> {
+    let mut revision = mesh.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(link) = mesh.best_link(peer, Role::Worker) {
+                return Ok(link);
+            }
+            revision.changed().await?;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a_endpoint = Endpoint::start(&a).await?;
+    let b_endpoint = Endpoint::start(&b).await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let to_b = ClusterHttpClient::new(&a, b.id()?, Role::Worker, b_endpoint.address)?;
+    let to_a = ClusterHttpClient::new(&b, a.id()?, Role::Worker, a_endpoint.address)?;
+    let _ = tokio::try_join!(to_b.mesh_link(), to_a.mesh_link())?;
+    let from_a = await_link(&a_mesh, b.id()?).await?;
+    let from_b = await_link(&b_mesh, a.id()?).await?;
+    assert_eq!(a_mesh.links().len(), 1);
+    assert_eq!(b_mesh.links().len(), 1);
+    assert_eq!(from_a.info().initiated_by, from_b.info().initiated_by);
+    let (a_reply, b_reply) = tokio::try_join!(from_a.call(7, vec![3]), from_b.call(7, vec![4]))?;
+    assert_eq!(a_reply, [3]);
+    assert_eq!(b_reply, [4]);
     Ok(())
 }
 

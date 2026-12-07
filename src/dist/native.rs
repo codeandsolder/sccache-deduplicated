@@ -391,7 +391,8 @@ impl NativeCacheClient {
         self.control("poll_input", &ticket)
     }
 
-    pub(super) async fn watch_input(
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn watch_input(
         &self,
         ticket: Ticket,
         deadline: transport::RequestDeadline,
@@ -405,6 +406,17 @@ impl NativeCacheClient {
             deadline,
         )
         .await
+    }
+
+    #[cfg(all(
+        test,
+        feature = "dist-server",
+        feature = "dist-client",
+        target_os = "linux"
+    ))]
+    pub(super) fn wait_input_for_test(&self, ticket: Ticket) -> Result<InputPoll> {
+        let deadline = transport::RequestDeadline::new(self.timeout)?;
+        crate::http_client::io_runtime()?.block_on(self.watch_input(ticket, deadline))
     }
 
     #[cfg(all(test, feature = "dist-server"))]
