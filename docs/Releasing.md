@@ -75,48 +75,73 @@ rollout-epoch checks, and rollback policy.
 
 ## Combined node activation
 
-First publish and install a release containing `node-config-v1`,
-`node-compiler-cgroup-v1`, `node-ready-notify-v1`, and `node-storage-plan-v1` under the existing
-split units, following normal release qualification and rollout.
-The process-topology change itself is a same-release transaction: it does
-not change the wire protocol, scheduler service, cache epoch or stored
-content. Use the host tooling from the same reviewed release checkout.
+First publish and install a qualified release containing
+`node-config-v1`, `node-compiler-cgroup-v1`, `node-ready-notify-v1`,
+`node-storage-plan-v1` and `node-reclaim-worker-mounts-v1` under the split
+units on all fleet participants. Install the matching generation-aware
+updater, coordinator and topology helpers as described in the
+[host provisioning instructions](../contrib/codeandsolder/README.md#generation-aware-update-provisioning).
+All roles use the same executable; the scheduler remains an independent
+service.
 
-On a host with both roles, run as root after coordinating a fleet-wide
-build-lifetime drain (tracked in #1034; do not activate while incomplete):
+The topology conversion is a **same-release fleet transaction**. It does
+not replace the binary, restart the scheduler, change the wire protocol
+or change the cache epoch. Review each dual-role host's plan as root:
 
 ```sh
-contrib/codeandsolder/fleet/activate-node plan RELEASE_SHA jan
-contrib/codeandsolder/fleet/activate-node apply RELEASE_SHA jan
+/usr/local/libexec/fleet/activate-node plan RELEASE_SHA submission
 ```
 
-Replace `RELEASE_SHA` with the full installed, qualified source SHA and
-`jan` with an authorized non-root submission user. If the role trace
-configurations differ, supply a fourth argument (`submission` or `worker`)
-to choose the shared trace configuration. The plan checks the installed
-receipt, binary, running process hashes, and composition without altering
-services. The apply transaction holds the update lock and fleet admission
-guard, disables the separate worker and its watchdog, installs the
-composed configuration, node service override and node-aware updater,
-then starts the combined unit. A successful worker/miss and byte-identical
-cache/hit from the existing managed endpoint are required before admission
-reopens. The node uses a separate delegated compiler cgroup and explicit
-systemd readiness notification.
+Replace `RELEASE_SHA` with the exact installed source SHA. Choose
+`submission` or `worker` explicitly to select the shared trace settings.
+Set `NODE_TRACE_SOURCE=submission` (or `worker`) in the root-owned
+`/etc/sccache/release-update.conf` only on the dual-role hosts to convert.
+With the complete fleet inventory configured, execute on the coordinator:
 
-The old role files remain untouched. If any step fails, the transaction
-restores the old updater and split services, including their enablement
-and watchdog state. Failed rollback leaves admission closed and prints
-the snapshot location. Successful transaction evidence is retained under
-`/var/lib/sccache-managed-rollout/node-daemon.*`.
+```sh
+/usr/local/libexec/sccache-fleet-update /etc/sccache/fleet-update.conf --tag sccache-ci-RELEASE_SHA
+```
+
+All build origins close the same generation before any selected host
+changes its services. Managed attempts are interrupted and automatically
+resumed after the durable commit or abort decision. The coordinator
+retains admission ownership; never independently invoke the topology
+mutation phases. During preparation the helper checks release receipts,
+running executable hashes, unit commands and composition. During activation
+it retires the standalone worker and watchdog, installs the composed
+configuration and unit overrides, and verifies readiness of the combined
+node. Compiler subprocesses have their own delegated cgroup.
+
+If activation fails, the transaction reverses the topology and restores
+the original services and enablement. If the controller disappears, rerun
+the fleet coordinator; it resolves the original journal and decision
+rather than choosing a new release. Failed recovery leaves admission closed.
+The original role files remain untouched. Evidence is retained under
+`/var/lib/sccache-autoupdate/backups/node-topology.*/topology`.
+
+After the committed generation reopens, qualify each converted host as root:
+
+```sh
+/usr/local/libexec/fleet/activate-node smoke SNAPSHOT TRANSACTION_UUID jan
+```
+
+Use the topology snapshot path printed by the participant, its recorded
+transaction UUID, and an authorized non-root submission user. This
+diagnostic checks a distributed cache miss, a byte-identical cache hit,
+output ownership and mode, and unchanged node PID and generation. A
+failed diagnostic is an operational failure, not authorization to reverse
+an already committed fleet transaction.
 
 For a non-root worker, the native storage plan reads the actual role
 configurations and rejects overlaps with protected scheduler and submission
 paths, including bind mounts. After stopping the worker, activation repeats
-the plan, checks for nested mounts, unexpected inode owners, external hard
-links and set-ID files, and transfers only dedicated worker directories.
-Rollback reverses ownership before restoring the original worker. Review
-the printed plan; neither scheduler ownership nor stored bytes change.
-Submission-only hosts do not require this dual-role migration.
+the plan and detaches only abandoned native CAS FUSE views under the
+exclusive store lock. It checks for remaining nested mounts, unexpected inode
+owners, external hard links and set-ID files, and transfers only dedicated
+worker directories. Rollback reverses ownership before restoring the
+original worker. Neither scheduler ownership nor stored bytes change.
+Submission-only hosts participate in the generation transaction but do not
+require dual-role migration.
 
 ## Native performance contracts
 

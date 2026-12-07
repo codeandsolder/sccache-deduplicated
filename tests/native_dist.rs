@@ -5613,14 +5613,18 @@ fn native_inline_assembler_literal_file_dependencies(
         cwd.join("literal.c"),
         br#"
 #define PART "." "incbin " "\"payload.bin\""
-asm(".section .rodata\n" PART "\n.text");
+#define ASSEMBLE(template) asm(template)
+#define UNUSED ASSEMBLE(".incbin \"missing.bin\"")
+ASSEMBLE(".section .rodata\n" PART "\n.text");
 int value;
 "#,
     )?;
     fs::write(
         cwd.join("literal.cc"),
         br#"
-asm(R"raw(.section .rodata
+#define ASSEMBLE(template) asm(template)
+#define UNUSED ASSEMBLE(".incbin \"missing.bin\"")
+ASSEMBLE(R"raw(.section .rodata
 .incbin "payload.bin"
 .text)raw");
 int value;
@@ -5634,7 +5638,7 @@ int value;
             for verbose in [false, true] {
                 let mut args = vec!["-c", source, "-o", "literal.o"];
                 if verbose {
-                    args.push("-v");
+                    args.extend(["-v", "-g3"]);
                 }
                 verify_inline_payload(fixture, compiler, &args)?;
             }
@@ -6851,7 +6855,29 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     let cwd = fixture.cwd;
     fs::write(cwd.join("query-header.h"), b"#define VALUE 23\n")?;
     let depfile = cwd.join("query.d");
+    let before = fixture.service.stats()?;
     for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for args in [
+            &["-V"][..],
+            &["-qversion"],
+            &["-version"],
+            &["--version"],
+            &["-v"],
+            &["-qversion", "-m32"],
+            &["-m64", "-version"],
+        ] {
+            let expected = Command::new(compiler)
+                .env("LC_ALL", "C")
+                .args(args)
+                .current_dir(cwd)
+                .output()?;
+            let actual = fixture.run_raw(compiler, args, None, |command| {
+                command.env("LC_ALL", "C");
+            })?;
+            assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
+            assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");
+            assert_eq!(actual.stderr, expected.stderr, "{compiler:?} {args:?}");
+        }
         for args in [
             &["-Wpacked", "-Wpedantic", "-E", "-x", "c", "-"][..],
             &["-Wp,-MMD,query.d", "-E", "-x", "c", "-"],
@@ -6919,6 +6945,11 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
             }
         }
     }
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_errors, before.dist_errors);
+    assert_eq!(after.cache_errors.all(), before.cache_errors.all());
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all());
     Ok(())
 }
 
