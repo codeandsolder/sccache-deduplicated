@@ -31,6 +31,7 @@ node_has_worker=0
 # An explicit desired topology in the root-owned host settings. Migration
 # uses the already-installed qualified release, never an independent update.
 NODE_TRACE_SOURCE=
+NODE_COMPILER_CGROUP=cpu-io
 node_topology_helper="$(dirname -- "$(realpath -- "$0")")/fleet/activate-node"
 dashboard_ready() {
     (( dashboard_required == 0 )) && return 0
@@ -66,7 +67,7 @@ if [[ -e "$host_settings" ]]; then
     while IFS='=' read -r key value || [[ -n "$key" ]]; do
         case "$key" in
             ''|'#'*) continue ;;
-            REPO|TAG_PREFIX|STATE_DIR|CACHE_DIR|LIVE|LOCAL_SERVICE|ROOT_LOCAL_SERVICE|NATIVE_ROOT_SERVICE|OPENWRT_ROOT_SERVICE|STRICT_LOCAL_SERVICE|DIST_SERVICE|SCHEDULER_SERVICE|SCHEDULER_PROXY_SOCKET|SCHEDULER_PROXY_SERVICE|DRAIN|CLIENT_UDS|CLIENT_PORT|ROOT_CLIENT_PORT|NATIVE_ROOT_PORT|OPENWRT_ROOT_PORT|STRICT_LOCAL_PORT|LOCK|NATIVE_BUNDLE_ROOT|EXPECTED_RUST_TOOLCHAIN|EXPECTED_ROLLOUT_EPOCH|SMOKE_RUSTC|VERIFY_DIST_SMOKE|REQUIRED_CAPABILITIES|VERIFY_METRICS|METRICS_QUERY_URL|METRICS_VERIFY_SECONDS|NODE_TRACE_SOURCE)
+            REPO|TAG_PREFIX|STATE_DIR|CACHE_DIR|LIVE|LOCAL_SERVICE|ROOT_LOCAL_SERVICE|NATIVE_ROOT_SERVICE|OPENWRT_ROOT_SERVICE|STRICT_LOCAL_SERVICE|DIST_SERVICE|SCHEDULER_SERVICE|SCHEDULER_PROXY_SOCKET|SCHEDULER_PROXY_SERVICE|DRAIN|CLIENT_UDS|CLIENT_PORT|ROOT_CLIENT_PORT|NATIVE_ROOT_PORT|OPENWRT_ROOT_PORT|STRICT_LOCAL_PORT|LOCK|NATIVE_BUNDLE_ROOT|EXPECTED_RUST_TOOLCHAIN|EXPECTED_ROLLOUT_EPOCH|SMOKE_RUSTC|VERIFY_DIST_SMOKE|REQUIRED_CAPABILITIES|VERIFY_METRICS|METRICS_QUERY_URL|METRICS_VERIFY_SECONDS|NODE_TRACE_SOURCE|NODE_COMPILER_CGROUP)
                 printf -v "$key" '%s' "$value"
                 ;;
             *) printf 'sccache-release-update: unknown host setting %s\n' "$key" >&2; exit 78 ;;
@@ -77,6 +78,11 @@ fi
 
 [[ -z "$NODE_TRACE_SOURCE" || "$NODE_TRACE_SOURCE" == submission || "$NODE_TRACE_SOURCE" == worker ]] || {
     echo 'sccache-release-update: NODE_TRACE_SOURCE must be submission or worker' >&2
+    exit 78
+}
+
+[[ "$NODE_COMPILER_CGROUP" == cpu || "$NODE_COMPILER_CGROUP" == cpu-io ]] || {
+    echo 'sccache-release-update: NODE_COMPILER_CGROUP must be cpu or cpu-io' >&2
     exit 78
 }
 
@@ -944,7 +950,7 @@ print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 local_exec_start="$(systemctl show -p ExecStart --value "$LOCAL_SERVICE" 2>/dev/null || true)"
 if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     node_mode=1
-    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1; do
+    for capability in node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1; do
         [[ ",$candidate_capabilities," == *",$capability,"* ]] || {
             echo "sccache-release-update: candidate lacks managed node support: $capability" >&2
             exit 1
@@ -1002,7 +1008,7 @@ activate_node_topology() {
     install -d -m 0700 "$STATE_DIR/backups"
     snapshot=$(mktemp -d "$STATE_DIR/backups/node-topology.XXXXXXXX")
     install -d -m 0700 "$snapshot/topology"
-    if ! "$node_topology_helper" prepare "$snapshot/topology" "$source_sha" "$NODE_TRACE_SOURCE" >&2; then
+    if ! "$node_topology_helper" prepare "$snapshot/topology" "$source_sha" "$NODE_TRACE_SOURCE" "$NODE_COMPILER_CGROUP" >&2; then
         rm -rf -- "$snapshot"
         return 1
     fi

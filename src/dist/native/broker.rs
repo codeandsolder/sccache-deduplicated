@@ -29,8 +29,8 @@ use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
-        PhysicalDiagnosticsRequired, PreparedResult, StagedResult, failed_output, prepare_result,
-        requires_physical_diagnostics, valid_result_batch, validate_manifest, verify_destinations,
+        PreparedResult, StagedResult, failed_output, prepare_result, valid_result_batch,
+        validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -116,7 +116,6 @@ impl NativeNamespacePolicy {
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
-            exact_diagnostics: false,
         }
     }
 
@@ -364,7 +363,6 @@ fn serve_result_bytes(
 pub struct ActionSubmission {
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
-    pub exact_diagnostics: bool,
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -380,16 +378,12 @@ pub async fn run_action(
     let ActionSubmission {
         spec,
         mode,
-        exact_diagnostics,
         inputs,
         destinations,
         retained,
         native_descriptors,
     } = submission;
-    let build_policy = NativeBuildPolicy {
-        exact_diagnostics,
-        ..policy.build_policy(mode)
-    };
+    let build_policy = policy.build_policy(mode);
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -419,9 +413,7 @@ pub async fn run_action(
                 &destinations,
                 retained,
             );
-            let completed = result
-                .as_ref()
-                .map_or_else(anyhow::Error::is::<PhysicalDiagnosticsRequired>, |_| true);
+            let completed = result.is_ok();
             let request = if completed {
                 TransferRequest::NativeEnd
             } else {
@@ -486,14 +478,6 @@ fn run_inner(
         };
         match event {
             Event::Ready { source, manifest } => {
-                if requires_physical_diagnostics(spec, build_policy, source, &manifest) {
-                    send(stream, &ResultRequest::Finish, limit)?;
-                    ensure!(
-                        matches!(receive(stream, limit)?, Event::Done),
-                        "unexpected declined semantic receipt response"
-                    );
-                    return Err(PhysicalDiagnosticsRequired.into());
-                }
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
                 let (prepared, _) = prepare_result(
                     spec,
