@@ -552,10 +552,15 @@ Compiler pool threads and their subprocesses inherit the configured scheduling
 attributes; the async submission and transport threads remain at normal
 priority. The optional compiler cgroup confines subprocesses to a sibling
 resource domain using systemd `Delegate=cpu io` and
-`DelegateSubgroup=sccache-daemon`. It must be explicitly configured.
-Its weights are relative to the daemon subgroup under the shared service,
+`DelegateSubgroup=sccache-daemon`. Omit the `io` weight and use
+`Delegate=cpu` for CPU-only isolation. On kernels offering both generic
+`io.weight` and BFQ's `io.bfq.weight`, the requested relative weight
+is set on both; effective I/O enforcement depends on the active block
+scheduler or cost model. A requested I/O weight is never silently ignored.
+The weights are relative to the daemon subgroup under the shared service,
 not identical to the former separate top-level worker slice. The service
-fails startup if the requested controllers or permissions are missing.
+fails startup if the requested controllers, weight interfaces or permissions
+are missing.
 For `Type=notify` units the node sends READY only after the submission
 listener is prepared and its worker receives an accepted scheduler heartbeat.
 
