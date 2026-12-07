@@ -34,6 +34,8 @@ type AsyncResponseStream =
 pub(super) type AsyncResponseReader =
     tokio_util::io::StreamReader<AsyncResponseStream, bytes::Bytes>;
 
+pub(in crate::dist) mod mesh;
+
 type Current = dyn Fn() -> Result<Arc<TlsCredentials>> + Send + Sync;
 
 /// Total interface traffic and learned directional path overlap on this host.

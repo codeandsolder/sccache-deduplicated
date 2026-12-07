@@ -1734,6 +1734,19 @@ mod server {
                 "scheduler-dashboard feature is disabled"
             );
 
+            let roster = crate::dist::cluster::mesh::Roster::new(
+                scheduler_id,
+                crate::dist::cluster_routes::advertise(
+                    native_endpoint.0,
+                    native_endpoint.1,
+                    native_endpoint.2.as_ref(),
+                ),
+            );
+            let _roster_registration = roster.register(tls.mesh())?;
+            let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
+                Arc::clone(&requester.routes),
+                roster.subscribe(),
+            )?;
             let registry = Arc::clone(&enrollment);
             let server = Listener::from_socket(
                 match control_socket {
@@ -2318,9 +2331,20 @@ mod server {
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
-                routes: ClusterRoutes::for_peer(Arc::clone(&peer)),
+                routes: Arc::new(ClusterRoutes::for_peer(Arc::clone(&peer))),
                 peer: Arc::clone(&peer),
             });
+            let mesh_routes = Arc::clone(&requester.routes);
+            let mesh_peer = Arc::clone(&peer);
+            let mesh_advertised = advertised_routes.clone();
+            let membership =
+                crate::dist::cluster::mesh::worker(mesh_routes, mesh_peer, move || {
+                    crate::dist::cluster_routes::advertise(
+                        public_addr,
+                        bind_address,
+                        mesh_advertised.as_ref(),
+                    )
+                });
             let heartbeat_requester = Arc::clone(&requester);
             let heartbeat_tls = Arc::clone(&tls);
             let revocations = Arc::new(cluster_http::Revocations::default());
@@ -2489,6 +2513,7 @@ mod server {
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = heartbeat => Err(anyhow!("worker heartbeat terminated")),
+                    result = membership => result,
                 }
             });
             Ok(WorkerService {
@@ -2503,7 +2528,7 @@ mod server {
     }
 
     struct ServerRequester {
-        routes: ClusterRoutes,
+        routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
     }
 

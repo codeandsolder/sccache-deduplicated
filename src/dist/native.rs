@@ -214,6 +214,7 @@ enum Role {
 pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+    _membership: Option<std::sync::Arc<crate::dist::cluster::mesh::Membership>>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     role: Role,
@@ -240,11 +241,23 @@ impl NativeCacheClient {
             metadata_limit > 0 && metadata_limit < u64::MAX && !timeout.is_zero(),
             "invalid native client bounds"
         );
+        let routes = std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
+            std::sync::Arc::clone(&peer),
+        ));
+        let membership = if peer.role() == sccache_cluster_identity::Role::Client {
+            Some(std::sync::Arc::new(
+                crate::dist::cluster::mesh::Membership::client(
+                    std::sync::Arc::clone(&routes),
+                    std::sync::Arc::clone(&peer),
+                )?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
-            routes: std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
-                std::sync::Arc::clone(&peer),
-            )),
+            routes,
             peer,
+            _membership: membership,
             address,
             candidates: std::sync::Arc::default(),
             role: Role::Client,
