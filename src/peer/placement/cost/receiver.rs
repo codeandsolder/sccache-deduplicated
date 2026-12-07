@@ -7,6 +7,7 @@ use sccache::{
 };
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -30,7 +31,7 @@ impl Sample {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DeliveryHistory {
     pub(super) samples: BTreeMap<Key, Sample>,
 }
@@ -93,7 +94,7 @@ impl DeliveryHistory {
 
 impl CostBook {
     pub(crate) fn observe_delivery(&mut self, receipt: DeliveryReceipt, now: Instant) {
-        if self.receivers.observe(receipt, now) {
+        if Arc::make_mut(&mut self.receivers).observe(receipt, now) {
             self.revision = self.revision.wrapping_add(1);
         }
     }

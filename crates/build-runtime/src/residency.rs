@@ -3,10 +3,11 @@
 
 use crate::ContentId;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobResidency {
-    bits: Vec<u8>,
+    bits: Arc<[u8]>,
 }
 
 impl BlobResidency {
@@ -20,7 +21,7 @@ impl BlobResidency {
             .ok()?
             .max(64);
         (bytes <= Self::MAX_BYTES).then(|| Self {
-            bits: vec![0; bytes],
+            bits: vec![0; bytes].into(),
         })
     }
 
@@ -41,8 +42,10 @@ impl BlobResidency {
 
     pub fn insert(&mut self, id: ContentId) {
         if self.valid() {
-            for position in self.positions(id) {
-                self.bits[position / 8] |= 1 << (position % 8);
+            let positions = self.positions(id);
+            let bits = Arc::make_mut(&mut self.bits);
+            for position in positions {
+                bits[position / 8] |= 1 << (position % 8);
             }
         }
     }
@@ -60,6 +63,22 @@ impl BlobResidency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_preserves_advertised_membership_after_live_mutation() -> anyhow::Result<()> {
+        let first = ContentId::of(b"first");
+        let second = ContentId::of(b"second");
+        let mut inventory = BlobResidency::for_count(100).unwrap();
+        inventory.insert(first);
+        let snapshot = inventory.clone();
+        inventory.insert(second);
+        assert!(snapshot.may_contain(first));
+        assert!(!snapshot.may_contain(second));
+        assert!(inventory.may_contain(second));
+        let decoded: BlobResidency = bincode::deserialize(&bincode::serialize(&snapshot)?)?;
+        assert_eq!(decoded, snapshot);
+        Ok(())
+    }
 
     #[test]
     fn bounded_snapshot_has_no_false_negatives_and_low_false_positive_rate() {

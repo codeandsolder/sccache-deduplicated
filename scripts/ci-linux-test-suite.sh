@@ -32,6 +32,7 @@ case "$tier" in
     # installed on the routine runner. Keep other ignored tests release-only.
     smoke_cases=(
       compiler::c::direct_native_target_preserves_caller_macros
+      compiler::c::reachable_stage_tests::clang_cl_packages_selected_llvm_driver_and_builtin_headers
       compiler::c::reachable_stage_tests::gcc_execution_inventory_follows_actual_compilation_stages
       compiler::c_toolchain::tests::custom_shared_library_selection_survives_search_reconstruction
       compiler::c_toolchain::tests::loader_search_respects_independent_consumer_path_observations
@@ -41,6 +42,7 @@ case "$tier" in
       compiler::dynamic_dependencies::tests::loader_uses_embedded_interpreter_and_relative_needed_path
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
+      compiler::native::link_inputs::compile::tests::universal_driver_discovers_both_architecture_headers
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries

@@ -802,7 +802,7 @@ pub trait ServerOutgoing: Send + Sync {
 
 // Trait to handle the creation and verification of job authorization tokens
 #[cfg(feature = "dist-server")]
-pub trait JobAuthorizer: Send {
+pub trait JobAuthorizer: Send + Sync {
     /// # Errors
     /// The job capability could not be signed.
     fn generate_token(&self, job_id: JobId) -> Result<String>;

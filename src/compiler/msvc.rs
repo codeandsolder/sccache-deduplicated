@@ -62,9 +62,26 @@ impl CCompilerImpl for Msvc {
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, self.is_clang)
+        match effective_arguments(arguments, env_vars) {
+            Ok(arguments) => parse_arguments(&arguments, cwd, self.is_clang),
+            Err(reason) => CompilerArguments::CannotCache(reason, None),
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn clang_cl_includes_prefix(&self) -> Option<&str> {
+        self.is_clang.then_some(&self.includes_prefix)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_toolchain_kind(&self) -> CCompilerKind {
+        if self.is_clang {
+            CCompilerKind::Clang
+        } else {
+            CCompilerKind::Msvc
+        }
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -226,13 +243,17 @@ ArgData! {
     DirectClangProfileUse(PathBuf),
     CInput(PathBuf), // /Tc
     CxxInput(PathBuf), // /Tp
+    ClangModuleFile(OsString),
+    ClangModuleOutput(OsString),
+    ClangLanguage(OsString),
 }
 
 use self::ArgData::{
-    CInput, Clang, CxxInput, DebugInfo, DepFile, DirectClangProfileUse, DoCompilation,
-    ExternalIncludePath, ExtraHashFile, Ignore, IgnoreWithSuffix, Output, PassThrough,
-    PassThroughWithPath, PassThroughWithSuffix, PreprocessorArgument, PreprocessorArgumentPath,
-    ProgramDatabase, ShowIncludes, SuppressCompilation, TooHard, TooHardFlag, TooHardPath, XClang,
+    CInput, Clang, ClangLanguage, ClangModuleFile, ClangModuleOutput, CxxInput, DebugInfo, DepFile,
+    DirectClangProfileUse, DoCompilation, ExternalIncludePath, ExtraHashFile, Ignore,
+    IgnoreWithSuffix, Output, PassThrough, PassThroughWithPath, PassThroughWithSuffix,
+    PreprocessorArgument, PreprocessorArgumentPath, ProgramDatabase, ShowIncludes,
+    SuppressCompilation, TooHard, TooHardFlag, TooHardPath, XClang,
 };
 
 macro_rules! msvc_args {
@@ -434,6 +455,8 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("fastfail", PassThrough),
     msvc_take_arg!("favor:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("feature:", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("fmodule-file", OsString, Concatenated(b'='), ClangModuleFile),
+    msvc_take_arg!("fmodule-output", OsString, Concatenated, ClangModuleOutput),
     msvc_flag!("fno-sanitize-address-asan-compat-lib", PassThrough),
     msvc_flag!("fno-sanitize-address-vcasan-lib", PassThrough),
     msvc_take_arg!("fno-sanitize-coverage", OsString, Concatenated(b'='), PassThroughWithSuffix),
@@ -510,6 +533,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("we", OsString, Concatenated, PassThroughWithSuffix),
     msvc_take_arg!("winsysroot", PathBuf, CanBeSeparated, PassThroughWithPath),
     msvc_take_arg!("wo", OsString, Concatenated, PassThroughWithSuffix),
+    msvc_take_arg!("x", OsString, CanBeSeparated, ClangLanguage),
     take_arg!("@", PathBuf, Concatenated, TooHardPath),
 ]);
 
@@ -528,6 +552,55 @@ fn dash_clang_append(arg: OsString, args: &mut Vec<OsString>) {
     args.push(a);
 }
 
+fn cl_environment_matches(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
+pub(super) fn cl_environment_name(key: &OsStr) -> bool {
+    cl_environment_matches(key, "CL") || cl_environment_matches(key, "_CL_")
+}
+
+fn cl_environment_arguments(
+    environment: &[(OsString, OsString)],
+    name: &str,
+) -> std::result::Result<Vec<OsString>, &'static str> {
+    let Some((_, value)) = environment
+        .iter()
+        .rev()
+        .find(|(key, _)| cl_environment_matches(key, name))
+    else {
+        return Ok(Vec::new());
+    };
+    let value = value
+        .to_str()
+        .ok_or("invalid CL or _CL_ environment encoding")?;
+    // The driver accepts the first '#' in each environment token as '='.
+    // The same substitution must not be applied to explicit argv or @files.
+    Ok(SplitMsvcResponseFileArgs {
+        file_content: value,
+    }
+    .map(|token| OsString::from(token.replacen('#', "=", 1)))
+    .collect())
+}
+
+fn effective_arguments<'a>(
+    arguments: &'a [OsString],
+    environment: &[(OsString, OsString)],
+) -> std::result::Result<std::borrow::Cow<'a, [OsString]>, &'static str> {
+    let mut prefix = cl_environment_arguments(environment, "CL")?;
+    let suffix = cl_environment_arguments(environment, "_CL_")?;
+    if prefix.is_empty() && suffix.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(arguments));
+    }
+    prefix.extend_from_slice(arguments);
+    prefix.extend(suffix);
+    Ok(std::borrow::Cow::Owned(prefix))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass argument parser keeps interdependent flag state and ordering visible; splitting would require a state bag threaded through helpers"
@@ -540,6 +613,8 @@ pub fn parse_arguments(
     let mut output_arg = None;
     let mut input_arg = None;
     let mut explicit_language = None;
+    let mut clang_language = None;
+    let mut module_output = None;
     let mut double_dash_input = false;
     let mut common_args = vec![];
     let mut unhashed_args = vec![];
@@ -618,6 +693,42 @@ pub fn parse_arguments(
             Some(DirectClangProfileUse(_)) => {
                 cannot_cache!(arg.flag_str().unwrap_or("profile-use"))
             }
+            Some(ClangLanguage(value)) if is_clang => {
+                if input_arg.is_some() {
+                    continue;
+                }
+                clang_language = match value.to_str() {
+                    Some("c") => Some(Language::C),
+                    Some("c++") => Some(Language::Cxx),
+                    Some("c++-module") => Some(Language::CxxModule),
+                    _ => cannot_cache!("-x"),
+                };
+            }
+            Some(ClangModuleFile(value)) if is_clang && !value.is_empty() => {
+                let path = gcc::clang_module_file_path(cwd, value);
+                if path == cwd {
+                    cannot_cache!("-fmodule-file");
+                }
+                extra_hash_files.push(path);
+            }
+            Some(ClangModuleOutput(value)) if is_clang => {
+                module_output = if value.is_empty() {
+                    None
+                } else if let Some(path) = value.split_prefix("=") {
+                    if path.is_empty() {
+                        cannot_cache!("-fmodule-output");
+                    }
+                    Some(PathBuf::from(path))
+                } else {
+                    cannot_cache!("-fmodule-output");
+                };
+            }
+            Some(ClangLanguage(_) | ClangModuleFile(_) | ClangModuleOutput(_)) => {
+                cannot_cache!(
+                    arg.flag_str()
+                        .unwrap_or("unsupported clang-cl module option")
+                );
+            }
             Some(CInput(path) | CxxInput(path)) => {
                 if path.as_os_str().is_empty() {
                     cannot_cache!("no input file");
@@ -657,6 +768,9 @@ pub fn parse_arguments(
             Some(
                 ProgramDatabase(_)
                 | DirectClangProfileUse(_)
+                | ClangLanguage(_)
+                | ClangModuleFile(_)
+                | ClangModuleOutput(_)
                 | DebugInfo
                 | PassThrough
                 | PassThroughWithPath(_)
@@ -722,21 +836,9 @@ pub fn parse_arguments(
                 // Eagerly bail if it looks like we need to do more complicated work
                 let args = match arg.get_data() {
                     Some(
-                        SplitDwarf
-                        | TestCoverage
-                        | Coverage
-                        | DoCompilation
-                        | StdinInput
-                        | Language(_)
-                        | Output(_)
-                        | TooHardFlag
-                        | XClang(_)
-                        | ClangModuleOutput(_)
-                        | ExtraHashFileClangModuleFile(_)
-                        | ModuleOnlyFlag
-                        | IntegratedAs
-                        | NoIntegratedAs
-                        | TooHard(_),
+                        SplitDwarf | TestCoverage | Coverage | DoCompilation | StdinInput
+                        | Language(_) | Output(_) | TooHardFlag | XClang(_) | ClangModuleOutput(_)
+                        | ModuleOnlyFlag | IntegratedAs | NoIntegratedAs | TooHard(_),
                     ) => cannot_cache!(
                         arg.flag_str()
                             .unwrap_or("Can't handle complex arguments through clang",)
@@ -776,6 +878,14 @@ pub fn parse_arguments(
                         extra_hash_files.push(cwd.join(path));
                         &mut common_args
                     }
+                    Some(ExtraHashFileClangModuleFile(value)) => {
+                        let path = gcc::clang_module_file_path(cwd, value);
+                        if value.is_empty() || path == cwd {
+                            cannot_cache!("-fmodule-file");
+                        }
+                        extra_hash_files.push(path);
+                        &mut common_args
+                    }
                     Some(
                         PreprocessorArgumentFlag
                         | PreprocessorArgument(_)
@@ -808,8 +918,14 @@ pub fn parse_arguments(
             format!("{:?}", multiple_input_files)
         );
     }
+    if explicit_language.is_some() && clang_language.is_some() {
+        cannot_cache!("conflicting clang-cl and MSVC input language selectors");
+    }
     let (input, language) = match input_arg {
-        Some(i) => match explicit_language.or_else(|| Language::from_file_name(Path::new(&i))) {
+        Some(i) => match explicit_language
+            .or(clang_language)
+            .or_else(|| Language::from_file_name(Path::new(&i)))
+        {
             Some(l) => (i, l),
             None => cannot_cache!("unknown source language"),
         },
@@ -823,7 +939,12 @@ pub fn parse_arguments(
             outputs.insert(
                 "obj",
                 ArtifactDescriptor {
-                    path: Path::new(&input).with_extension("obj"),
+                    path: if is_clang {
+                        Path::new(Path::new(&input).file_name().unwrap_or(input.as_os_str()))
+                            .with_extension("obj")
+                    } else {
+                        Path::new(&input).with_extension("obj")
+                    },
                     optional: false,
                 },
             );
@@ -863,6 +984,23 @@ pub fn parse_arguments(
                 );
             }
         }
+    }
+    if language == Language::CxxModule {
+        if !is_clang {
+            cannot_cache!("MSVC IFC module output");
+        }
+        let Some(name) = Path::new(&input).file_name() else {
+            cannot_cache!("invalid input file");
+        };
+        // Clang-CL's implicit BMI is in the invocation cwd, independent of
+        // the source directory and /Fo. Explicit -fmodule-output overrides it.
+        outputs.insert(
+            "module",
+            ArtifactDescriptor {
+                path: module_output.unwrap_or_else(|| Path::new(name).with_extension("pcm")),
+                optional: false,
+            },
+        );
     }
     if language == Language::Cxx
         && let Some(obj) = outputs.get("obj")
@@ -1015,56 +1153,96 @@ fn msvc_input_arg(parsed_args: &ParsedArguments, input: &OsStr) -> OsString {
     arg
 }
 
-pub fn preprocess_cmd<T>(
+fn preprocessing_arguments(
+    parsed_args: &ParsedArguments,
+    mode: PreprocessMode,
+    is_clang: bool,
+) -> Vec<OsString> {
+    let mut args = vec![
+        if mode.preserves_locations(parsed_args.profile_generate) {
+            "-E".into()
+        } else {
+            "-EP".into()
+        },
+        "-nologo".into(),
+    ];
+    args.extend(parsed_args.preprocessor_args.iter().cloned());
+    args.extend(parsed_args.dependency_args.iter().cloned());
+    args.extend(parsed_args.common_args.iter().cloned());
+    if is_clang {
+        if parsed_args.depfile.is_some() && !parsed_args.msvc_show_includes {
+            args.push("-showIncludes".into());
+        }
+    } else {
+        if let Some(depfile) = &parsed_args.depfile {
+            args.extend(["/sourceDependencies".into(), depfile.as_os_str().to_owned()]);
+        }
+        args.push("/WX-".into());
+    }
+    if parsed_args.double_dash_input {
+        args.push("--".into());
+    }
+    args.push(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+    args
+}
+
+pub fn preprocess_cmd<T: RunCommand>(
     cmd: &mut T,
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
     mode: PreprocessMode,
     is_clang: bool,
-) where
-    T: RunCommand,
-{
-    // When preserving executable preprocessor output, line number info is important for error
-    // reporting and to not cause spurious compilation failure (e.g. no exceptions build
-    // fails due to exceptions transitively included in the stdlib).
-    // With -fprofile-generate line number information is important, so use -E.
-    // Otherwise, use -EP to maximize cache hits (because no absolute file paths are
-    // emitted) and improve performance.
-    if mode.preserves_locations(parsed_args.profile_generate) {
-        cmd.arg("-E");
-    } else {
-        cmd.arg("-EP");
-    }
-
-    cmd.arg("-nologo")
-        .args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
+) {
+    cmd.args(&preprocessing_arguments(parsed_args, mode, is_clang))
         .env_clear()
-        .envs(env_vars.to_vec())
+        .envs(
+            env_vars
+                .iter()
+                .filter(|(name, _)| !cl_environment_name(name))
+                .cloned(),
+        )
         .current_dir(cwd);
+}
 
-    if is_clang {
-        if parsed_args.depfile.is_some() && !parsed_args.msvc_show_includes {
-            cmd.arg("-showIncludes");
-        }
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn trace_source_preprocessing(
+    executable: &Path,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    includes_prefix: &str,
+) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    let private = tempfile::tempdir()?;
+    let excluded = parsed_args
+        .outputs
+        .values()
+        .map(|output| cwd.join(&output.path))
+        .collect();
+    let mut environment: std::collections::BTreeMap<_, _> = environment
+        .iter()
+        .filter(|(name, _)| !cl_environment_name(name))
+        .cloned()
+        .collect();
+    environment.insert("TMPDIR".into(), private.path().as_os_str().to_owned());
+    let args = preprocessing_arguments(parsed_args, PreprocessMode::PreserveSourceLocations, true);
+    let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
+        executable,
+        &args,
+        cwd,
+        &environment,
+        private.path(),
+        &excluded,
+        None,
+        crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
+    )?;
+    paths.files.insert(cwd.join(&parsed_args.input));
+    let output = if output.status.success() {
+        process_preprocessor_output(output, parsed_args, cwd, includes_prefix)?
     } else {
-        // cl.exe can product the dep list itself, in a JSON format that some tools will be expecting.
-        if let Some(ref depfile) = parsed_args.depfile {
-            cmd.arg("/sourceDependencies");
-            cmd.arg(depfile);
-        }
-        // Windows SDK generates C4668 during preprocessing, but compiles fine.
-        // Read for more info: https://github.com/mozilla/sccache/issues/1725
-        // And here: https://github.com/mozilla/sccache/issues/2250
-        cmd.arg("/WX-");
-    }
-
-    if parsed_args.double_dash_input {
-        cmd.arg("--");
-    }
-    cmd.arg(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
+        output
+    };
+    Ok((output, paths))
 }
 
 pub struct MsvcPreprocessConfig<'a> {
@@ -1105,7 +1283,15 @@ where
         return Ok(output);
     }
 
-    let parsed_args = &parsed_args;
+    process_preprocessor_output(output, &parsed_args, &cwd, &includes_prefix)
+}
+
+fn process_preprocessor_output(
+    output: process::Output,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    includes_prefix: &str,
+) -> Result<process::Output> {
     if let (Some(obj), Some(depfile)) = (parsed_args.outputs.get("obj"), &parsed_args.depfile) {
         let objfile = &obj.path;
         let f = File::create(cwd.join(depfile))?;
@@ -1135,8 +1321,8 @@ where
         let mut deps = HashSet::new();
         let mut stderr_bytes = vec![];
         for line in stderr.lines() {
-            if line.starts_with(&includes_prefix) {
-                let dep = normpath(line[includes_prefix.len()..].trim());
+            if let Some(dependency) = line.strip_prefix(includes_prefix) {
+                let dep = normpath(dependency.trim());
                 trace!("included: {dep}");
                 if deps.insert(dep.clone()) && !dep.contains(' ') {
                     write!(f, "{dep} ")?;
@@ -1209,6 +1395,9 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compil
         // forcibly includes another file. This does mean we're potentially vulnerable
         // to misidentification of flags like -DYNAMICBASE (though in that specific
         // case we're safe as it only applies to link time, which sccache avoids).
+        if context.native_source {
+            arguments.extend(dist::osstrings_to_strings(&parsed_args.preprocessor_args)?);
+        }
         arguments.extend(dist::osstrings_to_strings(&parsed_args.common_args)?);
 
         if parsed_args.double_dash_input {
@@ -1224,7 +1413,13 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compil
         Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(executable)?,
             arguments,
-            env_vars: dist::osstring_tuples_to_strings(env_vars)?,
+            env_vars: dist::osstring_tuples_to_strings(
+                &env_vars
+                    .iter()
+                    .filter(|(name, _)| !cl_environment_name(name))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?,
             cwd: path_transformer.as_dist(cwd)?,
         })
     })();
@@ -2851,6 +3046,131 @@ mod test {
         } else {
             assert_compile_command_declared(&command?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cl_environment_is_folded_once_with_driver_precedence() -> Result<()> {
+        let f = TestFixture::new();
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: true,
+            version: None,
+        };
+        let env = vec![
+            (
+                "CL".into(),
+                r#"/DVALUE#1 /DOTHER#2#3 /I"some path" /O1"#.into(),
+            ),
+            ("_CL_".into(), "/DVALUE#5 /Foother.obj /O2".into()),
+            ("INCLUDE".into(), "sdk".into()),
+        ];
+        let args = ovec!["/c", "/DVALUE=9", "/Fofoo.obj", "foo.c"];
+        let expected = ovec![
+            "/DVALUE=1",
+            "/DOTHER=2#3",
+            "/Isome path",
+            "/O1",
+            "/c",
+            "/DVALUE=9",
+            "/Fofoo.obj",
+            "foo.c",
+            "/DVALUE=5",
+            "/Foother.obj",
+            "/O2"
+        ];
+        let CompilerArguments::Ok(parsed) = msvc.parse_arguments(&args, f.tempdir.path(), &env)
+        else {
+            bail!("CL environment was not parsed");
+        };
+        assert_eq!(
+            CompilerArguments::Ok(parsed.clone()),
+            super::parse_arguments(&expected, f.tempdir.path(), true)
+        );
+        assert_eq!(parsed.outputs["obj"].path, Path::new("other.obj"));
+        let mut transformer = dist::PathTransformer::new();
+        let native = generate_native_command(CCompileContext {
+            path_transformer: &mut transformer,
+            executable: &f.bins[0],
+            parsed_args: &parsed,
+            cwd: f.tempdir.path(),
+            env_vars: &env,
+            native_resolution: None,
+            native_source: false,
+        })?;
+        assert_eq!(
+            native.env_vars,
+            vec![("INCLUDE".to_owned(), "sdk".to_owned())]
+        );
+        assert!(
+            native
+                .arguments
+                .windows(2)
+                .any(|args| args == ["/O1", "/O2"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clang_cl_named_modules_declare_bmi_and_import_inputs() -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        for arguments in [
+            ovec![
+                "/c",
+                "/std:c++20",
+                "-x",
+                "c++-module",
+                "-fmodule-file=dep=dep.pcm",
+                "/Foout.obj",
+                "src/m.cpp"
+            ],
+            ovec![
+                "/c",
+                "/std:c++20",
+                "-xc++-module",
+                "-fmodule-file=dep=dep.pcm",
+                "/Foout.obj",
+                "src/m.cpp"
+            ],
+            ovec![
+                "/c",
+                "/std:c++20",
+                "-fmodule-file=dep=dep.pcm",
+                "/Foout.obj",
+                "src/m.cppm"
+            ],
+        ] {
+            let CompilerArguments::Ok(parsed) = super::parse_arguments(&arguments, &cwd, true)
+            else {
+                bail!("clang-cl module interface rejected: {arguments:?}");
+            };
+            assert_eq!(parsed.language, Language::CxxModule);
+            assert_eq!(parsed.outputs["module"].path, Path::new("m.pcm"));
+            assert!(!parsed.outputs["module"].optional);
+            assert_eq!(parsed.outputs["obj"].path, Path::new("out.obj"));
+            assert_eq!(parsed.extra_hash_files, vec![cwd.join("dep.pcm")]);
+        }
+        let CompilerArguments::Ok(parsed) = parse_arguments_clang(&oarray![
+            "/c",
+            "/std:c++20",
+            "-fmodule-output=custom.pcm",
+            "-fmodule-file=dep.pcm",
+            "m.cppm"
+        ]) else {
+            bail!("explicit module output rejected");
+        };
+        assert_eq!(parsed.outputs["module"].path, Path::new("custom.pcm"));
+        assert_eq!(parsed.extra_hash_files, vec![cwd.join("dep.pcm")]);
+        let CompilerArguments::Ok(ordinary) = parse_arguments_clang(&oarray![
+            "/c",
+            "-xc++",
+            "-fmodule-file=dep=dep.pcm",
+            "m.cppm"
+        ]) else {
+            bail!("explicit ordinary C++ rejected");
+        };
+        assert!(!ordinary.outputs.contains_key("module"));
+        assert_eq!(ordinary.extra_hash_files, vec![cwd.join("dep.pcm")]);
         Ok(())
     }
 
