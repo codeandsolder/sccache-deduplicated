@@ -606,6 +606,63 @@ pub struct CompileActivity {
     pub trace: TraceHistory,
 }
 
+// Terminal data comes from the actual response delivered by the executor.
+// Keep it daemon-local rather than adding compiler stderr to periodic
+// observations, which would unnecessarily change the executor wire format.
+const DIAGNOSTIC_LIMIT: usize = 4096;
+
+fn diagnostic_excerpt(bytes: &[u8]) -> String {
+    fn clean(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(&strip_ansi_escapes::strip(bytes))
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect()
+    }
+    const OMITTED: &str = "\n[diagnostic truncated]\n";
+    // Bound processing as well as export size, including invalid UTF-8.
+    if bytes.len() <= DIAGNOSTIC_LIMIT {
+        let text = clean(bytes);
+        if text.len() <= DIAGNOSTIC_LIMIT {
+            return text;
+        }
+    }
+    let half = (DIAGNOSTIC_LIMIT - OMITTED.len()) / 2;
+    let first = clean(&bytes[..bytes.len().min(half)]);
+    let last = clean(&bytes[bytes.len().saturating_sub(half)..]);
+    format!(
+        "{}{OMITTED}{}",
+        &first[..first.floor_char_boundary(half.min(first.len()))],
+        &last[last.ceil_char_boundary(last.len().saturating_sub(half))..],
+    )
+}
+
+#[derive(Default)]
+struct TerminalEvidence {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    diagnostic: String,
+    abort_reason: String,
+}
+
+impl TerminalEvidence {
+    fn append_attributes(&self, attributes: &mut Vec<(&'static str, String)>) {
+        if let Some(code) = self.exit_code {
+            attributes.push(("sccache.exit_code", code.to_string()));
+        }
+        if let Some(signal) = self.signal {
+            attributes.push(("sccache.signal", signal.to_string()));
+        }
+        for (key, value) in [
+            ("sccache.diagnostic", &self.diagnostic),
+            ("sccache.abort_reason", &self.abort_reason),
+        ] {
+            if !value.is_empty() {
+                attributes.push((key, value.clone()));
+            }
+        }
+    }
+}
+
 struct State {
     sequence: u64,
     observed: Option<Instant>,
@@ -620,6 +677,7 @@ struct State {
     worker_id: Option<crate::build_runtime::PeerId>,
     history: TraceHistory,
     remote_history: Option<TraceHistory>,
+    terminal: TerminalEvidence,
 }
 
 pub(crate) struct Activity {
@@ -672,6 +730,7 @@ impl Activity {
                 worker_id: None,
                 history: TraceHistory::new(),
                 remote_history: None,
+                terminal: TerminalEvidence::default(),
             }),
         }
     }
@@ -819,6 +878,12 @@ impl Activity {
         lock(&self.state).history.outcome = Some(outcome);
     }
 
+    pub(super) fn aborted(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        state.history.outcome = Some(TraceOutcome::Abandoned);
+        state.terminal.abort_reason = diagnostic_excerpt(reason.as_bytes());
+    }
+
     pub(super) fn finished(&self, result: &CompileFinished) {
         let mut state = lock(&self.state);
         if let Some(report) = result.native.last() {
@@ -837,6 +902,9 @@ impl Activity {
         }
         if result.retcode != Some(0) || result.signal.is_some() {
             state.history.outcome = Some(TraceOutcome::Failed);
+            state.terminal.exit_code = result.retcode;
+            state.terminal.signal = result.signal;
+            state.terminal.diagnostic = diagnostic_excerpt(&result.stderr);
         } else if state.history.outcome.is_none()
             && state
                 .remote_history
@@ -872,6 +940,7 @@ impl Activity {
             ("sccache.compiler", self.compiler.clone()),
             ("sccache.outcome", outcome.name().into()),
         ];
+        state.terminal.append_attributes(&mut attributes);
         if let Some(details) = history.compiler_details.as_ref().or_else(|| {
             remote
                 .as_ref()
@@ -1490,6 +1559,19 @@ pub fn job(id: u64, peer: crate::build_runtime::PeerId, worker_name: Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_excerpts_preserve_ends_and_bound_binary_output() {
+        assert_eq!(diagnostic_excerpt(b"\x1b[31merror\x1b[0m\x00\n"), "error\n");
+        let mut bytes = b"first error\n".to_vec();
+        bytes.extend(std::iter::repeat_n(0xff, 8192));
+        bytes.extend_from_slice(b"\nlast error");
+        let text = diagnostic_excerpt(&bytes);
+        assert!(text.len() <= DIAGNOSTIC_LIMIT);
+        assert!(text.starts_with("first error"));
+        assert!(text.ends_with("last error"));
+        assert!(text.contains("[diagnostic truncated]"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_spans_link_the_actual_producer_across_retries() {

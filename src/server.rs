@@ -1469,11 +1469,12 @@ where
         }
         .await;
         if let Err(error) = result {
-            activity.outcome(activity::TraceOutcome::Abandoned);
+            let reason = format!("{error:#}");
+            activity.aborted(&reason);
             // The monitored future has been dropped. Some blocking I/O
             // may still finish, so the outcome is explicitly ambiguous.
             if !error.is::<IpcSendFailure>() {
-                let _ = send_compile_abort(sink, &format!("{error:#}"), chunk_bytes).await;
+                let _ = send_compile_abort(sink, &reason, chunk_bytes).await;
             }
             return Err(error);
         }
