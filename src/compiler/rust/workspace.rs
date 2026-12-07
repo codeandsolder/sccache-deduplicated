@@ -610,7 +610,7 @@ mod tests {
         ];
         let mut paths =
             CanonicalRustPaths::from_env(&env, &workspace, &sysroot).context("canonical roots")?;
-        paths.allow_workspace_projection();
+        paths.allow_literal_inputs();
         let execution_environment =
             super::super::compiler_execution_environment(&env, &HashSet::new(), "workspace", true);
         fs::write(
@@ -639,7 +639,7 @@ mod tests {
             None,
         )
         .context("canonical intermediate roots")?;
-        lease_paths.allow_workspace_projection();
+        lease_paths.allow_literal_inputs();
         let realized = inputs
             .verify_projection(
                 &cargo,

@@ -94,6 +94,7 @@ fn flag_infer_long(name: &'static str) -> Arg {
 }
 
 const ENABLED_FEATURES_HELP: &str = concat!(
+    "Native command action: --native-action MANIFEST.json\n",
     "Native Rust frontend: --native-rust -- [Rust build arguments]\n",
     "Linux Cargo launcher: --cargo-final -- [Cargo arguments] (temporary intermediates)\n",
     "                      --cargo-primary -- [Cargo arguments] (exclusive managed runtime)\n",

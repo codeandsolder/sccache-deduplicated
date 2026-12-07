@@ -74,7 +74,7 @@ sccache_wrapper_main() {
     readiness_seconds=$((10#$readiness_seconds))
 
     case "${1:-}" in
-        --cargo-final|--cargo-primary|--cargo-all|--native-rust) whole_build=1 ;;
+        --cargo-final|--cargo-primary|--cargo-all|--native-rust|--native-action) whole_build=1 ;;
     esac
     if (( whole_build )) || [[ "$mode" == compiler || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
         build_work=1

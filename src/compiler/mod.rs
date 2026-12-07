@@ -16,6 +16,7 @@
 mod args;
 mod c;
 mod c_driver_environment;
+mod c_reproducibility;
 mod c_tokens;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod c_toolchain;
@@ -161,6 +162,13 @@ fn c_driver_query_classification() {
             &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
             &["-M", "probe.c"],
             &["-###", "probe.c", "-o", "probe"],
+            &["-V"],
+            &["-qversion"],
+            &["-version"],
+            &["-qversion", "-m32"],
+            &["--target=aarch64-linux-gnu", "-version"],
+            &["-target", "aarch64-linux-gnu", "-v"],
+            &["-V", "-mcpu=cortex-a53"],
             &["-dumpmachine", "-m32"],
             &["-print-prog-name=ld", "-B/usr/bin/"],
             &["-print-resource-dir", "--target=aarch64-linux-gnu"],
@@ -172,6 +180,15 @@ fn c_driver_query_classification() {
             &["-o", "-dumpmachine", "probe.c"],
             &["-c", "--", "-print-resource-dir"],
             &["-v", "-c", "probe.c"],
+            &["-qversion", "-c", "probe.c"],
+            &["-target", "-version"],
+            &["-v", "-x", "c", "-"],
+            &["-qversion", "@opaque.rsp"],
+            &["-v", "-mllvm", "arbitrary"],
+            &["-version", "-c", "probe.c"],
+            &["-o", "-qversion", "probe.c"],
+            &["-Xclang", "-version", "probe.c"],
+            &["-c", "--", "-version"],
             &["-Xclang", "-E", "probe.c"],
             &["-E", "@opaque.rsp"],
             &["-E", "-fplugin=plugin.so", "probe.c"],

@@ -8,7 +8,7 @@ rust=$(realpath -e -- "$1")
 toolchain=$2
 scratch=$(realpath -e -- "$3")
 output=$(realpath -m -- "$4")
-revision=$(cat "$here/upstream-revision")
+revision=$( "$here/revision" )
 [[ -d $scratch && ! -e $output && -d $(dirname -- "$output") ]]
 [[ $(git -C "$rust" rev-parse HEAD) == "$revision" ]]
 version=$(rustup run "$toolchain" rustc -vV)

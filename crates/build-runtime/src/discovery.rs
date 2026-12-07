@@ -107,6 +107,7 @@ enum Operation {
     Readlink {
         path: PathArgument,
         buffer: usize,
+        capacity: u64,
     },
     Access {
         path: PathArgument,
@@ -169,6 +170,7 @@ impl Operation {
                 return Some(Self::Readlink {
                     path: named(0),
                     buffer: address(1),
+                    capacity: args[2],
                 });
             }
             _ => {}
@@ -209,6 +211,7 @@ impl Operation {
             libc::SYS_readlinkat => Self::Readlink {
                 path: at(0, 1),
                 buffer: address(2),
+                capacity: args[3],
             },
             _ => return None,
         })
@@ -319,8 +322,12 @@ fn descriptor_path(pid: Pid, fd: i32) -> Result<Option<PathBuf>> {
 
 impl PathArgument {
     fn resolve(self, pid: Pid) -> Result<Option<PathBuf>> {
+        self.resolve_with_origin(pid).map(|(path, _)| path)
+    }
+
+    fn resolve_with_origin(self, pid: Pid) -> Result<(Option<PathBuf>, Option<i32>)> {
         match self {
-            Self::Descriptor(fd) => descriptor_path(pid, fd),
+            Self::Descriptor(fd) => Ok((descriptor_path(pid, fd)?, Some(fd))),
             Self::Name { dir, address } => {
                 let name = if address == 0 {
                     PathBuf::new()
@@ -328,18 +335,89 @@ impl PathArgument {
                     read_path(pid, address)?
                 };
                 if name.is_absolute() {
-                    return Ok(Some(name));
+                    return Ok((Some(name), None));
                 }
-                Ok(descriptor_path(pid, dir)?.map(|base| {
+                let path = descriptor_path(pid, dir)?.map(|base| {
                     if name.as_os_str().is_empty() {
                         base
                     } else {
                         base.join(name)
                     }
-                }))
+                });
+                Ok((path, Some(dir)))
             }
         }
     }
+}
+
+// Only decoded filesystem operations and directory-independent kernel
+// interfaces establish cross-directory scope. Other operations (including
+// getcwd, namespace changes and unmodeled path syscalls) retain the existing
+// directory-scoped memo contract. This is separate from witness validity.
+fn independent_probe_syscall(number: u64) -> bool {
+    let Ok(number) = libc::c_long::try_from(number) else {
+        return false;
+    };
+    #[cfg(target_arch = "x86_64")]
+    if matches!(
+        number,
+        libc::SYS_arch_prctl | libc::SYS_poll | libc::SYS_select | libc::SYS_dup2 | libc::SYS_pipe
+    ) {
+        return true;
+    }
+    matches!(
+        number,
+        libc::SYS_read
+            | libc::SYS_write
+            | libc::SYS_readv
+            | libc::SYS_writev
+            | libc::SYS_pread64
+            | libc::SYS_pwrite64
+            | libc::SYS_close
+            | libc::SYS_lseek
+            | libc::SYS_mmap
+            | libc::SYS_mprotect
+            | libc::SYS_munmap
+            | libc::SYS_mremap
+            | libc::SYS_madvise
+            | libc::SYS_brk
+            | libc::SYS_rt_sigaction
+            | libc::SYS_rt_sigprocmask
+            | libc::SYS_rt_sigreturn
+            | libc::SYS_sigaltstack
+            | libc::SYS_futex
+            | libc::SYS_set_tid_address
+            | libc::SYS_set_robust_list
+            | libc::SYS_rseq
+            | libc::SYS_getrandom
+            | libc::SYS_getpid
+            | libc::SYS_getppid
+            | libc::SYS_gettid
+            | libc::SYS_getuid
+            | libc::SYS_geteuid
+            | libc::SYS_getgid
+            | libc::SYS_getegid
+            | libc::SYS_getresuid
+            | libc::SYS_getresgid
+            | libc::SYS_prlimit64
+            | libc::SYS_sched_getaffinity
+            | libc::SYS_clock_gettime
+            | libc::SYS_clock_getres
+            | libc::SYS_exit
+            | libc::SYS_exit_group
+            | libc::SYS_uname
+            | libc::SYS_fcntl
+            | libc::SYS_ioctl
+            | libc::SYS_dup
+            | libc::SYS_dup3
+            | libc::SYS_pipe2
+            | libc::SYS_getdents64
+            | libc::SYS_fstatfs
+            | libc::SYS_ppoll
+            | libc::SYS_pselect6
+            | libc::SYS_wait4
+            | libc::SYS_waitid
+    )
 }
 
 /// At the successful exec stop the kernel has populated the new auxiliary
@@ -968,10 +1046,40 @@ impl<'a> Tracees<'a> {
             libc::PTRACE_SYSCALL_INFO_ENTRY => {
                 // SAFETY: kernel discriminant identifies the entry member.
                 let event = unsafe { info.u.entry };
+                observations
+                    .descriptor_origins
+                    .syscall(event.nr, event.args);
                 if let Some(operation) = Operation::decode(event.nr, event.args) {
-                    let path = operation.path().resolve(pid);
+                    let path = operation
+                        .path()
+                        .resolve_with_origin(pid)
+                        .map(|(path, origin)| {
+                            if origin.is_some_and(|fd| {
+                                fd == libc::AT_FDCWD
+                                    || (path.is_some()
+                                        && !observations
+                                            .descriptor_origins
+                                            .opened
+                                            .contains_key(&fd))
+                            }) {
+                                observations.observe_cwd();
+                            }
+                            path
+                        });
                     let flags = operation.open_flags(pid);
-                    observations.witness_pending(pid, &path, &flags);
+                    // openat2 can interpret an absolute name relative to a
+                    // directory descriptor; the ordinary path witness cannot.
+                    if let Operation::OpenAt2 { how, .. } = operation
+                        && how
+                            .checked_add(16)
+                            .and_then(|address| read_bytes::<8>(pid, address).ok())
+                            .is_none_or(|bytes| {
+                                u64::from_ne_bytes(bytes) & libc::RESOLVE_IN_ROOT != 0
+                            })
+                    {
+                        observations.invalidate_witness();
+                    }
+                    observations.witness_pending(pid, operation, &path, &flags);
                     self.pending.insert(
                         pid,
                         Pending {
@@ -991,13 +1099,20 @@ impl<'a> Tracees<'a> {
                 ) {
                     // External communication is not a filesystem witness.
                     observations.invalidate_witness();
+                } else if !independent_probe_syscall(event.nr) {
+                    observations.observe_cwd();
                 }
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
                 if let Some(pending) = self.pending.remove(&pid) {
                     // SAFETY: kernel discriminant identifies the exit member.
                     let exit = unsafe { info.u.exit };
-                    observations.witness_pending(pid, &pending.path, &pending.flags);
+                    observations.witness_pending(
+                        pid,
+                        pending.operation,
+                        &pending.path,
+                        &pending.flags,
+                    );
                     observations.verify_witness_exit(pid, pending, exit.sval, exit.is_error != 0);
                 }
             }
@@ -1172,10 +1287,37 @@ impl ResolvedPath {
 
 // Compare the actual kernel readlink output, including truncation. A
 // renamed/replaced link must not establish a witness for an old result.
+fn readlink_bytes_match(
+    pid: Pid,
+    target: &Path,
+    address: usize,
+    capacity: u64,
+    result: i64,
+) -> bool {
+    let (Ok(length), Ok(capacity)) = (usize::try_from(result), usize::try_from(capacity)) else {
+        return false;
+    };
+    let bytes = target.as_os_str().as_bytes();
+    if length != bytes.len().min(capacity) || length > libc::PATH_MAX as usize {
+        return false;
+    }
+    let mut observed = vec![0; length];
+    process_vm_readv(
+        pid,
+        &mut [IoSliceMut::new(&mut observed)],
+        &[RemoteIoVec {
+            base: address,
+            len: length,
+        }],
+    )
+    .is_ok_and(|count| count == length && observed == bytes[..length])
+}
+
 fn readlink_result_matches(
     pid: Pid,
     path: &Path,
     address: usize,
+    capacity: u64,
     result: i64,
     failed: bool,
 ) -> bool {
@@ -1186,26 +1328,78 @@ fn readlink_result_matches(
                     .raw_os_error()
                     .is_some_and(|errno| -i64::from(errno) == result)
         }
-        Ok(target) if !failed => {
-            let Ok(length) = usize::try_from(result) else {
-                return false;
-            };
-            let bytes = target.as_os_str().as_bytes();
-            if length > bytes.len() || length > libc::PATH_MAX as usize {
-                return false;
-            }
-            let mut observed = vec![0; length];
-            process_vm_readv(
-                pid,
-                &mut [IoSliceMut::new(&mut observed)],
-                &[RemoteIoVec {
-                    base: address,
-                    len: length,
-                }],
-            )
-            .is_ok_and(|count| count == length && observed == bytes[..length])
-        }
+        Ok(target) if !failed => readlink_bytes_match(pid, &target, address, capacity, result),
         Ok(_) => false,
+    }
+}
+
+// A procfs descriptor name is not an immutable input. It can be projected
+// onto an already witnessed open only while the descriptor's origin is known.
+// Track the initial single-task descriptor table; sharing or inheriting a
+// table across traced children disables this optional optimization.
+struct DescriptorOrigins {
+    enabled: bool,
+    opened: BTreeMap<i32, PathBuf>,
+}
+
+impl Default for DescriptorOrigins {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opened: BTreeMap::new(),
+        }
+    }
+}
+
+impl DescriptorOrigins {
+    fn disable(&mut self) {
+        self.enabled = false;
+        self.opened.clear();
+    }
+
+    fn syscall(&mut self, number: u64, arguments: [u64; 6]) {
+        match libc::c_long::try_from(number).ok() {
+            Some(libc::SYS_close) => {
+                if let Ok(fd) = i32::try_from(arguments[0]) {
+                    self.opened.remove(&fd);
+                }
+            }
+            // These operations can replace or duplicate descriptor origins.
+            // Do not infer the origin of a new descriptor from its number.
+            Some(
+                libc::SYS_close_range
+                | libc::SYS_dup
+                | libc::SYS_dup2
+                | libc::SYS_dup3
+                | libc::SYS_fcntl
+                | libc::SYS_ioctl
+                | libc::SYS_unshare,
+            ) => self.opened.clear(),
+            _ => {}
+        }
+    }
+
+    fn opened(&mut self, result: i64, path: PathBuf) {
+        const MAX_ORIGINS: usize = 2048;
+        if !self.enabled {
+            return;
+        }
+        if let Ok(fd) = i32::try_from(result) {
+            if self.opened.len() >= MAX_ORIGINS && !self.opened.contains_key(&fd) {
+                self.disable();
+            } else {
+                self.opened.insert(fd, path);
+            }
+        }
+    }
+
+    fn origin(&self, path: &Path) -> Option<(i32, &Path)> {
+        let suffix = path
+            .strip_prefix("/proc/self/fd")
+            .or_else(|_| path.strip_prefix("/proc/thread-self/fd"))
+            .ok()?;
+        let fd: i32 = suffix.to_str()?.parse().ok()?;
+        self.opened.get(&fd).map(|path| (fd, path.as_path()))
     }
 }
 
@@ -1216,6 +1410,7 @@ struct Observations<'a> {
     // Physical observation retains independent read opens but removes
     // metadata-only aliases of files written by the query.
     physical_metadata: BTreeMap<PathBuf, PathBuf>,
+    descriptor_origins: DescriptorOrigins,
     paths: DiscoveryPaths,
     incomplete: Option<anyhow::Error>,
     mode: DiscoveryMode,
@@ -1273,6 +1468,12 @@ impl Observations<'_> {
         }
     }
 
+    const fn observe_cwd(&mut self) {
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.observe_cwd();
+        }
+    }
+
     fn invalidate_witness(&mut self) {
         if let Some(witness) = &mut self.paths.probe_witness {
             witness.invalidate();
@@ -1282,10 +1483,14 @@ impl Observations<'_> {
     fn witness_pending(
         &mut self,
         pid: Pid,
+        operation: Operation,
         path: &Result<Option<PathBuf>>,
         flags: &Result<Option<u64>>,
     ) {
         match (path, flags) {
+            (Ok(Some(path)), Ok(_))
+                if matches!(operation, Operation::Readlink { .. })
+                    && self.descriptor_origins.origin(path).is_some() => {}
             (Ok(path), Ok(flags)) => self.witness_lookup(pid, path.as_deref(), *flags),
             _ => self.invalidate_witness(),
         }
@@ -1295,6 +1500,24 @@ impl Observations<'_> {
         let Ok(Some(path)) = pending.path else {
             return;
         };
+        if let Operation::Readlink {
+            buffer, capacity, ..
+        } = pending.operation
+            && let Some((fd, original)) = self.descriptor_origins.origin(&path)
+        {
+            let descriptor = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+            if let Some(witness) = &mut self.paths.probe_witness {
+                if !failed
+                    && let Ok(name) = fs::read_link(&descriptor)
+                    && readlink_bytes_match(pid, &name, buffer, capacity, result)
+                {
+                    witness.verify_descriptor_name(original, &descriptor, name);
+                } else {
+                    witness.invalidate();
+                }
+            }
+            return;
+        }
         if self.excludes_path(&path)
             || (virtual_path(&path) && path != Path::new("/etc/ld.so.cache"))
         {
@@ -1307,8 +1530,10 @@ impl Observations<'_> {
             Operation::Access { mode, flags, .. } => {
                 witness.verify_access(&path, mode, flags, result);
             }
-            Operation::Readlink { buffer, .. } => {
-                if !readlink_result_matches(pid, &path, buffer, result, failed) {
+            Operation::Readlink {
+                buffer, capacity, ..
+            } => {
+                if !readlink_result_matches(pid, &path, buffer, capacity, result, failed) {
                     witness.invalidate();
                 }
             }
@@ -1321,6 +1546,9 @@ impl Observations<'_> {
             }
             Operation::Open { .. } | Operation::OpenAt2 { .. } => {
                 witness.verify_open(&path, &PathBuf::from(format!("/proc/{pid}/fd/{result}")));
+                if witness.viable() {
+                    self.descriptor_origins.opened(result, path);
+                }
             }
             Operation::Execute(_) => {}
         }
@@ -1618,6 +1846,7 @@ fn trace(
                 _,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
+                observations.descriptor_origins.disable();
                 if let Some(child) = tracees.event(pid)? {
                     if tracees.insert(child)? {
                         tracees.newborn.insert(child);
@@ -1626,6 +1855,7 @@ fn trace(
                 }
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
+                observations.descriptor_origins.opened.clear();
                 tracees.executed(pid, observations)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
@@ -1855,6 +2085,7 @@ fn query_on_tracer(
         excluded,
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
+        descriptor_origins: DescriptorOrigins::default(),
         paths: DiscoveryPaths {
             probe_witness,
             ..DiscoveryPaths::default()
@@ -2787,6 +3018,7 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         excluded: BTreeSet::new(),
         writable: BTreeSet::new(),
         physical_metadata: BTreeMap::new(),
+        descriptor_origins: DescriptorOrigins::default(),
         paths: DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,

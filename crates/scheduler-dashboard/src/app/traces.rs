@@ -211,8 +211,21 @@ fn Timeline(detail: TraceDetail, navigation: TraceNavigation) -> impl IntoView {
             <h3>"Request "{detail.id}</h3>
             <p>"Client elapsed: "{root_duration}" · observed envelope: "{ms(extent)}</p>
             {detail.request.map(|request| view!{
-                <p>{request.host}" · "{request.compiler}" / "{request.output}" · "{request.outcome}" · worker "{request.worker}</p>
+                <p>{request.host}" · "{request.compiler}" / "{request.output}" · "{request.outcome}" · worker "<span title=request.worker_id>{request.worker}</span></p>
+                <p>{request.compiler_version}" · "{request.compiler_host}" → "{request.compiler_target}</p>
                 <p>"Revision: "<code>{request.revision}</code>" · Action key: "<code>{request.action}</code></p>
+            })}
+            {detail.failure.map(|failure| view!{
+                <h3>"Failure details"</h3>
+                <p>{failure.exit_code.map(|code| format!("Exit code: {code}"))}
+                    {failure.signal.map(|signal| format!(" Signal: {signal}"))}</p>
+                {(!failure.diagnostic.is_empty()).then(|| view!{
+                    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{failure.diagnostic}</pre>
+                })}
+                {(!failure.abort_reason.is_empty()).then(|| view!{
+                    <p>"Request aborted"</p>
+                    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{failure.abort_reason}</pre>
+                })}
             })}
             { (detail.omitted_intervals != 0).then(|| view!{<p class=styles::warning>{detail.omitted_intervals}" recorded intervals omitted by the instrumenter."</p>}) }
             <h3>"Latency attribution"</h3>
@@ -317,6 +330,9 @@ fn TraceSearchControls(
                 <label>"Host"<input on:input=move |ev| filters.update(|f| f.host=event_target_value(&ev))/></label>
                 <label>"Revision (full SHA)"<input on:input=move |ev| filters.update(|f| f.revision=event_target_value(&ev))/></label>
                 <label>"Compiler"<input on:input=move |ev| filters.update(|f| f.compiler=event_target_value(&ev))/></label>
+                <label>"Compiler version"<input on:input=move |ev| filters.update(|f| f.compiler_version=event_target_value(&ev))/></label>
+                <label>"Target"<input on:input=move |ev| filters.update(|f| f.compiler_target=event_target_value(&ev))/></label>
+                <label>"Worker"<input on:input=move |ev| filters.update(|f| f.worker=event_target_value(&ev))/></label>
                 <label>"Output"<input on:input=move |ev| filters.update(|f| f.output=event_target_value(&ev))/></label>
                 <label>"Outcome"<input on:input=move |ev| filters.update(|f| f.outcome=event_target_value(&ev))/></label>
                 <label>"Order"<select on:change=move |ev| filters.update(|f| f.slowest=event_target_value(&ev)=="slow")><option value="slow">"Slowest"</option><option value="recent">"Recent"</option></select></label>
@@ -393,8 +409,9 @@ pub(super) fn TracePanel(data: super::DashboardSource) -> impl IntoView {
                             <tbody>{data.traces.into_iter().map(|row| {
                                 let id=row.id.clone();
                                 let output_title=row.output.clone();
-                                let worker_title=row.worker.clone();
-                                view!{<tr><td>{row.host}</td><td title=row.revision.clone()>{revision_label(&row.revision)}</td><td>{row.compiler}</td><td title=output_title>{row.output}</td><td>{row.outcome}</td><td>{ms(row.duration_ns)}</td><td title=worker_title>{row.worker}</td>
+                                let worker_title=row.worker_id.clone();
+                                let compiler_title=format!("{} · {} → {}",row.compiler_version,row.compiler_host,row.compiler_target);
+                                view!{<tr><td>{row.host}</td><td title=row.revision.clone()>{revision_label(&row.revision)}</td><td title=compiler_title>{row.compiler}<small>{row.compiler_version}</small><small>{row.compiler_target}</small></td><td title=output_title>{row.output}</td><td>{row.outcome}</td><td>{ms(row.duration_ns)}</td><td title=worker_title>{row.worker}</td>
                                     <td><a href="#trace-detail" on:click=move |ev| {ev.prevent_default(); navigation.open(id.clone());}>"Inspect"</a></td></tr>}
                             }).collect_view()}</tbody>
                         </table>

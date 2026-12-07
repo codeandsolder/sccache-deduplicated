@@ -70,7 +70,8 @@ workers consume verified CAS trees and publish results under native action keys.
 See [native CAS](NativeCache.md) for storage and worker configuration.
 
 The optional Linux submission-daemon recovery state path must be absolute, in
-the daemon-owned runtime directory. Managed build supervisors read this same
+the daemon-owned runtime directory. Node submissions default to `scheduler-state`
+beside their configured socket. Managed build supervisors read this same
 file. The daemon atomically publishes its local incarnation, the authenticated
 scheduler incarnation and readiness after a compute worker registers. A
 transport outage alone does not invalidate work; a confirmed replacement
@@ -121,17 +122,18 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_CONF` configuration file path
 * `SCCACHE_BASEDIRS` base directory (or directories) to strip from paths for cache key computation. This is similar to ccache's `CCACHE_BASEDIR` and enables cache hits across different absolute paths when compiling the same source code. Multiple directories can be separated by `;` on Windows hosts and by `:` on any other operating system. When multiple directories are specified, the longest matching prefix is used. Path matching is **case-insensitive** on Windows and **case-sensitive** on other operating systems. Environment variable takes precedence over file configuration. Only absolute paths are supported; relative paths will cause an error and prevent the server from start.
 * `SCCACHE_CACHED_CONF`
-* `SCCACHE_DIST_WORKER_NAME` stable distributed worker display name used by client statistics and telemetry. Workers default to their OS hostname. The scheduler uses registered worker names for display.
+* `SCCACHE_DIST_WORKER_NAME` stable distributed worker display name used by client statistics and telemetry. Workers default to their OS hostname. The scheduler propagates registered worker names with assignments. The `server` label on `sccache_dist_compiles_total` and the `sccache.worker` trace attribute use the display name; `sccache.worker_id` retains the authenticated peer ID on compile and stage spans for correlation.
 * `SCCACHE_MIN_JOBS` minimum local compiler jobserver capacity, default `12`. Higher detected CPU counts are preserved; `0` disables the floor. Restart an existing daemon to change its capacity. Set upstream Cargo build.jobs in the managed Cargo configuration to supply sufficient work; sccache cannot increase the number of requests submitted by an external build tool.
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
 * `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
 * `SCCACHE_CLIENT_SIDE` set to `1` to discover inputs in the client process and use the daemon as a gateway to the native scheduler (see [the architecture doc](Architecture.md)). This mode is forbidden on a shared multi-UID daemon. Managed shared hosts use server-owned credential-isolated execution; their private executor alone uses the cache broker.
-* `SCCACHE_CACHE_MULTIARCH` to disable caching of multi architecture builds.
 * `SCCACHE_LOG_MILLIS` when set (to any value), enables millisecond precision timestamps in log output instead of the default second precision.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
 * `SCCACHE_NONCACHEABLE_LOG` explicitly opt in to a JSONL diagnostic file containing the raw arguments, working directory and rejection details for non-cacheable compiler invocations. Treat the file as sensitive; ordinary debug/trace logging does not dump these arguments or environment variables.
+
+When request trace export is configured, failed compile root spans include the reported exit code or signal and a bounded (4 KiB) excerpt of compiler stderr; abandoned requests include the bounded abort reason. These diagnostics may include source excerpts or paths. Trace storage should have the same access controls as compiler logs. Successful compiler output and compiler stdout are not exported. The dashboard exposes the diagnostic only in request detail.
 
 ### Transparent compiler launchers
 

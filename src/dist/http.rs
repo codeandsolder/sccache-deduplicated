@@ -1603,7 +1603,7 @@ mod server {
                         let requester = Arc::clone(&requester);
                         let allocation_routes = Arc::clone(&allocation_routes);
                         async move {
-                            match handler
+                            match Arc::clone(&handler)
                                 .handle_alloc_native_job(
                                     &*requester,
                                     assignment,
@@ -1615,6 +1615,10 @@ mod server {
                                 AllocJobResult::Success { job_alloc } => {
                                     Ok(ScheduleReply::Assigned(WorkerAllocation {
                                         peer: job_alloc.server_id,
+                                        worker_name: handler
+                                            .handle_get_worker_name(job_alloc.server_id)
+                                            .ok()
+                                            .flatten(),
                                         routes: allocation_routes.addresses(job_alloc.server_id)?,
                                         job: job_alloc.job_id.0,
                                         auth: job_alloc.auth,
@@ -1695,7 +1699,7 @@ mod server {
                 handler.install_dashboard_waker(sender)?;
                 sccache_dashboard::server::spawn(
                     config.bind_address,
-                    &config.assets,
+                    sccache_dashboard::server::DashboardAssets::from_executable()?,
                     sccache_dashboard::server::TelemetrySources {
                         metrics_url: config.metrics_url.as_deref(),
                         metrics_ingress_host: config.metrics_ingress_host.as_deref(),

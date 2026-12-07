@@ -9,7 +9,12 @@ use rustix::{
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsString, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 const MAX_PATHS: usize = 2048;
 const MAX_PATH_BYTES: usize = 128 * 1024;
@@ -45,6 +50,8 @@ struct Lookup {
     followed: Stamp,
     lexical: Stamp,
     accesses: BTreeMap<(u32, u32), i32>,
+    // A readlink of a query-opened descriptor can expose the resolved name.
+    resolved_name: Option<OsString>,
 }
 
 impl Lookup {
@@ -53,6 +60,7 @@ impl Lookup {
             followed: Stamp::capture(stat(path))?,
             lexical: Stamp::capture(lstat(path))?,
             accesses: BTreeMap::new(),
+            resolved_name: None,
         })
     }
     fn same_identity(&self, other: &Self) -> bool {
@@ -61,6 +69,9 @@ impl Lookup {
 
     fn is_current(&self, path: &Path) -> bool {
         Self::capture(path).is_some_and(|current| self.same_identity(&current))
+            && self.resolved_name.as_ref().is_none_or(|name| {
+                std::fs::canonicalize(path).is_ok_and(|resolved| resolved.as_os_str() == name)
+            })
             && self.accesses.len() <= 16
             && self
                 .accesses
@@ -134,6 +145,7 @@ impl WorkingDirectory {
 pub struct ProbeWitness {
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
+    cwd_sensitive: bool,
     paths: BTreeMap<OsString, Lookup>,
     path_bytes: usize,
     volatile: bool,
@@ -170,6 +182,33 @@ impl ProbeWitness {
         } else {
             self.invalidate();
         }
+    }
+
+    pub(super) const fn observe_cwd(&mut self) {
+        self.cwd_sensitive = true;
+    }
+
+    /// A successful trace can omit the launch directory only when none of
+    /// its operations depended on that directory.
+    #[must_use = "reuse requires a witness applicable to the caller directory"]
+    pub fn applies_to(&self, cwd: &Path) -> bool {
+        !self.cwd_sensitive
+            || self
+                .cwd
+                .as_ref()
+                .is_some_and(|binding| binding.requested == cwd.as_os_str())
+    }
+
+    /// Validate the consumer's launch directory even for independent probes:
+    /// a failed chdir must never become a successful memo hit.
+    #[must_use = "reuse requires a current witness for the consumer directory"]
+    pub fn is_current_in(&self, cwd: &Path) -> bool {
+        self.cwd.is_some()
+            && self.applies_to(cwd)
+            && cwd.is_absolute()
+            && cwd.is_dir()
+            && accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            && self.is_current()
     }
 
     pub(super) const fn viable(&self) -> bool {
@@ -209,6 +248,30 @@ impl ProbeWitness {
     pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
         let version = stat(descriptor).ok().map(|stat| FileVersion::from(&stat));
         self.verify_version(path, version);
+    }
+
+    pub(super) fn verify_descriptor_name(&mut self, path: &Path, descriptor: &Path, name: PathBuf) {
+        self.verify_open(path, descriptor);
+        if self.volatile {
+            return;
+        }
+        if !name.is_absolute() || std::fs::canonicalize(path).ok().as_ref() != Some(&name) {
+            self.invalidate();
+            return;
+        }
+        let Some(lookup) = self.paths.get_mut(path.as_os_str()) else {
+            self.invalidate();
+            return;
+        };
+        if lookup
+            .resolved_name
+            .as_ref()
+            .is_some_and(|previous| previous != name.as_os_str())
+        {
+            self.invalidate();
+        } else {
+            lookup.resolved_name = Some(name.into_os_string());
+        }
     }
 
     pub(super) fn verify_version(&mut self, path: &Path, version: Option<FileVersion>) {
@@ -277,7 +340,7 @@ impl ProbeWitness {
     #[must_use = "reuse requires a current filesystem witness"]
     pub fn is_current(&self) -> bool {
         !self.volatile
-            && self.cwd.as_ref().is_none_or(WorkingDirectory::is_current)
+            && (!self.cwd_sensitive || self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             && !self.paths.is_empty()
             && self.paths.len() <= MAX_PATHS
             && self.path_bytes <= MAX_PATH_BYTES

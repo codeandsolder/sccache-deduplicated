@@ -106,7 +106,7 @@ impl NativePreparation {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
     }
 
-    fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         self.client.prepare_mapping(mapping, &self.observed)
     }
 }
@@ -1021,7 +1021,8 @@ impl NativeCompilerClient {
                 )
                 .await
             }
-        }?;
+        }
+        .context(crate::errors::DistributedActionError)?;
         let result = if let Some(provenance) = provenance
             && result.output.status.success()
         {
@@ -1834,12 +1835,19 @@ impl CompilerPlan {
             link_metadata,
             link_archives,
             source_prefix_maps,
+            verified_tree,
         } = inputs;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(mapped)?
         } else {
             mapped.prepare()?
         };
+        if let Some(verified) = verified_tree {
+            ensure!(
+                inputs.id() == verified,
+                "projected source inputs changed after compiler verification"
+            );
+        }
         let (toolchain, additional_identity) = {
             let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
             prepare_toolchain(
@@ -2409,6 +2417,7 @@ pub(super) async fn compile(
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &invocation.client;
     let start = Instant::now();
+    let physical_replay = compilation.native_physical_replay();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
@@ -2434,11 +2443,12 @@ pub(super) async fn compile(
     let direct_link = packagers.is_direct_link();
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
+    let directory = cwd.clone();
     let (plan, split, stdout_artifact) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
-                &cwd,
+                &directory,
                 (outputs, scratch_directories),
                 layout,
                 packagers,
@@ -2458,11 +2468,25 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let (result, key) = Arc::clone(client)
+        let (result, executed_key) = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await?;
+        if let Some(replay) = physical_replay
+            && !result.output.status.success()
+        {
+            let admission = client.acquire_preparation().await?;
+            return Box::pin(compile(
+                invocation,
+                admission,
+                cwd,
+                replay,
+                (mode, &key),
+                pool,
+            ))
+            .await;
+        }
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key,
+            key: executed_key,
             mode,
             source: result.source,
             stage: if direct_link {

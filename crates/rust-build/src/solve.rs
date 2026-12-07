@@ -8,7 +8,7 @@ use crate::{
     source::{dependency_reference, identity, validate_dependency},
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::{
@@ -533,7 +533,7 @@ type GitCandidateKey = (String, Option<(String, String)>, String);
 
 struct Search<'a, 'b> {
     sources: &'a mut Sources<'b>,
-    cutoff: DateTime<Utc>,
+    cutoff: Timestamp,
     rustc: Version,
     identities: Identities,
     registry: BTreeMap<(String, String), Vec<Arc<Candidate>>>,
@@ -660,7 +660,7 @@ impl Search<'_, '_> {
                     || record
                         .pubtime
                         .as_deref()
-                        .and_then(|v| v.parse::<DateTime<Utc>>().ok())
+                        .and_then(|v| v.parse::<Timestamp>().ok())
                         .is_none_or(|time| time > self.cutoff)
                 {
                     continue;
@@ -855,7 +855,7 @@ impl Sources<'_> {
         version.pre = semver::Prerelease::EMPTY;
         Search {
             sources: self,
-            cutoff: Utc::now() - Duration::hours(72),
+            cutoff: Timestamp::now() - SignedDuration::from_hours(72),
             rustc: version,
             identities: Identities::default(),
             registry: BTreeMap::new(),

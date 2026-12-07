@@ -5,13 +5,12 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir -p "$tmp"/{etc/sccache,etc/sccache-dist,etc/systemd/system,usr-local/libexec/sccache-bin,var-lib/sccache-autoupdate,var-tmp,run/lock,shm,bin}
+mkdir -p "$tmp"/{etc/sccache/update-state,etc/sccache-dist,etc/systemd/system,usr-local/libexec/sccache-bin,var-lib/sccache-autoupdate,var-tmp,run/lock,shm,bin}
 # Stage reviewed input files inside the private mount, so namespace root
 # never needs to traverse the host checkout's potentially private ancestors.
 fixture="$tmp/var-lib/fixture/contrib/codeandsolder"
 mkdir -p "$fixture/fleet"
 cp "$repo/contrib/codeandsolder/fleet/"{activate-node,node-storage-ownership} "$fixture/fleet/"
-cp "$repo/contrib/codeandsolder/"{sccache-release-update,native-action-report.awk} "$fixture/"
 cp /etc/{passwd,group,nsswitch.conf} "$tmp/etc/"
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$tmp/etc/"; fi
 sha=1111111111111111111111111111111111111111
@@ -20,31 +19,22 @@ cat > "$tmp/usr-local/libexec/sccache-bin/sccache" <<'MOCK'
 set -eu
 state=/var/lib/mock-systemd
 case "$*" in
-    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 ;;
+    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1 ;;
     '--peer compose-node-config '*)
-        [[ "$*" == *' --delegate-compiler-cgroup'* ]]
+        [[ "$*" == *' --compiler-cgroup cpu'* ]]
         printf 'fixture node config\n' ;;
-    '--peer node-storage-plan '*)
+    '--peer node-storage-plan '*|'--peer node-reclaim-worker-mounts '*)
+        if [[ "$*" == '--peer node-reclaim-worker-mounts '* ]]; then
+            [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) ]]
+        fi
         printf '{"worker_roots":["/var/lib/mock-worker/store","/var/lib/mock-worker/index"]}\n' ;;
     '--peer validate-node-config '*) printf 'submission=true worker=true\n' ;;
     '--peer node-status '*)
         [[ -f "$state/active-sccache-local.service" && ! -f "$state/active-sccache-dist-worker.service" ]] ;;
-    '/usr/bin/gcc -c smoke.c -o smoke.o')
-        [[ -f /etc/systemd/system/sccache-fleet-rollout-drain ]]
-        [[ ${SCCACHE_NO_AUTO_START_SERVER:-} == 1 && ${SCCACHE_SERVER_UDS:-} == /run/sccache-shared/sccache.sock ]]
-        printf 'object\n' > smoke.o
-        source=worker
-        if [[ -f "$state/compiled" ]]; then
-            source=hit
-            if [[ -f "$state/bad-hit" ]]; then printf 'wrong object\n' > smoke.o; fi
-        fi
-        touch "$state/compiled"
-        printf '[INFO  sccache::native_action] native_action fixture %064d %s reuse Compile success\n' 0 "$source" >&2 ;;
     *) echo "Unexpected binary invocation: $*" >&2; exit 1 ;;
 esac
 MOCK
 chmod 755 "$tmp/usr-local/libexec/sccache-bin/sccache"
-printf 'old updater\n' > "$tmp/usr-local/libexec/sccache-release-update"
 chmod 0750 "$tmp/etc/sccache"
 printf 'original submission\n' > "$tmp/etc/sccache/client-shared.toml"
 printf 'original worker\n' > "$tmp/etc/sccache-dist/server.conf"
@@ -66,6 +56,8 @@ case "$1" in
             ExecStart)
                 if [[ "$unit" == "$worker" ]]; then
                     echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf ; }'
+                elif [[ "$unit" == "$client" && -f /etc/systemd/system/$client.d/zz-node-daemon.conf ]]; then
+                    echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache --peer node --config /etc/sccache/node.toml ; }'
                 else
                     echo '{ path=/usr/local/libexec/sccache-bin/sccache ; argv[]=/usr/local/libexec/sccache-bin/sccache ; }'
                 fi ;;
@@ -103,36 +95,25 @@ set -eu
 if [[ "$1" == /proc/*/exe ]]; then exec /usr/bin/sha256sum /usr/local/libexec/sccache-bin/sccache; fi
 exec /usr/bin/sha256sum "$@"
 MOCK
-# Namespace root is the only mapped identity. Simulate the account and
-# ownership boundary here; the real cutover requires a non-root smoke user.
-cat > "$tmp/bin/id" <<'MOCK'
-#!/bin/bash
-if [[ "$2" == fixture-user ]]; then echo 1000; else exec /usr/bin/id "$@"; fi
-MOCK
+# Inject an interrupted install after the first two files have been published.
 cat > "$tmp/bin/install" <<'MOCK'
 #!/bin/bash
 set -eu
-if [[ "$*" == '-d -o 1000 -g 1000 -m 0700 '* ]]; then
-    exec /usr/bin/install -d -m 0700 "${!#}"
-fi
+if [[ -f /var/lib/mock-systemd/fail-install && "$*" == *'/worker.conf '* ]]; then exit 1; fi
 exec /usr/bin/install "$@"
 MOCK
+# Simulate loss during the ownership traversal after mutating one real
+# directory inode. Recovery must accept both recorded ownership states.
 cat > "$tmp/bin/chown" <<'MOCK'
 #!/bin/bash
 set -eu
-if [[ "$*" != '1000:1000 smoke.c' ]]; then exec /usr/bin/chown "$@"; fi
-MOCK
-cat > "$tmp/bin/stat" <<'MOCK'
-#!/bin/bash
-set -eu
-if [[ "$*" == '-c %u:%g:%a smoke.o' ]]; then printf '1000:1000:%s\n' "$(/usr/bin/stat -c %a smoke.o)"; else exec /usr/bin/stat "$@"; fi
-MOCK
-cat > "$tmp/bin/runuser" <<'MOCK'
-#!/bin/bash
-set -eu
-[[ "$1 $2 $3" == '-u fixture-user --' ]]
-shift 3
-exec "$@"
+state=/var/lib/mock-systemd
+if [[ -f "$state/interrupt-ownership" && "$*" == *'--from='* ]]; then
+    rm "$state/interrupt-ownership"
+    /usr/bin/chown -h "$3" /var/lib/mock-worker/store
+    exit 1
+fi
+exec /usr/bin/chown "$@"
 MOCK
 chmod 755 "$tmp/bin/"*
 mkdir -p "$tmp/var-lib/mock-systemd"
@@ -162,15 +143,19 @@ script=$repo/contrib/codeandsolder/fleet/activate-node
 client=sccache-local.service
 worker=sccache-dist-worker.service
 watchdog=sccache-dist-worker-watchdog.timer
-guard=/etc/systemd/system/sccache-fleet-rollout-drain
+generation=/etc/sccache/update-state/state
+transaction=12345678-1234-1234-1234-123456789abc
+other=87654321-1234-1234-1234-123456789abc
+stage=/var/lib/mock-node-stage
 node=/etc/sccache/node.toml
 local_override=/etc/systemd/system/$client.d/zz-node-daemon.conf
 worker_override=/etc/systemd/system/$worker.d/zz-node-retired.conf
-updater=/usr/local/libexec/sccache-release-update
 reset_fixture() {
-    rm -f "$state/"* "$node" "$local_override" "$worker_override" "$guard"
-    printf 'old updater\n' > "$updater"
-    chmod 0700 "$updater"
+    rm -f "$state/"* "$node" "$local_override" "$worker_override"
+    rm -rf "$stage"
+    install -d -m 0700 "$stage"
+    printf 'ready bootstrap\n' > "$generation"
+    chmod 0644 "$generation"
     rm -rf /var/lib/mock-worker
     mkdir -p /var/lib/mock-worker/{store,index}
     printf 'existing cache bytes\n' > /var/lib/mock-worker/store/blob
@@ -180,8 +165,7 @@ reset_fixture() {
     done
 }
 assert_split() {
-    [[ ! -e "$node" && ! -e "$local_override" && ! -e "$worker_override" && ! -e "$guard" ]]
-    [[ $(cat "$updater") == 'old updater' && $(stat -c %a "$updater") == 700 ]]
+    [[ ! -e "$node" && ! -e "$local_override" && ! -e "$worker_override" ]]
     for unit in "$client" "$worker" "$watchdog"; do
         [[ -f "$state/active-$unit" && -f "$state/enabled-$unit" ]]
     done
@@ -197,66 +181,174 @@ if (( real_root )); then
     fi
     rm -f "$state/owner-probe"
 fi
+prepare() { "$script" prepare "$stage" "$sha"; }
+close_generation() { printf 'updating %s\n' "$transaction" > "$generation"; }
+phase() { "$script" "$1" "$stage" "$transaction" "${@:2}"; }
+stop_split() { systemctl stop "$worker"; systemctl stop "$client"; }
+restore_split() {
+    phase rollback
+    systemctl start "$worker"
+    systemctl start "$client"
+    phase restore-watchdog
+    phase verify original
+    assert_split
+    [[ $(<"$generation") == "updating $transaction" ]]
+}
 reset_fixture
-"$script" plan "$sha" fixture-user
+"$script" plan "$sha"
 [[ ! -e "$state/changes" ]]
 assert_split
+prepare
+# Preparing or local guard creation is not authorization to interrupt a fleet.
+if phase retire; then exit 1; fi
+[[ ! -e "$state/changes" ]]
+close_generation
+if "$script" retire "$stage" "$other"; then exit 1; fi
+[[ ! -e "$state/changes" ]]
+phase retire
+# Still running: install must refuse without changing the worker or units.
+if phase install; then exit 1; fi
+[[ -f "$state/active-$worker" && -f "$state/active-$client" && ! -e "$node" ]]
+restore_split
+
+# Coordinator death before retirement is a harmless abort.
+reset_fixture
+prepare
+close_generation
+phase rollback
+phase verify original
+assert_split
+
+# Root-owned paths are not a valid preimage for a non-root split worker.
+reset_fixture
 touch "$state/nonroot"
-if "$script" apply "$sha" fixture-user; then exit 1; fi
+if prepare; then exit 1; fi
 [[ ! -e "$state/changes" ]]
 assert_split
+
+# Partial file publication: fresh rollback process removes only its own
+# files, restores service enablement, and never opens admission.
+reset_fixture
+prepare
+close_generation
+phase retire
+stop_split
+touch "$state/fail-install"
+if phase install; then exit 1; fi
+[[ -f "$node" && -f "$local_override" && ! -e "$worker_override" ]]
+restore_split
+
+# Actual ownership migration and reversal after a failed node startup.
 if (( real_root )); then
     reset_fixture
     touch "$state/nonroot" "$state/fail-node-start"
     /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
-    "$script" plan "$sha" fixture-user
-    [[ ! -e "$state/changes" ]]
-    if "$script" apply "$sha" fixture-user; then exit 1; fi
-    assert_split
+    prepare
+    close_generation
+    phase retire
+    stop_split
+    phase install
+    [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 0:0 ]]
+    if systemctl start "$client"; then exit 1; fi
+    restore_split
     [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
     [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 65534:65534 ]]
     [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
+
+    # Power loss part-way through forward ownership transfer.
+    reset_fixture
+    touch "$state/nonroot"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+    prepare
+    close_generation
+    phase retire
+    stop_split
+    touch "$state/interrupt-ownership"
+    if phase install; then exit 1; fi
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 0:0 ]]
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
+    restore_split
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 65534:65534 ]]
+    [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
+
+    # A second interruption during reverse transfer must also recover.
+    reset_fixture
+    touch "$state/nonroot"
+    /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
+    prepare
+    close_generation
+    phase retire
+    stop_split
+    phase install
+    touch "$state/interrupt-ownership"
+    if phase rollback; then exit 1; fi
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store) == 65534:65534 ]]
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 0:0 ]]
+    restore_split
+    [[ $(stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 65534:65534 ]]
+    [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
 fi
+
+# A running target cannot be rolled back, nor can a different transaction
+# reuse the snapshot. Recovery must stop the target and use the same UUID.
 reset_fixture
-touch "$state/fail-worker-stop"
-if "$script" apply "$sha" fixture-user; then exit 1; fi
-if rg -Fxq "stop $client" "$state/changes"; then exit 1; fi
-assert_split
+prepare
+close_generation
+phase retire
+stop_split
+phase install
+systemctl start "$client"
+phase verify target
+if phase rollback; then exit 1; fi
+[[ -f "$node" && ! -f "$state/active-$worker" ]]
+printf 'updating %s\n' "$other" > "$generation"
+if "$script" rollback "$stage" "$other"; then exit 1; fi
+close_generation
+systemctl stop "$client"
+restore_split
+# Idempotent rollback after the original units were restarted.
+phase rollback
+phase verify original
+
+# CPU-only hosts still use a delegated child domain without requiring I/O
+# weights. The exact requested profile must survive preparation and install.
 reset_fixture
-touch "$state/fail-node-start"
-if "$script" apply "$sha" fixture-user; then exit 1; fi
-assert_split
-reset_fixture
-touch "$state/bad-hit"
-if "$script" apply "$sha" fixture-user; then exit 1; fi
-assert_split
-reset_fixture
-touch "$state/bad-hit" "$state/fail-node-stop"
-if "$script" apply "$sha" fixture-user; then exit 1; fi
-# If the new process cannot be stopped, never start a second worker or
-# reopen admission. Keep the configuration and recovery evidence intact.
-[[ -f "$guard" && -f "$node" && -f "$state/active-$client" ]]
-[[ ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
-if rg -Fxq "start $worker" "$state/changes"; then exit 1; fi
+"$script" prepare "$stage" "$sha" submission cpu
+close_generation
+phase retire
+stop_split
+phase install
+rg -Fxq 'Delegate=cpu' "$local_override"
+if rg -Fxq 'Delegate=cpu io' "$local_override"; then exit 1; fi
+systemctl start "$client"
+phase verify target
+systemctl stop "$client"
+restore_split
+
+# Successful conversion leaves the decision to the coordinator. No second
+# worker, no watchdog, no release replacement and no generation reopening.
 reset_fixture
 if (( real_root )); then
     touch "$state/nonroot"
     /usr/bin/chown -R 65534:65534 /var/lib/mock-worker/{store,index}
 fi
-"$script" apply "$sha" fixture-user
+prepare
+close_generation
+phase retire
+stop_split
+phase install
+systemctl start "$client"
+phase verify target
 [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/store/blob) == 0:0 ]]
 [[ $(/usr/bin/stat -c '%u:%g' /var/lib/mock-worker/index/index.redb) == 0:0 ]]
 [[ $(cat /var/lib/mock-worker/store/blob) == 'existing cache bytes' ]]
-[[ -f "$node" && -f "$local_override" && -f "$worker_override" && ! -e "$guard" ]]
+[[ -f "$node" && -f "$local_override" && -f "$worker_override" ]]
+rg -Fxq 'Delegate=cpu io' "$local_override"
 [[ $(stat -c %a "$node") == 600 && $(stat -c %a /etc/sccache) == 750 ]]
 [[ -f "$state/active-$client" && ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
 [[ ! -f "$state/active-$watchdog" && ! -f "$state/enabled-$watchdog" ]]
-cmp "$updater" "$repo/contrib/codeandsolder/sccache-release-update"
 [[ $(cat /etc/sccache/client-shared.toml) == 'original submission' ]]
 [[ $(cat /etc/sccache-dist/server.conf) == 'original worker' ]]
-receipt=$(find /var/lib/sccache-managed-rollout -name qualified-binary-sha256)
-[[ -f "$receipt" ]]
-rg -Fxq 'worker_enabled=enabled' "$(dirname "$receipt")/original-services"
-rg -Fxq 'watchdog_active=1' "$(dirname "$receipt")/original-services"
-echo 'Node activation transaction verified'
+[[ $(<"$generation") == "updating $transaction" ]]
+echo 'Recoverable node topology phases verified'
 INNER

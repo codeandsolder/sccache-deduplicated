@@ -244,10 +244,19 @@ fn serve_inner(
                     policy.max_metadata_bytes,
                 )?;
                 if source == NativeBuildSource::Hit {
-                    let ResultRequest::Compare(missing) =
-                        receive(inputs.stream, policy.max_metadata_bytes)?
-                    else {
-                        bail!("expected native result comparison before delivery");
+                    let missing = match receive(inputs.stream, policy.max_metadata_bytes)? {
+                        ResultRequest::Compare(missing) => missing,
+                        // The caller can decline the semantic receipt before
+                        // requesting bytes or publishing retention groups.
+                        ResultRequest::Finish => {
+                            drop(renewal);
+                            drop(delivery);
+                            send(inputs.stream, &Event::Done, policy.max_metadata_bytes)?;
+                            return Ok(());
+                        }
+                        ResultRequest::Blobs { .. } => {
+                            bail!("expected native result comparison before delivery")
+                        }
                     };
                     ensure!(
                         missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
@@ -374,6 +383,7 @@ pub async fn run_action(
         retained,
         native_descriptors,
     } = submission;
+    let build_policy = policy.build_policy(mode);
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -398,27 +408,25 @@ pub async fn run_action(
                 &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors, action),
                 &policy,
                 &spec,
-                mode,
+                &build_policy,
                 &inputs,
                 &destinations,
                 retained,
             );
-            let request = if result.is_ok() {
+            let completed = result.is_ok();
+            let request = if completed {
                 TransferRequest::NativeEnd
             } else {
                 TransferRequest::Abort
             };
             let close = connection.transfer(request);
-            match result {
-                Ok(result) => {
-                    ensure!(
-                        matches!(close?, TransferReply::Ack),
-                        "unexpected native stream end response"
-                    );
-                    Ok(result)
-                }
-                Err(error) => Err(error),
+            if completed {
+                ensure!(
+                    matches!(close?, TransferReply::Ack),
+                    "unexpected native stream end response"
+                );
             }
+            result
         })
     })
     .await;
@@ -430,7 +438,7 @@ fn run_inner(
     stream: &mut pipe::CallerStream<'_>,
     policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
-    mode: ActionMode,
+    build_policy: &NativeBuildPolicy,
     inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
@@ -445,7 +453,7 @@ fn run_inner(
         &(
             crate::server::activity::trace_context(),
             spec,
-            mode,
+            build_policy.mode,
             selected,
             retained,
         ),

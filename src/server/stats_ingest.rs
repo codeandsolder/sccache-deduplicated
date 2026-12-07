@@ -185,7 +185,7 @@ pub(super) fn reason(value: &str) -> &str {
         | "Can't handle complex arguments through clang"
         | "Can't handle Raw arguments with -Xclang"
         | "Can't handle UnknownFlag arguments with -Xclang"
-        | "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set" => value,
+        | "multiple architectures require exact driver execution" => value,
         _ if value.starts_with(['-', '/', '@']) => "unsupported compiler option",
         _ => OTHER,
     }
@@ -210,9 +210,11 @@ pub(super) fn crate_type(value: &str) -> &str {
 }
 
 fn canonical_peer(value: &str) -> String {
-    value
-        .parse::<sccache_peer_identity::PeerId>()
-        .map_or_else(|_| OTHER.to_owned(), |id| id.to_string())
+    if super::activity::valid_worker_name(value) {
+        value.to_owned()
+    } else {
+        OTHER.to_owned()
+    }
 }
 
 pub(super) fn record_peer(map: &mut HashMap<String, usize>, peer: &str, count: usize) {
@@ -415,7 +417,7 @@ mod tests {
     #[test]
     fn large_peer_batch_preserves_previously_admitted_late_identity() {
         let mut state = StatsAccumulator::default();
-        let known = "ff".repeat(32);
+        let known = "worker-z".to_owned();
         let mut first = ServerStats::default();
         for index in 0..256_u64 {
             first.dist_compiles.insert(format!("{index:064x}"), 0);
@@ -429,16 +431,16 @@ mod tests {
             delta.dist_compiles.insert(format!("{index:064x}"), 1);
         }
         delta.dist_compiles.insert(known.clone(), 7);
-        delta.dist_compiles.insert(known.to_uppercase(), 3);
+        delta.dist_compiles.insert("invalid worker!".into(), 3);
         delta.dist_compiles.insert("invalid peer".into(), 5);
         apply(&mut state, delta);
         assert_eq!(state.current.dist_compiles.len(), MAX_PEERS + 1);
-        assert_eq!(state.current.dist_compiles.get(&known), Some(&10));
-        assert_eq!(state.lifetime.dist_compiles.get(&known), Some(&11));
+        assert_eq!(state.current.dist_compiles.get(&known), Some(&7));
+        assert_eq!(state.lifetime.dist_compiles.get(&known), Some(&8));
         assert_eq!(state.current.dist_compiles.values().sum::<usize>(), 8207);
         assert_eq!(
             state.current.dist_compiles.get(OTHER),
-            Some(&(8192 - (MAX_PEERS - 1) + 5))
+            Some(&(8192 - (MAX_PEERS - 1) + 8))
         );
     }
 

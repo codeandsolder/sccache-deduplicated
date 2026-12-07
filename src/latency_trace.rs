@@ -249,8 +249,11 @@ impl PhaseTrace {
         }
     }
 
-    pub fn finish(mut self, failed: bool) {
+    pub fn finish(mut self, failed: bool, outcome: &'static str) {
         self.root.error = failed;
+        self.root
+            .attributes
+            .push(("sccache.outcome", outcome.to_owned()));
     }
 }
 

@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(cd -- "$here/../../.." && pwd)
 rust=${1:?usage: apply RUST_SOURCE_CHECKOUT}
-revision=$(cat "$here/upstream-revision")
+revision=$( "$here/revision" )
 if [[ $(git -C "$rust" rev-parse HEAD) != "$revision" ]]; then
     echo "native Clippy patch requires Rust revision $revision" >&2
     exit 1

@@ -16,11 +16,12 @@ cat > "$published/build.txt" <<EOF
 source_sha=$source_sha
 rust_toolchain=nightly-2026-11-20
 rustflags=-C target-cpu=x86-64-v2
-features=dist-client,dist-server,direct-metrics
+features=dist-client,dist-server,direct-metrics,scheduler-dashboard
+dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=3
 rollout_epoch=4
 tls_backend=boringssl-static
-capabilities=peer,direct-metrics
+capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
 cp "$published/build.txt" "$bundle/build.txt"
 sed -i 's/target-cpu=x86-64-v2/target-cpu=native/' "$bundle/build.txt"
@@ -28,9 +29,22 @@ printf 'build_kind=host-native\nhost_fingerprint=%s\n' "$("$here/host-native-met
 cat > "$published/sccache-linux-x86_64-v2" <<'EOF'
 #!/bin/bash
 case "$1" in
-    --capabilities) printf 'peer\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\ndashboard-embedded-v1\ndirect-metrics\n' ;;
     --version) echo portable-fixture ;;
-    --peer) [[ "$2" == --version ]] && echo portable-fixture ;;
+    --peer)
+        case "$2" in
+            --version) echo portable-fixture ;;
+            verify-dashboard)
+                generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
+                if [[ ${3:-} == --manifest ]]; then
+                    for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css snippets/module.js; do
+                        printf '%s %s\n' "$(printf 'fixture %s\n' "$asset" | sha256sum | cut -d ' ' -f1)" "$asset"
+                    done | jq -Rn --arg generation "$generation" '{generation:$generation,assets:[inputs|split(" ")|{key:.[1],value:.[0]}]|from_entries}'
+                else
+                    printf '%s\n' "$generation"
+                fi ;;
+            *) exit 1 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 EOF
@@ -77,50 +91,19 @@ rm "$bundle/sccache"
 mv "$bundle/sccache.real" "$bundle/sccache"
 verify
 
-# Scheduler bundle is a separate, explicit role profile. Every asset is
-# checksummed; the ordinary worker verifier must refuse it.
-sed -i 's/^features=.*/&,scheduler-dashboard/' "$bundle/build.txt"
-# The fixture implements the new command contract, refusing mismatched
-# assets independently of the outer bundle checksum.
+# No role-specific asset directory can override an installed resource
+# generation. Recomputing the outer checksum cannot admit the wrong UI.
 cp "$bundle/sccache" "$work/ordinary-binary"
-cat > "$bundle/sccache" <<'DASHBOARD_FIXTURE'
-#!/bin/bash
-set -euo pipefail
-[[ "$1" == --peer && "$2" == verify-dashboard && "$3" == --assets && $# == 4 ]]
-for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-    cmp -s "$4/$asset" <(printf 'fixture %s\n' "$asset") || exit 1
-done
-printf 'sccache-dashboard-generation-v1:%064d\n' 0
-DASHBOARD_FIXTURE
-chmod 0755 "$bundle/sccache"
-mkdir -m 0755 "$bundle/pkg"
-for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-    printf 'fixture %s\n' "$asset" > "$bundle/pkg/$asset"
-done
-refresh_dashboard_hashes() {
-    refresh_hashes
-    (cd "$bundle"; find pkg -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum >> SHA256SUMS)
-}
-verify_dashboard() { "$here/host-native-metadata" verify "$bundle" "$published/build.txt" --scheduler-dashboard; }
-refresh_dashboard_hashes
-reject "scheduler feature profile on ordinary worker"
-verify_dashboard
-"$here/host-native-metadata" dashboard-select "$bundle" "$work/selected/current"
-[[ $(readlink "$work/selected/current") == "$bundle/pkg" ]]
-"$here/host-native-metadata" dashboard-check "$bundle" "$work/selected/current" "$bundle/SHA256SUMS"
-chmod 0700 "$bundle/pkg"
-if verify_dashboard >/dev/null 2>&1; then echo 'accepted inaccessible dashboard directory' >&2; exit 1; fi
-chmod 0755 "$bundle/pkg"
-printf corruption >> "$bundle/pkg/sccache-dashboard_bg.wasm"
-if verify_dashboard >/dev/null 2>&1; then echo 'accepted corrupted dashboard assets' >&2; exit 1; fi
-if "$here/host-native-metadata" dashboard-check "$bundle" "$work/selected/current" "$bundle/SHA256SUMS"; then
-    echo 'accepted corrupted selected asset generation' >&2; exit 1
-fi
-refresh_dashboard_hashes
-if verify_dashboard >/dev/null 2>&1; then echo 'accepted mixed generation with recomputed checksums' >&2; exit 1; fi
-printf 'fixture sccache-dashboard_bg.wasm\n' > "$bundle/pkg/sccache-dashboard_bg.wasm"
-refresh_dashboard_hashes
-verify_dashboard
+sed -i 's/generation=sccache-dashboard-generation-v1:0/generation=sccache-dashboard-generation-v1:1/' "$bundle/sccache"
+refresh_hashes
+reject "wrong embedded dashboard generation with recomputed hashes"
+cp "$work/ordinary-binary" "$bundle/sccache"
+refresh_hashes
+verify
+mkdir "$bundle/pkg"
+reject "unexpected external dashboard directory"
+rmdir "$bundle/pkg"
+verify
 # The new readiness probe must fetch generation-scoped paths and compare
 # the real responses, including JS and CSS. No live service or network.
 cat > "$work/mock-bin/curl" <<'CURL_FIXTURE'
@@ -130,25 +113,16 @@ generation="sccache-dashboard-generation-v1:$(printf '%064d' 0)"
 case "${!#}" in
     http://127.0.0.1:10604/) printf '<link href="/pkg/%s/sccache-dashboard.css">\n' "$generation" ;;
     http://127.0.0.1:10604/pkg/"$generation"/*)
-        asset="${!#}"; asset="${asset##*/}"
+        asset="${!#}"; asset="${asset#*/pkg/$generation/}"
         if [[ "$asset" == "${FIXTURE_CORRUPT:-}" ]]; then printf 'wrong generation'; else printf 'fixture %s\n' "$asset"; fi ;;
     *) exit 1 ;;
 esac
 CURL_FIXTURE
 chmod 0755 "$work/mock-bin/curl"
-PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" "$bundle/pkg" http://127.0.0.1:10604
-if FIXTURE_CORRUPT=sccache-dashboard.js PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" "$bundle/pkg" http://127.0.0.1:10604; then
+PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" http://127.0.0.1:10604
+if FIXTURE_CORRUPT=sccache-dashboard.js PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" http://127.0.0.1:10604; then
     echo 'accepted wrong served JS generation' >&2; exit 1
 fi
-ln -s /etc/passwd "$bundle/pkg/untrusted"
-if verify_dashboard >/dev/null 2>&1; then echo 'accepted dashboard symlink' >&2; exit 1; fi
-rm "$bundle/pkg/untrusted"
-rm -rf "$bundle/pkg"
-cp "$work/ordinary-binary" "$bundle/sccache"
-cp "$work/valid-build.txt" "$bundle/build.txt"
-refresh_hashes
-verify
-
 # Integration with the actual updater, with no network or service actions.
 cat > "$work/mock-bin/curl" <<'EOF'
 #!/bin/bash

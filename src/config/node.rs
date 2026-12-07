@@ -27,11 +27,15 @@ impl Submission {
             !self.config.client_side_mode,
             "node submission cannot use caller-owned compilation"
         );
-        let config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
-        anyhow::ensure!(
-            config.dist.native.is_some(),
-            "node submission requires native CAS"
-        );
+        let mut config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
+        let native = config
+            .dist
+            .native
+            .as_mut()
+            .context("node submission requires native CAS")?;
+        native
+            .scheduler_recovery_state
+            .get_or_insert_with(|| self.socket.with_file_name("scheduler-state"));
         Ok((self.socket, config))
     }
 }
@@ -199,6 +203,38 @@ max_result_bytes = 1073741824
     }
 
     #[test]
+    fn node_submission_publishes_recovery_state_beside_socket() -> Result<()> {
+        let (mut client, _) = roles()?;
+        let (_, config) = client.clone().into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(PathBuf::from("/run/sccache/scheduler-state"))
+        );
+        let custom = PathBuf::from("/run/custom/recovery");
+        client
+            .config
+            .dist
+            .native
+            .as_mut()
+            .context("missing native config")?
+            .scheduler_recovery_state = Some(custom.clone());
+        let (_, config) = client.into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(custom)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn composition_retains_role_configuration_and_round_trips() -> Result<()> {
         let (mut client, mut worker) = roles()?;
         let expected_client = client.config.clone();
@@ -268,8 +304,46 @@ max_result_bytes = 1073741824
             .execution
             .as_mut()
             .context("missing execution")?
-            .compiler_cgroup = Some(server::CompilerCgroupWeights { cpu: 100, io: 0 });
+            .compiler_cgroup = Some(server::CompilerCgroupWeights {
+            cpu: 100,
+            io: Some(0),
+        });
         assert!(NodeConfig::compose(client, worker, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_cpu_only_and_io_weight_profiles_roundtrip() -> Result<()> {
+        for weights in [
+            server::CompilerCgroupWeights { cpu: 37, io: None },
+            server::CompilerCgroupWeights {
+                cpu: 37,
+                io: Some(23),
+            },
+        ] {
+            let (client, mut worker) = roles()?;
+            worker
+                .native_worker
+                .execution
+                .as_mut()
+                .context("missing execution")?
+                .compiler_cgroup = Some(weights);
+            let config = NodeConfig::compose(client, worker, None)?;
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("node.toml");
+            std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+            let loaded = NodeConfig::from_path(&path)?.context("missing node")?;
+            assert_eq!(
+                loaded
+                    .worker
+                    .context("missing worker")?
+                    .native_worker
+                    .execution
+                    .context("missing execution")?
+                    .compiler_cgroup,
+                Some(weights)
+            );
+        }
         Ok(())
     }
 

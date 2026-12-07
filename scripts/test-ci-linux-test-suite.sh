@@ -63,6 +63,7 @@ rg -qx -- '--doc' "$scratch/doctests"
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
 rg -qx -- 'only' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
+rg -Fq 'test(=compiler::probe_memo::tests::mature_compiler_probe_contracts)' "$scratch/pr-smoke"
 rg -Fq 'test(=sandbox::tests::executes_isolated_process_with_readonly_inputs_and_private_outputs)' "$scratch/pr-smoke"
 rg -Fq 'test(=intermediate_fs::tests::mounted_spool_eviction_preserves_live_mmap_after_file_close)' "$scratch/pr-smoke"
 rg -Fq 'test(=dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result)' "$scratch/pr-smoke"
@@ -84,14 +85,34 @@ for failed in unit smoke doc; do
 done
 rm "$scratch/doctests"
 [[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+# A manual focus compiles only the requested target and runs its filter
+# against that inventory, with build-only warning policy removed.
+rm "$scratch/compile" "$scratch/run" "$scratch/pr-smoke"
+bash scripts/ci-linux-test-suite.sh focused system 'test(=test_sccache_command)'
+rg -qx -- '--test' "$scratch/compile"
+rg -qx -- 'system' "$scratch/compile"
+rg -qx -- 'ci' "$scratch/compile"
+if rg -qx -- '--workspace|--lib|--bins|--tests' "$scratch/compile"; then exit 1; fi
+rg -Fqx -- 'test(=test_sccache_command)' "$scratch/run"
+[[ ! -e "$scratch/pr-smoke" && ! -e "$scratch/doctests" ]]
+[[ $(rg -c -- '^--list-type$' "$scratch/compile") == 1 ]]
+[[ -z "$(find "$scratch/target" -mindepth 1 -print -quit)" ]]
+rm "$scratch/compile" "$scratch/run"
+for invalid in '../system' dashboard_browser; do
+  if bash scripts/ci-linux-test-suite.sh focused "$invalid" 'all()'; then exit 1; fi
+  [[ ! -e "$scratch/compile" && ! -e "$scratch/run" ]]
+done
 bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
 rm "$scratch/compile"
-bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
+bash scripts/ci-linux-test-suite.sh release-core "$scratch/release.tar.zst"
 [[ ! -e "$scratch/compile" && ! -e "$scratch/doctests" ]]
 rg -qx -- 'all' "$scratch/run"
 rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
+rg -Fq 'not binary(=dashboard_browser)' "$scratch/run"
+bash scripts/ci-linux-test-suite.sh release-final "$scratch/release.tar.zst"
+rg -Fxq 'binary(=dashboard_browser) & test(=dashboard_package_and_browser)' "$scratch/run"
 mkdir -p "$scratch/target/nextest-release/target/nextest" \
   "$scratch/target/nextest-release/target/debug" "$scratch/target/scheduler-dashboard"
 printf '{"rust-build-meta":{"non-test-binaries":{"fixture":[{"name":"sccache","kind":"bin-exe","path":"debug/sccache"}]}}}\n' \
@@ -100,8 +121,8 @@ printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
 printf 'peer\n' > "$scratch/peer"
 printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
 bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
-printf 'peer\ndashboard\n' > "$scratch/expected-subjects"
+printf 'peer\n' > "$scratch/expected-subjects"
 cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
 [[ ! -e "$scratch/compile" ]]
 printf 'Routine unit tests and doctests share a build graph; archived release tests do not rebuild.\n'
-printf 'Both final executables receive the focused smoke, without rebuilding or rerunning the full contract.\n'
+printf 'The one final executable receives the focused smoke, without rebuilding or rerunning the full contract.\n'

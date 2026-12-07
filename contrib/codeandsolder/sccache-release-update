@@ -28,26 +28,22 @@ WORKER_SERVICE_CONFIG=/etc/sccache-dist/server.conf
 NODE_SERVICE_CONFIG=/etc/sccache/node.toml
 node_mode=0
 node_has_worker=0
-DASHBOARD_LINK=/var/lib/sccache-dashboard/current
-
-dashboard_matches() {
-    (( dashboard_required == 0 )) && return 0
-    [[ -n "$NATIVE_BUNDLE_ROOT" ]] || return 1
-    local directory="$NATIVE_BUNDLE_ROOT/$1"
-    if [[ -r "$state_file" && "$(state_read source_sha)" == "$1" ]]; then
-        "$native_metadata" dashboard-check "$directory" "$DASHBOARD_LINK" <(state_read checksums)
-    else
-        "$native_metadata" dashboard-check "$directory" "$DASHBOARD_LINK" "$directory/SHA256SUMS"
-    fi
-}
-
+# An explicit desired topology in the root-owned host settings. Migration
+# uses the already-installed qualified release, never an independent update.
+NODE_TRACE_SOURCE=
+NODE_COMPILER_CGROUP=cpu-io
+node_topology_helper="$(dirname -- "$(realpath -- "$0")")/fleet/activate-node"
 dashboard_ready() {
     (( dashboard_required == 0 )) && return 0
-    "$native_metadata" dashboard-ready "$LIVE" "$DASHBOARD_LINK" http://127.0.0.1:10604
+    "$native_metadata" dashboard-ready "$LIVE" http://127.0.0.1:10604
 }
 LOCK="${SCCACHE_AUTOUPDATE_LOCK:-/run/lock/sccache-autoupdate.lock}"
 MODE=apply
 fleet_role=
+transaction=
+fleet_decision=
+participant_uncertain=0
+selected_tag=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
 EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2026-11-20}"
 EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
@@ -71,7 +67,7 @@ if [[ -e "$host_settings" ]]; then
     while IFS='=' read -r key value || [[ -n "$key" ]]; do
         case "$key" in
             ''|'#'*) continue ;;
-            REPO|TAG_PREFIX|STATE_DIR|CACHE_DIR|LIVE|LOCAL_SERVICE|ROOT_LOCAL_SERVICE|NATIVE_ROOT_SERVICE|OPENWRT_ROOT_SERVICE|STRICT_LOCAL_SERVICE|DIST_SERVICE|SCHEDULER_SERVICE|SCHEDULER_PROXY_SOCKET|SCHEDULER_PROXY_SERVICE|DRAIN|CLIENT_UDS|CLIENT_PORT|ROOT_CLIENT_PORT|NATIVE_ROOT_PORT|OPENWRT_ROOT_PORT|STRICT_LOCAL_PORT|LOCK|NATIVE_BUNDLE_ROOT|EXPECTED_RUST_TOOLCHAIN|EXPECTED_ROLLOUT_EPOCH|SMOKE_RUSTC|VERIFY_DIST_SMOKE|REQUIRED_CAPABILITIES|VERIFY_METRICS|METRICS_QUERY_URL|METRICS_VERIFY_SECONDS)
+            REPO|TAG_PREFIX|STATE_DIR|CACHE_DIR|LIVE|LOCAL_SERVICE|ROOT_LOCAL_SERVICE|NATIVE_ROOT_SERVICE|OPENWRT_ROOT_SERVICE|STRICT_LOCAL_SERVICE|DIST_SERVICE|SCHEDULER_SERVICE|SCHEDULER_PROXY_SOCKET|SCHEDULER_PROXY_SERVICE|DRAIN|CLIENT_UDS|CLIENT_PORT|ROOT_CLIENT_PORT|NATIVE_ROOT_PORT|OPENWRT_ROOT_PORT|STRICT_LOCAL_PORT|LOCK|NATIVE_BUNDLE_ROOT|EXPECTED_RUST_TOOLCHAIN|EXPECTED_ROLLOUT_EPOCH|SMOKE_RUSTC|VERIFY_DIST_SMOKE|REQUIRED_CAPABILITIES|VERIFY_METRICS|METRICS_QUERY_URL|METRICS_VERIFY_SECONDS|NODE_TRACE_SOURCE|NODE_COMPILER_CGROUP)
                 printf -v "$key" '%s' "$value"
                 ;;
             *) printf 'sccache-release-update: unknown host setting %s\n' "$key" >&2; exit 78 ;;
@@ -79,6 +75,16 @@ if [[ -e "$host_settings" ]]; then
     done < "$host_settings"
     host_settings_loaded=1
 fi
+
+[[ -z "$NODE_TRACE_SOURCE" || "$NODE_TRACE_SOURCE" == submission || "$NODE_TRACE_SOURCE" == worker ]] || {
+    echo 'sccache-release-update: NODE_TRACE_SOURCE must be submission or worker' >&2
+    exit 78
+}
+
+[[ "$NODE_COMPILER_CGROUP" == cpu || "$NODE_COMPILER_CGROUP" == cpu-io ]] || {
+    echo 'sccache-release-update: NODE_COMPILER_CGROUP must be cpu or cpu-io' >&2
+    exit 78
+}
 
 DIST_SERVICES=("$DIST_SERVICE")
 if [[ "$SCHEDULER_SERVICE" != "$DIST_SERVICE" ]]; then
@@ -198,21 +204,31 @@ case "${1:-}" in
     --check-only) MODE=check ;;
     --plan-only) MODE=plan ;;
     --fleet-participant)
-        [[ $# == 2 && ( "$2" == scheduler || "$2" == origin ) ]] || exit 2
+        [[ ( $# == 3 || $# == 4 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
         (( host_settings_loaded )) || {
             echo 'sccache-release-update: provision /etc/sccache/release-update.conf for fleet updates' >&2
             exit 78
         }
         fleet_role=$2
+        transaction=$3
+        selected_tag=${4:-}
+        [[ -z "$selected_tag" || "$selected_tag" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 2
         # Reserve stdout for the transaction protocol; diagnostics go to stderr.
         exec 3>&1 1>&2
+        ;;
+    --fleet-recover|--fleet-open)
+        [[ $# == 3 && "$2" =~ ^[0-9a-f-]{36}$ && ( "$3" == commit || "$3" == abort ) ]] || exit 2
+        MODE=${1#--fleet-}
+        transaction=$2
+        fleet_decision=$3
+        (( host_settings_loaded )) || exit 78
         ;;
     --verify-running-metrics)
         [[ $# == 2 && "$2" =~ ^[0-9]+$ && $EUID == 0 ]] || exit 2
         verify_metrics_heartbeat "$2"
         exit $?
         ;;
-    *) echo "usage: $0 [--check-only|--plan-only|--fleet-participant scheduler|origin|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--check-only|--plan-only|--fleet-participant ROLE TRANSACTION [TAG]|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
 esac
 
 if [[ "$MODE" == check ]]; then
@@ -221,7 +237,7 @@ if [[ "$MODE" == check ]]; then
     [[ -n "${SCCACHE_AUTOUPDATE_LOCK+x}" ]] || LOCK="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/lock"
 fi
 
-if [[ "$MODE" == apply && $EUID -ne 0 ]]; then
+if [[ "$MODE" != check && "$MODE" != plan && $EUID -ne 0 ]]; then
     echo "sccache-release-update: apply mode must run as root" >&2
     exit 2
 fi
@@ -234,7 +250,11 @@ fi
 
 mkdir -p "$STATE_DIR" "$CACHE_DIR" "$(dirname "$LOCK")"
 exec 9>"$LOCK"
-flock -n 9 || exit 0
+if [[ "$MODE" == recover || "$MODE" == open ]]; then
+    flock -w 300 9 || exit 75
+else
+    flock -n 9 || { [[ -z "$fleet_role" ]] && exit 0; exit 75; }
+fi
 if [[ "$MODE" == apply && -e /etc/systemd/system/sccache-fleet-rollout-drain ]]; then
     echo "Coordinated fleet rollout is in progress; refusing independent update" >&2
     exit 75
@@ -244,6 +264,55 @@ UPDATE_STATE=/etc/sccache/update-state/state
 client_drain_owned=0
 participant_locked=0
 participant_committed=0
+participant_dir="$STATE_DIR/fleet-participants/$transaction"
+
+durable_text() (
+    local path=$1 temporary
+    temporary=$(mktemp "$(dirname "$path")/.journal.XXXXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    cat > "$temporary"
+    sync "$temporary"
+    mv -Tf -- "$temporary" "$path"
+    sync "$(dirname "$path")"
+)
+
+participant_phase() {
+    [[ -n "$transaction" ]] || return 0
+    printf '%s\n' "$1" | durable_text "$participant_dir/phase"
+}
+
+participant_prepare() {
+    local changed=$1 snapshot=${2:-} topology=${3:-0} unit role
+    local -a active=()
+    install -d -m 0700 "$STATE_DIR/fleet-participants"
+    mkdir -m 0700 "$participant_dir"
+    # Start order is scheduler, worker, scheduler proxy, then build origins.
+    for unit in "$SCHEDULER_SERVICE" "$DIST_SERVICE" "$SCHEDULER_PROXY_SOCKET" "$SCHEDULER_PROXY_SERVICE" "${CLIENT_SERVICES[@]}"; do
+        if systemctl is-active --quiet "$unit"; then
+            [[ " ${active[*]} " == *" $unit "* ]] || active+=("$unit")
+        fi
+    done
+    if [[ -n "$snapshot" ]]; then
+        find "$snapshot" -type f -exec sync {} +
+        sync "$snapshot" "$(dirname "$snapshot")"
+    fi
+    local configs='' staged=''
+    if (( changed && ! topology )); then
+        for role in "${prepared_configs[@]}"; do
+            configs+="$role"$'\n'
+            staged+="${staged_configs[$role]}"$'\n'
+        done
+    fi
+    jq -n --arg snapshot "$snapshot" --arg candidate "$candidate_sha" --arg original "$live_sha" \
+        --arg target "$source_sha" --arg active "$(printf '%s\n' "${active[@]}")" \
+        --arg configs "$configs" --arg staged "$staged" --argjson changed "$changed" \
+        --argjson dashboard "$dashboard_required" --argjson node "$node_mode" --argjson topology "$topology" \
+        '{snapshot:$snapshot,candidate:$candidate,original:$original,target:$target,changed:$changed,dashboard:$dashboard,node:$node,topology:$topology,
+          active:($active|split("\n")|map(select(length>0))),configs:($configs|split("\n")|map(select(length>0))),
+          staged:($staged|split("\n")|map(select(length>0)))}' | durable_text "$participant_dir/plan.json"
+    participant_phase prepared
+    sync "$STATE_DIR/fleet-participants" "$STATE_DIR"
+}
 
 phase_send() { printf '%s\n' "$*" >&3; }
 phase_expect() {
@@ -272,7 +341,8 @@ acquire_client_drain() {
         echo 'sccache-release-update: missing generation state or unresolved maintenance' >&2
         return 75
     }
-    update_generation=$(cat /proc/sys/kernel/random/uuid)
+    update_generation=${transaction:-$(cat /proc/sys/kernel/random/uuid)}
+    if [[ -n "$transaction" ]]; then participant_phase closing; fi
     publish_generation updating
     client_drain_owned=1
 }
@@ -294,19 +364,32 @@ participant_join() {
     phase_expect CLOSE 900 || return 75
     if ! acquire_client_drain; then phase_send REFUSED; return 75; fi
     participant_locked=1
+    participant_phase closed
     phase_send CLOSED
     phase_expect ACTIVATE || return 75
+    participant_phase activating
 }
 
 participant_finish() {
+    local command
+    participant_phase activated
+    # Once ACTIVATED may have been observed, only the coordinator's durable
+    # decision may choose rollback. EOF, timeout and signals are uncertainty.
+    participant_uncertain=1
     phase_send ACTIVATED
-    phase_expect COMMIT || return 75
+    IFS= read -r -t 300 command || return 75
+    if [[ "$command" == ABORT ]]; then
+        participant_uncertain=0
+        return 75
+    fi
+    [[ "$command" == COMMIT ]] || return 75
+    participant_phase committed
     participant_committed=1
+    participant_uncertain=0
     phase_send COMMITTED
-    # After the fleet-wide commit decision, rollback would invalidate work
-    # on other peers once admission opens. Only release the owned gates.
     phase_expect OPEN || return 75
     release_client_drain
+    participant_phase opened-commit
     phase_send OPENED
 }
 
@@ -314,10 +397,12 @@ participant_abort() {
     # The controller may already have sent ABORT before this participant
     # observed a local activation failure. Consume it before OPEN.
     local command
+    participant_phase rolled_back
     phase_send ROLLED_BACK
     while IFS= read -r -t 300 command; do
         if [[ "$command" == OPEN ]]; then
             release_client_drain
+            participant_phase opened-abort
             phase_send OPENED
             return 0
         fi
@@ -331,6 +416,260 @@ participant_abort() {
 state_file="$STATE_DIR/release.json"
 native_metadata="$(dirname -- "$(realpath -- "$0")")/host-native-metadata"
 state_read() { jq -er --arg field "$1" 'select(.schema == 2) | .[$field]' "$state_file"; }
+
+tcp_ready() {
+    local host="$1"
+    local port="$2"
+    # shellcheck disable=SC2016 # $1/$2 belong to the nested bash.
+    timeout 2 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$host" "$port" \
+        >/dev/null 2>&1
+}
+
+local_client_ready() {
+    if [[ -n "$CLIENT_PORT" ]]; then
+        tcp_ready 127.0.0.1 "$CLIENT_PORT"
+    else
+        [[ -S "$CLIENT_UDS" ]]
+    fi
+}
+
+local_sccache() {
+    if [[ -n "$CLIENT_PORT" ]]; then
+        env -u SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT="$CLIENT_PORT" SCCACHE_START_SERVER=0 "$LIVE" "$@"
+    else
+        env -u SCCACHE_SERVER_PORT SCCACHE_SERVER_UDS="$CLIENT_UDS" SCCACHE_START_SERVER=0 "$LIVE" "$@"
+    fi
+}
+
+
+scheduler_status() {
+    if (( node_mode )); then
+        "$LIVE" --peer node-status --config "$NODE_SERVICE_CONFIG"
+    else
+        "$LIVE" --peer cluster-status --client-config "$SCHEDULER_CONFIG"
+    fi
+}
+
+scheduler_reachable() {
+    scheduler_status >/dev/null 2>&1
+}
+
+interrupt_service() {
+    local service=$1
+    systemctl stop --no-block "$service" || return
+    # The unit may have exited already; a failed kill in that case is
+    # harmless. Never wait for a still-live daemon if SIGKILL failed.
+    if ! systemctl kill --kill-whom=all --signal=KILL "$service" 2>/dev/null; then
+        local pid
+        pid=$(systemctl show -p MainPID --value "$service") || return
+        [[ "$pid" == 0 ]] || return 1
+    fi
+    systemctl stop "$service"
+}
+
+
+replace_peer_config() (
+    local source="$1" destination="$2" directory temporary
+    directory="$(dirname -- "$destination")"
+    temporary="$(mktemp "$directory/.${destination##*/}.XXXXXXXX")"
+    trap 'rm -f -- "$temporary"' EXIT
+    cp -aT -- "$source" "$temporary"
+    sync "$temporary"
+    mv -Tf -- "$temporary" "$destination"
+    sync "$directory"
+)
+
+
+# Same-release topology recovery uses the same durable decision as binary
+# updates. Neither decision may restart the scheduler or replace its ELF.
+recover_node_topology() {
+    local plan=$1 phase=$2 decision=$3 snapshot expected source unit
+    local -a active=()
+    snapshot=$(jq -er .snapshot "$plan") || return
+    [[ "$snapshot" == "$STATE_DIR/backups/"* && -d "$snapshot/topology" ]] || return 1
+    expected=$(jq -er .candidate "$plan") || return
+    source=$(jq -er .target "$plan") || return
+    [[ $(state_read source_sha) == "$source" && $(state_read binary_sha256) == "$expected" &&
+       $(sha256sum "$LIVE" | cut -d ' ' -f1) == "$expected" ]] || return 1
+    mapfile -t active < <(jq -er '.active[]' "$plan")
+    if [[ "$decision" == commit ]]; then
+        [[ "$phase" == activated || "$phase" == committed ]] || return 1
+        node_mode=1
+    else
+        # A failed or interrupted install might have published only some
+        # unit files. Stop both consumers before reversing the snapshot.
+        if [[ -e "$snapshot/topology/install-started" && ! -e "$snapshot/topology/rolled-back" ]]; then
+            interrupt_service "$LOCAL_SERVICE" || return 1
+            interrupt_service "$DIST_SERVICE" || return 1
+        fi
+        "$node_topology_helper" rollback "$snapshot/topology" "$transaction" >&2 || return 1
+        node_mode=0
+    fi
+    # A host reboot can have stopped its independent scheduler. Only start
+    # missing services; never interrupt an already-running scheduler.
+    for unit in "${active[@]}"; do
+        if [[ "$unit" == "$DIST_SERVICE" ]] && (( node_mode )); then continue; fi
+        systemctl is-active --quiet "$unit" || systemctl start "$unit" || return 1
+        systemctl is-active --quiet "$unit" || return 1
+    done
+    if (( node_mode )); then
+        "$node_topology_helper" verify "$snapshot/topology" "$transaction" target >&2 || return 1
+    else
+        "$node_topology_helper" restore-watchdog "$snapshot/topology" "$transaction" >&2 || return 1
+        "$node_topology_helper" verify "$snapshot/topology" "$transaction" original >&2 || return 1
+    fi
+    local_client_ready && local_sccache --show-stats >/dev/null && scheduler_reachable
+}
+
+# Recover solely from the durable local preimage and the coordinator's
+# decision. Never consult a changing release endpoint during recovery.
+recover_participant() {
+    local phase marker plan snapshot unit role destination expected receipt staged
+    local -a active=()
+    local -A config_paths=([scheduler]="$SCHEDULER_SERVICE_CONFIG" [worker]="$WORKER_SERVICE_CONFIG")
+    marker=$(<"$UPDATE_STATE")
+    if [[ ! -f "$participant_dir/phase" ]]; then
+        # A participant that never completed preparation could not close.
+        [[ "$fleet_decision" == abort && "$marker" != "updating $transaction" ]] || return 1
+        return 0
+    fi
+    phase=$(<"$participant_dir/phase")
+    plan="$participant_dir/plan.json"
+    [[ -f "$plan" ]] || return 1
+    case "$phase:$fleet_decision" in
+        opened-commit:commit|opened-abort:abort) return 0 ;;
+        opened-*:*|committed:abort|rolled_back:commit) return 1 ;;
+    esac
+    if [[ "$MODE" == open ]]; then
+        case "$phase:$fleet_decision" in
+            committed:commit|rolled_back:abort) ;;
+            *) return 1 ;;
+        esac
+        if [[ "$marker" == "updating $transaction" ]]; then
+            update_generation=$transaction
+            publish_generation ready
+        elif [[ "$marker" != "ready $transaction" && ( "$fleet_decision" != abort || "$marker" != ready\ * ) ]]; then
+            return 1
+        fi
+        participant_phase "opened-$fleet_decision"
+        return 0
+    fi
+
+    if [[ "$phase" == committed || "$phase" == rolled_back ]]; then
+        # The decision is durable, but a reboot might have stopped units.
+        # Repeat readiness verification while the gate is still closed.
+        if [[ "$marker" == "ready $transaction" ]]; then return 0; fi
+    fi
+    if [[ "$marker" != "updating $transaction" ]]; then
+        # Prepared-only participants never changed live state.
+        if [[ "$fleet_decision" == abort && "$phase" =~ ^(prepared|closing|rolled_back)$ && "$marker" == ready\ * ]]; then
+            participant_phase rolled_back
+            return 0
+        fi
+        return 1
+    fi
+
+    if [[ $(jq -er '.topology // 0' "$plan") == 1 ]]; then
+        recover_node_topology "$plan" "$phase" "$fleet_decision" || return 1
+        if [[ "$fleet_decision" == commit ]]; then
+            participant_phase committed
+        else
+            participant_phase rolled_back
+        fi
+        return
+    fi
+
+    snapshot=$(jq -er .snapshot "$plan")
+    node_mode=$(jq -er .node "$plan")
+    mapfile -t active < <(jq -er '.active[]' "$plan")
+    if [[ "$fleet_decision" == commit ]]; then
+        [[ "$phase" == activated || "$phase" == committed ]] || return 1
+        expected=$(jq -er .candidate "$plan")
+        receipt=$(jq -er .target "$plan")
+        [[ $(state_read source_sha) == "$receipt" && $(state_read binary_sha256) == "$expected" ]] || return 1
+    else
+        expected=$(jq -er .original "$plan")
+        if [[ "$phase" == activating || "$phase" == activated ]] && [[ $(jq -er .changed "$plan") == 1 ]]; then
+            [[ "$snapshot" == "$STATE_DIR/backups/"* && -d "$snapshot" ]] || return 1
+            # Disable activation sockets first. Repeating this recovery after
+            # a crash is safe even if some units or files already rolled back.
+            for unit in "$SCHEDULER_PROXY_SOCKET" "$SCHEDULER_PROXY_SERVICE" "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE"; do
+                [[ " ${active[*]} " == *" $unit "* ]] || continue
+                if [[ "$unit" == *.socket ]]; then
+                    systemctl stop "$unit" || return 1
+                else
+                    interrupt_service "$unit" || return 1
+                fi
+            done
+            if [[ -f "$snapshot/sccache" ]]; then
+                if ! cmp -s "$snapshot/sccache" "$LIVE"; then
+                    replace_peer_config "$snapshot/sccache" "$LIVE" || return 1
+                fi
+            else
+                rm -f -- "$LIVE" || return 1
+            fi
+            while IFS= read -r role; do
+                destination=${config_paths[$role]}
+                replace_peer_config "$snapshot/$role.conf" "$destination" || return 1
+            done < <(jq -r '.configs[]' "$plan")
+            if [[ $(jq -er .dashboard "$plan") == 1 ]]; then
+                if [[ -L "$snapshot/dashboard-current" ]]; then
+                    cp -aT --remove-destination "$snapshot/dashboard-current" "$DASHBOARD_LINK" || return 1
+                else
+                    rm -f -- "$DASHBOARD_LINK" || return 1
+                fi
+                sync "$(dirname "$DASHBOARD_LINK")" || return 1
+            fi
+            if [[ -f "$snapshot/release.json" ]]; then
+                replace_peer_config "$snapshot/release.json" "$state_file" || return 1
+            else
+                rm -f -- "$state_file" || return 1
+                sync "$STATE_DIR" || return 1
+            fi
+        fi
+        rm -f -- "$LIVE.new" || return 1
+        while IFS= read -r staged; do rm -f -- "$staged" || return 1; done < <(jq -r '.staged[]' "$plan")
+    fi
+
+    if [[ -n "$expected" ]]; then
+        [[ $(sha256sum "$LIVE" | cut -d' ' -f1) == "$expected" ]] || return 1
+    fi
+    for unit in "${active[@]}"; do
+        systemctl start "$unit" || return 1
+        systemctl is-active --quiet "$unit" || return 1
+    done
+    # A local socket is not sufficient: confirm a response from the daemon.
+    if [[ " ${active[*]} " == *" $LOCAL_SERVICE "* ]]; then
+        for _ in $(seq 1 100); do
+            if local_client_ready && local_sccache --show-stats >/dev/null 2>&1; then break; fi
+            sleep .05
+        done
+        local_client_ready && local_sccache --show-stats >/dev/null || return 1
+    fi
+    for unit in "${active[@]}"; do
+        case "$unit" in
+            "$ROOT_LOCAL_SERVICE") tcp_ready 127.0.0.1 "$ROOT_CLIENT_PORT" || return 1 ;;
+            "$NATIVE_ROOT_SERVICE") tcp_ready 127.0.0.1 "$NATIVE_ROOT_PORT" || return 1 ;;
+            "$OPENWRT_ROOT_SERVICE") tcp_ready 127.0.0.1 "$OPENWRT_ROOT_PORT" || return 1 ;;
+            "$STRICT_LOCAL_SERVICE") tcp_ready 127.0.0.1 "$STRICT_LOCAL_PORT" || return 1 ;;
+        esac
+    done
+    if [[ " ${active[*]} " == *" $SCHEDULER_SERVICE "* || " ${active[*]} " == *" $DIST_SERVICE "* ]] || (( node_mode )); then
+        for _ in $(seq 1 100); do scheduler_reachable && break; sleep .05; done
+        scheduler_reachable || return 1
+    fi
+    if [[ "$fleet_decision" == commit ]]; then
+        participant_phase committed
+    else
+        participant_phase rolled_back
+    fi
+}
+
+if [[ "$MODE" == recover || "$MODE" == open ]]; then
+    recover_participant
+    exit $?
+fi
+
 if [[ -r "$state_file" ]] && ! jq -e '.schema == 2' "$state_file" >/dev/null; then
     echo "sccache-release-update: unified peer requires coordinated deployment migration" >&2
     exit 1
@@ -340,29 +679,42 @@ api="https://api.github.com/repos/$REPO"
 ua="sentinelo2-sccache-autoupdate/1"
 
 latest_release() {
+    if [[ -n "$selected_tag" ]]; then
+        printf '%s|\n' "$selected_tag"
+        return
+    fi
     if [[ -n "${SCCACHE_AUTOUPDATE_TAG:-}" ]]; then
         printf '%s|\n' "$SCCACHE_AUTOUPDATE_TAG"
         return
     fi
-    curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    local releases selected
+    if ! releases="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
         -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" \
-        "$api/releases?per_page=50" |
-    python3 -c 'import json,sys
-prefix=sys.argv[1]
-required={"sccache-linux-x86_64-v2","SHA256SUMS","build.txt"}
-eligible=[r for r in json.load(sys.stdin)
-          if not r.get("draft") and not r.get("prerelease")
-          and r.get("tag_name","").startswith(prefix)
-          and required <= {a.get("name") for a in r.get("assets",[])}
-          and not any(a.get("name") == "sccache-dist-linux-x86_64-v2" for a in r.get("assets",[]))]
-if not eligible:
-    raise SystemExit("no eligible sccache CI release found")
-eligible.sort(key=lambda r:r.get("published_at") or "", reverse=True)
-r=eligible[0]
-print("{}|{}".format(r["tag_name"], r.get("published_at") or ""))' "$TAG_PREFIX"
+        "$api/releases?per_page=50")"; then
+        echo 'sccache-release-update: release metadata request failed; keeping installed release' >&2
+        return 1
+    fi
+    if ! selected="$(jq -er --arg prefix "$TAG_PREFIX" '
+        if type != "array" then error("release response is not an array") else . end
+        | map(select(
+            (.draft | not) and (.prerelease | not)
+            and (.tag_name | startswith($prefix))
+            and ([.assets[].name] as $assets
+                | (["sccache-linux-x86_64-v2", "SHA256SUMS", "build.txt"] - $assets | length == 0)
+                and ($assets | index("sccache-dist-linux-x86_64-v2") | not))
+        ))
+        | sort_by(.published_at // "") | last
+        | if . == null then error("no eligible sccache CI release found") else . end
+        | "\(.tag_name)|\(.published_at // "")"
+    ' <<< "$releases")"; then
+        echo 'sccache-release-update: no usable release metadata; keeping installed release' >&2
+        return 1
+    fi
+    printf '%s\n' "$selected"
 }
 
-IFS='|' read -r tag published_at < <(latest_release)
+release_selection="$(latest_release)"
+IFS='|' read -r tag published_at <<< "$release_selection"
 [[ "$tag" == "$TAG_PREFIX"* ]] || {
     echo "sccache-release-update: invalid release tag: $tag" >&2
     exit 1
@@ -392,7 +744,7 @@ if [[ "$MODE" == apply && -z "$fleet_role" && -r "$state_file" && -x "$LIVE" ]];
           "$managed_tag" == "$tag" &&
           "$managed_hash" == "$live_hash" ]] &&
        capabilities_satisfy_requirements "$live_capabilities" &&
-       dashboard_matches "${tag#"$TAG_PREFIX"}" &&
+       "$LIVE" --peer verify-dashboard >/dev/null &&
        managed_processes_match "$managed_hash"; then
         echo "sccache-release-update: $tag already installed"
         exit 0
@@ -439,6 +791,11 @@ features="$(sed -n 's/^features=//p' "$release_dir/build.txt")"
 dist_protocol="$(sed -n 's/^dist_protocol=//p' "$release_dir/build.txt")"
 rollout_epoch="$(sed -n 's/^rollout_epoch=//p' "$release_dir/build.txt")"
 declared_capabilities="$(sed -n 's/^capabilities=//p' "$release_dir/build.txt")"
+dashboard_generation="$(sed -n 's/^dashboard_generation=//p' "$release_dir/build.txt")"
+[[ "$dashboard_generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]] || {
+    echo "sccache-release-update: missing embedded dashboard generation" >&2
+    exit 1
+}
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "sccache-release-update: invalid source SHA in build.txt" >&2
     exit 1
@@ -456,7 +813,7 @@ tag_sha="${tag#"$TAG_PREFIX"}"
     echo "sccache-release-update: release is not x86-64-v2" >&2
     exit 1
 }
-[[ ",$features," == *",dist-client,"* && ",$features," == *",dist-server,"* ]] || {
+[[ ",$features," == *",dist-client,"* && ",$features," == *",dist-server,"* && ",$features," == *",scheduler-dashboard,"* ]] || {
     echo "sccache-release-update: release is missing required features: $features" >&2
     exit 1
 }
@@ -479,20 +836,18 @@ if [[ -n "$NATIVE_BUNDLE_ROOT" ]]; then
         echo "sccache-release-update: awaiting host-native bundle $native_dir; keeping installed binaries"
         exit 0
     fi
-    native_flags=()
-    if (( dashboard_required )); then native_flags+=(--scheduler-dashboard); fi
-    "$native_metadata" verify "$native_dir" "$release_dir/build.txt" "${native_flags[@]}"
+    "$native_metadata" verify "$native_dir" "$release_dir/build.txt"
     release_dir="$native_dir"
 else
-    if (( dashboard_required )); then
-        echo "sccache-release-update: configured dashboard requires a matching scheduler host-native bundle" >&2
-        exit 1
-    fi
     chmod 0755 "$release_dir/sccache-linux-x86_64-v2"
     ln -sfn "sccache-linux-x86_64-v2" "$release_dir/sccache"
 fi
 version="$("$release_dir/sccache" --version)"
 [[ "$("$release_dir/sccache" --peer --version)" == "$version" ]]
+[[ "$("$release_dir/sccache" --peer verify-dashboard)" == "$dashboard_generation" ]] || {
+    echo "sccache-release-update: executable resource generation mismatch" >&2
+    exit 1
+}
 if ! candidate_capabilities="$("$release_dir/sccache" --capabilities | paste -sd, -)"; then
     echo "sccache-release-update: release binary does not support capability reporting" >&2
     exit 1
@@ -548,42 +903,6 @@ if [[ "$MODE" == check ]]; then
     exit 0
 fi
 
-tcp_ready() {
-    local host="$1"
-    local port="$2"
-    # shellcheck disable=SC2016 # $1/$2 belong to the nested bash.
-    timeout 2 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$host" "$port" \
-        >/dev/null 2>&1
-}
-
-local_client_ready() {
-    if [[ -n "$CLIENT_PORT" ]]; then
-        tcp_ready 127.0.0.1 "$CLIENT_PORT"
-    else
-        [[ -S "$CLIENT_UDS" ]]
-    fi
-}
-
-local_sccache() {
-    if [[ -n "$CLIENT_PORT" ]]; then
-        env -u SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT="$CLIENT_PORT" SCCACHE_START_SERVER=0 "$LIVE" "$@"
-    else
-        env -u SCCACHE_SERVER_PORT SCCACHE_SERVER_UDS="$CLIENT_UDS" SCCACHE_START_SERVER=0 "$LIVE" "$@"
-    fi
-}
-
-
-scheduler_status() {
-    if (( node_mode )); then
-        "$LIVE" --peer node-status --config "$NODE_SERVICE_CONFIG"
-    else
-        "$LIVE" --peer cluster-status --client-config "$SCHEDULER_CONFIG"
-    fi
-}
-
-scheduler_reachable() {
-    scheduler_status >/dev/null 2>&1
-}
 local_dist_status_value() {
     local field="$1"
     local status
@@ -631,7 +950,7 @@ print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 local_exec_start="$(systemctl show -p ExecStart --value "$LOCAL_SERVICE" 2>/dev/null || true)"
 if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     node_mode=1
-    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1; do
+    for capability in node-config-v1 node-compiler-cgroup-v2 node-ready-notify-v1; do
         [[ ",$candidate_capabilities," == *",$capability,"* ]] || {
             echo "sccache-release-update: candidate lacks managed node support: $capability" >&2
             exit 1
@@ -655,11 +974,78 @@ if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
     fi
 fi
 
+node_topology_abort() {
+    local rc=$1
+    trap - EXIT INT TERM
+    if (( participant_locked && !participant_committed && !participant_uncertain )); then
+        # If rollback itself fails, never certify the participant or reopen.
+        if recover_node_topology "$participant_dir/plan.json" "$(cat "$participant_dir/phase")" abort; then
+            participant_abort || true
+        fi
+    fi
+    exit "$rc"
+}
+
+activate_node_topology() {
+    local snapshot
+    [[ -n "$fleet_role" && -x "$node_topology_helper" ]] || {
+        echo 'sccache-release-update: node topology migration requires the fleet coordinator and installed topology helper' >&2
+        return 75
+    }
+    # The topology helper operates on the canonical managed service layout.
+    [[ "$STATE_DIR" == /var/lib/sccache-autoupdate && "$LIVE" == /usr/local/libexec/sccache-bin/sccache &&
+       "$LOCAL_SERVICE" == sccache-local.service && "$DIST_SERVICE" == sccache-dist-worker.service &&
+       "$CLIENT_UDS" == /run/sccache-shared/sccache.sock && -z "$CLIENT_PORT" ]] || {
+        echo 'sccache-release-update: node topology requires the canonical managed service layout' >&2
+        return 78
+    }
+    if [[ "$fleet_role" == scheduler ]]; then
+        systemctl is-active --quiet "$SCHEDULER_SERVICE" || return 75
+    elif systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
+        echo 'sccache-release-update: scheduler must be the designated coordinator participant' >&2
+        return 75
+    fi
+    install -d -m 0700 "$STATE_DIR/backups"
+    snapshot=$(mktemp -d "$STATE_DIR/backups/node-topology.XXXXXXXX")
+    install -d -m 0700 "$snapshot/topology"
+    if ! "$node_topology_helper" prepare "$snapshot/topology" "$source_sha" "$NODE_TRACE_SOURCE" "$NODE_COMPILER_CGROUP" >&2; then
+        rm -rf -- "$snapshot"
+        return 1
+    fi
+    participant_prepare 1 "$snapshot" 1
+    trap 'node_topology_abort "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    participant_join 1
+    "$node_topology_helper" retire "$snapshot/topology" "$transaction" >&2
+    interrupt_service "$DIST_SERVICE"
+    interrupt_service "$LOCAL_SERVICE"
+    "$node_topology_helper" install "$snapshot/topology" "$transaction" >&2
+    node_mode=1
+    systemctl start "$LOCAL_SERVICE"
+    "$node_topology_helper" verify "$snapshot/topology" "$transaction" target >&2
+    local_client_ready
+    local_sccache --show-stats >/dev/null
+    scheduler_reachable
+    participant_finish
+    trap - EXIT INT TERM
+    echo "sccache-release-update: same-release combined node activated; snapshot: $snapshot"
+}
+
 if [[ "$candidate_sha" == "$live_sha" ]] &&
-   dashboard_matches "$source_sha" && managed_processes_match "$candidate_sha"; then
+   "$LIVE" --peer verify-dashboard >/dev/null && managed_processes_match "$candidate_sha"; then
     [[ "$MODE" != apply ]] || record_full_state
+    if [[ -n "$NODE_TRACE_SOURCE" ]] && (( ! node_mode )); then
+        if [[ "$MODE" == plan ]]; then
+            echo 'plan node_topology_required=1'
+            exit 0
+        fi
+        activate_node_topology
+        exit 0
+    fi
     if [[ -n "$fleet_role" ]]; then
-        trap 'rc=$?; if (( participant_locked && !participant_committed )); then participant_abort || true; fi; exit "$rc"' EXIT
+        trap 'rc=$?; if (( participant_locked && !participant_committed && !participant_uncertain )); then participant_abort || true; fi; exit "$rc"' EXIT
+        participant_prepare 0
         participant_join 0
         participant_finish
         trap - EXIT
@@ -739,19 +1125,6 @@ if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
     fi
 fi
 
-interrupt_service() {
-    local service=$1
-    systemctl stop --no-block "$service" || return
-    # The unit may have exited already; a failed kill in that case is
-    # harmless. Never wait for a still-live daemon if SIGKILL failed.
-    if ! systemctl kill --kill-whom=all --signal=KILL "$service" 2>/dev/null; then
-        local pid
-        pid=$(systemctl show -p MainPID --value "$service") || return
-        [[ "$pid" == 0 ]] || return 1
-    fi
-    systemctl stop "$service"
-}
-
 stop_dist_services() {
     local service
     # Prevent incoming proxy connections from socket-activating the scheduler
@@ -791,10 +1164,6 @@ smoke=""
 trap 'rc=$?; rm -rf -- "$backup_dir"; exit "$rc"' EXIT
 
 [[ -e "$LIVE" ]] && cp -a "$LIVE" "$backup_dir/sccache"
-if (( dashboard_required )); then
-    [[ ! -e "$DASHBOARD_LINK" || -L "$DASHBOARD_LINK" ]] || exit 1
-    if [[ -L "$DASHBOARD_LINK" ]]; then cp -a "$DASHBOARD_LINK" "$backup_dir/dashboard-current"; fi
-fi
 [[ ! -r "$state_file" ]] || cp -a "$state_file" "$backup_dir/release.json"
 
 # Validate both peer configurations with the exact candidate before touching
@@ -815,7 +1184,9 @@ declare -A staged_configs=()
 for role in scheduler worker; do
     if [[ "$role" == worker ]] && (( node_mode )); then continue; fi
     config_path="${peer_config_paths[$role]}"
-    [[ ",$candidate_capabilities," == *",$role-config-v2,"* ]] || continue
+    schema=2
+    if [[ "$role" == scheduler ]]; then schema=3; fi
+    [[ ",$candidate_capabilities," == *",$role-config-v$schema,"* ]] || continue
     service="${peer_config_services[$role]}"
     subcommand="${peer_config_commands[$role]}"
     exec_start="$(systemctl show -p ExecStart --value "$service" 2>/dev/null || true)"
@@ -852,21 +1223,9 @@ done
 
 # Stage on the destination filesystem, retaining permissions and ownership.
 # A failure before rename never exposes a partially written configuration.
-replace_peer_config() (
-    local source="$1" destination="$2" directory temporary
-    directory="$(dirname -- "$destination")"
-    temporary="$(mktemp "$directory/.${destination##*/}.XXXXXXXX")"
-    trap 'rm -f -- "$temporary"' EXIT
-    cp -aT -- "$source" "$temporary"
-    sync "$temporary"
-    mv -Tf -- "$temporary" "$destination"
-    sync "$directory"
-)
-
 client_services_touched=0
 dist_services_touched=0
 binary_touched=0
-dashboard_touched=0
 state_touched=0
 restore_release_state() {
     if [[ -f "$backup_dir/release.json" ]]; then
@@ -884,8 +1243,8 @@ restore_release_state() {
 rollback() {
     local rc="$1"
     trap - EXIT INT TERM
-    if (( participant_committed )); then
-        echo "sccache-release-update: committed generation; controller recovery required to reopen admission" >&2
+    if (( participant_committed || participant_uncertain )); then
+        echo "sccache-release-update: fleet decision required to reopen admission" >&2
         exit "$rc"
     fi
     echo "sccache-release-update: update failed (rc=$rc), rolling back" >&2
@@ -923,13 +1282,7 @@ rollback() {
             rm -f -- "$LIVE"
         fi
     fi
-    if (( dashboard_touched )); then
-        if [[ -L "$backup_dir/dashboard-current" ]]; then
-            cp -aT --remove-destination "$backup_dir/dashboard-current" "$DASHBOARD_LINK"
-        else
-            rm -f "$DASHBOARD_LINK"
-        fi
-    fi
+
 
     for role in "${touched_configs[@]}"; do
         replace_peer_config "$backup_dir/$role.conf" "${peer_config_paths[$role]}"
@@ -937,7 +1290,7 @@ rollback() {
     if (( state_touched )); then restore_release_state; fi
     rm -f -- "$LIVE.new"
     for temporary in "${staged_configs[@]}"; do rm -f -- "$temporary"; done
-    if (( !client_services_touched && !dist_services_touched && !binary_touched )); then
+    if [[ -z "$fleet_role" ]] && (( !client_services_touched && !dist_services_touched && !binary_touched )); then
         rm -rf -- "$backup_dir"
     fi
 
@@ -1004,6 +1357,7 @@ done
 mkdir "$backup_dir/candidate-state"
 "$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha"
 if [[ -n "$fleet_role" ]]; then
+    participant_prepare 1 "$backup_dir"
     participant_join 1
 else
     acquire_client_drain
@@ -1045,11 +1399,8 @@ for role in "${prepared_configs[@]}"; do
 done
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
+sync "$(dirname "$LIVE")"
 
-if (( dashboard_required )); then
-    dashboard_touched=1
-    "$native_metadata" dashboard-select "$release_dir" "$DASHBOARD_LINK"
-fi
 if (( dist_was_active )); then
     start_dist_services
     for _ in $(seq 1 100); do

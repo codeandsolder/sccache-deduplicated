@@ -928,25 +928,34 @@ impl CredentialCache {
     }
 }
 
-/// Remove a retired peer setting, preserving all other document values.
+/// Remove retired peer settings by their exact document paths, preserving
+/// every other value (including explicit JSON nulls and TOML types).
 #[cfg(feature = "dist-server")]
 fn migrate_peer_config<T: DeserializeOwned>(
     path: &Path,
-    retired: &str,
+    retired: &[&[&str]],
     validate: impl FnOnce(&T) -> Result<()>,
-    check_retired: impl FnOnce(serde_json::Value) -> Result<()>,
+    check_retired: impl Fn(serde_json::Value) -> Result<()>,
 ) -> Result<Option<String>> {
+    let mut changed = false;
     if path.extension().is_some_and(|ext| ext == "json") {
         let mut value: serde_json::Value =
             try_read_config_file(path)?.context("peer configuration unavailable")?;
-        let removed = value
-            .as_object_mut()
-            .context("peer configuration must be an object")?
-            .remove(retired);
+        for fields in retired {
+            let (key, parents) = fields.split_last().context("empty retired setting path")?;
+            if let Some(removed) = parents
+                .iter()
+                .try_fold(&mut value, |value, field| value.get_mut(*field))
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|object| object.remove(*key))
+            {
+                check_retired(removed)?;
+                changed = true;
+            }
+        }
         let config = T::deserialize(&value).context("invalid migrated peer configuration")?;
         validate(&config)?;
-        return if let Some(removed) = removed {
-            check_retired(removed)?;
+        return if changed {
             Ok(Some(serde_json::to_string_pretty(&value)?))
         } else {
             Ok(None)
@@ -954,14 +963,25 @@ fn migrate_peer_config<T: DeserializeOwned>(
     }
     let mut table: toml::Table =
         try_read_config_file(path)?.context("peer configuration unavailable")?;
-    let removed = table.remove(retired);
+    for fields in retired {
+        let (key, parents) = fields.split_last().context("empty retired setting path")?;
+        if let Some(removed) = parents
+            .iter()
+            .try_fold(&mut table, |table, field| {
+                table.get_mut(*field)?.as_table_mut()
+            })
+            .and_then(|table| table.remove(*key))
+        {
+            check_retired(serde_json::to_value(removed)?)?;
+            changed = true;
+        }
+    }
     let config: T = table
         .clone()
         .try_into()
         .context("invalid migrated peer configuration")?;
     validate(&config)?;
-    if let Some(removed) = removed {
-        check_retired(serde_json::to_value(removed)?)?;
+    if changed {
         Ok(Some(toml::to_string(&table)?))
     } else {
         Ok(None)
@@ -1101,7 +1121,6 @@ pub mod scheduler {
     #[serde(deny_unknown_fields)]
     pub struct DashboardConfig {
         pub bind_address: SocketAddr,
-        pub assets: PathBuf,
         pub metrics_url: Option<String>,
         pub metrics_ingress_host: Option<String>,
         pub traces_url: Option<String>,
@@ -1147,8 +1166,8 @@ pub mod scheduler {
             if !cfg!(feature = "scheduler-dashboard") {
                 bail!("dashboard requires the scheduler-dashboard build feature");
             }
-            if !dashboard.bind_address.ip().is_loopback() || !dashboard.assets.is_absolute() {
-                bail!("dashboard requires a loopback bind address and absolute assets path");
+            if !dashboard.bind_address.ip().is_loopback() {
+                bail!("dashboard requires a loopback bind address");
             }
             if dashboard.bind_address == config.public_addr
                 || config.native_cache.public_addr == dashboard.bind_address
@@ -1172,7 +1191,12 @@ pub mod scheduler {
     /// # Errors
     /// Rejects missing files, malformed settings and unknown current fields.
     pub fn migrate(path: &Path) -> Result<Option<String>> {
-        super::migrate_peer_config(path, "job_slack", validate, |_| Ok(()))
+        super::migrate_peer_config(
+            path,
+            &[&["job_slack"], &["dashboard", "assets"]],
+            validate,
+            |_| Ok(()),
+        )
     }
 
     #[cfg(test)]
@@ -1281,6 +1305,40 @@ max_metadata_bytes = 67108864
             Ok(())
         }
 
+        #[cfg(feature = "scheduler-dashboard")]
+        #[test]
+        fn retired_asset_path_is_migrated_without_changing_dashboard_settings() -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("scheduler.toml");
+            let current = format!(
+                "{BASE}\n[dashboard]\nbind_address = \"127.0.0.1:10604\"\nmetrics_url = \"http://127.0.0.1:8428\"\n"
+            );
+            let legacy = format!("{current}assets = \"/retired/dashboard/pkg\"\n");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing asset path migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            assert_eq!(
+                toml::from_str::<toml::Table>(&replacement)?,
+                toml::from_str::<toml::Table>(&current)?
+            );
+            std::fs::write(&path, replacement)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+
+            let path = directory.path().join("scheduler.json");
+            let current = serde_json::to_value(toml::from_str::<Config>(&current)?)?;
+            let mut legacy = current.clone();
+            legacy["dashboard"]["assets"] = serde_json::json!("/retired/dashboard/pkg");
+            std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
+            let replacement = migrate(&path)?.context("missing JSON asset path migration")?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&replacement)?,
+                current
+            );
+            Ok(())
+        }
+
         #[test]
         fn scheduler_migration_preserves_json_nulls_and_other_fields() -> Result<()> {
             let dir = tempfile::tempdir()?;
@@ -1377,16 +1435,21 @@ pub mod server {
         };
     }
 
-    /// Relative CPU/I/O weights of compiler subprocesses in a delegated node unit.
+    /// Relative CPU and optional I/O weights of compiler subprocesses.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct CompilerCgroupWeights {
         pub cpu: u16,
-        pub io: u16,
+        /// Omit when the kernel or storage policy has no I/O weight controller.
+        pub io: Option<u16>,
     }
 
     impl CompilerCgroupWeights {
-        pub const BACKGROUND: Self = Self { cpu: 10, io: 10 };
+        pub const BACKGROUND: Self = Self {
+            cpu: 10,
+            io: Some(10),
+        };
+        pub const CPU_BACKGROUND: Self = Self { cpu: 10, io: None };
     }
 
     /// Compute capability of a native peer. A storage-only peer omits it.
@@ -1444,7 +1507,8 @@ pub mod server {
                         .priority
                         .is_some_and(|priority| priority.nice > 19)
                     || execution.compiler_cgroup.is_some_and(|weights| {
-                        !(1..=10_000).contains(&weights.cpu) || !(1..=10_000).contains(&weights.io)
+                        !(1..=10_000).contains(&weights.cpu)
+                            || weights.io.is_some_and(|io| !(1..=10_000).contains(&io))
                     }))
             {
                 bail!("invalid native peer execution configuration");
@@ -1498,13 +1562,18 @@ pub mod server {
     /// # Errors
     /// Rejects missing or invalid configurations and non-native legacy builders.
     pub fn migrate(path: &Path) -> Result<Option<String>> {
-        super::migrate_peer_config(path, "builder", Config::validate_native_store, |builder| {
-            anyhow::ensure!(
-                builder == serde_json::json!({"type": "native"}),
-                "only an existing native builder can be migrated"
-            );
-            Ok(())
-        })
+        super::migrate_peer_config(
+            path,
+            &[&["builder"]],
+            Config::validate_native_store,
+            |builder| {
+                anyhow::ensure!(
+                    builder == serde_json::json!({"type": "native"}),
+                    "only an existing native builder can be migrated"
+                );
+                Ok(())
+            },
+        )
     }
 }
 

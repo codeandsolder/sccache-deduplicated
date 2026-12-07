@@ -188,9 +188,6 @@ impl WorkerStoragePlan {
             if let Some(trace) = &scheduler.traces {
                 protected.push(&trace.spool_directory);
             }
-            if let Some(dashboard) = &scheduler.dashboard {
-                protected.push(&dashboard.assets);
-            }
         }
         protected.extend(config_paths.iter());
 
