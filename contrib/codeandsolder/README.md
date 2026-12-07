@@ -15,7 +15,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - The core compiler owns assembler dependency discovery, including literal `.incbin`/`.include`; there is no separate public-router regexp-based compiler policy. Unresolvable assembly inputs use the core safe fallback.
 - `sccache-cmake-launcher` avoids double wrapping strict launchers; explicit compiler aliases must be attested in the daemon configuration using the installed wrapper digest.
 - Planned updates are deliberately disruptive. No compiler queue, retention group, host load or whole build lifetime is drained. The updater prepares and verifies the candidate, migrated configurations, assets, rollback snapshot and release receipt before changing the generation.
-- The root-owned file `/etc/sccache/update-state/state` contains `ready GENERATION` or `updating GENERATION`. Every cutover publishes a fresh generation atomically on every build origin. Managed runtime and direct Cargo/native-build supervisors terminate their old attempt, remove its container if applicable, and wait for the ready generation. Standalone compiler wrappers retry failed invocations only when the generation changed. Unrelated failures are propagated normally.
+- The root-owned file `/etc/sccache/update-state/state` contains `ready GENERATION` or `updating GENERATION`. Every cutover publishes a fresh generation atomically on every build origin. Managed runtime and direct Cargo/native-build supervisors terminate their old attempt, remove its container if applicable, and wait for the ready generation. Standalone compiler wrappers retry failed invocations only when the planned or scheduler generation changed. Unrelated failures are propagated normally.
 - Restart reuses materialized target outputs and persistent worker CAS results. Build-scoped ephemeral intermediates and unpublished actions are reconstructed. An arbitrary command executed within a managed build runtime can be replayed; do not use that runtime for non-repeatable interactive operations. Processes started before the supervisor was installed, or outside managed entrypoints, cannot be transparently replayed.
 - The updater validates release capabilities, toolchain, ABI and checksums, requires the accepted rollout epoch, queues systemd stop before forcibly interrupting affected service cgroups, and replaces the binary and prepared configurations. It reopens admission immediately after readiness and durable receipt publication. Telemetry, dashboard HTTP verification and forced compilation smoke are post-commit diagnostics and cannot roll back a generation once unrelated work has resumed.
 - Distributed replacement is a coordinated fleet transaction. Every origin prepares the same release before any interruption, even if its own binary is already current. All generation markers close before service replacement; activation proceeds concurrently and all participants commit before origins reopen concurrently. An unfinished transaction is recovered from its durable decision, never by draining active builds. Incompatible wire protocols require an explicit fleet transition (below).
@@ -72,6 +72,16 @@ The live paths are:
 Install atomically as root after validating these repository copies. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
 
 ## Generation-aware update provisioning
+
+Configure `scheduler_recovery_state = "/run/sccache-shared/scheduler-state"`
+in the submission daemon's native distribution configuration. The directory
+must be writable by that daemon and readable by build origins. The daemon
+writes the file; do not bootstrap it manually. Both the router and runtime
+supervisor default to this path (router `scheduler_state=` and runtime
+`--scheduler-state` override it). Install the matching configuration and
+binary together before enabling the wrappers. Scheduler replacement invalidates
+old build leases and cancels orphaned worker reservations, not committed CAS
+results. Temporary connectivity loss does not change the incarnation.
 
 Before enabling the new updater, provision the root-owned directory
 `/etc/sccache/update-state` (0755) and a regular root-owned state file (0644)

@@ -1727,6 +1727,254 @@ fn verify_rust_parallelism(fixture: &mut WarmDistFixture) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_system_native_lto_link_projection() -> anyhow::Result<()> {
+    run_warm_regressions(&[
+        ("GCC LTO link projection", |fixture| {
+            verify_lto_link_projection(fixture, "gcc", "gcc-ar", ("-flto", &["-flto=1"]), "rcs")
+        }),
+        ("LLVM LTO link projection", |fixture| {
+            verify_lto_link_projection(
+                fixture,
+                "clang",
+                "llvm-ar",
+                ("-flto", &["-flto", "-fuse-ld=lld"]),
+                "rcs",
+            )
+        }),
+        ("GCC implicit thin archive LTO", |fixture| {
+            verify_lto_link_projection(fixture, "gcc", "gcc-ar", ("-flto", &[]), "rcsT")
+        }),
+        ("LLVM ThinLTO thin archive", |fixture| {
+            verify_lto_link_projection(
+                fixture,
+                "clang",
+                "llvm-ar",
+                ("-flto=thin", &["-flto=thin", "-fuse-ld=lld"]),
+                "rcsT",
+            )
+        }),
+        (
+            "GCC LTO caller jobserver isolation",
+            verify_lto_jobserver_isolation,
+        ),
+    ])
+}
+
+fn verify_lto_link_projection(
+    fixture: &mut WarmDistFixture,
+    compiler: &str,
+    archiver: &str,
+    (compile_flag, link_flags): (&str, &[&str]),
+    archive_mode: &str,
+) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which(compiler)?;
+    let archiver = which(archiver)?;
+    let first = case.root.path().join("first");
+    let second = case.root.path().join("second");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    fs::write(
+        first.join("main.c"),
+        "extern int value(void); int main(void) { return value(); }\n",
+    )?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(&first)
+        .args(["-g", "-O2", compile_flag, "-c", "main.c", "-o", "main.o"])
+        .assert()
+        .success();
+    compile_lto_archive(
+        &compiler,
+        &archiver,
+        &first,
+        (compile_flag, archive_mode),
+        42,
+    )?;
+    for file in ["main.o", "value.o", "libvalue.a"] {
+        fs::copy(first.join(file), second.join(file))?;
+    }
+
+    let link = |cwd: &Path, absolute: bool, refresh: bool| -> anyhow::Result<Vec<u8>> {
+        let path = |name| {
+            if absolute {
+                cwd.join(name)
+            } else {
+                std::path::PathBuf::from(name)
+            }
+        };
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args(["-g", "-O2"])
+            .args(link_flags)
+            .arg(path("main.o"))
+            .arg("-L")
+            .arg(path("."))
+            .arg("-lvalue")
+            .arg("-o")
+            .arg(path("program"));
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok(fs::read(cwd.join("program"))?)
+    };
+    zero_stats();
+    let baseline = link(&first, false, false)?;
+    assert_eq!(baseline, link(&second, true, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert_eq!(baseline, link(&second, false, true)?);
+    for cwd in [&first, &second] {
+        Command::new(cwd.join("program"))
+            .current_dir(cwd)
+            .assert()
+            .code(42);
+    }
+
+    compile_lto_archive(
+        &compiler,
+        &archiver,
+        &second,
+        (compile_flag, archive_mode),
+        43,
+    )?;
+    zero_stats();
+    assert_ne!(baseline, link(&second, true, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Command::new(second.join("program"))
+        .current_dir(&second)
+        .assert()
+        .code(43);
+    Ok(())
+}
+
+fn compile_lto_archive(
+    compiler: &Path,
+    archiver: &Path,
+    cwd: &Path,
+    (compile_flag, archive_mode): (&str, &str),
+    value: i32,
+) -> anyhow::Result<()> {
+    fs::write(
+        cwd.join("value.c"),
+        format!("int value(void) {{ return {value}; }}\n"),
+    )?;
+    sccache_command()
+        .arg(compiler)
+        .current_dir(cwd)
+        .args(["-g", "-O2", compile_flag, "-c", "value.c", "-o", "value.o"])
+        .assert()
+        .success();
+    Command::new(archiver)
+        .current_dir(cwd)
+        .args([archive_mode, "libvalue.a", "value.o"])
+        .assert()
+        .success();
+    Ok(())
+}
+
+fn write_partitioned_lto_fixture(cwd: &Path) -> anyhow::Result<()> {
+    let mut source = File::create(cwd.join("partitioned.c"))?;
+    for index in 0..128 {
+        writeln!(
+            source,
+            "__attribute__((noinline,noclone,used)) int f{index}(int x) {{ return (x+{index})*{}; }}",
+            2 * index + 1
+        )?;
+    }
+    write!(
+        source,
+        "int main(int argc, char **argv) {{ (void)argv; return (0"
+    )?;
+    for index in 0..128 {
+        write!(source, "+f{index}(argc)")?;
+    }
+    writeln!(source, ") == 0; }}")?;
+    // A real, valid specs file exercises the opaque driver path where
+    // retaining unrelated environment used to leak the caller's jobserver.
+    fs::write(cwd.join("empty.specs"), b"")?;
+    Ok(())
+}
+
+fn verify_lto_jobserver_isolation(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("gcc")?;
+    write_partitioned_lto_fixture(cwd)?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(cwd)
+        .args([
+            "-g",
+            "-O2",
+            "-flto",
+            "-c",
+            "partitioned.c",
+            "-o",
+            "partitioned.o",
+        ])
+        .assert()
+        .success();
+
+    let link = |transport: Option<&str>, refresh: bool| -> anyhow::Result<Vec<u8>> {
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(cwd).args([
+            "-specs=empty.specs",
+            "-g",
+            "-O2",
+            "-flto=auto",
+            "--param=lto-min-partition=0",
+            "--param=lto-max-partition=1000",
+            "--param=lto-partitions=8",
+            "partitioned.o",
+            "-o",
+            "partitioned",
+        ]);
+        for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"] {
+            command.env_remove(name);
+            if let Some(transport) = transport {
+                command.env(name, transport);
+            }
+        }
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Command::new(cwd.join("partitioned"))
+            .current_dir(cwd)
+            .assert()
+            .success();
+        Ok(fs::read(cwd.join("partitioned"))?)
+    };
+    let fifo = format!(
+        "--jobserver-auth=fifo:{}",
+        cwd.join("missing-fifo").display()
+    );
+    zero_stats();
+    let expected = link(None, false)?;
+    assert_eq!(expected, link(Some(&fifo), false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    // The cold path must work too; a hit alone would hide the compiler ICE.
+    assert_eq!(expected, link(Some(&fifo), true)?);
+    assert_eq!(expected, link(Some("--jobserver-auth=99,100"), true)?);
+    Ok(())
+}
+
 /// The assembler is what turns the compiler's output into the object file, so a
 /// different assembler reporting the same version still has to be a cache miss.
 /// Preprocessor cache mode is the interesting half of this: a hit there hands
@@ -2050,6 +2298,40 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
         }
     }
     Ok(())
+}
+
+#[test]
+fn configured_ipc_connection_deadline_bounds_real_cli() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket_path = directory.path().join("saturated.sock");
+    let config_path = directory.path().join("config.toml");
+    fs::write(&config_path, "[timeouts]\nipc_connect_ms = 50\n")?;
+    let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    listener.bind(&socket2::SockAddr::unix(&socket_path)?)?;
+    listener.listen(0)?;
+    let _queued = std::os::unix::net::UnixStream::connect(&socket_path)?;
+    let mut child = sccache_command()
+        .arg("--active-compiles")
+        .env("SCCACHE_CONF", config_path)
+        .env("SCCACHE_SERVER_UDS", socket_path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if child.try_wait()?.is_some() {
+            let output = child.wait_with_output()?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.to_lowercase().contains("timed out"), "{stderr}");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("client ignored configured connection deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
@@ -2885,6 +3167,74 @@ fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result
         .assert()
         .success();
     assert!(cwd.join("coff.exe").is_file());
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_codeview_provenance() -> anyhow::Result<()> {
+    run_warm_regressions(&[("CodeView provenance", verify_native_codeview_provenance)])
+}
+
+fn verify_native_codeview_provenance(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let linker = which("lld-link")?;
+    let mut objects = Vec::new();
+    let mut executables = Vec::new();
+    let mut databases = Vec::new();
+    zero_stats();
+    for (index, root) in ["cv-a", "cv-b", "cv-b"].iter().enumerate() {
+        let cwd = case.root.path().join(root);
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(&cwd).args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-Werror",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ]);
+        if index == 1 {
+            command.arg("-gno-codeview-command-line");
+        }
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        objects.push(fs::read(cwd.join("unit.obj"))?);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+        Command::new(&linker)
+            .current_dir(&cwd)
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([
+                "/entry:f",
+                "/subsystem:console",
+                "/nodefaultlib",
+                "/debug",
+                "/pdbaltpath:%_PDB%",
+                "/pdbsourcepath:/canonical",
+                "/out:unit.exe",
+                "/pdb:unit.pdb",
+                "unit.obj",
+            ])
+            .assert()
+            .success();
+        executables.push(fs::read(cwd.join("unit.exe"))?);
+        databases.push(fs::read(cwd.join("unit.pdb"))?);
+    }
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(executables.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(databases.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }
 

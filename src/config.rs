@@ -189,6 +189,24 @@ impl Default for DistAuth {
     }
 }
 
+const fn default_native_request_timeout_secs() -> u64 {
+    180
+}
+const fn default_native_build_timeout_secs() -> u64 {
+    3600
+}
+const fn default_native_renewal_interval_secs() -> u64 {
+    10
+}
+#[cfg(feature = "dist-server")]
+const fn default_native_idle_timeout_secs() -> u64 {
+    300
+}
+#[cfg(feature = "dist-server")]
+const fn default_native_execution_timeout_secs() -> u64 {
+    2700
+}
+
 /// Explicit scheduler-owned cache and execution policy for a native client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,9 +216,16 @@ pub struct NativeClientConfig {
     #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
     pub endpoint: String,
     pub platform_contract: String,
+    #[serde(default = "default_native_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    #[serde(default = "default_native_build_timeout_secs")]
     pub build_timeout_secs: u64,
+    #[serde(default = "default_native_renewal_interval_secs")]
     pub renewal_interval_secs: u64,
+    /// Root-managed runtime file consumed by the build-attempt supervisor.
+    #[serde(default)]
+    pub scheduler_recovery_state: Option<PathBuf>,
+
     pub max_metadata_bytes: u64,
     pub max_result_bytes: u64,
 }
@@ -225,6 +250,12 @@ impl NativeClientConfig {
                 && self.max_result_bytes > 0
                 && self.max_result_bytes < u64::MAX,
             "invalid native compiler client limits or platform contract"
+        );
+        anyhow::ensure!(
+            self.scheduler_recovery_state
+                .as_ref()
+                .is_none_or(|path| path.is_absolute()),
+            "scheduler recovery state path must be absolute"
         );
         Ok(())
     }
@@ -489,6 +520,7 @@ pub struct SharedDaemonConfig {
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub dist: DistConfig,
     pub server_startup_timeout_ms: Option<u64>,
     /// Base directories to strip from paths for cache key computation.
@@ -666,8 +698,26 @@ fn config_file_with_environment(
     Ok(dirs.config_dir().join(leaf))
 }
 
+/// Validate explicit process-wide timeout overrides.
+fn validate_timeouts(policy: Option<&sccache_timing::Timeouts>) -> Result<()> {
+    if let Some(policy) = policy {
+        policy
+            .validate()
+            .map_err(|key| anyhow::anyhow!("invalid timeout configuration: {key}"))?;
+    }
+    Ok(())
+}
+
+/// Install this process's timeout configuration before constructing services.
+/// # Errors
+/// Invalid or conflicting timeout policies are rejected.
+pub fn configure_timeouts(policy: Option<&sccache_timing::Timeouts>) -> Result<()> {
+    sccache_timing::install(policy.cloned().unwrap_or_default()).map_err(anyhow::Error::msg)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub dist: DistConfig,
     pub server_startup_timeout: Option<std::time::Duration>,
     /// Base directory (or directories) to strip from paths for cache key computation.
@@ -712,6 +762,7 @@ impl Config {
 
     fn from_env_and_file_configs(env_conf: EnvConfig, file_conf: FileConfig) -> Result<Self> {
         let FileConfig {
+            timeouts,
             dist,
             server_startup_timeout_ms,
             basedirs: file_basedirs,
@@ -722,6 +773,7 @@ impl Config {
             connection_limits,
             traces,
         } = file_conf;
+        validate_timeouts(timeouts.as_ref())?;
         compile_limits.validate()?;
         compiler_aliases.validate()?;
 
@@ -813,6 +865,7 @@ impl Config {
         }
 
         Ok(Self {
+            timeouts,
             dist,
             server_startup_timeout,
             basedirs,
@@ -1054,6 +1107,7 @@ pub mod scheduler {
         pub advertised_routes: Option<Vec<SocketAddr>>,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
+        #[serde(default = "super::default_native_idle_timeout_secs")]
         pub idle_timeout_secs: u64,
         pub max_sessions: usize,
         pub max_result_bytes: u64,
@@ -1099,7 +1153,8 @@ pub mod scheduler {
                 max_tree_bytes: self.max_tree_bytes,
                 max_tree_blobs: self.max_tree_blobs,
                 max_manifest_cache_bytes: self.max_metadata_bytes,
-                peer_discovery_timeout: std::time::Duration::from_millis(25)
+                peer_discovery_timeout: sccache_timing::timeouts()
+                    .scheduler_peer_discovery()
                     .min(std::time::Duration::from_secs(self.idle_timeout_secs)),
             };
             limits.validate()?;
@@ -1119,6 +1174,8 @@ pub mod scheduler {
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Config {
+        #[serde(default)]
+        pub timeouts: Option<sccache_timing::Timeouts>,
         pub cluster_directory: PathBuf,
         pub dashboard: Option<DashboardConfig>,
         pub public_addr: SocketAddr,
@@ -1145,6 +1202,7 @@ pub mod scheduler {
     }
 
     fn validate(config: &Config) -> Result<()> {
+        super::validate_timeouts(config.timeouts.as_ref())?;
         if config
             .maintenance_drain_file
             .as_deref()
@@ -1449,7 +1507,9 @@ pub mod server {
         pub scratch: PathBuf,
         pub bubblewrap: PathBuf,
         pub platform_contract: String,
+        #[serde(default = "super::default_native_renewal_interval_secs")]
         pub renewal_interval_secs: u64,
+        #[serde(default = "super::default_native_execution_timeout_secs")]
         pub execution_timeout_secs: u64,
         pub max_result_bytes: u64,
         #[serde(default = "default_artifact_grace_secs")]
@@ -1469,6 +1529,7 @@ pub mod server {
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
         pub execution: Option<NativeExecutionConfig>,
+        #[serde(default = "super::default_native_request_timeout_secs")]
         pub request_timeout_secs: u64,
         pub max_metadata_bytes: u64,
         pub package_import: Option<crate::build_runtime::PackageImportLimits>,
@@ -1510,6 +1571,8 @@ pub mod server {
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct Config {
+        #[serde(default)]
+        pub timeouts: Option<sccache_timing::Timeouts>,
         pub cluster: sccache_peer_identity::PeerConfig,
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
@@ -1524,6 +1587,7 @@ pub mod server {
 
     impl Config {
         pub(super) fn validate_native_store(&self) -> Result<()> {
+            super::validate_timeouts(self.timeouts.as_ref())?;
             super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             let native = &self.native_worker;
             native.validate_execution()?;
@@ -1918,6 +1982,7 @@ token = "secrettoken"
     assert_eq!(
         file_config,
         FileConfig {
+            timeouts: None,
             dist: DistConfig {
                 cluster: None,
                 auth: DistAuth::Token {
@@ -2365,6 +2430,25 @@ max_result_bytes = 1073741824
     assert!(
         make(&input.replace("renewal_interval_secs = 15", "renewal_interval_secs = 0")).is_err()
     );
+    let implicit = input
+        .replace("request_timeout_secs = 120\n", "")
+        .replace("build_timeout_secs = 600\n", "")
+        .replace("renewal_interval_secs = 15\n", "");
+    let defaults = make(&implicit)?
+        .dist
+        .native
+        .context("native configuration missing")?;
+    assert_eq!(defaults.request_timeout_secs, 180);
+    assert_eq!(defaults.build_timeout_secs, 3600);
+    assert_eq!(defaults.renewal_interval_secs, 10);
+    let explicit = make(input)?
+        .dist
+        .native
+        .context("native configuration missing")?;
+    assert_eq!(explicit.request_timeout_secs, 120);
+    assert_eq!(explicit.build_timeout_secs, 600);
+    assert_eq!(explicit.renewal_interval_secs, 15);
+
     assert!(make(&input.replace("scheduler_url = \"http://127.0.0.1:10500\"", "")).is_err());
     assert!(make(&format!("client_side_mode = true\n{input}"))?.client_side_mode);
     Ok(())
@@ -2478,4 +2562,26 @@ mod credential_cache_tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn timeout_overrides_are_validated_and_preserved() -> Result<()> {
+    let input = "[timeouts]\nipc_connect_ms = 25\ndaemon_idle_ms = 0\n";
+    let parsed: FileConfig = toml::from_str(input)?;
+    let config = Config::from_env_and_file_configs(EnvConfig::default(), parsed.clone())?;
+    let policy = config.timeouts.context("missing timeout overrides")?;
+    assert_eq!(policy.ipc_connect(), std::time::Duration::from_millis(25));
+    assert!(policy.daemon_idle().is_zero());
+    assert_eq!(
+        policy.cluster_control(),
+        sccache_timing::Timeouts::default().cluster_control()
+    );
+    assert_eq!(
+        toml::from_str::<FileConfig>(&toml::to_string(&parsed)?)?,
+        parsed
+    );
+    assert!(toml::from_str::<FileConfig>("[timeouts]\nipc_conect_ms = 10").is_err());
+    let invalid = toml::from_str("[timeouts]\nipc_connect_ms = 0")?;
+    assert!(Config::from_env_and_file_configs(EnvConfig::default(), invalid).is_err());
+    Ok(())
 }

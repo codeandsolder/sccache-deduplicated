@@ -49,7 +49,7 @@ impl PackageUpstreams {
             );
             let client = crate::http_client::new_http_client_builder()
                 .timeout(timeout)
-                .connect_timeout(Duration::from_secs(10))
+                .connect_timeout(sccache_timing::timeouts().package_upstream_connect())
                 .redirect(wreq::redirect::Policy::none())
                 .pool_max_idle_per_host(max_idle)
                 .no_proxy()

@@ -22,7 +22,7 @@ impl Default for Admission {
     fn default() -> Self {
         Self {
             _permit: None,
-            timeout: Duration::from_secs(7200),
+            timeout: sccache_timing::timeouts().compiler_discovery(),
             output_limit: 1 << 30,
             #[cfg(all(
                 target_env = "gnu",
@@ -40,7 +40,8 @@ impl Admission {
     ) -> Self {
         Self {
             _permit: permit.map(Arc::new),
-            timeout: Duration::from_secs(policy.build_timeout_secs),
+            timeout: Duration::from_secs(policy.build_timeout_secs)
+                .min(sccache_timing::timeouts().compiler_discovery()),
             output_limit: policy.max_result_bytes,
             #[cfg(all(
                 target_env = "gnu",
@@ -105,6 +106,17 @@ pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
         });
     let cancellation = CANCELLATION.try_with(Clone::clone).unwrap_or_default();
     (timeout, output_limit, cancellation)
+}
+
+/// Check the cancellation of the current blocking preparation, if any.
+pub fn checkpoint() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !CANCELLATION
+            .try_with(CancellationToken::is_cancelled)
+            .unwrap_or(false),
+        "native preparation cancelled"
+    );
+    Ok(())
 }
 
 /// Hold admission until the blocking closure and its owned resources have

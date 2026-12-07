@@ -1,4 +1,4 @@
 fn main() {
     println!("cargo::metadata=token=dependency-metadata");
-    println!("cargo::rustc-env=FIXTURE_NUMBER=41");
+    println!("cargo::rustc-env=FIXTURE_NUMBER=40");
 }

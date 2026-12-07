@@ -298,7 +298,7 @@ struct MissingContent {
 impl MissingContent {
     fn prepare(
         group: ContentGroup,
-        inputs: &LocalInputs,
+        inputs: &LocalInputs<'_>,
         plan: &ResultPlan<'_>,
     ) -> Result<Option<Self>> {
         let ContentGroup { blob, targets } = group;
@@ -400,7 +400,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     spec: &ExecutionSpec,
     manifest: &'a ResultManifest,
     destinations: &BTreeMap<String, PathBuf>,
-    inputs: &LocalInputs,
+    inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
 ) -> Result<(PreparedResult<'a>, BTreeMap<ContentId, u64>)> {
@@ -422,7 +422,7 @@ pub(in crate::dist::native) fn fetch_result(
     spec: &ExecutionSpec,
     manifest: &ResultManifest,
     destinations: &BTreeMap<String, PathBuf>,
-    inputs: &LocalInputs,
+    inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
     download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,

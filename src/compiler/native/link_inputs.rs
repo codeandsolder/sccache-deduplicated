@@ -658,9 +658,15 @@ impl LinkInputs {
         // If any literal dependency prevents relocation, keep the original
         // command, not the rewritten spelling in a physical execution root.
         let candidate_driver = driver::DriverPlan::discover_direct(self, candidate, None)?;
-        if self.preserve_direct_search(&candidate_driver, candidate)?
-            || !relocation::equivalent_driver_arguments(original, &candidate_driver, &capture.cwd)?
-        {
+        if self.preserve_direct_search(&candidate_driver, candidate)? {
+            debug!("relative link candidate requires physical search environment");
+            return Ok(None);
+        }
+        if !relocation::equivalent_driver_arguments(original, &candidate_driver, &capture.cwd)? {
+            debug!(
+                "relative link candidate driver differs: original={:?}, candidate={:?}",
+                original.arguments, candidate_driver.arguments
+            );
             return Ok(None);
         }
         let original_closure =
@@ -672,6 +678,7 @@ impl LinkInputs {
             &|_| false,
         )?;
         if !original_closure.same_selection(&candidate_closure) {
+            debug!("relative link candidate selected different input closure");
             return Ok(None);
         }
         let plan = self.prepare_mappings(
@@ -878,7 +885,21 @@ impl LinkInputs {
         {
             return None;
         }
-        relocation::discover(driver, closure, capture, environment, ordinary_inputs)
+        let backend = match driver.plugin_loader {
+            driver::PluginLoader::Bfd | driver::PluginLoader::Gold
+                if driver.gcc_lto.is_some() && !closure.plugins.is_empty() =>
+            {
+                relocation::LinkCodegen::Gcc
+            }
+            driver::PluginLoader::Ignored => relocation::LinkCodegen::Llvm,
+            _ => relocation::LinkCodegen::Native,
+        };
+        let relocatable = || {
+            ordinary_inputs()
+                || (backend != relocation::LinkCodegen::Native
+                    && self.link_inputs_match(closure, backend))
+        };
+        relocation::discover(driver, closure, capture, environment, &relocatable)
     }
 
     fn prepare_link_toolchain(
@@ -969,12 +990,27 @@ impl LinkInputs {
     }
 
     fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
+        self.link_inputs_match(closure, relocation::LinkCodegen::Native)
+    }
+
+    fn link_inputs_match(
+        &self,
+        closure: &closure::LinkClosure,
+        backend: relocation::LinkCodegen,
+    ) -> bool {
         closure.files.iter().all(|path| {
             closure.paths.scripts.contains(path)
                 || closure.opaque_files.contains(path)
-                || self
-                    .physical(path)
-                    .is_ok_and(|path| relocation::ordinary_input(&path))
+                || self.physical(path).is_ok_and(|path| {
+                    let matched = relocation::relocatable_input(&path, backend);
+                    if !matched {
+                        debug!(
+                            "link relocation backend {backend:?} rejected input {}",
+                            path.display()
+                        );
+                    }
+                    matched
+                })
         })
     }
 

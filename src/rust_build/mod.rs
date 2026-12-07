@@ -117,6 +117,9 @@ pub struct RustBuildArgs {
     locked: bool,
     #[arg(short = 'j', long = "jobs", default_value = "64")]
     max_in_flight: NonZeroUsize,
+    /// Wait for complete libraries instead of pipelining immutable metadata.
+    #[arg(long)]
+    no_metadata_pipelining: bool,
     #[arg(long, default_value = "16")]
     source_jobs: NonZeroUsize,
     #[arg(last = true)]
@@ -151,6 +154,7 @@ impl RustBuildArgs {
             (self.doc, PlanFlag::DocOnly),
             (self.no_doc, PlanFlag::NoDoc),
             (self.no_deps, PlanFlag::NoDependencies),
+            (self.no_metadata_pipelining, PlanFlag::NoMetadataPipelining),
         ]
         .into_iter()
         .filter_map(|(enabled, flag)| enabled.then_some(flag))
@@ -301,7 +305,7 @@ fn download(address: &str) -> Result<Vec<u8>> {
         let response = crate::http_client::new_http_client_builder()
             .build()?
             .get(url.as_str())
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(sccache_timing::timeouts().registry_index_request())
             .send()
             .await?;
         if response.status() == http::StatusCode::NOT_FOUND {
@@ -408,6 +412,8 @@ fn import_root(
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    let timeout_config = Config::load()?;
+    crate::config::configure_timeouts(timeout_config.timeouts.as_ref())?;
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
         return Ok(0);
     }
@@ -930,15 +936,15 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index, artifact_ready| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        let completion =
-            build_plan::execute_node(&session, &node).with_context(|| node.label.clone())?;
+        let completion = build_plan::execute_node(&session, &node, artifact_ready)
+            .with_context(|| node.label.clone())?;
         planner.complete(index, completion)
     })?;
     Ok(0)

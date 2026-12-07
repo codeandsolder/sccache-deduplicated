@@ -492,6 +492,7 @@ where
                     Arc::clone(&schedule_network),
                     Arc::clone(&allocate),
                     metadata_limit,
+                    sccache_timing::timeouts().scheduler_allocation(),
                 )
             },
             move |request| {
@@ -661,6 +662,7 @@ fn native_retention_routes<F: Send + Sync + 'static>(
     let retention_sessions = Arc::clone(sessions);
     let package_sessions = Arc::clone(sessions);
     let projection_sessions = Arc::clone(sessions);
+    let early_sessions = Arc::clone(sessions);
     router
         .route(
             "/api/v5/native/client/retain_add",
@@ -669,6 +671,21 @@ fn native_retention_routes<F: Send + Sync + 'static>(
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_early",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Watch,
+                move |_: Arc<F>, request| {
+                    early_artifact_response(
+                        request,
+                        Arc::clone(&early_sessions),
+                        metadata_limit,
+                        false,
+                    )
                 },
             ),
         )
@@ -711,6 +728,17 @@ fn native_worker_metadata_routes<F: Send + Sync + 'static>(
             AdmissionClass::Metadata,
             move |_: Arc<F>, request| {
                 commit_response(request, "worker", "commit", commit.clone(), metadata_limit)
+            },
+        ),
+    );
+    let early_sessions = Arc::clone(&commits.sessions);
+    router = router.route(
+        "/api/v5/native/worker/early_artifact",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                early_artifact_response(request, Arc::clone(&early_sessions), metadata_limit, true)
             },
         ),
     );
@@ -1329,6 +1357,48 @@ async fn admit_response(
     native_response("admit", result)
 }
 
+async fn early_artifact_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+    publish: bool,
+) -> Response {
+    let (role, operation) = if publish {
+        ("worker", "early_artifact")
+    } else {
+        ("client", "retain_early")
+    };
+    let publisher = match request_publisher(&request, role) {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .context("early artifact body")?;
+        if publish {
+            let (ticket, receipt) = decode_metadata(&data, limit)?;
+            encode(
+                &sessions
+                    .publish_early_artifact(ticket, publisher, receipt)
+                    .await?,
+                limit,
+            )
+        } else {
+            let (group, action, requested) = decode_metadata(&data, limit)?;
+            encode(
+                &sessions
+                    .retain_next_early_artifact(group, action, request.id(), requested)
+                    .await?,
+                limit,
+            )
+        }
+    }
+    .await;
+    native_response(operation, result)
+}
+
 async fn retain_response(
     mut request: Request,
     sessions: Arc<NativeSessions>,
@@ -1523,6 +1593,7 @@ async fn quote_response(
             let mut snapshot = network.snapshot();
             snapshot.interfaces = crate::dist::cluster::interface_report();
             let assignment = crate::dist::NativeAssignment {
+                scheduler_incarnation: 0,
                 trace: None,
                 ticket,
                 spec,
@@ -1559,6 +1630,7 @@ async fn schedule_response<A, Fut>(
     network: Arc<NetworkMeter>,
     allocate: Arc<A>,
     limit: usize,
+    allocation_timeout: Duration,
 ) -> Response
 where
     A: Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
@@ -1592,7 +1664,7 @@ where
             .map(|parent| {
                 crate::latency_trace::SpanGuard::new(parent, "sccache-scheduler", "allocate_worker")
             });
-        let result = async {
+        let result = tokio::time::timeout(allocation_timeout, async {
             let placement_sessions = Arc::clone(&sessions);
             let prepared = tokio::task::spawn_blocking(move || {
                 prepare_schedule(&sessions, &network, requester, schedule)
@@ -1613,8 +1685,10 @@ where
                 }
                 Err(replay) => Ok(replay),
             }
-        }
-        .await;
+        })
+        .await
+        .map_err(|error| anyhow::Error::new(error).context(NativeServiceBusy))
+        .and_then(std::convert::identity);
         if let Some(trace) = &mut trace
             && result.is_ok()
             && !matches!(&result, Ok(ScheduleReply::Unavailable { .. }))
@@ -1666,6 +1740,7 @@ fn prepare_schedule(
     Ok(Ok((
         reservation,
         crate::dist::NativeAssignment {
+            scheduler_incarnation: 0,
             trace,
             ticket,
             spec,

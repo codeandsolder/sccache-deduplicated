@@ -951,6 +951,86 @@ async fn asynchronous_tree_waiters_share_the_synchronous_owner_and_honor_deadlin
     Ok(())
 }
 
+#[tokio::test]
+async fn tree_producer_deadline_and_cancellation_allow_another_acquisition() -> Result<()> {
+    use std::{
+        future::pending,
+        time::{Duration, Instant},
+    };
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    for (bytes, cancel) in [(b"timeout".as_slice(), false), (b"cancel".as_slice(), true)] {
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let manifest = NativeStore::blob_retention_manifest(blob)?;
+        let id = manifest.id()?;
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let leader_store = store.clone();
+        let leader = tokio::spawn(async move {
+            leader_store
+                .acquire_tree_async(
+                    id,
+                    Instant::now()
+                        + if cancel {
+                            Duration::from_secs(30)
+                        } else {
+                            Duration::from_secs(1)
+                        },
+                    async {
+                        cancel_rx.await?;
+                        anyhow::bail!("test lease cancelled")
+                    },
+                    || async {
+                        started
+                            .send(())
+                            .map_err(|()| anyhow::anyhow!("producer observer dropped"))?;
+                        pending().await
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), running).await??;
+        let follower_store = store.clone();
+        let follower = tokio::spawn(async move {
+            follower_store
+                .acquire_tree_async(
+                    id,
+                    Instant::now() + Duration::from_secs(5),
+                    pending(),
+                    || async {
+                        let staged = follower_store.stage_expected(blob, bytes)?;
+                        follower_store
+                            .publish_tree_pinned_async(manifest, vec![staged], ())
+                            .await
+                    },
+                )
+                .await
+        });
+        if cancel {
+            cancel_tx
+                .send(())
+                .map_err(|()| anyhow::anyhow!("producer already ended"))?;
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), leader)
+            .await??
+            .err()
+            .context("stalled producer unexpectedly completed")?;
+        assert!(error.to_string().contains(if cancel {
+            "test lease cancelled"
+        } else {
+            "deadline exceeded"
+        }));
+        let (lease, reused) = tokio::time::timeout(Duration::from_secs(5), follower).await???;
+        assert!(!reused);
+        assert_eq!(lease.id(), id);
+        assert_eq!(lease.blobs().get(&blob.id), Some(&blob.size));
+    }
+    Ok(())
+}
+
 #[test]
 fn indexed_tree_repairs_only_physically_missing_content() -> Result<()> {
     let directory = tempfile::tempdir()?;

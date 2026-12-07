@@ -267,3 +267,19 @@ compiler invocations.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).
+
+### Metadata pipelining
+
+The native planner requests metadata alongside the archive for Rust library
+producers that have metadata-compatible consumers. Such consumers may start
+after the required immutable `.rmeta` has been verified, retained by the
+build lease and atomically installed on the private intermediate filesystem.
+Executable links, proc macros and other full-artifact dependencies still wait
+for terminal success. A speculative consumer cannot release a terminal
+dependency before its upstream producers succeed; producer failure fails the
+build. Cache hits or unavailable early observations use normal completion.
+Internal artifact notifications are excluded from cached diagnostics.
+
+For comparison or troubleshooting, `--no-metadata-pipelining` selects complete
+library dependencies and omits the additional early metadata outputs. It does
+not disable distributed execution or the CAS.

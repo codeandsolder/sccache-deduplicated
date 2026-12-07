@@ -156,7 +156,9 @@ pub struct TestAttempt {
 /// # let source = TreeManifest { root: TreeMetadata::COMPILER_DIRECTORY, entries: BTreeMap::new() };
 /// # let source_id = source.id()?;
 /// # let spec = ExecutionSpec {
-/// #     late_link: None, compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #     late_link: None,  working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #     early_outputs: std::collections::BTreeSet::new(),
+/// #     compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #     platform: ContentId::of(b"example-runtime-v1"),
 /// #     root: ExecutionRoot::resolve(TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [source_id]),
 /// #         &BTreeMap::from([(source_id, &source)]))?, mounts: BTreeMap::new(),

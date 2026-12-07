@@ -41,6 +41,9 @@ mod late_inputs;
 mod link_relay;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
+mod early;
+pub use early::{EarlyArtifact, EarlyArtifactObserver};
+use early::{EarlyCapture, MetadataEvents};
 
 /// Worker-local policy, not part of the client-controlled action.
 ///
@@ -76,6 +79,8 @@ pub struct CapturedExecution {
     files: BTreeMap<ContentId, Arc<File>>,
     staged: BTreeMap<ContentId, CapturedStage>,
     encoding: BlobEncoding,
+    // Keep early objects resident until normal publication acquires its pins.
+    _early_leases: Vec<Arc<TreeLease>>,
 }
 
 /// Wall-clock phase durations of a native action. Process time includes
@@ -808,9 +813,11 @@ impl RunningChild {
     fn wait(
         &mut self,
         deadline: Instant,
-        mut progress: impl FnMut() -> Result<()>,
+        stderr: &File,
+        early: Option<&mut EarlyCapture<'_, '_>>,
+        progress: &mut Checkpoint<'_>,
     ) -> Result<ExitStatus> {
-        self.wait_with(deadline, &mut progress, None, &mut |_, _| {
+        self.wait_with(deadline, stderr, early, progress, None, &mut |_, _| {
             anyhow::bail!("unexpected linker continuation")
         })
     }
@@ -818,13 +825,24 @@ impl RunningChild {
     fn wait_with(
         &mut self,
         deadline: Instant,
+        stderr: &File,
+        early: Option<&mut EarlyCapture<'_, '_>>,
         progress: &mut Checkpoint<'_>,
         mut relay: Option<&mut link_relay::LinkRelay>,
         resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
     ) -> Result<ExitStatus> {
         // The unreaped child PID cannot be recycled. Wake on child exit or
         // linker demand; do not spin or wait a polling interval for a handoff.
+        let mut early = early
+            .map(|capture| -> Result<_> { Ok((MetadataEvents::new(stderr)?, capture)) })
+            .transpose()?;
+        // The unreaped child PID cannot be recycled. pidfd readiness wakes
+        // immediately on exit instead of occupying a compiler slot for the
+        // remainder of a 50 ms polling interval.
         let pidfd = pidfd_open(Pid::from_child(&self.0), PidfdFlags::empty())?;
+        if let Some((events, capture)) = &mut early {
+            events.drain(stderr, capture, progress)?;
+        }
         loop {
             if let Some(status) = self.0.try_wait()? {
                 return Ok(status);
@@ -842,20 +860,19 @@ impl RunningChild {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
-            let result = relay.as_ref().map_or_else(
-                || {
-                    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-                    poll(&mut fds, Some(&interval))
-                },
-                |relay| {
-                    let notifications = relay.notifications();
-                    let mut fds = [
-                        PollFd::new(&pidfd, PollFlags::IN),
-                        PollFd::new(&notifications, PollFlags::IN),
-                    ];
-                    poll(&mut fds, Some(&interval))
-                },
-            );
+            let notifications = relay.as_ref().map(|relay| relay.notifications());
+            let mut fds = vec![PollFd::new(&pidfd, PollFlags::IN)];
+            if let Some((events, _)) = &early {
+                fds.push(PollFd::new(&events.watch, PollFlags::IN));
+            }
+            if let Some(notifications) = &notifications {
+                fds.push(PollFd::new(notifications, PollFlags::IN));
+            }
+            let result = poll(&mut fds, Some(&interval));
+            let changed = early.is_some() && !fds[1].revents().is_empty();
+            if changed && let Some((events, capture)) = &mut early {
+                events.drain(stderr, capture, progress)?;
+            }
             match result {
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
@@ -1008,9 +1025,12 @@ fn run_child(
     policy: &ExecutionPolicy,
     deadline: Instant,
     check: &mut Checkpoint<'_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
 ) -> Result<ProcessResult> {
     let mut execution = ChildExecution::start(plan, stdin, invocation, policy, check)?;
-    let status = execution.child.wait(deadline, &mut *check)?;
+    let status = execution
+        .child
+        .wait(deadline, &execution.stderr, early, check)?;
     execution.finish(status, check)
 }
 
@@ -1102,6 +1122,7 @@ impl LinkExecution<'_> {
             self.policy,
             self.deadline,
             check,
+            None,
         )?;
         let mut remaining = self.diagnostic_limit;
         let mut read = |file: &mut File| -> Result<Vec<u8>> {
@@ -1158,6 +1179,7 @@ fn run_live_child(
     deadline: Instant,
     check: &mut Checkpoint<'_>,
     linker: &mut LiveLinker<'_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
 ) -> Result<ProcessResult> {
     // The control directory must be an explicitly writable private mount.
     // The compiler never receives an executor-owned host path.
@@ -1177,12 +1199,24 @@ fn run_live_child(
     let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
         (linker.resolve)(request, &context, check)
     };
-    let status = execution
-        .child
-        .wait_with(deadline, check, Some(&mut relay), &mut resolve)?;
+    let status = execution.child.wait_with(
+        deadline,
+        &execution.stderr,
+        early,
+        check,
+        Some(&mut relay),
+        &mut resolve,
+    )?;
     let result = execution.finish(status, check)?;
     context.late.into_inner().finish(check)?;
     Ok(result)
+}
+
+/// Execution callbacks. Early observation is explicit and requires the
+/// compiler command to emit newline-delimited artifact JSON.
+pub struct ExecutionObserver<'a, P> {
+    pub phase: P,
+    pub early: Option<EarlyArtifactObserver<'a>>,
 }
 
 /// Execute one immutable declared build on a worker.
@@ -1204,7 +1238,7 @@ pub fn execute(
     inputs: &[Arc<TreeLease>],
     budget: Option<StageBudget>,
     mut progress: impl FnMut() -> Result<()>,
-    mut phase: impl FnMut(ExecutionPhase),
+    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
 ) -> Result<CapturedExecution> {
     execute_inner(
         spec,
@@ -1213,7 +1247,7 @@ pub fn execute(
         inputs,
         budget,
         &mut progress,
-        &mut phase,
+        observer,
         None,
     )
 }
@@ -1237,7 +1271,7 @@ pub fn execute_with_linker(
     inputs: &[Arc<TreeLease>],
     budget: Option<StageBudget>,
     mut progress: impl FnMut() -> Result<()>,
-    mut phase: impl FnMut(ExecutionPhase),
+    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     linker: &mut LiveLinker<'_>,
 ) -> Result<CapturedExecution> {
     ensure!(
@@ -1251,7 +1285,7 @@ pub fn execute_with_linker(
         inputs,
         budget,
         &mut progress,
-        &mut phase,
+        observer,
         Some(linker),
     )
 }
@@ -1267,9 +1301,10 @@ fn execute_inner(
     inputs: &[Arc<TreeLease>],
     budget: Option<StageBudget>,
     progress: &mut dyn FnMut() -> Result<()>,
-    phase: &mut dyn FnMut(ExecutionPhase),
+    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     linker: Option<&mut LiveLinker<'_>>,
 ) -> Result<CapturedExecution> {
+    let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
     spec.validate()?;
@@ -1301,15 +1336,23 @@ fn execute_inner(
     let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
     let invocation = SandboxInvocation::from_spec(&spec.command)?;
     check()?;
+    let mut early = early
+        .filter(|observer| !observer.outputs.is_empty())
+        .map(|observer| {
+            EarlyCapture::new(
+                spec,
+                &build.outputs,
+                store,
+                policy.max_result_bytes,
+                observer,
+            )
+        })
+        .transpose()?;
     let preparation = started.elapsed();
     let running = Instant::now();
     phase(ExecutionPhase::Process);
     let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
-    let ProcessResult {
-        status,
-        stdout,
-        stderr,
-    } = match linker {
+    let process_result = match linker {
         Some(linker) => run_live_child(
             &build,
             store,
@@ -1319,6 +1362,7 @@ fn execute_inner(
             deadline,
             &mut check,
             linker,
+            early.as_mut(),
         )?,
         None => run_child(
             &build.plan,
@@ -1327,25 +1371,27 @@ fn execute_inner(
             policy,
             deadline,
             &mut check,
+            early.as_mut(),
         )?,
     };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
     check()?;
-    let mut capture = Capture {
+    let capture = Capture {
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget,
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
-    let stdout = capture.diagnostic(stdout, &mut check)?;
-    let stderr = capture.diagnostic(stderr, &mut check)?;
-    let outputs = if status.success() {
-        capture.outputs(&build.outputs, spec, &mut check)?
-    } else {
-        BTreeMap::new()
-    };
+    let mut result = capture_process_result(
+        process_result,
+        spec,
+        &build.outputs,
+        capture,
+        early,
+        &mut check,
+    )?;
     store.check_execution_space()?;
     check()?;
     let timings = ExecutionTimings {
@@ -1359,9 +1405,43 @@ fn execute_inner(
         timings.process,
         timings.capture
     );
+    result.timings = timings;
+    Ok(result)
+}
+
+fn capture_process_result(
+    process: ProcessResult,
+    spec: &ExecutionSpec,
+    locations: &BTreeMap<String, OutputLocation>,
+    mut capture: Capture,
+    early: Option<EarlyCapture<'_, '_>>,
+    check: &mut Checkpoint<'_>,
+) -> Result<CapturedExecution> {
+    let ProcessResult {
+        status,
+        stdout,
+        stderr,
+    } = process;
+    let stdout = capture.diagnostic(stdout, check)?;
+    if !spec.early_outputs.is_empty() {
+        early::strip_artifact_messages(&stderr, check)?;
+    }
+    let stderr = capture.diagnostic(stderr, check)?;
+    let (outputs, early_leases) = if status.success() {
+        let verified = early
+            .map(|early| early.finish(&mut capture, check))
+            .transpose()?
+            .unwrap_or_default();
+        (
+            capture.remaining_outputs(locations, spec, verified.artifacts, check)?,
+            verified.leases,
+        )
+    } else {
+        (BTreeMap::new(), Vec::new())
+    };
     Ok(CapturedExecution {
         status,
-        timings,
+        timings: ExecutionTimings::default(),
         manifest: ResultManifest {
             outputs,
             stdout,
@@ -1370,6 +1450,7 @@ fn execute_inner(
         files: capture.files,
         staged: capture.staged,
         encoding: NativeStore::physical_encoding(),
+        _early_leases: early_leases,
     })
 }
 
@@ -1503,13 +1584,13 @@ impl Capture {
         }
     }
 
-    fn outputs(
+    fn remaining_outputs(
         &mut self,
         locations: &BTreeMap<String, OutputLocation>,
         spec: &ExecutionSpec,
+        mut outputs: BTreeMap<String, Artifact>,
         check: &mut Checkpoint<'_>,
     ) -> Result<BTreeMap<String, Artifact>> {
-        let mut outputs = BTreeMap::new();
         // Capture independently declared files before directory additions so
         // their bytes are never compressed twice by the overlay contract.
         let ordered = spec
@@ -1523,6 +1604,9 @@ impl Capture {
             );
         for (name, output) in ordered {
             check()?;
+            if outputs.contains_key(name) {
+                continue;
+            }
             let location = locations
                 .get(name)
                 .context("declared output location missing")?;

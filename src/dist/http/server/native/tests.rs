@@ -24,6 +24,7 @@ fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
         late_link: None,
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -550,24 +551,6 @@ fn fixture_worker_state(
     ))
 }
 
-fn fixture_enrollment(
-    authority: EnrollmentAuthority,
-    worker: ServerId,
-    replica_id: ServerId,
-) -> Arc<SchedulerEnrollment> {
-    Arc::new(SchedulerEnrollment::new(
-        authority,
-        move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
-                    || (id == replica_id && token == "replica-token")
-            }
-            Role::Scheduler => false,
-        },
-    ))
-}
-
 fn fixture_worker_listener(
     worker: &PeerCredentials,
     scheduler: ServerId,
@@ -589,6 +572,31 @@ fn fixture_worker_listener(
 }
 
 fn with_native_service(
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
+    with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
+}
+
+fn fixture_enrollment(
+    authority: EnrollmentAuthority,
+    worker: ServerId,
+    replica_id: ServerId,
+) -> Arc<SchedulerEnrollment> {
+    Arc::new(SchedulerEnrollment::new(
+        authority,
+        move |role, id, _, token| match role {
+            Role::Client => token == "client-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
+            Role::Scheduler => false,
+        },
+    ))
+}
+
+fn with_native_service_timeout(
+    allocation_timeout: Duration,
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -630,6 +638,7 @@ fn with_native_service(
             &observations,
             &sources,
             &worker_state,
+            allocation_timeout,
         )),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
@@ -730,24 +739,8 @@ fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
     }
 }
 
-fn fixture_native_router(
-    sessions: &Arc<NativeSessions>,
-    network: &Arc<NetworkMeter>,
-    observations: &Arc<Observations>,
-    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
-    worker_state: &FixtureWorkerState,
-) -> Router {
-    let worker = worker_state.id;
-    let sessions = Arc::clone(sessions);
-    let network = Arc::clone(network);
-    let observations = Arc::clone(observations);
-    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
-    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
-    let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(&network);
-    let quote_sessions = Arc::clone(&sessions);
-    let quote_network = Arc::clone(&network);
-    let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
+fn fixture_result_observer(observations: Arc<Observations>) -> Arc<ResultObserver<'static>> {
+    Arc::new(move |server, job, event| {
         let result = match event {
             crate::dist::NativeLifecycleEvent::Delivered(_)
             | crate::dist::NativeLifecycleEvent::Renewed => return,
@@ -760,7 +753,28 @@ fn fixture_native_router(
             } => Observation::Committed(manifest.clone(), retained_after_begin),
         };
         observations.lock().unwrap().push((server, job, result));
-    });
+    })
+}
+
+fn fixture_native_router(
+    sessions: &Arc<NativeSessions>,
+    network: &Arc<NetworkMeter>,
+    observations: &Arc<Observations>,
+    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
+    worker_state: &FixtureWorkerState,
+    allocation_timeout: Duration,
+) -> Router {
+    let worker = worker_state.id;
+    let sessions = Arc::clone(sessions);
+    let network = Arc::clone(network);
+    let observations = Arc::clone(observations);
+    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
+    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
+    let schedule_sessions = Arc::clone(&sessions);
+    let schedule_network = Arc::clone(&network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(&network);
+    let observe_result = fixture_result_observer(observations);
     let source_plan = fixture_source_plan(sources, worker_state);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -798,6 +812,7 @@ fn fixture_native_router(
                     }
                 }),
                 1024 * 1024,
+                allocation_timeout,
             )
         },
         move |request| {
@@ -1701,6 +1716,37 @@ fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()
 
 #[cfg(feature = "dist-client")]
 #[test]
+fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service_timeout(Duration::from_millis(250), |endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("expected compile admission");
+        };
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(true, Ordering::Release);
+        assert!(client.schedule(ticket, spec.clone()).is_err());
+        assert!(endpoint.pause_schedule.entered.load(Ordering::Acquire));
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(false, Ordering::Release);
+        assert!(client.schedule(ticket, spec).is_ok());
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
 fn cancellation_closes_ticket_during_stalled_allocation() -> Result<()> {
     use std::sync::atomic::Ordering;
     with_native_service(|endpoint, sessions, _, _| {
@@ -2470,6 +2516,7 @@ impl DirectUploadFixture<'_> {
 
 fn admit_empty_action(
     client: &NativeCacheClient,
+    early: bool,
 ) -> Result<(
     crate::build_runtime::wire::Ticket,
     crate::build_runtime::wire::Ticket,
@@ -2486,7 +2533,10 @@ fn admit_empty_action(
     };
     let offered = client.offer_tree(&root)?;
     client.commit_tree(offered.ticket)?;
-    let spec = action(&root)?;
+    let mut spec = action(&root)?;
+    if early {
+        spec.early_outputs.insert("obj".into());
+    }
     let NativeAdmission::Compile { ticket } = client.admit(
         None,
         &spec,
@@ -2501,6 +2551,87 @@ fn admit_empty_action(
         ScheduleReply::Assigned(_)
     ));
     Ok((ticket, offered.ticket))
+}
+
+#[test]
+fn http_early_receipt_retains_bytes_independently_of_action() -> Result<()> {
+    use crate::build_runtime::wire::EarlyArtifactReceipt;
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let (ticket, offered) = admit_empty_action(&client, true)?;
+        let group = client.open_retention()?;
+        let bytes = b"early metadata";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let receipt = EarlyArtifactReceipt {
+            name: "obj".into(),
+            blob,
+            mode: 0o644,
+        };
+        let tree = NativeStore::blob_retention_manifest(blob)?;
+        let staged = endpoint.worker_store.stage_expected(blob, &bytes[..])?;
+        let lease = endpoint
+            .worker_store
+            .publish_tree_pinned(&tree, vec![staged])?;
+        assert!(
+            crate::http_client::io_runtime()?
+                .block_on(
+                    worker
+                        .clone()
+                        .for_worker(JobId(43))
+                        .publish_early_artifact(ticket, receipt.clone())
+                )
+                .is_err()
+        );
+        let observed =
+            observe_delayed_early_receipt(endpoint, &worker, ticket, group, receipt.clone())?;
+        assert_eq!(observed, Some(receipt));
+        assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
+        drop(lease);
+        worker.fail(ticket)?;
+        client.close(ticket)?;
+        let mut actual = Vec::new();
+        client
+            .download_retained(group, blob)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, bytes);
+        client.close_retention(group)?;
+        client.close_tree(offered)?;
+        Ok(())
+    })
+}
+
+// A passive watch has the action's lifetime, not the short RPC deadline.
+fn observe_delayed_early_receipt(
+    endpoint: &TestEndpoint,
+    worker: &NativeCacheClient,
+    ticket: Ticket,
+    group: Ticket,
+    receipt: crate::build_runtime::wire::EarlyArtifactReceipt,
+) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
+    let watcher = NativeCacheClient::new(
+        &endpoint.url,
+        Arc::clone(&endpoint.client),
+        Duration::from_millis(25),
+        1024 * 1024,
+    )?;
+    let worker = worker.clone();
+    crate::http_client::io_runtime()?.block_on(async {
+        let (observed, published) = tokio::join!(
+            watcher.retain_early_artifact(group, ticket, "obj", Duration::from_secs(5)),
+            async move {
+                // Deliberately exceed the ordinary RPC budget while the
+                // action is still live, then publish through the worker API.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                worker.publish_early_artifact(ticket, receipt).await
+            }
+        );
+        assert!(published?);
+        observed
+    })
 }
 
 fn publish_append_fixture(
@@ -2655,7 +2786,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         let traffic_before = scheduler_body_bytes(network);
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
-        let (ticket, offered) = admit_empty_action(&client)?;
+        let (ticket, offered) = admit_empty_action(&client, false)?;
         let blob = |bytes: &[u8]| BlobRef {
             id: ContentId::of(bytes),
             size: bytes.len() as u64,
@@ -2692,7 +2823,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         assert_eq!(sessions.results().stats()?.entries, 0);
         client.close(ticket)?;
         client.close_tree(offered)?;
-        let (ticket, offered) = admit_empty_action(&client)?;
+        let (ticket, offered) = admit_empty_action(&client, false)?;
         publish_fixture_result(
             &endpoint.worker_store,
             &manifest,

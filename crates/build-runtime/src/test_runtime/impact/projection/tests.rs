@@ -56,6 +56,7 @@ fn add(
     let id = input.id()?;
     let spec = ExecutionSpec {
         late_link: None,
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch: BTreeSet::new(),
@@ -378,6 +379,7 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
         late_link: None,
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch: BTreeSet::new(),

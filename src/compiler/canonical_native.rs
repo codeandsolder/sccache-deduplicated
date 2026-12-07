@@ -573,6 +573,21 @@ const fn ordinary_source_coordinates(args: &ParsedArguments) -> bool {
 /// Arbitrary extensions and explicit path-resolution policy may consume raw
 /// driver arguments. Recording and diagnostic output do not prevent lowering.
 pub(super) fn observes_invocation(args: &ParsedArguments) -> bool {
+    // Explicit CodeView recording exposes the real frontend command; unlike
+    // ordinary DWARF recording, Clang has no separate string replacement.
+    if args
+        .common_args
+        .iter()
+        .filter_map(|arg| match arg.as_encoded_bytes() {
+            b"-gcodeview-command-line" => Some(true),
+            b"-gno-codeview-command-line" => Some(false),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(false)
+    {
+        return true;
+    }
     args.common_args
         .iter()
         .chain(&args.preprocessor_args)

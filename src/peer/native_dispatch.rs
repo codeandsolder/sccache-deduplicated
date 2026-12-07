@@ -37,8 +37,6 @@ use tokio_util::sync::CancellationToken;
 mod priority;
 use sccache::config::server::ExecutionPriority;
 
-const RESULT_RETENTION: Duration = Duration::from_mins(5);
-
 enum Terminal {
     Stored,
     Failed(Box<CapturedExecution>),
@@ -99,6 +97,8 @@ enum State {
 }
 
 struct Reservation {
+    scheduler_incarnation: u64,
+    orphaned: bool,
     declaration: ContentId,
     accepted_at: Instant,
     phase_since: Instant,
@@ -188,7 +188,7 @@ struct Shared {
 impl Shared {
     fn reap(reservations: &mut HashMap<JobId, Reservation>) {
         reservations.retain(|_, entry| {
-            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= RESULT_RETENTION)
+            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= sccache_timing::timeouts().worker_result_replay())
         });
     }
 
@@ -257,6 +257,15 @@ impl Shared {
             } => (false, "lease_revoked"),
         };
         let trace = if let Some(entry) = reservations.get_mut(&job) {
+            if entry.orphaned {
+                let trace = entry.trace.take();
+                reservations.remove(&job);
+                drop(reservations);
+                if let Some(trace) = trace {
+                    trace.finish(failed, outcome);
+                }
+                return;
+            }
             let now = Instant::now();
             entry.state = State::Terminal {
                 result: Arc::new(result),
@@ -275,6 +284,20 @@ impl Shared {
     }
 
     async fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
+        // An orphaned execution cannot acknowledge completion to the new scheduler.
+        let orphaned = self
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&job.id)
+            .is_some_and(|entry| entry.orphaned);
+        if orphaned {
+            self.terminal(
+                job.id,
+                Terminal::from_result(job.id, result, job.cancelled.load(Ordering::Acquire)),
+            );
+            return;
+        }
         // A lost completion acknowledgement must not discard successfully
         // published outputs or the original compiler diagnostics.
         match job
@@ -647,11 +670,12 @@ impl ServerIncoming for NativeDispatcher {
 
     fn handle_reconcile_assignments(
         &self,
+        scheduler_incarnation: u64,
         assigned_job_ids: &[JobId],
         heartbeat_started_at: Instant,
     ) -> Result<usize> {
         let known = assigned_job_ids.iter().copied().collect();
-        Ok(self.reconcile(&known, heartbeat_started_at))
+        Ok(self.reconcile(scheduler_incarnation, &known, heartbeat_started_at))
     }
 
     fn capabilities(&self) -> WorkerCapabilities {
@@ -827,6 +851,8 @@ impl NativeDispatcher {
             trace.phase("staging_queue");
         }
         entry.insert(Reservation {
+            scheduler_incarnation: spec.scheduler_incarnation,
+            orphaned: false,
             declaration,
             accepted_at: now,
             phase_since: now,
@@ -888,24 +914,44 @@ impl NativeDispatcher {
         self.shared.worker.placement(self.snapshot())
     }
 
-    pub(super) fn reconcile(&self, known: &HashSet<JobId>, cutoff: Instant) -> usize {
-        let reservations = self
+    pub(super) fn reconcile(
+        &self,
+        scheduler_incarnation: u64,
+        known: &HashSet<JobId>,
+        cutoff: Instant,
+    ) -> usize {
+        let mut reservations = self
             .shared
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Retain active reservations until their owning stage drains. A
-        // terminal result is independent of the scheduler job's lifetime.
-        let removed = reservations
-            .iter()
-            .filter(|(id, entry)| {
-                entry.accepted_at < cutoff
-                    && !known.contains(id)
-                    && matches!(entry.state, State::Active(_))
-                    && !entry.cancelled.swap(true, Ordering::AcqRel)
-            })
-            .count();
-        drop(reservations);
+        let mut removed = 0;
+        reservations.retain(|id, entry| {
+            // A heartbeat response can race a newer assignment. Only reconcile
+            // reservations that existed before this heartbeat was issued.
+            if entry.accepted_at >= cutoff {
+                return true;
+            }
+            if entry.scheduler_incarnation != scheduler_incarnation {
+                if matches!(entry.state, State::Terminal { .. }) {
+                    removed += 1;
+                    return false;
+                }
+                if !entry.orphaned {
+                    entry.orphaned = true;
+                    entry.cancelled.store(true, Ordering::Release);
+                    removed += 1;
+                }
+            } else if !known.contains(id)
+                && matches!(entry.state, State::Active(_))
+                && !entry.cancelled.swap(true, Ordering::AcqRel)
+            {
+                removed += 1;
+            }
+            // Active stages own their reservation until they actually settle.
+            // Same-incarnation terminal results remain replayable until ACK.
+            true
+        });
         removed
     }
 

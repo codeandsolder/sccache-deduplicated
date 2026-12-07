@@ -20,7 +20,7 @@ concurrency:
 jobs:
   benchmarks:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_BENCHMARKS_TIMEOUT_MINUTES || '45') }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"
@@ -44,7 +44,7 @@ jobs:
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/cargo-target" >> "$GITHUB_ENV"
           echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@807811ba61e8f35d1368e16b0f0ee8dc11a1c0a9 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@90570c900dd82063f22459ae01eaf7a6c05e22a7 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-performance
@@ -102,7 +102,7 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/native-performance"
           binaries="$RUNNER_TEMP/benchmark-binaries"
-          scripts/ci-native-performance.sh compare "$binaries/baseline" "$binaries/candidate" "$report/cases.txt" "$report" 3
+          scripts/ci-native-performance.sh compare "$binaries/baseline" "$binaries/candidate" "$report/cases.txt" "$report" 3 "${{ fromJSON(vars.SCCACHE_CI_BENCHMARK_CASE_TIMEOUT_SECONDS || '180') }}"
           {
             printf 'Baseline: `%s`\n\nCandidate: `%s`\n\n' "$BENCHMARK_BASELINE" "$(git rev-parse HEAD)"
             cat "$report/summary.md"
@@ -117,4 +117,4 @@ jobs:
           if-no-files-found: warn
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@807811ba61e8f35d1368e16b0f0ee8dc11a1c0a9 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@90570c900dd82063f22459ae01eaf7a6c05e22a7 # ci-release
