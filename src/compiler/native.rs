@@ -909,22 +909,7 @@ impl NativeCompilerClient {
             }
         });
         let plan = self.prepare_worker_arguments(plan, pool).await?;
-        let fingerprint = plan.spec.action_request()?.action_fingerprint()?;
-        let key = fingerprint.key()?;
-        crate::server::activity::key_evidence(
-            &fingerprint.schema,
-            blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
-            fingerprint
-                .components
-                .iter()
-                .map(|(name, digest)| {
-                    (
-                        name.as_str(),
-                        blake3::Hash::from_bytes(digest.0).to_hex().to_string(),
-                    )
-                })
-                .collect(),
-        );
+        let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
             fingerprint.components,

@@ -1900,4 +1900,6 @@ reproducibility declaration is the caller's semantic contract; sandbox isolation
 alone does not make arbitrary scripts deterministic. Acquire remote immutable
 assets by verifying their expected content digest before capturing inputs.
 The platform string must match the managed native configuration. No fallback
-daemon or local execution is attempted.
+daemon or local execution is attempted. Input snapshot preparation is part of
+the observed request, including failures before worker admission; it uses the
+ordinary preparation cancellation path and mapped input capture timing.
