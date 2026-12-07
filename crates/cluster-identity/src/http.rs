@@ -48,8 +48,7 @@ pub const PATH_HEADER: &str = "x-sccache-network-path";
 const CONTROL_LIMIT: usize = 64 * 1024;
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
-const ENROLL_WORKER: &str = "/api/v1/cluster/enroll/worker";
-const ENROLL_CLIENT: &str = "/api/v1/cluster/enroll/client";
+const ENROLL_NODE: &str = "/api/v1/cluster/enroll/node";
 const RENEW: &str = "/api/v1/cluster/renew";
 const PROBE: &str = "/api/v1/cluster/probe";
 
@@ -172,10 +171,6 @@ fn probe() -> MethodRouter {
 }
 
 fn server_config(credentials: &TlsCredentials, allow_enrollment: bool) -> Result<SslContext> {
-    ensure!(
-        credentials.role != Role::Client,
-        "client-only credential cannot serve TLS"
-    );
     let mut store = X509StoreBuilder::new()?;
     store.add_cert(&credentials.ca)?;
     let mut config = SslContextBuilder::new(SslMethod::tls())?;
@@ -315,12 +310,8 @@ impl ClusterListener {
         );
         let router = Router::new()
             .route(
-                ENROLL_WORKER,
-                enrollment_route(Arc::clone(&enrollment), Role::Worker, allow_enrollment),
-            )
-            .route(
-                ENROLL_CLIENT,
-                enrollment_route(enrollment, Role::Client, allow_enrollment),
+                ENROLL_NODE,
+                enrollment_route(enrollment, Role::Node, allow_enrollment),
             )
             .fallback_service(protected);
         Ok(self.bind_router(router, authorize))
@@ -335,7 +326,7 @@ impl ClusterListener {
         authorize: impl Fn(AuthenticatedPeer) -> bool + Clone + Send + Sync + 'static,
         data: Router,
     ) -> Result<ClusterRouter> {
-        ensure!(self.role == Role::Worker, "not a worker listener");
+        ensure!(self.role == Role::Node, "not a worker listener");
         let authorize: PeerAuthorization = Arc::new(authorize);
         Ok(self.bind_router(
             authenticated(

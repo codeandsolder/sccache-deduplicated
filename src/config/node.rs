@@ -39,8 +39,8 @@ impl Submission {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    pub submission: Option<Submission>,
-    pub worker: Option<server::Config>,
+    pub submission: Submission,
+    pub worker: server::Config,
     pub cas_codec: Option<PathBuf>,
     pub traces: Option<crate::latency_trace::TraceConfig>,
 }
@@ -61,6 +61,16 @@ impl NodeConfig {
         mut worker: server::Config,
         trace_source: Option<TraceSource>,
     ) -> Result<Self> {
+        // A node enrolls once. Submission configuration contributes compiler
+        // policy, not another cluster identity or bootstrap credential.
+        if let Some(client) = submission.config.dist.cluster.take() {
+            anyhow::ensure!(
+                client.scheduler_id == worker.cluster.scheduler_id,
+                "submission and node must belong to the same cluster"
+            );
+        }
+        submission.config.dist.auth = super::DistAuth::default();
+        submission.config.dist.scheduler_url = Some(worker.scheduler_url.clone());
         let client_codec = submission.config.dist.cas_codec.take();
         let worker_codec = worker.cas_codec.take();
         anyhow::ensure!(
@@ -92,8 +102,8 @@ impl NodeConfig {
                 .get_or_insert(server::ExecutionPriority::BACKGROUND);
         }
         let node = Self {
-            submission: Some(submission),
-            worker: Some(worker),
+            submission,
+            worker,
             cas_codec: client_codec.or(worker_codec),
             traces,
         };
@@ -116,42 +126,23 @@ impl NodeConfig {
     /// # Errors
     /// Invalid or incompatible capability settings.
     pub fn validate(&self) -> Result<()> {
+        self.submission.clone().into_config()?;
         anyhow::ensure!(
-            self.submission.is_some() || self.worker.is_some(),
-            "node must enable submission or worker capability"
+            self.submission.config.traces.is_none()
+                && self.submission.config.dist.cas_codec.is_none()
+                && self.submission.config.dist.cluster.is_none()
+                && self.submission.config.dist.auth == super::DistAuth::default(),
+            "configure identity, authorization, traces and CAS codec at node scope"
         );
-        if let Some(submission) = &self.submission {
-            submission.clone().into_config()?;
-            anyhow::ensure!(
-                submission.config.traces.is_none() && submission.config.dist.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not submission scope"
-            );
-        }
-        if let Some(worker) = &self.worker {
-            worker.validate_native_store()?;
-            anyhow::ensure!(
-                worker.traces.is_none() && worker.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not worker scope"
-            );
-        }
-        if let (Some(submission), Some(worker)) = (&self.submission, &self.worker) {
-            let client = submission
-                .config
-                .dist
-                .cluster
-                .as_ref()
-                .context("combined node requires a cluster submission identity")?;
-            anyhow::ensure!(
-                client.scheduler_id == worker.cluster.scheduler_id,
-                "submission and worker must belong to the same cluster"
-            );
-            // Current certificates authorize exactly one role. Keep the two
-            // role-bound credential stores distinct until that protocol changes.
-            anyhow::ensure!(
-                client.directory != worker.cluster.directory,
-                "submission and worker credentials require distinct directories"
-            );
-        }
+        anyhow::ensure!(
+            self.submission.config.dist.scheduler_url.as_ref() == Some(&self.worker.scheduler_url),
+            "submission scheduler must match node scheduler"
+        );
+        self.worker.validate_native_store()?;
+        anyhow::ensure!(
+            self.worker.traces.is_none() && self.worker.cas_codec.is_none(),
+            "configure traces and CAS codec at node scope, not worker scope"
+        );
         Ok(())
     }
 }
@@ -201,7 +192,10 @@ max_result_bytes = 1073741824
     #[test]
     fn composition_retains_role_configuration_and_round_trips() -> Result<()> {
         let (mut client, mut worker) = roles()?;
-        let expected_client = client.config.clone();
+        let mut expected_client = client.config.clone();
+        expected_client.dist.cluster = None;
+        expected_client.dist.auth = super::super::DistAuth::default();
+        expected_client.dist.scheduler_url = Some(worker.scheduler_url.clone());
         let mut expected_worker: server::Config = toml::from_str(&toml::to_string(&worker)?)?;
         expected_worker
             .native_worker
@@ -220,10 +214,10 @@ max_result_bytes = 1073741824
         let loaded = NodeConfig::from_path(&path)?.context("missing node")?;
         assert_eq!(loaded.cas_codec, Some(codec));
         assert_eq!(loaded.traces, Some(trace("worker")));
-        let submission = loaded.submission.context("missing submission")?;
+        let submission = loaded.submission;
         assert_eq!(submission.socket, PathBuf::from("/run/sccache/client.sock"));
         assert_eq!(submission.config, expected_client);
-        assert_eq!(loaded.worker.context("missing worker")?, expected_worker);
+        assert_eq!(loaded.worker, expected_worker);
         Ok(())
     }
 
@@ -244,7 +238,6 @@ max_result_bytes = 1073741824
         let node = NodeConfig::compose(client, worker, None)?;
         assert_eq!(
             node.worker
-                .context("missing worker")?
                 .native_worker
                 .execution
                 .context("missing execution")?
@@ -294,7 +287,14 @@ max_result_bytes = 1073741824
 
         let (mut client, worker) = roles()?;
         client.config.dist.cluster = Some(worker.cluster.clone());
-        assert!(NodeConfig::compose(client, worker, None).is_err());
+        let node = NodeConfig::compose(client, worker, None)?;
+        assert!(node.submission.config.dist.cluster.is_none());
+        let mut malformed = toml::Value::try_from(&node)?;
+        malformed
+            .as_table_mut()
+            .context("node table")?
+            .remove("worker");
+        assert!(malformed.try_into::<NodeConfig>().is_err());
 
         let (mut client, worker) = roles()?;
         client.config.client_side_mode = true;

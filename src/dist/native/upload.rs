@@ -396,7 +396,7 @@ impl<'a> UploadTarget<'a> {
     }
 
     const fn principal(self) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
-        (self.worker, sccache_cluster_identity::Role::Worker)
+        (self.worker, sccache_cluster_identity::Role::Node)
     }
 
     fn routes(

@@ -47,7 +47,14 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
         NodeCommand::Status {
             config,
             maintenance,
-        } => super::cluster_status_with_config(*config, maintenance),
+        } => {
+            let peer = super::open_worker_peer(
+                config.cluster,
+                &config.scheduler_url,
+                config.scheduler_auth,
+            )?;
+            super::cluster_status_with_peer(&peer, maintenance)
+        }
     }
 }
 
@@ -81,7 +88,7 @@ fn compose_config(
 ) -> Result<i32> {
     use sccache::config::{server, try_read_config_file};
     let mut worker = server::from_path(worker)?.context("missing worker config")?;
-    if delegate_compiler_cgroup {
+    if delegate_compiler_cgroup && worker.native_worker.execution_cores() > 0 {
         let execution = worker
             .native_worker
             .execution
@@ -110,64 +117,37 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
         cas_codec,
         traces,
     } = config;
-    let submission = submission.map(Submission::into_config).transpose()?;
-    let worker_socket = worker
-        .as_ref()
-        .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
+    let (socket, submission_config) = submission.into_config()?;
+    let worker_socket = activation.take_data(worker.public_addr, worker.bind_address);
     activation.finish()?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
-    // The existing network runtime also drives the node listeners, worker
-    // dispatch stages and submission brokers. Reserve the former separate
-    // network and listener blocking budgets, without a second async reactor.
-    let blocking = worker.as_ref().map_or(0, |_| {
-        sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads()
-    });
+    let blocking = sccache::dist::http::Server::<NativeDispatcher>::required_blocking_threads();
     let runtime = sccache::http_client::initialize_node_runtime(
         std::cmp::max(20, 2 * sccache::util::num_cpus()),
-        blocking.saturating_add(if submission.is_some() { 1024 } else { 512 }),
+        blocking.saturating_add(1024),
     )?;
     let stop = CancellationToken::new();
-    let mut worker = worker
-        .map(|config| worker_server(config)?.prepare(worker_socket, stop.clone()))
-        .transpose()?;
+    let mut worker = worker_server(worker)?.prepare(worker_socket, stop.clone())?;
     #[cfg(feature = "direct-metrics")]
-    let _runtime_metrics = {
-        use sccache::telemetry::{RuntimeRole, register_runtime};
-        let role = match (submission.is_some(), worker.is_some()) {
-            (true, true) => RuntimeRole::Node,
-            (true, false) => RuntimeRole::Submission,
-            (false, _) => RuntimeRole::Worker,
-        };
-        register_runtime(role, runtime.handle())
-    };
-    #[cfg(feature = "direct-metrics")]
-    let _worker_metrics = if submission.is_none() {
-        sccache::telemetry::spawn_runtime_only(runtime.handle())
-    } else {
-        None
-    };
-    let submission = submission
-        .map(|(socket, config)| {
-            sccache::server::prepare_managed_submission(
-                &config,
-                &SocketAddr::Unix(socket),
-                &runtime,
-                worker.as_ref().map(WorkerService::local_content),
-            )
-        })
-        .transpose()?;
-    if let Some(submission) = &submission {
-        info!("Node submission listening on {}", submission.bound_addr());
-    }
-    let result = runtime.block_on(supervise(submission, worker.as_mut(), stop));
+    let _runtime_metrics = sccache::telemetry::register_runtime(
+        sccache::telemetry::RuntimeRole::Node,
+        runtime.handle(),
+    );
+    let submission = sccache::server::prepare_managed_submission(
+        &submission_config,
+        &SocketAddr::Unix(socket),
+        &runtime,
+        worker.peer(),
+        worker.local_content(),
+    )?;
+    info!("Node submission listening on {}", submission.bound_addr());
+    let result = runtime.block_on(supervise(submission, &mut worker, stop));
     // The process-wide runtime must remain alive while the worker's
     // synchronous destructor drains staging, compilers and publication.
     // The listener has joined admitted HTTP operations; also revoke local
     // content admission before dropping the final dispatcher owner.
-    if let Some(worker) = &worker {
-        worker.close_local_content();
-    }
+    worker.close_local_content();
     drop(worker);
     drop(runtime);
     sccache::latency_trace::flush();
@@ -176,41 +156,25 @@ fn start(config: NodeConfig, mut activation: ListenerActivation) -> Result<i32> 
 }
 
 async fn supervise(
-    submission: Option<SubmissionService>,
-    worker: Option<&mut Worker>,
+    submission: SubmissionService,
+    worker: &mut Worker,
     stop: CancellationToken,
 ) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let registration = worker.as_ref().map(|worker| worker.registration());
+    let mut registration = worker.registration();
     let readiness = async {
-        if let Some(mut registration) = registration {
-            registration
-                .wait_for(|registered| *registered)
-                .await
-                .context("worker stopped before registration")?;
-        }
+        registration
+            .wait_for(|registered| *registered)
+            .await
+            .context("node stopped before registration")?;
         notify::ready()?;
         stop.cancelled().await;
         Ok::<(), anyhow::Error>(())
     };
-    let submission = async {
-        if let Some(submission) = submission {
-            submission.run(stop.clone()).await
-        } else {
-            stop.cancelled().await;
-            Ok(())
-        }
-    };
-    let worker = async {
-        if let Some(worker) = worker {
-            worker.run().await
-        } else {
-            stop.cancelled().await;
-            Ok(())
-        }
-    };
+    let submission = submission.run(stop.clone());
+    let worker = worker.run();
     tokio::pin!(submission, worker, readiness);
     tokio::select! {
         result = &mut readiness => {

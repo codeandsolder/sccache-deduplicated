@@ -27,15 +27,14 @@ fn host(id: String, name: String, role: HostRole, status: &str) -> NetworkHost {
 const fn member_role(role: Role) -> HostRole {
     match role {
         Role::Scheduler => HostRole::Scheduler,
-        Role::Worker => HostRole::Worker,
-        Role::Client => HostRole::Client,
+        Role::Node => HostRole::Worker,
     }
 }
 
 const fn role_name(role: HostRole) -> &'static str {
     match role {
         HostRole::Scheduler => "Scheduler",
-        HostRole::Worker => "Worker",
+        HostRole::Worker => "Node",
         HostRole::Client => "Client",
         HostRole::Upstream => "Upstream",
     }

@@ -834,7 +834,7 @@ fn failing_server_process() -> Result<()> {
         sccache::dist::cluster::open_peer(
             cluster,
             &url::Url::parse(&scheduler_url)?,
-            sccache_cluster_identity::Role::Worker,
+            sccache_cluster_identity::Role::Node,
             move || Ok(token.clone()),
         )?,
         None,

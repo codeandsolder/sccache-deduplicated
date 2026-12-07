@@ -98,11 +98,12 @@ async fn renew(
     observe: &ResultObserver<'_>,
 ) -> Result<LeaseRenewal> {
     match (peer.role, request) {
-        (Role::Client, LeaseRenewalRequest::Action { ticket, job: None }) => {
+        (Role::Node, LeaseRenewalRequest::Action { ticket, job: None }) => {
+            sessions.check_action_origin(ticket, peer.id)?;
             sessions.renew(ticket, Publisher::Client)
         }
         (
-            Role::Worker,
+            Role::Node,
             LeaseRenewalRequest::Action {
                 ticket,
                 job: Some(job),
@@ -112,14 +113,14 @@ async fn renew(
             observe(peer.id, JobId(job), NativeLifecycleEvent::Renewed);
             Ok(reply)
         }
-        (Role::Client, LeaseRenewalRequest::Retention { group }) => {
+        (Role::Node, LeaseRenewalRequest::Retention { group }) => {
             sessions.renew_retention(group, peer.id)
         }
-        (Role::Client, LeaseRenewalRequest::Tree { ticket }) => {
+        (Role::Node, LeaseRenewalRequest::Tree { ticket }) => {
             sessions.renew_remote_tree(ticket, peer.id).await
         }
         (
-            Role::Client,
+            Role::Node,
             LeaseRenewalRequest::Input {
                 ticket,
                 demand,

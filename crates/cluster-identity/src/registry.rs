@@ -250,7 +250,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = Registry::initialize(&directory.path().join("registry.bin"))?;
         let peer = PeerId::from_digest([1; 32]);
-        registry.register(peer, Role::Worker)?;
+        registry.register(peer, Role::Node)?;
         let writer = registry
             .writers
             .lock()
@@ -259,7 +259,7 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             let registry = &registry;
             scope.spawn(move || {
-                let _ = sender.send(registry.is_active(peer, Role::Worker));
+                let _ = sender.send(registry.is_active(peer, Role::Node));
             });
             let authorized = receiver.recv_timeout(Duration::from_secs(5));
             drop(writer);
@@ -267,7 +267,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })?;
         registry.revoke(peer)?;
-        assert!(!registry.is_active(peer, Role::Worker)?);
+        assert!(!registry.is_active(peer, Role::Node)?);
         Ok(())
     }
 
@@ -276,7 +276,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = Registry::initialize(&directory.path().join("registry.bin"))?;
         let peer = PeerId::from_digest([9; 32]);
-        registry.register(peer, Role::Worker)?;
+        registry.register(peer, Role::Node)?;
         let (revision, revoked) = registry.watch_revocations(None).await?;
         assert_eq!(revoked, [] as [PeerId; 0]);
         let waiting = registry.watch_revocations(Some(revision));
@@ -286,7 +286,7 @@ mod tests {
         let (next, revoked) = tokio::time::timeout(Duration::from_secs(2), waiting).await??;
         assert_ne!(next, revision);
         assert_eq!(revoked, [peer]);
-        assert!(!registry.is_active(peer, Role::Worker)?);
+        assert!(!registry.is_active(peer, Role::Node)?);
         assert_eq!(registry.watch_revocations(None).await?, (next, vec![peer]));
         Ok(())
     }
@@ -297,13 +297,13 @@ mod tests {
         let path = directory.path().join("registry.bin");
         let registry = Registry::initialize(&path)?;
         let revoked = PeerId::from_digest([0; 32]);
-        registry.register(revoked, Role::Worker)?;
+        registry.register(revoked, Role::Node)?;
         thread::scope(|scope| {
             let registry = &registry;
             let workers = (1..=4)
                 .map(|index| {
                     scope.spawn(move || {
-                        registry.register(PeerId::from_digest([index; 32]), Role::Client)
+                        registry.register(PeerId::from_digest([index; 32]), Role::Node)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(registry.members()?.len(), 5);
         assert_eq!(registry.revoked()?, vec![revoked]);
         for index in 1..=4 {
-            assert!(registry.is_active(PeerId::from_digest([index; 32]), Role::Client)?);
+            assert!(registry.is_active(PeerId::from_digest([index; 32]), Role::Node)?);
         }
         Ok(())
     }

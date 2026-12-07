@@ -96,6 +96,7 @@ impl NativeWorker {
         peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     ) -> Result<Self> {
         config.validate_execution()?;
+        let compute = config.execution_cores() > 0;
 
         let store = NativeStore::open_managed(
             sccache::CACHE_EPOCH,
@@ -110,15 +111,15 @@ impl NativeWorker {
             sccache::dist::http::PackageService::new(store.clone(), &config)?.map(Arc::new);
         // Reconstruction on receiving workers need not retain another archive;
         // the provisioning owner may retain the original for future transfers.
-        let package_import =
-            config
-                .execution
-                .as_ref()
-                .and(config.package_import)
-                .map(|mut limits| {
-                    limits.retain_original = false;
-                    limits
-                });
+        let package_import = config
+            .execution
+            .as_ref()
+            .filter(|_| compute)
+            .and(config.package_import)
+            .map(|mut limits| {
+                limits.retain_original = false;
+                limits
+            });
         let owner_leases = OwnerLeases::new(
             store.clone(),
             Duration::from_secs(config.request_timeout_secs),
@@ -149,6 +150,7 @@ impl NativeWorker {
             ContentId::of(format!("{}\n{platform_contract}", config.cache_url.to_url()).as_bytes());
         let execution = config
             .execution
+            .filter(|_| compute)
             .map(|execution| execution_capability(&store, space, execution))
             .transpose()?;
         let (mut placement, timing) = PlacementCache::open(

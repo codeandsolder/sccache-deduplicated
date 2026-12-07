@@ -37,8 +37,8 @@ jq -n --arg drain "$root/drain" --arg cluster "$root/cluster" --arg index "$root
     public_addr: "127.0.0.1:0",
     cluster_directory: $cluster,
     maintenance_drain_file: $drain,
-    client_auth: {type: "token", token: "test-client"},
-    server_auth: {type: "token", token: "test-worker"},
+    node_token_auth: {type: "token", token: "test-client"},
+    node_identity_auth: {type: "token", token: "test-worker"},
     native_cache: {
         public_addr: "127.0.0.3:0",
         index_directory: $index,

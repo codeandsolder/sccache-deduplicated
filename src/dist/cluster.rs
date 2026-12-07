@@ -471,12 +471,12 @@ mod tests {
 
     fn credentials(ca: &ClusterCa, path: &std::path::Path) -> Result<Arc<TlsCredentials>> {
         let identity = Identity::open(path)?;
-        let leaf = ca.issue(&identity.request()?, Role::Client, 1)?;
+        let leaf = ca.issue(&identity.request()?, Role::Node, 1)?;
         Ok(Arc::new(TlsCredentials::new(
             identity,
             leaf,
             ca.certificate().clone(),
-            Role::Client,
+            Role::Node,
         )?))
     }
 
@@ -498,18 +498,18 @@ mod tests {
         renewed.persist(&after)?;
         assert_ne!(std::fs::read(&before)?, std::fs::read(&after)?);
         for (credentials, expected) in [(Arc::clone(&old), before), (Arc::clone(&renewed), after)] {
-            let slot = pool.path_slot(peer, Role::Worker, route, credentials)?;
+            let slot = pool.path_slot(peer, Role::Node, route, credentials)?;
             let initialized = expected.with_extension("observed");
             slot.client(|actual| {
                 actual.persist(&initialized)?;
-                ClusterHttpClient::new(actual, peer, Role::Worker, route.address)
+                ClusterHttpClient::new(actual, peer, Role::Node, route.address)
             })?;
             assert_eq!(std::fs::read(&initialized)?, std::fs::read(&expected)?);
         }
         // A stale request racing renewal must not rebuild either pool or
         // replace the renewed credentials with its older certificate.
         for credentials in [old, renewed] {
-            pool.path_slot(peer, Role::Worker, route, credentials)?
+            pool.path_slot(peer, Role::Node, route, credentials)?
                 .client(|_| anyhow::bail!("live credential pool was rebuilt"))?;
         }
         Ok(())
@@ -526,19 +526,14 @@ mod tests {
         let slot = |port: u16| {
             pool.path_slot(
                 peer,
-                Role::Worker,
+                Role::Node,
                 Route::unbound(([127, 0, 0, 1], port).into()),
                 Arc::clone(&credential),
             )
         };
         let initialize = |port: u16| -> Result<()> {
             slot(port)?.client(|credentials| {
-                ClusterHttpClient::new(
-                    credentials,
-                    peer,
-                    Role::Worker,
-                    ([127, 0, 0, 1], port).into(),
-                )
+                ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], port).into())
             })?;
             Ok(())
         };
@@ -553,7 +548,7 @@ mod tests {
         let rebuilt = std::cell::Cell::new(false);
         slot(2)?.client(|credentials| {
             rebuilt.set(true);
-            ClusterHttpClient::new(credentials, peer, Role::Worker, ([127, 0, 0, 1], 2).into())
+            ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], 2).into())
         })?;
         assert!(rebuilt.get(), "old idle route was not evicted");
         Ok(())
@@ -571,12 +566,7 @@ mod tests {
                 .is_err()
         );
         slot.client(|credentials| {
-            ClusterHttpClient::new(
-                credentials,
-                peer,
-                Role::Worker,
-                ([127, 0, 0, 1], 1234).into(),
-            )
+            ClusterHttpClient::new(credentials, peer, Role::Node, ([127, 0, 0, 1], 1234).into())
         })?;
         let guard = slot
             .initialize
@@ -607,7 +597,7 @@ mod tests {
         let peer = credential.id()?;
         let blocked = pool.path_slot(
             peer,
-            Role::Worker,
+            Role::Node,
             Route::unbound(([127, 0, 0, 1], 1234).into()),
             credential,
         )?;
@@ -619,7 +609,7 @@ mod tests {
         let (done, received) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let result = pool.endpoint(peer, Role::Worker, route).map(|_| ());
+                let result = pool.endpoint(peer, Role::Node, route).map(|_| ());
                 let _ = done.send(result);
             });
             let result = received.recv_timeout(Duration::from_secs(5));

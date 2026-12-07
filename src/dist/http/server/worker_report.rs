@@ -218,7 +218,9 @@ impl<S: ServerIncoming> Publisher<S> {
             native_placement,
         } = self.handler.capabilities();
         let cpu_capacity = if native_platform.is_some() {
-            capacity.advertised_cpus(self.handler.executing_jobs())
+            capacity
+                .advertised_cpus(self.handler.executing_jobs())
+                .min(f64::from(native_placement.queue.compiler_slots))
         } else {
             0.0
         };

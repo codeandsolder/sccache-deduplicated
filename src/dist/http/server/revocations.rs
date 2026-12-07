@@ -20,7 +20,7 @@ pub(super) fn register(
         let enrollment = Arc::clone(&enrollment);
         async move {
             ensure!(
-                peer.role == Role::Worker,
+                peer.role == Role::Node,
                 "revocation subscription requires worker identity"
             );
             let after = sccache_cluster_identity::mesh::decode(&request)?;
@@ -52,7 +52,7 @@ impl Subscriber {
         let scheduler = peer.scheduler_id();
         mesh.install_authorizer(move |id, role| match role {
             Role::Scheduler => id == scheduler,
-            Role::Worker | Role::Client => authorized.permits(id),
+            Role::Node => authorized.permits(id),
         })?;
         let subscriber = Self {
             routes: Arc::clone(routes),

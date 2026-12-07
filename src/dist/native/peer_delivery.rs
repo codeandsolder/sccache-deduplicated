@@ -345,7 +345,7 @@ impl NativeCacheClient {
             .iter()
             .flat_map(|source| {
                 self.routes
-                    .delivery_routes(source.peer, Role::Worker, &source.routes, transfer)
+                    .delivery_routes(source.peer, Role::Node, &source.routes, transfer)
                     .into_iter()
                     .map(move |route| (route, source))
             })
@@ -452,7 +452,7 @@ impl NativeCacheClient {
             {
                 continue;
             }
-            self.routes.prime(source.peer, Role::Worker, &source.routes);
+            self.routes.prime(source.peer, Role::Node, &source.routes);
         }
     }
 
@@ -463,7 +463,7 @@ impl NativeCacheClient {
                 .downcast_ref::<wreq::Error>()
                 .is_some_and(super::interrupted_http)
         {
-            self.routes.failed(source.peer, Role::Worker, address);
+            self.routes.failed(source.peer, Role::Node, address);
         }
     }
 
@@ -492,7 +492,7 @@ impl NativeCacheClient {
             }
             if !self
                 .routes
-                .delivery_allowed(source.peer, Role::Worker, route.address)
+                .delivery_allowed(source.peer, Role::Node, route.address)
             {
                 if let Some(stats) = stats.as_deref_mut() {
                     stats.cooldown_skips = stats.cooldown_skips.saturating_add(1);
@@ -593,18 +593,18 @@ impl NativeCacheClient {
         blob: BlobRef,
         deadline: Instant,
     ) -> Result<MeasuredReader<AsyncResponseReader>> {
-        self.routes.prime(source.peer, Role::Worker, &source.routes);
+        self.routes.prime(source.peer, Role::Node, &source.routes);
         let mut last = None;
         for route in self.routes.delivery_routes(
             source.peer,
-            Role::Worker,
+            Role::Node,
             &source.routes,
             Transfer::DownloadWire(blob.size),
         ) {
             let address = route.address;
             if !self
                 .routes
-                .delivery_allowed(source.peer, Role::Worker, address)
+                .delivery_allowed(source.peer, Role::Node, address)
             {
                 continue;
             }
@@ -642,7 +642,7 @@ impl NativeCacheClient {
         budget: RouteBudget,
         path: &str,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
-        let client = self.routes.endpoint(source.peer, Role::Worker, address)?;
+        let client = self.routes.endpoint(source.peer, Role::Node, address)?;
         let started = Instant::now();
         let request = client
             .request(http::Method::POST, path)?
@@ -653,7 +653,7 @@ impl NativeCacheClient {
         let response = tokio::time::timeout(budget.headers, request.send()).await??;
         self.routes.observe_response(
             source.peer,
-            Role::Worker,
+            Role::Node,
             address,
             started.elapsed(),
             &response,
@@ -676,7 +676,7 @@ impl NativeCacheClient {
         )?;
         let reader = self.routes.measure_response_async(
             source.peer,
-            Role::Worker,
+            Role::Node,
             address,
             response,
             blob.size,
@@ -997,7 +997,7 @@ impl NativeCacheClient {
             .find(|source| local.owns(source))?
             .clone();
         let credentials = self.peer.current().ok()?;
-        if !matches!(self.role, super::Role::Client)
+        if !matches!(self.role, super::ActionRole::Client)
             || credentials.renewal_due(Duration::ZERO)
             || Instant::now() >= deadline
             || self.check_action().is_err()
@@ -1224,8 +1224,8 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let identity = Identity::open(&directory.join("key.pem"))?;
         let client_id = identity.id()?;
-        let leaf = ca.issue(&identity.request()?, Role::Client, 1)?;
-        TlsCredentials::new(identity, leaf, ca.certificate().clone(), Role::Client)?
+        let leaf = ca.issue(&identity.request()?, Role::Node, 1)?;
+        TlsCredentials::new(identity, leaf, ca.certificate().clone(), Role::Node)?
             .persist(&directory.join("leaf.der"))?;
         // Reserve an address without accepting any connection. The successful
         // read therefore cannot have traversed the worker HTTPS transport.
@@ -1239,7 +1239,7 @@ mod tests {
                     scheduler_id,
                 },
                 address,
-                Role::Client,
+                Role::Node,
                 || anyhow::bail!("persisted client identity should not re-enroll"),
             )
             .await?,

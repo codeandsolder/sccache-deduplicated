@@ -195,7 +195,7 @@ pub(super) struct PackagePinRequest {
 }
 
 #[derive(Clone, Copy)]
-enum Role {
+enum ActionRole {
     Client,
     Worker(JobId),
 }
@@ -208,10 +208,9 @@ enum Role {
 pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-    _membership: Option<std::sync::Arc<crate::dist::cluster::mesh::Membership>>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
-    role: Role,
+    role: ActionRole,
     metadata_limit: u64,
     timeout: Duration,
     action: Option<action::ActionControl>,
@@ -238,21 +237,12 @@ impl NativeCacheClient {
         let routes = std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
             std::sync::Arc::clone(&peer),
         ));
-        let membership = if peer.role() == sccache_cluster_identity::Role::Client {
-            Some(crate::dist::cluster::mesh::Membership::client(
-                std::sync::Arc::clone(&routes),
-                std::sync::Arc::clone(&peer),
-            )?)
-        } else {
-            None
-        };
         Ok(Self {
             routes,
             peer,
-            _membership: membership,
             address,
             candidates: std::sync::Arc::default(),
-            role: Role::Client,
+            role: ActionRole::Client,
             metadata_limit,
             timeout,
             action: None,
@@ -327,7 +317,7 @@ impl NativeCacheClient {
     /// Reuse a configured HTTP client for one authenticated worker job.
     #[must_use = "the returned client is scoped to this worker job"]
     pub const fn for_worker(mut self, job: JobId) -> Self {
-        self.role = Role::Worker(job);
+        self.role = ActionRole::Worker(job);
         self
     }
 

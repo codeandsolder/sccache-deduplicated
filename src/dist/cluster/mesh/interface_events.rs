@@ -36,7 +36,8 @@ mod linux {
                 | libc::RTMGRP_IPV6_ROUTE,
         )?;
         bind(socket.as_raw_fd(), &NetlinkAddr::new(0, groups))?;
-        Ok(AsyncFd::new(socket)?)
+        // SAFETY: OwnedFd exclusively owns the unchanged descriptor until AsyncFd drops it.
+        Ok(unsafe { AsyncFd::register(socket) }?)
     }
 
     async fn receive(socket: &AsyncFd<OwnedFd>) -> io::Result<()> {
@@ -106,7 +107,8 @@ mod linux {
         async fn notification_wait_is_cancel_safe_and_coalesces_bursts() -> anyhow::Result<()> {
             let (sender, receiver) = UnixDatagram::pair()?;
             receiver.set_nonblocking(true)?;
-            let fd = AsyncFd::new(OwnedFd::from(receiver))?;
+            // SAFETY: the moved OwnedFd remains valid for the entire registration.
+            let fd = unsafe { AsyncFd::register(OwnedFd::from(receiver)) }?;
             // No synthetic topology changes while the socket is idle.
             assert!(
                 tokio::time::timeout(Duration::from_millis(10), receive(&fd))

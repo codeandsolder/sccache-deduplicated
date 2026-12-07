@@ -147,7 +147,7 @@ pub enum NodeCommand {
         worker: bool,
     },
     Status {
-        config: Box<config::DistConfig>,
+        config: Box<config::server::Config>,
         maintenance: bool,
     },
 }

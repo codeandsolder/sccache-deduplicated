@@ -485,19 +485,16 @@ fn parse_node_command(
             scheduler: matches.get_one::<PathBuf>("scheduler").cloned(),
         },
         "validate-node-config" => {
-            let node = load_service_config(matches, NodeConfig::from_path)?;
+            load_service_config(matches, NodeConfig::from_path)?;
             NodeCommand::Validate {
-                submission: node.submission.is_some(),
-                worker: node.worker.is_some(),
+                submission: true,
+                worker: true,
             }
         }
         "node-status" => {
             let node = load_service_config(matches, NodeConfig::from_path)?;
-            let submission = node
-                .submission
-                .context("node status requires submission capability")?;
             NodeCommand::Status {
-                config: Box::new(submission.config.dist),
+                config: Box::new(node.worker),
                 maintenance: matches.get_flag("maintenance"),
             }
         }
@@ -578,10 +575,10 @@ fn parse_auth(matches: &clap::ArgMatches) -> anyhow::Result<AuthSubcommand> {
                     .get_one::<PathBuf>("config")
                     .context("clap did not provide required `config` value")?;
                 if let Some(config) = config::scheduler::from_path(config_path)? {
-                    match config.server_auth {
-                        config::scheduler::ServerAuth::JwtHS256 { secret_key } => secret_key,
-                        config::scheduler::ServerAuth::Insecure
-                        | config::scheduler::ServerAuth::Token { .. } => {
+                    match config.node_identity_auth {
+                        config::scheduler::NodeIdentityAuth::JwtHS256 { secret_key } => secret_key,
+                        config::scheduler::NodeIdentityAuth::Insecure
+                        | config::scheduler::NodeIdentityAuth::Token { .. } => {
                             bail!("Scheduler not configured with JWT HS256")
                         }
                     }

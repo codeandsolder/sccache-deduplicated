@@ -303,7 +303,7 @@ impl NativeCacheClient {
         use crate::dist::cluster_routes::Transfer;
         use sccache_cluster_identity::Role;
         for (&peer, routes) in &discovery.routes {
-            self.routes.prime(peer, Role::Worker, routes);
+            self.routes.prime(peer, Role::Node, routes);
         }
         let mut best = BTreeMap::new();
         for archive in discovery.catalog.archives() {
@@ -318,7 +318,7 @@ impl NativeCacheClient {
                         .routes
                         .delivery_routes(
                             owner,
-                            Role::Worker,
+                            Role::Node,
                             routes,
                             Transfer::DownloadWire(archive.blob.size),
                         )

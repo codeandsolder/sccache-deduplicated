@@ -758,6 +758,21 @@ impl NativeSessions {
             .ok_or_else(|| NativeLeaseRejected::Expired.into())
     }
 
+    /// Check the authenticated node that admitted an action, independently of
+    /// the delegated executor. Tickets are not bearer authority.
+    ///
+    /// # Errors
+    /// Returns an error when the ticket is missing or belongs to another node.
+    pub fn check_action_origin(&self, ticket: Ticket, owner: crate::PeerId) -> Result<()> {
+        let session = self.get(ticket)?;
+        let state = Self::lock(&session)?;
+        ensure!(
+            state.kind == Kind::Action && state.admission_owner == Some(owner),
+            NativeLeaseRejected::Unauthorized
+        );
+        Ok(())
+    }
+
     fn register(
         &self,
         kind: Kind,
@@ -2118,6 +2133,10 @@ impl NativeSessions {
     }
 
     fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
+        ensure!(
+            state.admission_owner.is_none_or(|owner| owner == sender),
+            NativeLeaseRejected::Unauthorized
+        );
         self.authorize_reader(state, Publisher::Client)?;
         if let Some(allocation) = &state.allocation {
             ensure!(

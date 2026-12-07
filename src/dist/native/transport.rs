@@ -1,7 +1,8 @@
 //! Authenticated native control requests and scheduler route discovery.
 
 use super::{
-    NativeCacheClient, Role, codec, decode_response_async, retry_native, retryable_transport_error,
+    ActionRole, NativeCacheClient, codec, decode_response_async, retry_native,
+    retryable_transport_error,
 };
 use crate::dist::{
     JobId,
@@ -313,8 +314,8 @@ impl NativeCacheClient {
 
     fn operation_path(&self, operation: &str) -> (String, Option<JobId>) {
         let (role, job) = match self.role {
-            Role::Client => ("client", None),
-            Role::Worker(job) => ("worker", Some(job)),
+            ActionRole::Client => ("client", None),
+            ActionRole::Worker(job) => ("worker", Some(job)),
         };
         (format!("/api/v5/native/{role}/{operation}"), job)
     }
@@ -468,7 +469,7 @@ impl NativeCacheClient {
         timeout: Duration,
     ) -> Result<()> {
         use crate::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
-        let super::Role::Worker(job) = self.role else {
+        let super::ActionRole::Worker(job) = self.role else {
             anyhow::bail!("delegation requires worker identity");
         };
         let watch = DelegationWatch {
@@ -511,8 +512,8 @@ impl NativeCacheClient {
         ticket: crate::build_runtime::wire::Ticket,
     ) -> crate::build_runtime::wire::LeaseRenewalRequest {
         let job = match self.role {
-            Role::Client => None,
-            Role::Worker(job) => Some(job.0),
+            ActionRole::Client => None,
+            ActionRole::Worker(job) => Some(job.0),
         };
         crate::build_runtime::wire::LeaseRenewalRequest::Action { ticket, job }
     }
@@ -757,7 +758,7 @@ mod tests {
             Role::Scheduler,
         )?)?);
         let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-            role == Role::Client && token == "client-token"
+            role == Role::Node && token == "client-token"
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -812,7 +813,7 @@ mod tests {
                 scheduler_id,
             },
             address,
-            Role::Client,
+            Role::Node,
             || Ok("client-token".to_owned()),
         )
         .await?;

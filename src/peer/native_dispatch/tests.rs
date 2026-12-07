@@ -24,6 +24,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         },
         request_timeout_secs: 5,
         max_metadata_bytes: 1 << 20,
+        execution_cores: None,
         execution: Some(sccache::config::server::NativeExecutionConfig {
             scratch: root.join("scratch"),
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -213,7 +214,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
     } = delegation_fixture(directory.path())?;
     let result = (|| -> Result<()> {
         let mut config = worker_config(directory.path(), url);
-        config.execution = None;
+        config.execution_cores = Some(0);
         config.package_import = Some(sccache::build_runtime::PackageImportLimits {
             retain_original: true,
             max_concurrent_imports: 2,
@@ -225,7 +226,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
             decoder_memory_bytes: 512 << 20,
             decoder_timeout_secs: 120,
         });
-        let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
+        let queue = Arc::new(ExecutionQueue::new(config.execution_cores()));
         let dispatcher = NativeDispatcher::new(NativeWorker::new(config, peer)?, queue)?;
         assert_eq!(dispatcher.snapshot(), NativeQueueSnapshot::storage_only());
         assert!(ServerIncoming::package_service(&dispatcher).is_some());
@@ -273,7 +274,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         handle,
     } = delegation_fixture(directory.path())?;
     let result = (|| -> Result<()> {
-        let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
+        let queue = Arc::new(ExecutionQueue::new(1));
         let dispatcher =
             NativeDispatcher::new(worker(directory.path(), url, peer)?, Arc::clone(&queue))?;
         let (state_tx, states) = mpsc::channel();
@@ -411,7 +412,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     )?;
     let tls = Arc::new(ClusterListener::new(&credentials)?);
     let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-        role == Role::Worker && token == "test"
+        role == Role::Node && token == "test"
     }));
     let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
     socket.set_nonblocking(true)?;
@@ -449,7 +450,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             scheduler_id,
         },
         &url,
-        Role::Worker,
+        Role::Node,
         || Ok("test".into()),
     )?;
     Ok(DelegationFixture {
@@ -473,7 +474,7 @@ fn register_renewal_fixture(
                 LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest,
             };
             let request: LeaseRenewalRequest = sccache_cluster_identity::mesh::decode(&body)?;
-            let result = if peer.role == Role::Worker
+            let result = if peer.role == Role::Node
                 && matches!(request, LeaseRenewalRequest::Action { job: Some(_), .. })
             {
                 Ok(LeaseRenewal {
@@ -503,7 +504,7 @@ fn register_delegation_fixture(
             let verification_tx = verification_tx.clone();
             let delegation_rx = Arc::clone(&delegation_rx);
             async move {
-                ensure!(peer.role == Role::Worker, "worker required");
+                ensure!(peer.role == Role::Node, "worker required");
                 let watch: DelegationWatch = decode(&body)?;
                 let id = JobId(watch.job);
                 verification_tx.send(id)?;
@@ -523,7 +524,7 @@ fn delegation_router() -> axum::Router {
     use axum::{Router, extract::Extension, http::StatusCode, routing::post};
     use sccache_cluster_identity::{AuthenticatedPeer, Role};
     let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
-        if peer.role() == Role::Worker {
+        if peer.role() == Role::Node {
             StatusCode::OK
         } else {
             StatusCode::UNAUTHORIZED

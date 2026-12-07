@@ -1,3 +1,4 @@
+#![cfg(feature = "dist-server")]
 //! Scheduler-mediated endpoint discovery, direct verified interface-pair links.
 //! Discovery is only a hint: the authenticated duplex connection is the
 //! authority for visibility. Subscriptions are resumed after reconnect.
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -293,48 +294,6 @@ pub(in crate::dist) struct Membership {
 }
 
 impl Membership {
-    pub(in crate::dist) fn client(
-        routes: Arc<ClusterRoutes>,
-        peer: Arc<PeerCredentials>,
-    ) -> Result<Arc<Self>> {
-        type Memberships = Mutex<HashMap<(PeerId, PeerId), Weak<Membership>>>;
-        static MEMBERS: OnceLock<Memberships> = OnceLock::new();
-        let key = (peer.current()?.id()?, peer.scheduler_id());
-        let runtime = crate::http_client::io_runtime()?;
-        let mut members = MEMBERS
-            .get_or_init(Memberships::default)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        members.retain(|_, member| member.strong_count() > 0);
-        if let Some(member) = members.get(&key).and_then(Weak::upgrade) {
-            return Ok(member);
-        }
-        let member = Arc::new(Self {
-            _task: PathTask(runtime.spawn(async move {
-                let (send, receive) = watch::channel(Vec::new());
-                let _topology = match peer
-                    .current()
-                    .and_then(|current| current.mesh())
-                    .and_then(|mesh| topology::register(&mesh))
-                {
-                    Ok(registration) => registration,
-                    Err(error) => {
-                        warn!("mesh topology service unavailable: {error:#}");
-                        return;
-                    }
-                };
-                tokio::select! {
-                    result = read_roster(&routes, &peer, &send) => result,
-                    result = maintain(Arc::clone(&routes), receive) => result,
-                }
-                .unwrap_or_else(|error| warn!("mesh membership stopped: {error:#}"));
-            })),
-        });
-        members.insert(key, Arc::downgrade(&member));
-        drop(members);
-        Ok(member)
-    }
-
     #[cfg(feature = "dist-server")]
     pub(in crate::dist) fn scheduler(
         routes: Arc<ClusterRoutes>,
@@ -421,7 +380,7 @@ mod tests {
         let remote = PeerId::from_digest([2; 32]);
         let peers = vec![Advertisement {
             peer: remote,
-            role: Role::Worker,
+            role: Role::Node,
             routes: RouteSet::new("10.2.0.1:10501".parse()?, ["[fd01::1]:10501".parse()?]),
         }];
         let sources = [
@@ -433,7 +392,7 @@ mod tests {
         assert_eq!(found.len(), 5);
         assert!(found.contains(&Candidate {
             peer: remote,
-            role: Role::Worker,
+            role: Role::Node,
             route: Route {
                 address: "10.2.0.1:10501".parse()?,
                 source: Some(sources[1])

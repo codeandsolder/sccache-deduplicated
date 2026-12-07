@@ -191,6 +191,7 @@ fn native_worker_config(
             space: space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
+            execution_cores: None,
             execution: Some(server::NativeExecutionConfig {
                 scratch: root.join("scratch"),
                 bubblewrap: "/usr/bin/bwrap".into(),
@@ -898,7 +899,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         sccache::dist::cluster::open_peer(
             fleet.worker_cluster.clone(),
             &fleet.scheduler_url,
-            sccache_cluster_identity::Role::Worker,
+            sccache_cluster_identity::Role::Node,
             move || Ok(format!("{worker_id} {WORKER_TOKEN}")),
         )?,
         Duration::from_secs(5),
@@ -9738,7 +9739,7 @@ fn start_fixture_scheduler(
         Ok(sccache::dist::cluster::open_peer(
             cluster.clone(),
             scheduler_url,
-            sccache_cluster_identity::Role::Client,
+            sccache_cluster_identity::Role::Node,
             || Ok(CLIENT_TOKEN.to_owned()),
         )
         .ok())
@@ -9789,10 +9790,10 @@ fn fixture_scheduler_config(
         traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
         cluster_directory,
         public_addr: scheduler_address,
-        client_auth: scheduler::ClientAuth::Token {
+        node_token_auth: Some(scheduler::NodeTokenAuth::Token {
             token: CLIENT_TOKEN.into(),
-        },
-        server_auth: scheduler::ServerAuth::Token {
+        }),
+        node_identity_auth: scheduler::NodeIdentityAuth::Token {
             token: WORKER_TOKEN.into(),
         },
         maintenance_drain_file: Some(root.join("maintenance-drain")),

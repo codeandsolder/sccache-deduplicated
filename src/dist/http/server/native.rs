@@ -277,7 +277,7 @@ pub(super) async fn package_response(
     service: Arc<PackageService>,
     limit: usize,
 ) -> Response {
-    if !matches!(request.role(), Role::Client | Role::Worker) {
+    if !matches!(request.role(), Role::Node) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
@@ -565,10 +565,7 @@ fn register_admission_watch(
         .register(MESH_WATCH_ADMISSION, move |peer, body| {
             let sessions = sessions.clone();
             async move {
-                ensure!(
-                    peer.role == Role::Client,
-                    "admission requires client identity"
-                );
+                ensure!(peer.role == Role::Node, "admission requires node identity");
                 let watch: AdmissionWatch = sccache_cluster_identity::mesh::decode(&body)?;
                 let sessions = sessions
                     .upgrade()
@@ -598,7 +595,7 @@ fn register_delegation_watch(
             let sessions = sessions.clone();
             async move {
                 ensure!(
-                    peer.role == Role::Worker,
+                    peer.role == Role::Node,
                     "delegation requires worker identity"
                 );
                 let watch: DelegationWatch = sccache_cluster_identity::mesh::decode(&body)?;
@@ -624,7 +621,7 @@ fn register_receipt_watch(
         let sessions = sessions.clone();
         async move {
             ensure!(
-                peer.role == Role::Worker,
+                peer.role == Role::Node,
                 "receipt ownership requires worker identity"
             );
             let claims: Vec<ReceiptClaim> = sccache_cluster_identity::mesh::decode(&body)?;
@@ -671,13 +668,14 @@ fn register_publication_watch(
             let sessions = sessions.clone();
             async move {
                 ensure!(
-                    peer.role == Role::Client,
-                    "publication observation requires client identity"
+                    peer.role == Role::Node,
+                    "publication observation requires node identity"
                 );
                 let request: PublicationWatch = codec().with_limit(128).deserialize(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
+                sessions.check_action_origin(request.ticket, peer.id)?;
                 let result = sessions
                     .watch_publication(request.ticket, request.preview)
                     .await?;
@@ -698,8 +696,8 @@ fn register_input_watch(
             let sessions = sessions.clone();
             async move {
                 ensure!(
-                    peer.role == Role::Client,
-                    "input observation requires client identity"
+                    peer.role == Role::Node,
+                    "input observation requires node identity"
                 );
                 let ticket = codec().with_limit(128).deserialize(&body)?;
                 let sessions = sessions
@@ -1007,19 +1005,30 @@ fn serve_peer_content(
 ) -> Result<Response> {
     use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
-    let recipient = match request.role() {
-        Role::Scheduler => BlobRecipient::Scheduler,
-        Role::Client => BlobRecipient::Client(request.id()),
-        Role::Worker => BlobRecipient::Worker(request.id()),
-    };
     let Ok(blob) = metadata::<BlobRef>(request, 40) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
-    let permitted = super::bearer_http_auth(request)
-        .is_some_and(|token| authorizer.verify_blob_token(blob, recipient, token).is_ok());
-    if !permitted {
-        return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
+    let Some(token) = super::bearer_http_auth(request) else {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let id = request.id();
+    let recipient = match request.role() {
+        Role::Scheduler => [Some(BlobRecipient::Scheduler), None],
+        Role::Node => [
+            Some(BlobRecipient::Client(id)),
+            Some(BlobRecipient::Worker(id)),
+        ],
     }
+    .into_iter()
+    .flatten()
+    .find(|recipient| {
+        authorizer
+            .verify_blob_token(blob, *recipient, token)
+            .is_ok()
+    });
+    let Some(recipient) = recipient else {
+        return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
+    };
     match open(blob)? {
         Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
@@ -1142,13 +1151,13 @@ fn request_publisher(
     }
     Ok(match role {
         "client" => {
-            if let Some(response) = role_error(request, Role::Client) {
+            if let Some(response) = role_error(request, Role::Node) {
                 return Err(Box::new(response));
             }
             Publisher::Client
         }
         "worker" => {
-            if let Some(response) = role_error(request, Role::Worker) {
+            if let Some(response) = role_error(request, Role::Node) {
                 return Err(Box::new(response));
             }
             let server = request.id();
@@ -1262,16 +1271,11 @@ pub(super) async fn worker_ingress_upload(
     service: Arc<crate::build_runtime::TreeIngress>,
     network: Option<&NetworkMeter>,
 ) -> Response {
-    if !matches!(request.role(), Role::Client | Role::Worker) {
+    if !matches!(request.role(), Role::Node) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let sender = request.id();
-    let peer = if request.role() == Role::Client {
-        Peer::Client(sender)
-    } else {
-        Peer::Worker(sender)
-    }
-    .on_path(request.path());
+    let peer = Peer::Client(sender).on_path(request.path());
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1512,6 +1516,7 @@ async fn retain_response(
             action,
             result,
         } = decode_metadata(&data, limit)?;
+        sessions.check_action_origin(action, owner)?;
         sessions.retain_result(group, action, result, owner).await?;
         encode(&(), limit)
     }
@@ -1604,7 +1609,7 @@ async fn reserve_recompute_response(
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1615,6 +1620,7 @@ async fn reserve_recompute_response(
             .context("native recompute reservation body")?;
         let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
             decode_metadata(&data, limit)?;
+        sessions.check_action_origin(reservation.comparison.ticket, requester)?;
         encode(
             &sessions
                 .reserve_recompute(ticket, reservation, requester)
@@ -1638,7 +1644,7 @@ async fn quote_response(
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1655,6 +1661,7 @@ async fn quote_response(
             declared,
             receiver,
         } = decode_metadata(&data, limit)?;
+        sessions.check_action_origin(ticket, requester)?;
         ensure!(receiver.valid(), "invalid client delivery telemetry");
         let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
         let profile = selection.profile;
@@ -1734,7 +1741,7 @@ where
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(response) = role_error(&request, Role::Client) {
+    if let Some(response) = role_error(&request, Role::Node) {
         return response;
     }
     let requester = request.id();
@@ -1744,6 +1751,7 @@ where
             .await
             .context("native schedule body")?;
         let schedule: ScheduleRequest = codec().with_limit(limit as u64).deserialize(&bytes)?;
+        sessions.check_action_origin(schedule.ticket, requester)?;
         ensure!(
             schedule
                 .trace
@@ -1950,10 +1958,14 @@ fn dispatch(
         }
         "status" if publisher == Publisher::Client => {
             let StatusRequest { ticket, preview } = metadata(request, limit)?;
+            sessions.check_action_origin(ticket, request.id())?;
             encode(&sessions.status_with_preview(ticket, preview)?, limit)
         }
         "close" => {
             let CloseRequest { ticket, delivery } = metadata(request, limit)?;
+            if publisher == Publisher::Client {
+                sessions.check_action_origin(ticket, request.id())?;
+            }
             if publisher == Publisher::Client
                 && let Some(delivery) = delivery
             {
@@ -1999,6 +2011,9 @@ fn dispatch(
                     .map(Some)
                     .collect::<Vec<_>>()
             } else {
+                if publisher == Publisher::Client {
+                    sessions.check_action_origin(ticket, request.id())?;
+                }
                 sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
             let recipient = match publisher {
@@ -2034,7 +2049,11 @@ fn dispatch(
             encode(&(), limit)
         }
         "fail" => {
-            sessions.fail(metadata(request, limit)?, publisher)?;
+            let ticket = metadata(request, limit)?;
+            if publisher == Publisher::Client {
+                sessions.check_action_origin(ticket, request.id())?;
+            }
+            sessions.fail(ticket, publisher)?;
             encode(&(), limit)
         }
         _ => Ok(StatusCode::NOT_FOUND.into_response()),

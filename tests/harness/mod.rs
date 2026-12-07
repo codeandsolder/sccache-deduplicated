@@ -271,8 +271,8 @@ fn sccache_scheduler_cfg(
         },
         traces: None,
         public_addr: address,
-        client_auth: sccache::config::scheduler::ClientAuth::Insecure,
-        server_auth: sccache::config::scheduler::ServerAuth::Token {
+        node_token_auth: Some(sccache::config::scheduler::NodeTokenAuth::Insecure),
+        node_identity_auth: sccache::config::scheduler::NodeIdentityAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
         },
     }
@@ -315,6 +315,7 @@ fn sccache_server_cfg(
             space: test_space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
+            execution_cores: None,
             execution: Some(sccache::config::server::NativeExecutionConfig {
                 scratch: storage.join(format!("scratch-{}", server_addr.port())),
                 bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
@@ -560,15 +561,15 @@ impl DistSystem {
             &[("NOTIFY_SOCKET", notification_path.to_str().unwrap())],
             |worker, path| {
                 use sccache::config::node::{NodeConfig, Submission};
-                let node = NodeConfig {
-                    submission: Some(Submission {
+                let node = NodeConfig::compose(
+                    Submission {
                         socket: socket.clone(),
                         config,
-                    }),
-                    worker: Some(worker),
-                    cas_codec: None,
-                    traces: None,
-                };
+                    },
+                    worker,
+                    None,
+                )
+                .unwrap();
                 fs::write(path, serde_json::to_vec(&node).unwrap()).unwrap();
                 "node"
             },
@@ -832,7 +833,7 @@ impl DistSystem {
         let peer = sccache::dist::cluster::open_peer(
             config,
             &self.scheduler_url().to_url(),
-            sccache_cluster_identity::Role::Client,
+            sccache_cluster_identity::Role::Node,
             || Ok(sccache::config::INSECURE_DIST_CLIENT_TOKEN.to_owned()),
         )
         .map_err(|error| error.to_string())?;

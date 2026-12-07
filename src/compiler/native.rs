@@ -362,14 +362,26 @@ impl NativeCompilerClient {
     }
 
     #[cfg(feature = "dist-server")]
-    pub(crate) fn with_local_content(
+    pub(crate) fn with_node(
         mut self,
-        content: Option<crate::dist::native::LocalContent>,
-    ) -> Self {
-        if let Endpoint::Direct(endpoint) = &mut self.endpoint {
-            endpoint.local_content = content;
-        }
-        self
+        peer: Arc<sccache_cluster_identity::PeerCredentials>,
+        content: crate::dist::native::LocalContent,
+    ) -> Result<Self> {
+        let Endpoint::Direct(endpoint) = &mut self.endpoint else {
+            anyhow::bail!("node compiler requires direct service");
+        };
+        let client = NativeCacheClient::new(
+            &endpoint.config.endpoint.to_url(),
+            peer,
+            Duration::from_secs(endpoint.config.request_timeout_secs),
+            endpoint.config.max_metadata_bytes,
+        )?
+        .with_local_content(Some(content));
+        *endpoint
+            .client
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("native client credentials poisoned"))? = Some(client);
+        Ok(self)
     }
 
     pub fn from_namespace(
@@ -816,7 +828,7 @@ impl NativeCompilerClient {
         let peer = crate::dist::cluster::open_peer(
             cluster,
             &scheduler.to_url(),
-            sccache_cluster_identity::Role::Client,
+            sccache_cluster_identity::Role::Node,
             move || auth.enrollment_token(),
         )?;
         let client = NativeCacheClient::new(

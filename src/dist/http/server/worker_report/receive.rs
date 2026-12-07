@@ -46,7 +46,7 @@ pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
         let receiver = Arc::clone(&receiver);
         async move {
             ensure!(
-                peer.role == Role::Worker,
+                peer.role == Role::Node,
                 "worker report requires worker identity"
             );
             let update: Update = sccache_cluster_identity::mesh::decode(&body)?;

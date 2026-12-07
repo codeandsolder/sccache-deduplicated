@@ -287,7 +287,7 @@ mod tests {
         let forward = LinkInfo {
             remote: RemotePeer {
                 id: b,
-                role: Role::Worker,
+                role: Role::Node,
                 local_path: path_a,
                 remote_path: path_b,
             },
@@ -298,7 +298,7 @@ mod tests {
         let mut back = LinkInfo {
             remote: RemotePeer {
                 id: a,
-                role: Role::Worker,
+                role: Role::Node,
                 local_path: path_b,
                 remote_path: path_a,
             },

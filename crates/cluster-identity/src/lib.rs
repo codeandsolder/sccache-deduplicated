@@ -246,10 +246,7 @@ impl ClusterCa {
                 .as_ref(),
         )?;
         let mut usage = ExtendedKeyUsage::new();
-        usage.client_auth();
-        if role != Role::Client {
-            usage.server_auth();
-        }
+        usage.client_auth().server_auth();
         builder.append_extension(usage.critical().build()?.as_ref())?;
         let san = SubjectAlternativeName::new().dns(&tls_name).build()?;
         builder.append_extension(&san)?;
@@ -282,7 +279,7 @@ fn authenticated_peer_role(certificate: &btls::x509::X509Ref) -> Result<(PeerId,
         .and_then(btls::x509::GeneralNameRef::dnsname)
         .context("missing peer DNS SAN")?;
     let label = name.rsplit('.').nth(2);
-    let role = [Role::Scheduler, Role::Worker, Role::Client]
+    let role = [Role::Scheduler, Role::Node]
         .into_iter()
         .find(|role| Some(role.label()) == label)
         .context("unexpected peer role or identity")?;

@@ -103,7 +103,7 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
                 crate::dist::cluster::open_peer(
                     endpoint.rejected_config.clone(),
                     &endpoint.url,
-                    Role::Client,
+                    Role::Node,
                     move || Ok(token.clone()),
                 )?,
                 Duration::from_secs(10),
@@ -153,7 +153,7 @@ impl TestEndpoint {
         sccache_cluster_identity::ClusterHttpClient::new(
             &credential,
             self.worker.current()?.id()?,
-            Role::Worker,
+            Role::Node,
             self.worker_routes.primary,
         )
     }
@@ -186,7 +186,7 @@ impl TestOwnerTransport {
         sccache_cluster_identity::ClusterHttpClient::new(
             &self.scheduler,
             worker,
-            Role::Worker,
+            Role::Node,
             routes.primary,
         )
     }
@@ -587,9 +587,9 @@ fn fixture_enrollment(
     Arc::new(SchedulerEnrollment::new(
         authority,
         move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
+            Role::Node => {
+                token == "client-token"
+                    || (id == worker && token == "worker-token")
                     || (id == replica_id && token == "replica-token")
             }
             Role::Scheduler => false,
@@ -696,10 +696,10 @@ fn with_native_service(
             directory: client_config.directory.with_file_name("rejected"),
             ..client_config.clone()
         };
-        let client = crate::dist::cluster::open_peer(client_config, &url, Role::Client, || {
+        let client = crate::dist::cluster::open_peer(client_config, &url, Role::Node, || {
             Ok("client-token".into())
         })?;
-        let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Worker, || {
+        let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Node, || {
             Ok("worker-token".into())
         })?;
         let peer = fixture_worker_listener(&worker, scheduler, &worker_state)?;
@@ -960,6 +960,11 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(1));
+        let other_node = make_client(endpoint, "worker-token")?;
+        let own_group = other_node.open_retention()?;
+        assert!(client.renew_retention(own_group).is_err());
+        other_node.renew_retention(own_group)?;
+        other_node.close_retention(own_group)?;
         let group = client.open_retention()?;
         assert_eq!(
             client.renew_retention(group)?.valid_for,
@@ -1585,7 +1590,7 @@ fn verify_local_projected_input(
     };
     let transport =
         PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?;
-    let queue = crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let grace = ArtifactGrace::new(Duration::from_secs(60), 1024 * 1024)?;
     let delivery = WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
@@ -2202,6 +2207,14 @@ impl DirectUploadFixture<'_> {
         let allocation = client.schedule(ticket, spec.clone())?;
         assert!(matches!(allocation, ScheduleReply::Assigned(_)));
         assert_eq!(client.schedule(ticket, spec.clone())?, allocation);
+        // Execution and submission share the certificate type, but the
+        // assigned executor cannot impersonate the origin of this action.
+        let executor_as_origin = make_client(url, "worker-token")?;
+        assert!(executor_as_origin.status(ticket).is_err());
+        assert!(executor_as_origin.close(ticket).is_err());
+        assert!(executor_as_origin.renew(ticket).is_err());
+        assert!(executor_as_origin.schedule(ticket, spec.clone()).is_err());
+        client.status(ticket)?;
         assert_eq!(
             worker_client.renew(ticket)?.valid_for,
             limits().idle_timeout
@@ -3072,8 +3085,7 @@ fn execute_shell_fixture(
     let transport = crate::dist::native::PackageTransportTracker::new(
         crate::build_runtime::wire::WorkerTiming::default(),
     )?;
-    let execution_queue =
-        crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let execution_queue = crate::dist::execution_queue::ExecutionQueue::new(1);
     let delivery = crate::dist::native::WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
         package_import: None,
@@ -3404,7 +3416,7 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         let replica = crate::dist::cluster::open_peer(
             endpoint.replica_config.clone(),
             &endpoint.url,
-            Role::Worker,
+            Role::Node,
             || Ok("replica-token".into()),
         )?;
         let recipient = replica.current()?.id()?;

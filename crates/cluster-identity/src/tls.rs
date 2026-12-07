@@ -109,9 +109,7 @@ impl TlsCredentials {
     ) -> Result<Self> {
         verify_leaf_identity(&identity, &certificate, &ca, role)?;
         validate_purpose(&ca, &certificate, X509Purpose::TlsClient, at)?;
-        if role != Role::Client {
-            validate_purpose(&ca, &certificate, X509Purpose::TlsServer, at)?;
-        }
+        validate_purpose(&ca, &certificate, X509Purpose::TlsServer, at)?;
         Ok(Self {
             identity,
             certificate,
@@ -272,14 +270,14 @@ mod tests {
         let path = directory.path().join("worker.pem");
         let identity = Identity::open(&path)?;
         let id = identity.id()?;
-        let leaf = ca.issue(&identity.request()?, Role::Worker, 7)?;
+        let leaf = ca.issue(&identity.request()?, Role::Node, 7)?;
         let expiry = certificate_expiry(leaf.not_after())?;
         let before = expiry - Duration::from_millis(1);
         let current = TlsCredentials::restore_with_clock(
             Identity::open(&path)?,
             leaf.clone(),
             ca.certificate().clone(),
-            Role::Worker,
+            Role::Node,
             || before,
         )?;
         assert!(matches!(current, RestoredLeaf::Current(_)));
@@ -287,7 +285,7 @@ mod tests {
             Identity::open(&path)?,
             leaf.clone(),
             ca.certificate().clone(),
-            Role::Worker,
+            Role::Node,
             || expiry,
         )?;
         assert!(matches!(equal, RestoredLeaf::Reenroll(identity) if identity.id()? == id));
@@ -296,7 +294,7 @@ mod tests {
             Identity::open(&path)?,
             leaf.clone(),
             ca.certificate().clone(),
-            Role::Worker,
+            Role::Node,
             || instants.next().unwrap_or(expiry),
         )?;
         assert!(matches!(crossed, RestoredLeaf::Reenroll(identity) if identity.id()? == id));
@@ -306,7 +304,7 @@ mod tests {
                 Identity::open(&directory.path().join("wrong.pem"))?,
                 leaf.clone(),
                 ca.certificate().clone(),
-                Role::Worker,
+                Role::Node,
                 || expiry
             )
             .is_err()
@@ -316,7 +314,7 @@ mod tests {
                 Identity::open(&path)?,
                 leaf.clone(),
                 ca.certificate().clone(),
-                Role::Client,
+                Role::Scheduler,
                 || expiry
             )
             .is_err()
@@ -327,7 +325,7 @@ mod tests {
                 Identity::open(&path)?,
                 leaf,
                 foreign.certificate().clone(),
-                Role::Worker,
+                Role::Node,
                 || expiry
             )
             .is_err()

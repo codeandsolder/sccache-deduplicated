@@ -77,7 +77,7 @@ impl Roster {
             let roster = Arc::clone(&roster);
             async move {
                 ensure!(
-                    peer.role == Role::Worker,
+                    peer.role == Role::Node,
                     "only serving members may advertise endpoints"
                 );
                 let routes: RouteSet = sccache_cluster_identity::mesh::decode(&body)?;
@@ -207,7 +207,7 @@ mod tests {
         let roster = Roster::new(scheduler, routes.clone());
         let advertisement = Advertisement {
             peer: worker,
-            role: Role::Worker,
+            role: Role::Node,
             routes,
         };
         let first = roster.advertise(advertisement.clone())?;

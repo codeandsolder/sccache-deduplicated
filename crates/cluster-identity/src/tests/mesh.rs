@@ -54,16 +54,16 @@ impl Drop for Endpoint {
 async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let endpoint = Endpoint::start(&b).await?;
     let a_mesh = a.mesh()?;
     let b_mesh = b.mesh()?;
     let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
     let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
-    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
-    let another = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let another = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     assert!(Arc::ptr_eq(&link, &another.mesh_link().await?));
     let remote = await_link(&b_mesh, a.id()?).await?;
     let (a_reply, b_reply) =
@@ -77,7 +77,7 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
         let alternate = ClusterHttpClient::new_bound(
             &a,
             b.id()?,
-            Role::Worker,
+            Role::Node,
             endpoint.address,
             ("127.0.0.2".parse()?, None),
         )?;
@@ -104,15 +104,15 @@ async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Re
 async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let endpoint = Endpoint::start(&b).await?;
     let mesh = a.mesh()?;
     let permitted = Arc::new(AtomicBool::new(true));
     let policy = Arc::clone(&permitted);
     mesh.install_authorizer(move |_, _| policy.load(Ordering::Acquire))?;
     let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
-    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
     let b_mesh = b.mesh()?;
     let remote = await_link(&b_mesh, a.id()?).await?;
@@ -120,7 +120,7 @@ async fn outbound_established_link_obeys_local_revocation() -> Result<()> {
     permitted.store(false, Ordering::Release);
     mesh.recheck_authorization();
     assert!(link.closed());
-    assert!(mesh.best_link(b.id()?, Role::Worker).is_none());
+    assert!(mesh.best_link(b.id()?, Role::Node).is_none());
     assert!(
         tokio::time::timeout(Duration::from_secs(5), remote.call(7, vec![5]))
             .await?
@@ -134,7 +134,7 @@ async fn await_link(mesh: &crate::mesh::Mesh, peer: PeerId) -> Result<Arc<crate:
     let mut revision = mesh.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(link) = mesh.best_link(peer, Role::Worker) {
+            if let Some(link) = mesh.best_link(peer, Role::Node) {
                 return Ok(link);
             }
             revision.changed().await?;
@@ -147,16 +147,16 @@ async fn await_link(mesh: &crate::mesh::Mesh, peer: PeerId) -> Result<Arc<crate:
 async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let a_endpoint = Endpoint::start(&a).await?;
     let b_endpoint = Endpoint::start(&b).await?;
     let a_mesh = a.mesh()?;
     let b_mesh = b.mesh()?;
     let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
     let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
-    let to_b = ClusterHttpClient::new(&a, b.id()?, Role::Worker, b_endpoint.address)?;
-    let to_a = ClusterHttpClient::new(&b, a.id()?, Role::Worker, a_endpoint.address)?;
+    let to_b = ClusterHttpClient::new(&a, b.id()?, Role::Node, b_endpoint.address)?;
+    let to_a = ClusterHttpClient::new(&b, a.id()?, Role::Node, a_endpoint.address)?;
     let _ = tokio::try_join!(to_b.mesh_link(), to_a.mesh_link())?;
     let from_a = await_link(&a_mesh, b.id()?).await?;
     let from_b = await_link(&b_mesh, a.id()?).await?;
@@ -173,12 +173,12 @@ async fn crossed_connections_converge_to_one_bidirectional_link() -> Result<()> 
 async fn large_rpc_does_not_prevent_independent_small_rpc() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let endpoint = Endpoint::start(&b).await?;
     let mesh = b.mesh()?;
     let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
-    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
     let payload = vec![0xa5; 2 * 1024 * 1024 + 19];
     let (large, small) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -203,8 +203,8 @@ impl Drop for Exit {
 async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let endpoint = Endpoint::start(&b).await?;
     let mesh = b.mesh()?;
     let (entered, waiting) = oneshot::channel();
@@ -223,7 +223,7 @@ async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
         }
     })?;
     let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
-    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
     let call = tokio::spawn({
         let link = Arc::clone(&link);
@@ -253,8 +253,8 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
 
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
-    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
-    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Node)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Node)?;
     let endpoint = Endpoint::start(&b).await?;
     let mesh = b.mesh()?;
     let entered = Arc::new(Semaphore::new(0));
@@ -273,7 +273,7 @@ async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> 
         }
     })?;
     let _lifecycle = mesh.register_control(7, |_, body| async move { Ok(body) })?;
-    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Node, endpoint.address)?;
     let link = client.mesh_link().await?;
     let mut watches = JoinSet::new();
     for _ in 0..1024 {

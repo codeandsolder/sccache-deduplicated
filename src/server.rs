@@ -531,12 +531,13 @@ pub fn prepare_managed_submission(
     config: &Config,
     addr: &SocketAddr,
     runtime: &Runtime,
-    local_content: Option<crate::dist::native::LocalContent>,
+    peer: Arc<sccache_cluster_identity::PeerCredentials>,
+    local_content: crate::dist::native::LocalContent,
 ) -> Result<SubmissionService> {
     crate::commands::require_server_start_authority()?;
     let client = NativeClient::configured_compiler(config)
         .context("node requires native compiler client")?;
-    let native = NativeClient::from_native(client.with_local_content(local_content));
+    let native = NativeClient::from_native(client.with_node(peer, local_content)?);
     prepare_submission(config, addr, runtime, Duration::ZERO, None, native)
 }
 

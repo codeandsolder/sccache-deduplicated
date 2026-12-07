@@ -146,7 +146,7 @@ impl NativeCacheClient {
         // delaying the first poll or spending the terminal ACK's budget.
         self.routes.prime(
             allocation.peer,
-            sccache_cluster_identity::Role::Worker,
+            sccache_cluster_identity::Role::Node,
             &allocation.routes,
         );
         Box::pin(observe_until_terminal(
@@ -155,7 +155,7 @@ impl NativeCacheClient {
                 use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
                 self.mesh_watch(
                     allocation.peer,
-                    sccache_cluster_identity::Role::Worker,
+                    sccache_cluster_identity::Role::Node,
                     &allocation.routes,
                     MESH_WATCH_JOB,
                     &JobWatch {
@@ -205,7 +205,7 @@ impl NativeCacheClient {
         limit: u64,
         budget: Duration,
     ) -> Result<NativeRunResult> {
-        let role = sccache_cluster_identity::Role::Worker;
+        let role = sccache_cluster_identity::Role::Node;
         let deadline = RequestDeadline::new(budget)?;
         let body = bytes::Bytes::from(codec().serialize(&operation)?);
         let mut last_error = None;

@@ -18,7 +18,7 @@ use std::fmt;
 /// assert_eq!(text.len(), 64);
 /// assert_eq!(text.parse::<PeerId>()?, peer);
 /// assert!("not-a-digest".parse::<PeerId>().is_err());
-/// assert_ne!(Role::Worker.tls_name(peer), Role::Client.tls_name(peer));
+/// assert_ne!(Role::Node.tls_name(peer), Role::Scheduler.tls_name(peer));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -97,8 +97,7 @@ impl std::str::FromStr for PeerId {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum Role {
     Scheduler,
-    Worker,
-    Client,
+    Node,
 }
 
 impl Role {
@@ -107,8 +106,7 @@ impl Role {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Scheduler => "scheduler",
-            Self::Worker => "worker",
-            Self::Client => "client",
+            Self::Node => "node",
         }
     }
 

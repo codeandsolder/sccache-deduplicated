@@ -330,8 +330,7 @@ mod server {
     fn role_error(request: &Request, role: Role) -> Option<Response> {
         (request.role() != role).then(|| {
             make_401(match role {
-                Role::Client => "client_role_required",
-                Role::Worker => "worker_role_required",
+                Role::Node => "node_role_required",
                 Role::Scheduler => "scheduler_role_required",
             })
         })
@@ -695,7 +694,7 @@ mod server {
                     |state: &SchedulerHttp<S>, request, server_id: ServerId| {
                         let requester = &state.requester;
                         logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
+                            if let Some(response) = role_error(request, Role::Node) {
                                 return response;
                             }
                             let routes = try_or_500_log!(req_id, requester.addresses(server_id));
@@ -713,7 +712,7 @@ mod server {
                     |state: &SchedulerHttp<S>, request, server_id: ServerId| {
                         let handler = &state.handler;
                         logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
+                            if let Some(response) = role_error(request, Role::Node) {
                                 return response;
                             }
                             let worker_name =
@@ -736,7 +735,7 @@ mod server {
             let handler = handler.clone();
             async move {
                 anyhow::ensure!(
-                    peer.role == Role::Worker,
+                    peer.role == Role::Node,
                     "job transition requires worker identity"
                 );
                 let (job, state): (JobId, JobState) =
@@ -1065,7 +1064,7 @@ mod server {
                 let authorizer = Arc::clone(&authorizer);
                 async move {
                     anyhow::ensure!(
-                        peer.role == Role::Client,
+                        peer.role == Role::Node,
                         "job observation requires client identity"
                     );
                     let request: JobWatch = crate::dist::native::codec()
@@ -1091,7 +1090,7 @@ mod server {
                     let handler = &state.handler;
                     let job_authorizer = &state.job_authorizer;
                     logged(&state.request_count, request, |req_id| {
-                        if let Some(response) = role_error(request, Role::Client) {
+                        if let Some(response) = role_error(request, Role::Node) {
                             return response;
                         }
                         job_auth_or_401!(request, job_authorizer, job_id);
@@ -1157,7 +1156,7 @@ mod server {
         public_addr: SocketAddr,
         handler: S,
         // Is this client permitted to use the scheduler?
-        check_client_auth: Box<dyn ClientAuthCheck>,
+        check_client_auth: Option<Box<dyn ClientAuthCheck>>,
         // Do we believe the server is who they appear to be?
         check_server_auth: ServerAuthCheck,
         native_cache: crate::config::scheduler::NativeCacheConfig,
@@ -1169,7 +1168,7 @@ mod server {
             cluster_directory: PathBuf,
             public_addr: SocketAddr,
             handler: S,
-            check_client_auth: Box<dyn ClientAuthCheck>,
+            check_client_auth: Option<Box<dyn ClientAuthCheck>>,
             check_server_auth: ServerAuthCheck,
             native_cache: crate::config::scheduler::NativeCacheConfig,
             dashboard: Option<crate::config::scheduler::DashboardConfig>,
@@ -1261,8 +1260,12 @@ mod server {
             let enrollment = Arc::new(SchedulerEnrollment::new(
                 authority,
                 move |role, id, _, token| match role {
-                    Role::Client => check_client_auth.check(token).is_ok(),
-                    Role::Worker => check_server_auth(token) == Some(id),
+                    Role::Node => {
+                        check_server_auth(token) == Some(id)
+                            || check_client_auth
+                                .as_ref()
+                                .is_some_and(|check| check.check(token).is_ok())
+                    }
                     Role::Scheduler => false,
                 },
             ));
@@ -1531,7 +1534,7 @@ mod server {
             addresses.retain(|_, (_, updated)| updated.elapsed() < HEARTBEAT_TIMEOUT);
             addresses.insert(id, (routes.clone(), Instant::now()));
             drop(addresses);
-            self.routes.prime(id, Role::Worker, routes);
+            self.routes.prime(id, Role::Node, routes);
             Ok(())
         }
 
@@ -1546,7 +1549,7 @@ mod server {
         }
 
         fn endpoints(&self, id: ServerId) -> Result<Vec<crate::dist::cluster_routes::Route>> {
-            Ok(self.routes.ordered(id, Role::Worker, &self.addresses(id)?))
+            Ok(self.routes.ordered(id, Role::Node, &self.addresses(id)?))
         }
 
         fn endpoint(
@@ -1554,11 +1557,11 @@ mod server {
             id: ServerId,
             address: crate::dist::cluster_routes::Route,
         ) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
-            self.routes.endpoint(id, Role::Worker, address)
+            self.routes.endpoint(id, Role::Node, address)
         }
 
         fn failed(&self, id: ServerId, address: crate::dist::cluster_routes::Route) {
-            self.routes.failed(id, Role::Worker, address);
+            self.routes.failed(id, Role::Node, address);
         }
     }
 
@@ -1573,20 +1576,19 @@ mod server {
             use sccache_cluster_identity::mesh::{decode, encode};
             let body = encode(&request)?;
             let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |_| async {
-                let link =
-                    if let Some(link) = self.routes.existing_mesh_link(worker, Role::Worker)? {
-                        link
-                    } else {
-                        let routes = self.addresses(worker).map_err(|error| {
+                let link = if let Some(link) = self.routes.existing_mesh_link(worker, Role::Node)? {
+                    link
+                } else {
+                    let routes = self.addresses(worker).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::NotConnected, error)
+                    })?;
+                    self.routes
+                        .mesh_link(worker, Role::Node, &routes)
+                        .await
+                        .map_err(|error| {
                             std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                        })?;
-                        self.routes
-                            .mesh_link(worker, Role::Worker, &routes)
-                            .await
-                            .map_err(|error| {
-                                std::io::Error::new(std::io::ErrorKind::NotConnected, error)
-                            })?
-                    };
+                        })?
+                };
                 let bytes = link.call_control(method, body.clone()).await?;
                 decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
             })
@@ -1994,6 +1996,8 @@ mod server {
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
         _handler: Arc<S>,
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        peer: Arc<PeerCredentials>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
         blocking_threads: usize,
         registration: tokio::sync::watch::Receiver<bool>,
@@ -2002,6 +2006,12 @@ mod server {
     }
 
     impl<S: dist::ServerIncoming + 'static> WorkerService<S> {
+        /// The submission and execution services share this one enrolled identity.
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        pub fn peer(&self) -> Arc<PeerCredentials> {
+            Arc::clone(&self.peer)
+        }
+
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         /// An authorized in-process endpoint for the co-resident submission service.
         #[must_use = "the returned capability authorizes local content delivery"]
@@ -2172,7 +2182,7 @@ mod server {
             let reporter = worker_report::Publisher {
                 handler: Arc::clone(&handler),
                 requester: Arc::clone(&requester),
-                peer,
+                peer: Arc::clone(&peer),
                 tls: Arc::clone(&tls),
                 registered,
                 public_addr,
@@ -2213,6 +2223,8 @@ mod server {
             });
             Ok(WorkerService {
                 _handler: handler,
+                #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+                peer,
                 runner: Some(runner),
                 blocking_threads,
                 registration,

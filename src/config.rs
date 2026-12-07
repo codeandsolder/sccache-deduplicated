@@ -1004,7 +1004,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ClientAuth {
+    pub enum NodeTokenAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "token")]
@@ -1023,7 +1023,7 @@ pub mod scheduler {
     }
 
     redacted_auth_debug!(
-        ClientAuth,
+        NodeTokenAuth,
         Insecure,
         Token { .. },
         JwtValidate { .. },
@@ -1033,7 +1033,7 @@ pub mod scheduler {
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum ServerAuth {
+    pub enum NodeIdentityAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
         #[serde(rename = "jwt_hs256")]
@@ -1042,7 +1042,7 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
+    redacted_auth_debug!(NodeIdentityAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
     /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1122,8 +1122,8 @@ pub mod scheduler {
         pub cluster_directory: PathBuf,
         pub dashboard: Option<DashboardConfig>,
         pub public_addr: SocketAddr,
-        pub client_auth: ClientAuth,
-        pub server_auth: ServerAuth,
+        pub node_token_auth: Option<NodeTokenAuth>,
+        pub node_identity_auth: NodeIdentityAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
         pub native_cache: NativeCacheConfig,
@@ -1196,9 +1196,9 @@ pub mod scheduler {
         pub const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
-[client_auth]
+[node_token_auth]
 type = "DANGEROUSLY_INSECURE"
-[server_auth]
+[node_identity_auth]
 type = "DANGEROUSLY_INSECURE"
 [native_cache]
 public_addr = "127.0.0.1:10602"
@@ -1463,6 +1463,9 @@ pub mod server {
         pub directory: PathBuf,
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
+        /// Maximum compiler concurrency; zero disables execution but not the node.
+        /// Omission uses the detected logical CPU count when an execution contract exists.
+        pub execution_cores: Option<usize>,
         pub execution: Option<NativeExecutionConfig>,
         pub request_timeout_secs: u64,
         pub max_metadata_bytes: u64,
@@ -1476,11 +1479,27 @@ pub mod server {
     }
 
     impl NativeWorkerConfig {
+        /// The configured execution capacity is independent of other node services.
+        #[must_use]
+        pub fn execution_cores(&self) -> usize {
+            self.execution_cores.unwrap_or_else(|| {
+                self.execution
+                    .as_ref()
+                    .map_or(0, |_| crate::util::num_cpus())
+            })
+        }
+
         /// Check the optional execution contract independently of store ownership.
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
             anyhow::ensure!(self.replication.valid(), "invalid replica retention policy");
+            let cores = self.execution_cores();
+            anyhow::ensure!(
+                cores <= crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize
+                    && (cores == 0 || self.execution.is_some()),
+                "positive execution_cores requires a valid execution contract within the queue limit"
+            );
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
@@ -2394,10 +2413,10 @@ fn auth_diagnostics_redact_credential_values() {
     assert!(!format!("{cache:?}").contains(&sentinel));
     #[cfg(feature = "dist-server")]
     {
-        let client = scheduler::ClientAuth::Token {
+        let client = scheduler::NodeTokenAuth::Token {
             token: sentinel.clone(),
         };
-        let server = scheduler::ServerAuth::JwtHS256 {
+        let server = scheduler::NodeIdentityAuth::JwtHS256 {
             secret_key: sentinel.clone(),
         };
         let scheduler = server::SchedulerAuth::JwtToken {

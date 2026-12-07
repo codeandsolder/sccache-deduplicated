@@ -523,7 +523,7 @@ impl ComputePipeline {
             let shared = Arc::clone(shared);
             spawn_pool(
                 "native-compile",
-                shared.queue.width().get(),
+                shared.queue.width(),
                 ready_rx,
                 shared.worker.execution_priority(),
                 move |task| {
@@ -673,14 +673,14 @@ impl ServerIncoming for NativeDispatcher {
 
 impl NativeDispatcher {
     pub(super) fn new(worker: NativeWorker, queue: Arc<ExecutionQueue>) -> Result<Self> {
-        let width = queue.width().get();
+        let width = queue.width();
         // All admitted jobs may advance through async stages independently.
         // Their actual transfers, decoding, storage and compiler operations
         // have separate resource admission. A parked job owns no stage slot.
         // The reservation bound includes assigned, staging, ready, running,
         // publishing. Terminal receipts have an independent budget. Each queue can hold
         // that entire bound, so a stage never deadlocks on downstream capacity.
-        let capacity = if worker.platform().is_some() {
+        let capacity = if width > 0 && worker.platform().is_some() {
             worker
                 .max_inflight_jobs()
                 .unwrap_or_else(|| width.saturating_mul(4))
@@ -847,7 +847,7 @@ impl NativeDispatcher {
         NativeQueueSnapshot {
             capacity: u32::try_from(self.shared.capacity)
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
-            compiler_slots: u32::try_from(self.shared.queue.width().get())
+            compiler_slots: u32::try_from(self.shared.queue.width())
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
             compiler_active: u32::try_from(self.shared.queue.active())
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),

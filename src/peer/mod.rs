@@ -230,7 +230,7 @@ fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeC
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),
-        sccache_cluster_identity::Role::Client,
+        sccache_cluster_identity::Role::Node,
         move || Ok(token.clone()),
     )?;
     NativeCacheClient::new(
@@ -764,10 +764,18 @@ fn cluster_status_with_config(
             .scheduler_url
             .context("scheduler endpoint required")?
             .to_url(),
-        Role::Client,
+        Role::Node,
         move || Ok(token.clone()),
     )?;
-    let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(&peer));
+    cluster_status_with_peer(&peer, maintenance)
+}
+
+fn cluster_status_with_peer(
+    peer: &Arc<sccache_cluster_identity::PeerCredentials>,
+    maintenance: bool,
+) -> Result<i32> {
+    use sccache_cluster_identity::Role;
+    let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(peer));
     let transport = routes.endpoint(
         peer.scheduler_id(),
         Role::Scheduler,
@@ -827,42 +835,48 @@ unsafe fn start_scheduler(
         cluster_directory,
         dashboard,
         public_addr,
-        client_auth,
-        server_auth,
+        node_token_auth,
+        node_identity_auth,
         maintenance_drain_file,
         native_cache,
         cas_codec,
         traces,
     } = config;
 
-    let check_client_auth: Box<dyn dist::http::ClientAuthCheck> = match client_auth {
-        scheduler_config::ClientAuth::Insecure => Box::new(token_check::EqCheck::new(
-            INSECURE_DIST_CLIENT_TOKEN.to_owned(),
-        )),
-        scheduler_config::ClientAuth::Token { token } => Box::new(token_check::EqCheck::new(token)),
-        scheduler_config::ClientAuth::JwtValidate {
-            audience,
-            issuer,
-            jwks_url,
-        } => Box::new(
-            token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
-                .context("Failed to create a checker for valid JWTs")?,
-        ),
-        scheduler_config::ClientAuth::ProxyToken { url, cache_secs } => {
-            Box::new(token_check::ProxyTokenCheck::new(&url, cache_secs)?)
-        }
-    };
+    let check_client_auth = node_token_auth
+        .map(|auth| -> Result<Box<dyn dist::http::ClientAuthCheck>> {
+            Ok(match auth {
+                scheduler_config::NodeTokenAuth::Insecure => Box::new(token_check::EqCheck::new(
+                    INSECURE_DIST_CLIENT_TOKEN.to_owned(),
+                )),
+                scheduler_config::NodeTokenAuth::Token { token } => {
+                    Box::new(token_check::EqCheck::new(token))
+                }
+                scheduler_config::NodeTokenAuth::JwtValidate {
+                    audience,
+                    issuer,
+                    jwks_url,
+                } => Box::new(
+                    token_check::ValidJWTCheck::new(audience, issuer, &jwks_url)
+                        .context("Failed to create a checker for valid JWTs")?,
+                ),
+                scheduler_config::NodeTokenAuth::ProxyToken { url, cache_secs } => {
+                    Box::new(token_check::ProxyTokenCheck::new(&url, cache_secs)?)
+                }
+            })
+        })
+        .transpose()?;
 
-    let check_server_auth: dist::http::ServerAuthCheck = match server_auth {
-        scheduler_config::ServerAuth::Insecure => {
+    let check_server_auth: dist::http::ServerAuthCheck = match node_identity_auth {
+        scheduler_config::NodeIdentityAuth::Insecure => {
             warn!("Scheduler starting with DANGEROUSLY_INSECURE server authentication");
             let token = INSECURE_DIST_SERVER_TOKEN;
             Box::new(move |server_token| check_server_token(server_token, token))
         }
-        scheduler_config::ServerAuth::Token { token } => {
+        scheduler_config::NodeIdentityAuth::Token { token } => {
             Box::new(move |server_token| check_server_token(server_token, &token))
         }
-        scheduler_config::ServerAuth::JwtHS256 { secret_key } => {
+        scheduler_config::NodeIdentityAuth::JwtHS256 { secret_key } => {
             let secret_key = BASE64_URL_SAFE_ENGINE
                 .decode(secret_key)
                 .context("Secret key base64 invalid")?;
@@ -938,6 +952,21 @@ fn start_worker(
 }
 
 #[cfg(target_os = "linux")]
+fn open_worker_peer(
+    cluster: sccache_cluster_identity::PeerConfig,
+    scheduler_url: &sccache::config::HTTPUrl,
+    scheduler_auth: server_config::SchedulerAuth,
+) -> Result<Arc<sccache_cluster_identity::PeerCredentials>> {
+    let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
+    dist::cluster::open_peer(
+        cluster,
+        &scheduler_url.to_url(),
+        sccache_cluster_identity::Role::Node,
+        move || worker_bootstrap_token(server_id, &scheduler_auth),
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
         cluster,
@@ -951,19 +980,10 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         traces: _,
     } = config;
 
-    let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
-
-    let peer = dist::cluster::open_peer(
-        cluster,
-        &scheduler_url.to_url(),
-        sccache_cluster_identity::Role::Worker,
-        move || worker_bootstrap_token(server_id, &scheduler_auth),
-    )?;
+    let peer = open_worker_peer(cluster, &scheduler_url, scheduler_auth)?;
+    let cores = native_worker.execution_cores();
     let worker = NativeWorker::new(native_worker, Arc::clone(&peer))?;
-    let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(
-        std::num::NonZeroUsize::new(sccache::util::num_cpus())
-            .unwrap_or(std::num::NonZeroUsize::MIN),
-    ));
+    let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(cores));
     let server = NativeDispatcher::new(worker, queue)?;
     let worker_name = dist_worker_name()?;
     dist::http::Server::new(
@@ -1246,7 +1266,7 @@ impl ServerDetails {
     fn native_headroom(&self) -> usize {
         if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT
             || self.visibility.as_ref().is_some_and(|(id, mesh)| {
-                !mesh.peer_visible(*id, sccache_cluster_identity::Role::Worker)
+                !mesh.peer_visible(*id, sccache_cluster_identity::Role::Node)
             })
         {
             return 0;

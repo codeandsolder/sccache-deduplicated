@@ -242,7 +242,7 @@ impl Request {
         Self {
             parts,
             id: PeerId::from_digest([1; 32]),
-            role: Role::Client,
+            role: Role::Node,
             remote_addr: address,
             path: sccache_cluster_identity::NetworkPath::new(address.ip(), address.ip()),
             body: RefCell::new(Some(RequestBody::Buffered(Ok(body)))),
@@ -991,7 +991,7 @@ impl Listener {
             } => tls.worker_router(
                 move |peer| match peer.role() {
                     Role::Scheduler => peer.id() == scheduler,
-                    Role::Client | Role::Worker => revocations.permits(peer.id()),
+                    Role::Node => revocations.permits(peer.id()),
                 },
                 router,
             )?,

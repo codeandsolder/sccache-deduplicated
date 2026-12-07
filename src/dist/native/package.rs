@@ -161,13 +161,13 @@ impl NativeCacheClient {
     ) -> Result<R> {
         use sccache_cluster_identity::Role;
         let (peer, routes) = worker;
-        self.routes.prime(*peer, Role::Worker, routes);
+        self.routes.prime(*peer, Role::Node, routes);
         let path = format!("/api/v1/distserver/{operation}");
         let bytes = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
         retry_busy(self.timeout, || async {
             let mut last = None;
-            for address in self.routes.ordered(*peer, Role::Worker, routes) {
-                let endpoint = self.routes.endpoint(*peer, Role::Worker, address)?;
+            for address in self.routes.ordered(*peer, Role::Node, routes) {
+                let endpoint = self.routes.endpoint(*peer, Role::Node, address)?;
                 let response = endpoint
                     .request(http::Method::POST, &path)?
                     .timeout(self.timeout)
@@ -177,7 +177,7 @@ impl NativeCacheClient {
                     .await;
                 match response {
                     Err(error) if error.is_connect() => {
-                        self.routes.failed(*peer, Role::Worker, address);
+                        self.routes.failed(*peer, Role::Node, address);
                         last = Some(error.into());
                     }
                     result => {

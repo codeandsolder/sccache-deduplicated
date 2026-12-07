@@ -34,10 +34,6 @@ impl TlsCredentials {
     /// # Errors
     /// Returns an error for invalid role configuration or TLS setup failure.
     fn acceptor(&self, allowed_roles: &[Role]) -> Result<SslAcceptor> {
-        ensure!(
-            self.role != Role::Client,
-            "client-only credential cannot serve TLS"
-        );
         ensure!(!allowed_roles.is_empty(), "server must allow a peer role");
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
         acceptor.set_cert_store(trust_store(&self.ca)?)?;
@@ -108,16 +104,16 @@ fn persistent_ca_and_key_survive_restart_and_renewal() -> Result<()> {
     let path = directory.path().join("ca.pem");
     let ca = ClusterCa::open(&path)?;
     let worker = identity(&directory, "worker")?;
-    let first = ca.issue(&worker.request()?, Role::Worker, 7)?;
+    let first = ca.issue(&worker.request()?, Role::Node, 7)?;
     let reopened = ClusterCa::open(&path)?;
     let restarted = identity(&directory, "worker")?;
-    let second = reopened.issue(&restarted.request()?, Role::Worker, 7)?;
+    let second = reopened.issue(&restarted.request()?, Role::Node, 7)?;
     assert_eq!(ca.certificate().to_der()?, reopened.certificate().to_der()?);
-    assert_eq!(authenticated_peer(&first, Role::Worker)?, restarted.id()?);
-    assert_eq!(authenticated_peer(&second, Role::Worker)?, restarted.id()?);
+    assert_eq!(authenticated_peer(&first, Role::Node)?, restarted.id()?);
+    assert_eq!(authenticated_peer(&second, Role::Node)?, restarted.id()?);
     assert_ne!(first.to_der()?, second.to_der()?);
-    assert!(authenticated_peer(&second, Role::Client).is_err());
-    assert!(ca.issue(&worker.request()?, Role::Worker, 0).is_err());
+    assert!(authenticated_peer(&second, Role::Scheduler).is_err());
+    assert!(ca.issue(&worker.request()?, Role::Node, 0).is_err());
     Ok(())
 }
 
@@ -128,10 +124,10 @@ fn discover_peer_role_requires_the_exact_single_key_bound_dns_name() -> Result<(
     let peer = identity(&directory, "peer")?;
     let other = identity(&directory, "other")?;
     let id = peer.id()?;
-    for role in [Role::Scheduler, Role::Worker, Role::Client] {
+    for role in [Role::Scheduler, Role::Node] {
         let leaf = ca.issue(&peer.request()?, role, 7)?;
         assert_eq!(authenticated_peer_role(&leaf)?, (id, role));
-        for expected in [Role::Scheduler, Role::Worker, Role::Client] {
+        for expected in [Role::Scheduler, Role::Node] {
             assert_eq!(
                 authenticated_peer(&leaf, expected).is_ok(),
                 role == expected
@@ -139,8 +135,8 @@ fn discover_peer_role_requires_the_exact_single_key_bound_dns_name() -> Result<(
         }
     }
 
-    let canonical = Role::Worker.tls_name(id);
-    let incorrect = Role::Worker.tls_name(other.id()?);
+    let canonical = Role::Node.tls_name(id);
+    let incorrect = Role::Node.tls_name(other.id()?);
     let unknown = canonical.replace(".worker.", ".unknown.");
     let malformed = format!("extra.{canonical}");
     let upper = canonical.to_ascii_uppercase();
@@ -197,7 +193,7 @@ fn genuine_mutual_tls_without_ip_san() -> Result<()> {
     let worker = identity(&directory, "worker")?;
     let expected_worker = worker.id()?;
     let expected_scheduler = scheduler.id()?;
-    let acceptor = credentials(&ca, scheduler, Role::Scheduler)?.acceptor(&[Role::Worker])?;
+    let acceptor = credentials(&ca, scheduler, Role::Scheduler)?.acceptor(&[Role::Node])?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let server = thread::spawn(move || -> Result<()> {
@@ -208,14 +204,14 @@ fn genuine_mutual_tls_without_ip_san() -> Result<()> {
             .ssl()
             .peer_certificate()
             .context("missing client certificate")?;
-        assert_eq!(authenticated_peer(&peer, Role::Worker)?, expected_worker);
+        assert_eq!(authenticated_peer(&peer, Role::Node)?, expected_worker);
         let mut bytes = [0; 4];
         stream.read_exact(&mut bytes)?;
         assert_eq!(&bytes, b"ping");
         stream.write_all(b"pong")?;
         Ok(())
     });
-    let worker = credentials(&ca, worker, Role::Worker)?;
+    let worker = credentials(&ca, worker, Role::Node)?;
     let mut stream = worker.connect(
         address,
         expected_scheduler,
@@ -233,17 +229,20 @@ fn genuine_mutual_tls_without_ip_san() -> Result<()> {
 }
 
 #[test]
-fn rejects_unexpected_server_identity_and_client_role() -> Result<()> {
+fn rejects_unexpected_server_identity_and_scheduler_as_node() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
     let scheduler = identity(&directory, "scheduler")?;
     let expected_scheduler = scheduler.id()?;
     let worker = identity(&directory, "worker")?;
     let wrong_peer = worker.id()?;
-    let worker = credentials(&ca, worker, Role::Worker)?;
-    let client = credentials(&ca, identity(&directory, "client")?, Role::Client)?;
-    assert!(client.acceptor(&[Role::Scheduler]).is_err());
-    let acceptor = credentials(&ca, scheduler, Role::Scheduler)?.acceptor(&[Role::Worker])?;
+    let worker = credentials(&ca, worker, Role::Node)?;
+    let other_scheduler = credentials(
+        &ca,
+        identity(&directory, "other-scheduler")?,
+        Role::Scheduler,
+    )?;
+    let acceptor = credentials(&ca, scheduler, Role::Scheduler)?.acceptor(&[Role::Node])?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let server = thread::spawn(move || -> Result<()> {
@@ -262,7 +261,9 @@ fn rejects_unexpected_server_identity_and_client_role() -> Result<()> {
             .is_err()
     );
     // TLS 1.3 may report the server's client-auth rejection on the first read.
-    if let Ok(mut stream) = client.connect(address, expected_scheduler, Role::Scheduler, timeout) {
+    if let Ok(mut stream) =
+        other_scheduler.connect(address, expected_scheduler, Role::Scheduler, timeout)
+    {
         assert!(
             stream
                 .write_all(b"ping")
@@ -282,13 +283,13 @@ fn refuses_wrong_key_and_wrong_issuer() -> Result<()> {
     let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
     let alien_ca = ClusterCa::open(&directory.path().join("alien.pem"))?;
     let worker = identity(&directory, "worker")?;
-    let certificate = ca.issue(&worker.request()?, Role::Worker, 7)?;
+    let certificate = ca.issue(&worker.request()?, Role::Node, 7)?;
     assert!(
         TlsCredentials::new(
             identity(&directory, "other")?,
             certificate.clone(),
             ca.certificate().clone(),
-            Role::Worker
+            Role::Node
         )
         .is_err()
     );
@@ -297,7 +298,7 @@ fn refuses_wrong_key_and_wrong_issuer() -> Result<()> {
             worker,
             certificate,
             alien_ca.certificate().clone(),
-            Role::Worker
+            Role::Node
         )
         .is_err()
     );
@@ -321,9 +322,9 @@ fn first_enrollment_and_renewal_bind_roles_and_keys() -> Result<()> {
             .is_err()
     );
     let (certificate, role) = authority
-        .enroll(&request, |_| Some(Role::Worker))?
+        .enroll(&request, |_| Some(Role::Node))?
         .into_certificate()?;
-    assert_eq!(role, Role::Worker);
+    assert_eq!(role, Role::Node);
     assert_eq!(authenticated_peer(&certificate, role)?, worker.id()?);
     let other = identity(&directory, "other")?;
     assert!(
@@ -350,18 +351,18 @@ fn registry_persists_role_and_revocation_and_excludes_other_writers() -> Result<
     let registry = Registry::initialize(&path)?;
     assert!(path.is_file());
     assert!(Registry::open(&path).is_err());
-    registry.register(peer, Role::Worker)?;
-    registry.register(peer, Role::Worker)?;
-    assert!(registry.register(peer, Role::Client).is_err());
-    assert!(registry.is_active(peer, Role::Worker)?);
+    registry.register(peer, Role::Node)?;
+    registry.register(peer, Role::Node)?;
+    assert!(registry.register(peer, Role::Scheduler).is_err());
+    assert!(registry.is_active(peer, Role::Node)?);
     drop(registry);
     let registry = Registry::open(&path)?;
-    assert!(registry.is_active(peer, Role::Worker)?);
+    assert!(registry.is_active(peer, Role::Node)?);
     registry.revoke(peer)?;
     drop(registry);
     let registry = Registry::open(&path)?;
-    assert!(!registry.is_active(peer, Role::Worker)?);
-    assert!(registry.register(peer, Role::Worker).is_err());
+    assert!(!registry.is_active(peer, Role::Node)?);
+    assert!(registry.register(peer, Role::Node).is_err());
     drop(registry);
     fs::write(&path, b"corrupt")?;
     assert!(Registry::open(&path).is_err());
@@ -441,8 +442,8 @@ async fn valid_persisted_member_does_not_need_bootstrap_token_or_scheduler() -> 
     let member = open_identity(&config)?;
     let expected = member.id()?;
     let leaf = config.directory.join("leaf.der");
-    credentials(&ca, member, Role::Client)?.persist(&leaf)?;
-    let peer = PeerCredentials::open(config.clone(), "127.0.0.1:1".parse()?, Role::Client, || {
+    credentials(&ca, member, Role::Node)?.persist(&leaf)?;
+    let peer = PeerCredentials::open(config.clone(), "127.0.0.1:1".parse()?, Role::Node, || {
         anyhow::bail!("bootstrap credentials are unavailable")
     })
     .await?;
@@ -451,7 +452,7 @@ async fn valid_persisted_member_does_not_need_bootstrap_token_or_scheduler() -> 
     let called = Arc::new(AtomicBool::new(false));
     let callback_called = Arc::clone(&called);
     assert!(
-        PeerCredentials::open(config, "127.0.0.1:1".parse()?, Role::Client, move || {
+        PeerCredentials::open(config, "127.0.0.1:1".parse()?, Role::Node, move || {
             callback_called.store(true, Ordering::Relaxed);
             anyhow::bail!("must not enroll on corruption")
         })
