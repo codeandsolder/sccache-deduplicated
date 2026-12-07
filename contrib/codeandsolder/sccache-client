@@ -4,12 +4,19 @@ set -euo pipefail
 # Both /usr/local/bin/sccache and /usr/local/libexec/sccache-client use
 # this file. Only the compiler-wrapper entrypoint changes compiler arguments.
 sccache_wait_endpoint() {
-    local endpoint="$1" service="$2" seconds="$3"
-    local deadline=$((SECONDS + seconds))
+    local endpoint="$1" service="$2" deadline="$3" connect_seconds="$4" remaining
+
     while true; do
         case "$endpoint" in
             unix:*) [[ -S "${endpoint#unix:}" ]] && return 0 ;;
-            tcp:*) ( : >"/dev/tcp/127.0.0.1/${endpoint#tcp:}" ) 2>/dev/null && return 0 ;;
+            tcp:*)
+                remaining=$((deadline - SECONDS))
+                if (( remaining > 0 )); then
+                    (( remaining <= connect_seconds )) || remaining=$connect_seconds
+                    # shellcheck disable=SC2016 # Argument is expanded by the nested shell.
+                    timeout "$remaining" bash -c ': >"/dev/tcp/127.0.0.1/$1"' _ "${endpoint#tcp:}" 2>/dev/null && return 0
+                fi
+                ;;
         esac
         if ! systemctl is-active --quiet "$service"; then
             printf 'sccache: managed service %s is not active; refusing to start a separate daemon\n' "$service" >&2
@@ -31,7 +38,7 @@ sccache_wrapper_main() {
     local root_endpoint='tcp:4227'
     local user_service='sccache-local.service'
     local root_service='sccache-local-root.service'
-    local readiness_seconds=300
+    local readiness_seconds=300 connect_timeout_seconds=2 drain_stale_seconds=900 deadline
     local drain='/dev/shm/sccache-maintenance-drain'
     local fleet_guard='/etc/systemd/system/sccache-fleet-rollout-drain'
     local drain_mtime now
@@ -57,6 +64,8 @@ sccache_wrapper_main() {
                 user_service) user_service="$value" ;;
                 root_service) root_service="$value" ;;
                 readiness_seconds) readiness_seconds="$value" ;;
+                connect_timeout_seconds) connect_timeout_seconds="$value" ;;
+                drain_stale_seconds) drain_stale_seconds="$value" ;;
                 *) printf 'sccache: unknown wrapper setting %s\n' "$key" >&2; return 78 ;;
             esac
         done <"$configuration"
@@ -65,10 +74,17 @@ sccache_wrapper_main() {
         printf 'sccache: invalid readiness_seconds\n' >&2
         return 78
     fi
+    for key in connect_timeout_seconds drain_stale_seconds; do
+        value=${!key}
+        if [[ ! "$value" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            printf 'sccache: invalid %s\n' "$key" >&2
+            return 78
+        fi
+    done
     readiness_seconds=$((10#$readiness_seconds))
+    deadline=$((SECONDS + readiness_seconds))
 
     if [[ "$mode" == compiler || ${1:-} == --cargo-final || ${1:-} == --cargo-primary || ${1:-} == --native-rust || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
-        local deadline=$((SECONDS + readiness_seconds))
         while [[ -e "$drain" || -e "$fleet_guard" ]]; do
             if [[ -e "$fleet_guard" ]]; then
                 if (( SECONDS >= deadline )); then
@@ -80,8 +96,12 @@ sccache_wrapper_main() {
             fi
             drain_mtime="$(stat -c %Y "$drain" 2>/dev/null || printf '0')"
             now="$(date +%s)"
-            if (( drain_mtime <= 0 || now - drain_mtime >= 900 )); then
+            if (( drain_mtime <= 0 || now - drain_mtime >= drain_stale_seconds )); then
                 break
+            fi
+            if (( SECONDS >= deadline )); then
+                printf 'sccache: maintenance drain did not clear\n' >&2
+                return 75
             fi
             sleep 0.1
         done
@@ -115,7 +135,7 @@ sccache_wrapper_main() {
         esac
         # Do not wait for an explicitly requested administrative command.
         if [[ "$mode" == compiler || ${1:-} == --cargo-final || ${1:-} == --cargo-primary || ${1:-} == --native-rust || ${1:-} == --native-runtime-packages || (${1:-} != -* && $# -gt 0) ]]; then
-            sccache_wait_endpoint "$endpoint" "$service" "$readiness_seconds" || return "$?"
+            sccache_wait_endpoint "$endpoint" "$service" "$deadline" "$connect_timeout_seconds" || return "$?"
         fi
     fi
 

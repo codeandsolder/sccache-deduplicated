@@ -65,7 +65,11 @@ updater_guard() {
   if [[ "$role" == asus ]]; then stop_if_active "$watchdog_timer"; fi
   # Do not kill an update midway through installing binaries. Wait for the
   # in-flight transaction to finish, including activating/deactivating units.
-  local deadline=$((SECONDS+1200)) state
+  local quiesce_seconds state
+  quiesce_seconds=$(sed -n 's/^updater_quiesce_seconds=//p' plan.txt)
+  quiesce_seconds=${quiesce_seconds:-1200}
+  [[ "$quiesce_seconds" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "invalid updater_quiesce_seconds" >&2; return 1; }
+  local deadline=$((SECONDS+quiesce_seconds))
   for u in "${updaters[@]}"; do
     while :; do
       state=$(systemctl show "$u" -p ActiveState --value)

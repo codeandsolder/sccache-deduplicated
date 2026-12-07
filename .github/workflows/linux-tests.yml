@@ -18,7 +18,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || 90 }}
+    timeout-minutes: ${{ inputs.tier == 'routine' && fromJSON(vars.SCCACHE_CI_ROUTINE_TIMEOUT_MINUTES || '15') || fromJSON(vars.SCCACHE_CI_RELEASE_TIMEOUT_MINUTES || '90') }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"

@@ -1,9 +1,7 @@
 //! Verified downloads from configured external origins. Reuse the same
 //! rate smoothing, freshness and interface congestion model as peer routes.
 
-use super::{
-    ConnectionPath, RATE_TTL, Rate, Transfer, interface, observed_body_rate, updated_rate,
-};
+use super::{ConnectionPath, Rate, Transfer, interface, observed_body_rate, updated_rate};
 use crate::build_runtime::PackageRouteCost;
 use std::time::{Duration, Instant};
 
@@ -46,7 +44,8 @@ impl DownloadObservation {
             .setup
             .filter(|previous| {
                 same_path(previous.connection)
-                    && now.saturating_duration_since(previous.observed) < RATE_TTL
+                    && now.saturating_duration_since(previous.observed)
+                        < sccache_timing::timeouts().route_rate_lifetime()
             })
             .map_or(nanoseconds, |previous| {
                 (previous.nanoseconds + nanoseconds).div_ceil(2)
@@ -74,9 +73,10 @@ impl DownloadObservation {
         if !prior.valid() {
             return None;
         }
-        let setup = self
-            .setup
-            .filter(|setup| now.saturating_duration_since(setup.observed) < RATE_TTL);
+        let setup = self.setup.filter(|setup| {
+            now.saturating_duration_since(setup.observed)
+                < sccache_timing::timeouts().route_rate_lifetime()
+        });
         let rate = self.rate.filter(|rate| rate.expires > now);
         let local = setup.and_then(|sample| sample.connection.local);
         let path = setup.and_then(|sample| sample.connection.caller_path);
@@ -149,7 +149,12 @@ mod tests {
             Some(1_100_000_000)
         );
         assert_eq!(
-            sample.completion(bytes, prior, &interfaces, now + RATE_TTL),
+            sample.completion(
+                bytes,
+                prior,
+                &interfaces,
+                now + sccache_timing::timeouts().route_rate_lifetime()
+            ),
             Some(16_100_000_000)
         );
         let changed = ConnectionPath {

@@ -8,7 +8,7 @@ jobs:
   close:
     runs-on: ubuntu-latest
 
-    timeout-minutes: 5
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_CLOSE_SNAP_TIMEOUT_MINUTES || '5') }}
 
     steps:
     - name: Close obsolete channels

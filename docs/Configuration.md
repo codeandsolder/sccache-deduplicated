@@ -204,6 +204,54 @@ If no such env variable is set, sccache looks at default locations as below:
 - Windows: `%APPDATA%\Mozilla\sccache\config\config`
 
 
+
+## Deployment and CI timeouts
+
+The shell wrapper reads its existing wrapper configuration file:
+`connect_timeout_seconds=2` bounds one TCP connection attempt;
+`drain_stale_seconds=900` controls stale maintenance drain detection.
+Maintenance and endpoint readiness consume the same readiness budget.
+
+The release updater reads `/etc/sccache/update-timeouts.conf` if present,
+or a file selected using `--timeouts FILE` before the operation flag.
+The format is positive integer seconds, one key/value pair per line.
+Defaults:
+
+```ini
+metrics_connect_seconds=2
+metrics_request_seconds=3
+github_connect_seconds=10
+github_request_seconds=30
+download_stall_seconds=60
+tcp_probe_seconds=2
+dashboard_probe_seconds=5
+service_probe_seconds=10
+readiness_seconds=5
+distributed_readiness_seconds=60
+```
+
+Readiness budgets cover probes as well as retry waits. Fleet activation
+reads `updater_quiesce_seconds` (default 1200) from its existing plan file.
+
+Repository Actions variables override the workflow deadlines without modifying
+workflow code. The prefix for all keys below is `SCCACHE_CI_`.
+
+| Key suffix | Default |
+| --- | ---: |
+| `ROUTINE_TIMEOUT_MINUTES` | 15 |
+| `RELEASE_TIMEOUT_MINUTES` | 90 |
+| `WINDOWS_TIMEOUT_MINUTES` | 20 |
+| `SNAP_TIMEOUT_MINUTES` | 45 |
+| `CLOSE_SNAP_TIMEOUT_MINUTES` | 5 |
+| `PUBLISH_GATE_TIMEOUT_MINUTES` | 5 |
+| `PUBLISH_BUILD_TIMEOUT_MINUTES` | 90 |
+| `PUBLISH_RELEASE_TIMEOUT_MINUTES` | 10 |
+| `BENCHMARKS_TIMEOUT_MINUTES` | 45 |
+| `BENCHMARK_CASE_TIMEOUT_SECONDS` | 180 |
+
+Use positive integer values. The native performance comparison script also
+accepts the per-case timeout in seconds as its optional final argument.
+
 ## env
 
 Whatever is set by a file based configuration, it is overruled by the env

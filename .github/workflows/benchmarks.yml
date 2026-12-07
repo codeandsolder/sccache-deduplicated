@@ -20,7 +20,7 @@ concurrency:
 jobs:
   benchmarks:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_BENCHMARKS_TIMEOUT_MINUTES || '45') }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"
@@ -102,7 +102,7 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/native-performance"
           binaries="$RUNNER_TEMP/benchmark-binaries"
-          scripts/ci-native-performance.sh compare "$binaries/baseline" "$binaries/candidate" "$report/cases.txt" "$report" 3
+          scripts/ci-native-performance.sh compare "$binaries/baseline" "$binaries/candidate" "$report/cases.txt" "$report" 3 "${{ fromJSON(vars.SCCACHE_CI_BENCHMARK_CASE_TIMEOUT_SECONDS || '180') }}"
           {
             printf 'Baseline: `%s`\n\nCandidate: `%s`\n\n' "$BENCHMARK_BASELINE" "$(git rev-parse HEAD)"
             cat "$report/summary.md"

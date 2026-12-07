@@ -21,7 +21,7 @@ permissions:
 jobs:
   required-gates:
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_GATE_TIMEOUT_MINUTES || '5') }}
     outputs:
       ready: ${{ steps.gates.outputs.ready }}
       sha: ${{ steps.gates.outputs.sha }}
@@ -55,7 +55,7 @@ jobs:
     if: needs.required-gates.outputs.ready == 'true'
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_BUILD_TIMEOUT_MINUTES || '90') }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2 -C embed-bitcode=yes"
       CARGO_INCREMENTAL: "0"
@@ -234,7 +234,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_RELEASE_TIMEOUT_MINUTES || '10') }}
     steps:
       - name: Checkout publication policy revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
