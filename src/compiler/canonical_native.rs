@@ -14,6 +14,10 @@ use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod execution;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use execution::{ExecutionProjection, expected_preprocessing};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrefixMap {
@@ -626,12 +630,29 @@ fn explicit_debug_coordinates(argument: &str) -> bool {
 /// stream; LLVM IR retains its original source filename. PCH and module
 /// artifacts similarly carry source-manager state. Until their execution
 /// namespace is lowered, the physical coordinates remain real inputs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SerializedState {
+    None,
+    Ir,
+    Ast,
+}
+
 pub(super) fn serialized_compiler_paths(args: &ParsedArguments) -> bool {
+    serialized_state(args) != SerializedState::None
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn serialized_ir(args: &ParsedArguments) -> bool {
+    serialized_state(args) == SerializedState::Ir
+}
+
+fn serialized_state(args: &ParsedArguments) -> SerializedState {
     if args.language.is_c_like_header() || args.language == Language::CxxModule {
-        return true;
+        return SerializedState::Ast;
     }
     let mut lto = false;
     let mut bitcode = false;
+    let mut llvm = false;
     for arg in args
         .preprocessor_args
         .iter()
@@ -644,23 +665,26 @@ pub(super) fn serialized_compiler_paths(args: &ParsedArguments) -> bool {
             b"-flto" => lto = true,
             b"-fembed-bitcode=off" => bitcode = false,
             b"-fembed-bitcode" | b"-fembed-bitcode-marker" => bitcode = true,
-            b"-emit-llvm"
-            | b"-emit-pch"
-            | b"-emit-module"
-            | b"-emit-module-interface"
-            | b"-emit-header-unit" => return true,
+            b"-emit-llvm" => llvm = true,
+            b"-emit-pch" | b"-emit-module" | b"-emit-module-interface" | b"-emit-header-unit" => {
+                return SerializedState::Ast;
+            }
             _ if bytes.starts_with(b"-flto=") => lto = true,
             _ if bytes.starts_with(b"-fembed-bitcode=") => bitcode = true,
             _ if bytes.starts_with(b"-fmodule-output")
                 || bytes.starts_with(b"-fmodule-file")
                 || bytes == b"-include-pch" =>
             {
-                return true;
+                return SerializedState::Ast;
             }
             _ => {}
         }
     }
-    lto || bitcode
+    if lto || bitcode || llvm {
+        SerializedState::Ir
+    } else {
+        SerializedState::None
+    }
 }
 
 /// Explicit assembler file directives can observe remaps independently of

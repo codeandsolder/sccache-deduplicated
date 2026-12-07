@@ -2318,14 +2318,13 @@ fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow
             objects.push(fs::read(cwd.join("source.o"))?);
             if index == 1 {
                 get_stats(|info| {
-                    assert_eq!(2, info.stats.cache_misses.all());
-                    assert_eq!(0, info.stats.cache_hits.all());
+                    assert_eq!(1, info.stats.cache_misses.all());
+                    assert_eq!(1, info.stats.cache_hits.all());
                 });
             }
         }
-        // The serialized source filename differs even after debug mapping.
-        // A forced execution in the same source namespace is reproducible.
-        assert_ne!(objects[0], objects[1]);
+        // The actual execution namespace must be identical across roots.
+        assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
     }
     Ok(())

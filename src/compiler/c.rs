@@ -1099,6 +1099,7 @@ struct SourceReplay {
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
     prefix_maps: pkg::SourcePrefixMaps,
+    projection: Option<super::canonical_native::ExecutionProjection>,
 }
 
 /// Retain only the payload the selected execution path actually consumes.
@@ -1109,6 +1110,7 @@ enum CSourceInput {
         directories: std::collections::BTreeSet<PathBuf>,
         stdin: Option<Arc<[u8]>>,
         prefix_maps: pkg::SourcePrefixMaps,
+        projection: Option<super::canonical_native::ExecutionProjection>,
     },
     File {
         path: PathBuf,
@@ -1133,6 +1135,7 @@ impl CSourceInput {
                 directories: replay.paths.directories,
                 stdin: replay.stdin,
                 prefix_maps: replay.prefix_maps,
+                projection: replay.projection,
             },
             (None, Some(assembly)) => Self::CanonicalAssembly(assembly),
             (None, None) if input == Path::new("-") => Self::Stdin(preprocessed.into()),
@@ -1140,6 +1143,13 @@ impl CSourceInput {
                 path: cwd.join(input),
                 bytes: preprocessed,
             },
+        }
+    }
+
+    fn projection(&self) -> Option<&super::canonical_native::ExecutionProjection> {
+        match self {
+            Self::Replay { projection, .. } => projection.as_ref(),
+            _ => None,
         }
     }
 
@@ -2502,12 +2512,95 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let projection = if relocate_native_object
+            && super::canonical_native::serialized_ir(&parsed_args)
+            && self.stdin.is_none()
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::canonical_native::assembly_observes_coordinates(
+                parsed_args.language,
+                &preprocessor_output,
+            )
+            && let Some(paths) = &canonical_native
+            && let Some((_, observed, false)) = &source_observation
+        {
+            let projection = super::canonical_native::ExecutionProjection::new(paths);
+            let mut transformer = dist::PathTransformer::new();
+            projection.configure(&mut transformer);
+            let candidate = self
+                .compiler
+                .generate_native_command(CCompileContext {
+                    path_transformer: &mut transformer,
+                    executable: &self.executable,
+                    parsed_args: &parsed_args,
+                    cwd: &cwd,
+                    env_vars: &env_vars,
+                    native_resolution: native_resolution.as_ref(),
+                    native_source: true,
+                })
+                .and_then(|mut command| {
+                    projection.command(&mut command)?;
+                    anyhow::ensure!(
+                        command.executable == self.executable.to_string_lossy(),
+                        "source projection overlaps compiler executable"
+                    );
+                    let original = parsed_args
+                        .preprocessor_args
+                        .iter()
+                        .chain(&parsed_args.common_args)
+                        .chain(&parsed_args.arch_args)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(
+                        projection.builtin_names_match(
+                            &preprocessor_output,
+                            &original,
+                            &command.arguments
+                        ),
+                        "projected frontend filename differs"
+                    );
+                    Ok(command)
+                });
+            match candidate {
+                Ok(command) => {
+                    let observed = observed.clone();
+                    let directory = cwd.clone();
+                    let expected = super::canonical_native::expected_preprocessing(
+                        &preprocessor_output,
+                        paths,
+                    );
+                    match super::preparation::blocking(pool, move || {
+                        projection.verify(&observed, &directory, &command, &expected)?;
+                        Ok::<_, anyhow::Error>(projection)
+                    })
+                    .await?
+                    {
+                        Ok(projection) => Some(projection),
+                        Err(error) => {
+                            debug!("Canonical IR projection rejected: {error:#}");
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    debug!("Canonical IR command rejected: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let projected = projection.is_some();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let projected = false;
+
         // Preserve the actual filesystem and option identity when the
         // compiler can serialize paths that are not ordinary debug markers.
         // We still realize the requested/default debug maps, and still use
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
-            && (super::canonical_native::serialized_compiler_paths(&parsed_args)
+            && ((super::canonical_native::serialized_compiler_paths(&parsed_args) && !projected)
                 || (canonical_native.is_some()
                     && super::canonical_native::assembly_observes_coordinates(
                         parsed_args.language,
@@ -2565,6 +2658,7 @@ where
                 paths,
                 stdin: self.stdin.clone(),
                 prefix_maps,
+                projection,
             }
         });
         if let Some(identity) = canonical_native.as_ref().and_then(|paths| {
@@ -3557,7 +3651,11 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let parsed = &self.parsed_args;
         self.eligibility.require_ready()?;
-        self.compiler.generate_native_command(CCompileContext {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(projection) = self.source.projection() {
+            projection.configure(path_transformer);
+        }
+        let command = self.compiler.generate_native_command(CCompileContext {
             path_transformer,
             executable: &self.executable,
             parsed_args: parsed,
@@ -3574,7 +3672,16 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                     false
                 }
             },
-        })
+        })?;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let command = if let Some(projection) = self.source.projection() {
+            let mut command = command;
+            projection.command(&mut command)?;
+            command
+        } else {
+            command
+        };
+        Ok(command)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3584,7 +3691,9 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     ) -> Result<NativePackaging> {
         use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
-        let policy = if matches!(self.source, CSourceInput::Replay { .. }) {
+        let policy = if self.source.projection().is_some() {
+            CPackagingPolicy::ProjectedSourceReplay
+        } else if matches!(self.source, CSourceInput::Replay { .. }) {
             CPackagingPolicy::SourceReplay
         } else if matches!(
             self.compiler.kind(),
@@ -3735,6 +3844,7 @@ impl CInputsPackager {
                 files,
                 directories,
                 prefix_maps,
+                projection,
                 ..
             } => {
                 for directory in directories {
@@ -3743,7 +3853,7 @@ impl CInputsPackager {
                 for file in files {
                     inputs.file(&file, None)?;
                 }
-                source_prefix_maps = Some(prefix_maps);
+                source_prefix_maps = projection.is_none().then_some(prefix_maps);
             }
             CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
             CSourceInput::Stdin(_) => {}
@@ -5262,6 +5372,7 @@ mod test {
             directories: std::collections::BTreeSet::from([root.clone()]),
             stdin: Some(Arc::clone(&stdin)),
             prefix_maps: prefix_maps.clone(),
+            projection: None,
         };
         assert_eq!(
             source.stdin().context("missing replay stdin")?.as_ref(),
