@@ -41,16 +41,27 @@ jobs:
 
   release-tests:
     name: Full release integration tests
-    needs: [required-gates, build]
-    if: needs.required-gates.outputs.ready == 'true' && needs.build.result == 'success'
+    needs: [required-gates, test-build]
+    if: needs.required-gates.outputs.ready == 'true' && needs.test-build.result == 'success'
     permissions:
       contents: read
     uses: ./.github/workflows/linux-tests.yml
     with:
-      tier: release
+      tier: release-core
       ref: ${{ needs.required-gates.outputs.sha }}
 
-  build:
+  release-final-tests:
+    name: Dashboard and final executable smoke
+    needs: [required-gates, test-build, package]
+    if: needs.required-gates.outputs.ready == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-tests.yml
+    with:
+      tier: release-final
+      ref: ${{ needs.required-gates.outputs.sha }}
+
+  test-build:
     needs: required-gates
     if: needs.required-gates.outputs.ready == 'true'
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
@@ -138,6 +149,74 @@ jobs:
           compression-level: 0
           retention-days: 2
 
+      - name: Finalize mandatory sccache before transferring binaries
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+
+  build:
+    needs: required-gates
+    if: needs.required-gates.outputs.ready == 'true'
+    # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2 -C embed-bitcode=yes"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.required-gates.outputs.sha }}
+          persist-credentials: false
+
+      - name: Resolve source revision
+        id: rev
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "source SHA: $sha"
+
+      - name: Read release protocol and rollout epoch
+        id: protocol
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Read from the checked-out source revision, never from the
+          # current workflow revision for a separately pinned release.
+          source contrib/codeandsolder/release-protocol.env
+          rust_toolchain=$(scripts/repository-rust-toolchain)
+          [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
+          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
+          echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
+          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
+          echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
+          [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          echo "rust_toolchain=$rust_toolchain" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+        with:
+          rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
+
+      - name: Configure shared optimized target directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cargo-target"
+          mkdir -p "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$target_dir" >> "$GITHUB_ENV"
+
       - name: Build unified CI peer
         shell: bash
         run: |
@@ -175,38 +254,233 @@ jobs:
             echo "capabilities=$("${native_env[@]}" "$binary" --capabilities | paste -sd, -)"
           } > dist/build.txt
 
-      - name: Build matching dashboard scheduler and browser package
+      - name: Finalize mandatory sccache before transferring binaries
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-sccache-${{ needs.required-gates.outputs.sha }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 2
+
+  dashboard-native:
+    needs: required-gates
+    if: needs.required-gates.outputs.ready == 'true'
+    # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2 -C embed-bitcode=yes"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.required-gates.outputs.sha }}
+          persist-credentials: false
+
+      - name: Resolve source revision
+        id: rev
         shell: bash
         run: |
           set -euo pipefail
-          rg --version
-          readelf --version
-          rustup target add --toolchain "${{ steps.protocol.outputs.rust_toolchain }}" wasm32-unknown-unknown
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "source SHA: $sha"
+
+      - name: Read release protocol and rollout epoch
+        id: protocol
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Read from the checked-out source revision, never from the
+          # current workflow revision for a separately pinned release.
+          source contrib/codeandsolder/release-protocol.env
+          rust_toolchain=$(scripts/repository-rust-toolchain)
+          [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
+          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
+          echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
+          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
+          echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
+          [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          echo "rust_toolchain=$rust_toolchain" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+        with:
+          rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
+
+      - name: Configure shared optimized target directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cargo-target"
+          mkdir -p "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$target_dir" >> "$GITHUB_ENV"
+
+      - name: Build dashboard-capable peer
+        shell: bash
+        run: |
+          set -euo pipefail
           release_cargo=(env -u RUSTC -u RUSTDOC cargo +${{ steps.protocol.outputs.rust_toolchain }})
           target_dir="$("${release_cargo[@]}" metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
-          scripts/install-scheduler-dashboard-tools.sh "$target_dir/dashboard-tools"
-          env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS scripts/build-scheduler-dashboard.sh release "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
           "${release_cargo[@]}" rustc --profile release-shared --locked --target x86_64-unknown-linux-gnu \
             --no-default-features \
             --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
             --bin sccache -- -Clto=fat
           install -D -m 0755 "$target_dir/x86_64-unknown-linux-gnu/release-shared/sccache" dist/sccache-scheduler-dashboard-linux-x86_64-v2
-          # Verify the finished scheduler in the same isolated environment;
-          # retain mandatory public sccache only for compilation above.
+      - name: Finalize mandatory sccache before transferring binaries
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-native-${{ needs.required-gates.outputs.sha }}
+          path: dist/sccache-scheduler-dashboard-linux-x86_64-v2
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 2
+
+  dashboard-assets:
+    needs: required-gates
+    if: needs.required-gates.outputs.ready == 'true'
+    # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2 -C embed-bitcode=yes"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.required-gates.outputs.sha }}
+          persist-credentials: false
+
+      - name: Resolve source revision
+        id: rev
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" == "${{ needs.required-gates.outputs.sha }}" ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "source SHA: $sha"
+
+      - name: Read release protocol and rollout epoch
+        id: protocol
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Read from the checked-out source revision, never from the
+          # current workflow revision for a separately pinned release.
+          source contrib/codeandsolder/release-protocol.env
+          rust_toolchain=$(scripts/repository-rust-toolchain)
+          [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
+          [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$cache_epoch" =~ ^[1-9][0-9]*$ ]]
+          [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
+          echo "dist_protocol=$dist_protocol" >> "$GITHUB_OUTPUT"
+          echo "rollout_epoch=$rollout_epoch" >> "$GITHUB_OUTPUT"
+          echo "cache_epoch=$cache_epoch" >> "$GITHUB_OUTPUT"
+          echo "glibc_abi_max=$glibc_abi_max" >> "$GITHUB_OUTPUT"
+          [[ "$rust_toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          echo "rust_toolchain=$rust_toolchain" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+        with:
+          rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
+
+      - name: Configure shared optimized target directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cargo-target"
+          mkdir -p "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$target_dir" >> "$GITHUB_ENV"
+
+      - name: Build matching browser assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep
+          rustup target add --toolchain "${{ steps.protocol.outputs.rust_toolchain }}" wasm32-unknown-unknown
+          release_cargo=(env -u RUSTC -u RUSTDOC cargo +${{ steps.protocol.outputs.rust_toolchain }})
+          target_dir="$("${release_cargo[@]}" metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
+          scripts/install-scheduler-dashboard-tools.sh "$target_dir/dashboard-tools"
+          env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS scripts/build-scheduler-dashboard.sh release "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
+      - name: Finalize mandatory sccache before transferring binaries
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-assets-${{ needs.required-gates.outputs.sha }}
+          path: ${{ runner.temp }}/cargo-target/scheduler-dashboard/pkg/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 2
+
+  package:
+    needs: [required-gates, build, dashboard-native, dashboard-assets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.required-gates.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: portable-sccache-${{ needs.required-gates.outputs.sha }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dashboard-native-${{ needs.required-gates.outputs.sha }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dashboard-assets-${{ needs.required-gates.outputs.sha }}
+          path: ${{ runner.temp }}/dashboard/pkg
+      - name: Assemble matching release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep
+          chmod 0755 dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
+          sha256sum --strict -c dist/SHA256SUMS
           mkdir -p "$RUNNER_TEMP/native-release-home"
           env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
-            "$target_dir/x86_64-unknown-linux-gnu/release-shared/sccache" "$target_dir/scheduler-dashboard/pkg" \
+            dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$RUNNER_TEMP/dashboard/pkg" \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
-
       - name: Reject unsupported fleet native shared library ABIs
         shell: bash
         run: >-
           bash contrib/codeandsolder/verify-release-native-abi.sh
           dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
-
-      - name: Finalize mandatory sccache before transferring binaries
-        if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
 
       - name: Preserve verified build bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -224,8 +498,8 @@ jobs:
           retention-days: 2
 
   publish:
-    needs: [required-gates, release-tests, build]
-    if: ${{ !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.build.result == 'success' }}
+    needs: [required-gates, release-tests, release-final-tests, package]
+    if: ${{ !inputs.qualification_only && needs.required-gates.outputs.ready == 'true' && needs.release-tests.result == 'success' && needs.release-final-tests.result == 'success' && needs.package.result == 'success' }}
     # Share the previous workflow-wide lock during migration. Only publication
     # is serialized; completed candidates retain their place in the queue.
     concurrency:

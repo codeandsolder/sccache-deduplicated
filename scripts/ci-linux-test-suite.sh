@@ -22,7 +22,7 @@ run_inventory() {
   env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
     --no-fail-fast --no-tests=fail "$@"
 }
-tier="${1:?expected routine, focused, archive, release or smoke}"
+tier="${1:?expected routine, focused, archive, release-core, release-final or smoke}"
 case "$tier" in
   routine)
     # Expensive external-toolchain, large-payload and storage stress tests
@@ -86,9 +86,14 @@ case "$tier" in
       --cargo-profile release-shared --profile ci-isolated --archive-file "$2"
     exit
     ;;
-  release)
+  release-core|release-final)
     : "${2:?release test archive required}"
     filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke)'
+    if [[ $tier == release-core ]]; then
+      filter+=' & not binary(=dashboard_browser)'
+    else
+      filter='binary(=dashboard_browser) & test(=dashboard_package_and_browser)'
+    fi
     extract="$CARGO_TARGET_DIR/nextest-release"
     mkdir -p "$extract"
     env -u CARGO_BUILD_WARNINGS cargo nextest run --archive-file "$2" --extract-to "$extract" \
