@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use sccache::server::ConnectionLimits;
 use sccache::{
     build_runtime::{
         ActionMode, Artifact, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
@@ -1683,7 +1684,14 @@ struct LocalService {
 
 impl LocalService {
     fn start(root: &Path, fleet: &Fleet) -> Result<Self> {
-        Self::start_configured(root, fleet, None, CompilerAliases::default(), None)
+        Self::start_configured(
+            root,
+            fleet,
+            None,
+            CompilerAliases::default(),
+            None,
+            ConnectionLimits::default(),
+        )
     }
 
     fn start_configured(
@@ -1692,6 +1700,7 @@ impl LocalService {
         traces: Option<sccache::latency_trace::TraceConfig>,
         compiler_aliases: CompilerAliases,
         provenance: Option<PathBuf>,
+        connection_limits: ConnectionLimits,
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -1704,6 +1713,7 @@ impl LocalService {
         let mut config = Config {
             traces,
             compiler_aliases,
+            connection_limits,
             ..Default::default()
         };
         let mut caller = String::from("client_side_mode = true\n[dist]\n");
@@ -1898,6 +1908,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         Some(trace_config(root, &collector.endpoint, "client")),
         CompilerAliases::default(),
         None,
+        ConnectionLimits::default(),
     )?;
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
@@ -2900,6 +2911,7 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
         None,
         CompilerAliases::default(),
         Some(provenance.clone()),
+        ConnectionLimits::default(),
     )?;
     let direct = root.join("direct.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
@@ -3074,6 +3086,7 @@ fn cargo_fixture_service(
     root: &Path,
     fleet: &Fleet,
     provenance: Option<PathBuf>,
+    connection_limits: ConnectionLimits,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
@@ -3089,7 +3102,7 @@ fn cargo_fixture_service(
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, provenance)
+    LocalService::start_configured(root, fleet, None, aliases, provenance, connection_limits)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -3171,6 +3184,146 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
     verify_expired_cargo_leases(root)?;
+    Ok(())
+}
+
+/// Retained results must survive both an idle owner connection and the
+/// completion of an independent concurrent Cargo invocation.
+#[test]
+#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
+fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
+    use sccache::build_runtime::{PinnedInput, intermediate_fs::intermediate_reference};
+    use std::{num::NonZeroU64, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::Builder::new()
+        .prefix("native-lease-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let idle = NonZeroU64::MIN.saturating_add(4);
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        ConnectionLimits {
+            idle_request_timeout_secs: idle,
+            ..Default::default()
+        },
+    )?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    fs::write(root.join("producer.rs"), "pub fn answer() -> u32 { 42 }\n")?;
+    fs::write(
+        root.join("consumer.rs"),
+        "pub fn answer() -> u32 { lease_dep::answer() }\n",
+    )?;
+    let launcher = root.join("linker-launchers/cargo-lease-fixture");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+role="$2"
+root="$3"
+out="${CARGO_BUILD_BUILD_DIR%/*}/fixture"
+mkdir -p "$out"
+compiler="$(rustup which rustc)"
+"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_dep --crate-type rlib --emit=metadata,dep-info --out-dir "$out" "$root/producer.rs"
+printf '%s\n' "$out/liblease_dep.rmeta" > "$root/$role.ready.tmp"
+mv "$root/$role.ready.tmp" "$root/$role.ready"
+# Bound the barrier even if the test driver fails before releasing it.
+attempts=0
+while [ ! -f "$root/$role.release" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 1800 ] || exit 70
+    sleep 0.1
+done
+"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_consumer --crate-type rlib --emit=metadata,dep-info --extern "lease_dep=$out/liblease_dep.rmeta" --out-dir "$out" "$root/consumer.rs"
+test -s "$out/liblease_consumer.rmeta"
+"#,
+    )?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+
+    let spawn = |role: &str| -> Result<Process> {
+        let log = root.join(format!("{role}.log"));
+        let output = File::create(&log)?;
+        let mut command = service.command(executable::sccache());
+        command
+            .current_dir(&root)
+            .args(["--cargo-final", "--", "lease-fixture", role])
+            .arg(&root)
+            .env("SCCACHE_CONF", &config)
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("RUSTC_WRAPPER", executable::sccache())
+            .env("TMPDIR", &root)
+            .stdout(output.try_clone()?)
+            .stderr(output);
+        configure_cargo_fixture_command(&mut command, &root)?;
+        Ok(Process {
+            child: command.spawn()?,
+            log,
+        })
+    };
+    let mut left = spawn("left")?;
+    let mut right = spawn("right")?;
+    let result = (|| -> Result<()> {
+        let start = Instant::now();
+        let paths = loop {
+            left.check()?;
+            right.check()?;
+            if let (Ok(left), Ok(right)) = (
+                fs::read_to_string(root.join("left.ready")),
+                fs::read_to_string(root.join("right.ready")),
+            ) {
+                break (PathBuf::from(left.trim()), PathBuf::from(right.trim()));
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "metadata producers timed out"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let left_ref = intermediate_reference(&PinnedInput::open(&paths.0, false)?)?
+            .context("left producer did not publish a retained result")?;
+        let right_ref = intermediate_reference(&PinnedInput::open(&paths.1, false)?)?
+            .context("right producer did not publish a retained result")?;
+        assert_ne!(left_ref.session, right_ref.session);
+        fs::write(root.join("right.release"), b"")?;
+        let status = right.child.wait()?;
+        ensure!(
+            status.success(),
+            "right build failed: {}",
+            fs::read_to_string(&right.log)?
+        );
+
+        // No requests on the left owner, and no reads of its metadata
+        // before this point. Fetch from the actual retained content.
+        thread::sleep(Duration::from_secs(idle.get() + 1));
+        left.check()?;
+        let metadata = fs::read(&paths.0)?;
+        assert_eq!(ContentId::of(&metadata), left_ref.blob.id);
+        assert_eq!(metadata.len() as u64, left_ref.blob.size);
+        Ok(())
+    })();
+    // Always release the children before waiting, including on assertion errors.
+    fs::write(root.join("right.release"), b"")?;
+    fs::write(root.join("left.release"), b"")?;
+    let left_status = left.child.wait()?;
+    let right_status = right.child.wait()?;
+    result?;
+    ensure!(
+        left_status.success(),
+        "left consumer failed: {}",
+        fs::read_to_string(&left.log)?
+    );
+    ensure!(
+        right_status.success(),
+        "right consumer failed: {}",
+        fs::read_to_string(&right.log)?
+    );
+    verify_expired_cargo_leases(&root)?;
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
     Ok(())
 }
 
@@ -3490,7 +3643,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -3647,7 +3800,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -3917,7 +4070,12 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
     let provenance = root.join("provenance");
-    let mut service = cargo_fixture_service(&root, &fleet, Some(provenance.clone()))?;
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        Some(provenance.clone()),
+        ConnectionLimits::default(),
+    )?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
@@ -4108,7 +4266,7 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
@@ -4300,6 +4458,10 @@ fn native_staged_linker_runtime() -> Result<()> {
         (
             "linker plugin transitive runtime closure",
             native_linker_plugin_transitive_runtime_closure,
+        ),
+        (
+            "GCC LTO subprocess closure",
+            native_gcc_lto_subprocess_closure,
         ),
     ])
 }
@@ -4713,6 +4875,128 @@ fn native_linker_plugin_transitive_runtime_closure(
     Ok(())
 }
 
+/// GCC's linker plugin must discover its late compiler subprocesses even
+/// when only the archive contents (not the link flags) request LTO.
+fn gcc_lto_link_and_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    executable: &str,
+) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let path = cwd.join(executable);
+    let (key, origin) = action_report(&fixture.run(gcc, args, None)?)?;
+    assert_eq!(origin, "worker");
+    assert!(Command::new(&path).status()?.success());
+    let bytes = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(fs::read(&path)?, bytes);
+    assert!(Command::new(&path).status()?.success());
+    Ok(())
+}
+
+fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let gcc = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("main.c"),
+        b"extern int answer(void); int main(void) { return answer() == 42 ? 0 : 1; }\n",
+    )?;
+    fs::write(cwd.join("value.c"), b"int answer(void) { return 42; }\n")?;
+    for (source, object) in [("main.c", "main.o"), ("value.c", "value.o")] {
+        fixture.run(
+            gcc,
+            &[
+                "-O2",
+                "-flto",
+                "-fno-fat-lto-objects",
+                "-c",
+                source,
+                "-o",
+                object,
+            ],
+            None,
+        )?;
+    }
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-flto=auto",
+            "main.o",
+            "value.o",
+            "-o",
+            "object-link",
+        ],
+        "object-link",
+    )?;
+    // Only the archive member contains IR; the main object must not mask
+    // missing archive-member discovery.
+    fixture.run(gcc, &["-O2", "-c", "main.c", "-o", "native-main.o"], None)?;
+    for (mode, archive, executable) in [
+        ("rcs", "libvalue.a", "archive-link"),
+        ("rcsT", "libthin.a", "thin-link"),
+    ] {
+        ensure!(
+            Command::new("gcc-ar")
+                .args([mode, archive, "value.o"])
+                .current_dir(cwd)
+                .status()?
+                .success(),
+            "create GCC LTO archive"
+        );
+        gcc_lto_link_and_replay(
+            fixture,
+            &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
+            executable,
+        )?;
+    }
+    // A selected assembler is an execution dependency even though it
+    // appears only after the linker begins LTRANS, not in the link dry run.
+    fs::create_dir(cwd.join("helpers"))?;
+    std::os::unix::fs::symlink("/usr/bin/as", cwd.join("helpers/as"))?;
+    let args = [
+        "-Bhelpers/",
+        "-fuse-ld=bfd",
+        "-flto=2",
+        "-flto-partition=1to1",
+        "main.o",
+        "value.o",
+        "-o",
+        "selected-assembler",
+    ];
+    gcc_lto_link_and_replay(fixture, &args, "selected-assembler")?;
+    fs::remove_file(cwd.join("selected-assembler"))?;
+    fs::remove_file(cwd.join("helpers/as"))?;
+    std::os::unix::fs::symlink("/usr/bin/false", cwd.join("helpers/as"))?;
+    let rejected = fixture.run_raw(gcc, &args, None, |_| {})?;
+    assert!(
+        !rejected.status.success(),
+        "replaced LTRANS assembler was ignored"
+    );
+    assert!(!cwd.join("selected-assembler").exists());
+
+    // Source-to-executable jobs generate the IR inside the action.
+    gcc_lto_link_and_replay(
+        fixture,
+        &[
+            "-fuse-ld=bfd",
+            "-O2",
+            "-flto",
+            "main.c",
+            "value.c",
+            "-o",
+            "compound",
+        ],
+        "compound",
+    )?;
+    Ok(())
+}
+
 /// The remote-only compiler contract must cover real build-script probes
 /// and driver link actions; silently treating them as local queries is invalid.
 /// Kbuild supplies explicit, independent output destinations and deliberately
@@ -4769,7 +5053,8 @@ fn verify_kbuild_output_replay(
 fn write_kbuild_macros(cwd: &Path) -> Result<()> {
     fs::write(
         cwd.join("macros.rs"),
-        r#"extern crate proc_macro;
+        r#"#[cfg(not(CONFIG_RUST = "y"))] compile_error!("missing final response-file configuration");
+        extern crate proc_macro;
         #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
         #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             proc_macro::TokenTree::Literal(proc_macro::Literal::string(
@@ -4781,12 +5066,19 @@ fn write_kbuild_macros(cwd: &Path) -> Result<()> {
 }
 
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::fmt::Write as _;
+
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
-    fs::write(
-        cwd.join("rustc_cfg"),
-        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-    )?;
+    // A real Kbuild config has tens of thousands of arguments. Keep
+    // the selected flag at the end so dropping/truncating the file cannot
+    // accidentally satisfy the compiler contract.
+    let mut config = String::new();
+    for index in 0..19_093 {
+        writeln!(&mut config, "--cfg=CONFIG_UNUSED_{index}")?;
+    }
+    config.push_str("--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n");
+    fs::write(cwd.join("rustc_cfg"), config)?;
     fs::write(
         cwd.join("core.rs"),
         "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
@@ -4987,6 +5279,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
         fs::create_dir_all(directory)?;
     }
     fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    fs::copy(fixture.cwd.join("rustc_cfg"), cwd.join("rustc_cfg"))?;
     let linker = format!(
         "-Clinker={}",
         fixture.root.join("linker-launchers/cc").display()
@@ -5010,6 +5303,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
             "--out-dir=../codegen",
             "--emit=dep-info=../artifacts/macros.d",
             "--emit=link=../artifacts/libmacros.so",
+            "@rustc_cfg",
             "macros.rs",
         ],
         &["../artifacts/macros.d", "../artifacts/libmacros.so"],

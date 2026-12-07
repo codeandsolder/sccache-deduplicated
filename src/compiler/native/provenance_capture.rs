@@ -24,7 +24,7 @@ pub(super) struct Capture {
     inputs: Vec<PreparedTree>,
     limit: u64,
     coordinates: CoordinateMappings,
-    rust: bool,
+    frontend: FrontendEvidence,
     codegen: bool,
     archive_projections: std::collections::BTreeMap<
         crate::build_runtime::TreePath,
@@ -33,14 +33,19 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn new(directory: &Path, plan: &CompilerPlan, limit: u64) -> Self {
+    pub(super) fn new(
+        directory: &Path,
+        plan: &CompilerPlan,
+        limit: u64,
+        frontend: FrontendEvidence,
+    ) -> Self {
         Self {
             directory: directory.to_owned(),
             spec: plan.spec.clone(),
             inputs: plan.inputs.clone(),
             limit,
             coordinates: plan.coordinates.clone(),
-            rust: plan.rust_provenance,
+            frontend,
             codegen: plan.codegen_provenance,
             archive_projections: plan.archive_projections.clone(),
         }
@@ -56,11 +61,7 @@ impl Capture {
             NativeBuildSource::Worker(_) => Origin::Executed,
         };
         let journal = ProvenanceJournal::open(self.directory, self.limit)?;
-        let mut frontend = if self.rust {
-            crate::compiler::rust::provenance_roles(&self.spec)
-        } else {
-            FrontendEvidence::default()
-        };
+        let mut frontend = self.frontend;
         frontend.coordinates = self.coordinates;
         frontend.archive_projections = self.archive_projections;
         if self.codegen {

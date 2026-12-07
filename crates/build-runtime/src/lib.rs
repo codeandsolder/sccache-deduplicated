@@ -100,8 +100,8 @@ pub use blob_codec::{
 
 #[cfg(all(unix, feature = "async-io"))]
 pub use blob_codec::{
-    CasCodec, CasCodecConfig, EncodedWindow, cas_codec_statistics, configure_cas_codec,
-    configured_cas_codec,
+    CasCodec, CasCodecConfig, EncodedWindow, FrameCredits, cas_codec_statistics,
+    configure_cas_codec, configured_cas_codec,
 };
 
 #[cfg(all(unix, feature = "async-io"))]

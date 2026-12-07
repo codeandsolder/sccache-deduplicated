@@ -138,6 +138,61 @@ pub struct TestAttempt {
 /// The caller constructs the scope fingerprint from the runner, CI policy,
 /// coverage schema and other scope-wide execution inputs. These inputs
 /// cannot be inferred merely from a Rust source diff.
+///
+/// # Examples
+///
+/// The coordinator admits the complete list before collecting any receipts.
+/// A baseline must include all tests, and exact reuse must be explicit.
+/// The following metadata example assumes success reports came from a
+/// trusted executor; it does not run the illustrated test executable.
+///
+/// ```
+/// use sccache_build::{ActionFingerprint, ContentId, ResultManifest};
+/// use sccache_build::test_runtime::{TestAttempt, TestCase, TestDecision,
+///     TestId, TestInventory, TestReuse, TestRunReason};
+/// # use sccache_build::{BuildPath, CommandSpec, ExecutionRoot, ExecutionSpec,
+/// #     TreeManifest, TreeMetadata, TreeRecipe};
+/// # use std::collections::{BTreeMap, BTreeSet};
+/// # let source = TreeManifest { root: TreeMetadata::COMPILER_DIRECTORY, entries: BTreeMap::new() };
+/// # let source_id = source.id()?;
+/// # let spec = ExecutionSpec {
+/// #     compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #     platform: ContentId::of(b"example-runtime-v1"),
+/// #     root: ExecutionRoot::resolve(TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [source_id]),
+/// #         &BTreeMap::from([(source_id, &source)]))?, mounts: BTreeMap::new(),
+/// #     command: CommandSpec { umask: 0o022, stdin: None,
+/// #         executable: BuildPath::new(b"/test".to_vec())?, arguments: vec![],
+/// #         cwd: BuildPath::new(b"/".to_vec())?, environment: BTreeMap::new() },
+/// #     outputs: BTreeMap::new(),
+/// # };
+/// let scope = ActionFingerprint {
+///     schema: "test-policy-v1".into(),
+///     components: BTreeMap::from([("runner".into(), ContentId::of(b"runner-v1"))]),
+/// };
+/// let a = TestId { binary: "example".into(), name: "pure".into() };
+/// let b = TestId { binary: "example".into(), name: "network".into() };
+/// let pure = TestCase::new(a.clone(), &spec, TestReuse::Exact)?;
+/// let mut network_spec = spec.clone();
+/// network_spec.command.arguments.push(b"network".to_vec());
+/// let network = TestCase::new(b.clone(), &network_spec, TestReuse::AlwaysRun)?;
+/// let cases = [pure.clone(), network.clone()];
+/// let inventory = TestInventory::new(&scope,
+///     TestAttempt { run: ContentId::of(b"unique-run-1"), source: source_id }, cases.clone())?;
+/// let output = ResultManifest { outputs: BTreeMap::new(), stdout: None, stderr: None };
+/// assert!(inventory.record(&a, pure.action(), false, output.clone()).is_err());
+/// let first = inventory.shard([inventory.record(&a, pure.action(), true, output.clone())?])?;
+/// assert!(inventory.merge([first.clone()]).is_err());
+/// let second = inventory.shard([inventory.record(&b, network.action(), true, output.clone())?])?;
+/// let baseline = inventory.merge([first, second])?;
+///
+/// let next = TestInventory::new(&scope,
+///     TestAttempt { run: ContentId::of(b"unique-run-2"), source: source_id }, cases)?;
+/// let plan = next.plan(Some(&baseline), false);
+/// assert_eq!(plan[&a], TestDecision::Reuse(output.id()?));
+/// assert_eq!(plan[&b], TestDecision::Run(TestRunReason::NonHermetic));
+/// // A reuse decision still requires acquisition of the exact result from CAS.
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct TestInventory {
     scope: ContentId,

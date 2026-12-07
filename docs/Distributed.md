@@ -722,6 +722,32 @@ heartbeat; a disconnected status clears capacity gauges and fleet maximum
 panels select connected clients only. If a process stops emitting entirely,
 the metrics backend's usual stale-series handling applies.
 
+The existing direct metrics publisher also samples physical Tokio reactors at
+the configured interval (normally 2.5 seconds), including a lazily initialized
+shared HTTP I/O reactor only once it exists. `sccache_tokio_workers`,
+`sccache_tokio_alive_tasks`, `sccache_tokio_global_queue_depth`, and
+`sccache_tokio_worker_busy_seconds_total` have a fixed `runtime` role label.
+The busy counter sums worker busy time, so `rate(...[1m]) / workers` estimates
+reactor utilization rather than process CPU utilization. Global queue depth is
+only Tokio's injection queue, not its local worker queues or blocking pool.
+Alive tasks may be parked; they are not all runnable. A combined submission /
+worker node registers its physical reactor once as `node`; separate scheduler
+control and native cache reactors have distinct roles. Scheduler and
+worker-only processes use the same opt-in metrics settings as submission.
+
+`sccache_admission_permits{service,class,state}` reports capacity and
+occupied permits in each of the four independent HTTP listener lanes and in
+the shared submission executor and preparation lanes. Admission occupancy
+is not a Tokio queue; HTTP lanes reject new admission at capacity while
+submission lanes wait for a permit.
+When the shared CAS codec is configured, `sccache_codec_frame_credits{state}`
+reports capacity and occupancy of the real read-ahead / processing / delivery
+window, `sccache_codec_dispatcher_frames` reports currently admitted dispatcher
+frames (including in-flight work), and
+`sccache_codec_read_ahead_limit_frames` reports the per-stream window limit.
+No sampling occurs on request hot paths, no per-job labels are introduced,
+and reactor sizes and admission limits are unchanged by this telemetry.
+
 With direct metrics enabled, the client samples each legacy cache tier every
 five minutes independently of compilation. Disk reports indexed serialized
 objects and LRU modification times; persistent hit frequency is not available.
