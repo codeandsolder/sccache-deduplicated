@@ -1,0 +1,152 @@
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+struct Endpoint {
+    address: SocketAddr,
+    listener: tokio::task::JoinHandle<()>,
+    permitted: Arc<AtomicBool>,
+}
+
+impl Endpoint {
+    async fn start(credentials: &TlsCredentials) -> Result<Self> {
+        let tls = Arc::new(ClusterListener::new(credentials)?);
+        let permitted = Arc::new(AtomicBool::new(true));
+        let authorize = Arc::clone(&permitted);
+        let router = tls.worker_router(
+            move |_| authorize.load(Ordering::Acquire),
+            axum::Router::new(),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let listener = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break; };
+                        let tls = Arc::clone(&tls);
+                        let router = router.clone();
+                        tasks.spawn(async move { let _ = tls.serve(socket, router).await; });
+                    }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
+                }
+            }
+        });
+        Ok(Self {
+            address,
+            listener,
+            permitted,
+        })
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+#[tokio::test]
+async fn authenticated_duplex_links_are_shared_per_actual_interface_pair() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Worker)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let endpoint = Endpoint::start(&b).await?;
+    let a_mesh = a.mesh()?;
+    let b_mesh = b.mesh()?;
+    let _a_echo = a_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let _b_echo = b_mesh.register(7, |_, body| async move { Ok(body) })?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let link = client.mesh_link().await?;
+    let another = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    assert!(Arc::ptr_eq(&link, &another.mesh_link().await?));
+    let remote = b_mesh
+        .find(a.id()?, Role::Worker, endpoint.address.ip(), None)
+        .context("missing reverse link on accepting endpoint")?;
+    let (a_reply, b_reply) =
+        tokio::try_join!(link.call(7, vec![1, 2, 3]), remote.call(7, vec![4, 5, 6]))?;
+    assert_eq!(a_reply, [1, 2, 3]);
+    assert_eq!(b_reply, [4, 5, 6]);
+    assert_eq!(a_mesh.links().len(), 1);
+    assert_eq!(b_mesh.links().len(), 1);
+    #[cfg(target_os = "linux")]
+    {
+        let alternate = ClusterHttpClient::new_bound(
+            &a,
+            b.id()?,
+            Role::Worker,
+            endpoint.address,
+            ("127.0.0.2".parse()?, None),
+        )?;
+        let second = alternate.mesh_link().await?;
+        assert_ne!(
+            second.info().remote.local_path.local,
+            link.info().remote.local_path.local
+        );
+        assert_eq!(a_mesh.links().len(), 2);
+        assert_eq!(b_mesh.links().len(), 2);
+        assert_eq!(second.call(7, vec![8]).await?, [8]);
+    }
+    // Established channels are not a way to bypass revocation.
+    endpoint.permitted.store(false, Ordering::Release);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), link.call(7, vec![]))
+            .await?
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let endpoint = Endpoint::start(&b).await?;
+    let mesh = b.mesh()?;
+    let (entered, waiting) = oneshot::channel();
+    let (exited, done) = oneshot::channel();
+    let state = std::sync::Mutex::new(Some((entered, exited)));
+    struct Exit(Option<oneshot::Sender<()>>);
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    let _wait = mesh.register(8, move |_, _| {
+        let channels = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        async move {
+            let (entered, exited) = channels.context("wait called twice")?;
+            let _guard = Exit(Some(exited));
+            let _ = entered.send(());
+            std::future::pending::<Result<Vec<u8>>>().await
+        }
+    })?;
+    let _echo = mesh.register(7, |_, body| async move { Ok(body) })?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let link = client.mesh_link().await?;
+    let call = tokio::spawn({
+        let link = Arc::clone(&link);
+        async move { link.call(8, vec![]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), link.call(7, vec![42])).await??,
+        [42]
+    );
+    call.abort();
+    tokio::time::timeout(Duration::from_secs(5), done).await??;
+    assert!(!link.closed());
+    Ok(())
+}

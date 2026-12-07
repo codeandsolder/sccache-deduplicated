@@ -2,9 +2,8 @@
 //! route admits a connection without a client certificate.
 
 use std::{
-    convert::Infallible,
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -29,11 +28,10 @@ use btls::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
 use tokio_btls::SslStream;
-use tower::ServiceExt as _;
 
 use super::{
     EnrollmentAuthority, EnrollmentRequest, EnrollmentResponse, NetworkPath, PeerId, Role,
@@ -42,6 +40,7 @@ use super::{
 
 mod client;
 mod idle_write;
+mod mesh_upgrade;
 pub use client::{ClusterHttpClient, EnrollmentClient};
 
 pub const PATH_HEADER: &str = "x-sccache-network-path";
@@ -129,6 +128,8 @@ struct ConnectionInfo {
     address: SocketAddr,
 }
 
+type PeerAuthorization = Arc<dyn Fn(AuthenticatedPeer) -> bool + Send + Sync>;
+
 /// A routing tree bound to one TLS listener identity and enrollment policy.
 ///
 /// Only the listener can construct it, so an application cannot bypass
@@ -136,16 +137,14 @@ struct ConnectionInfo {
 #[derive(Clone)]
 pub struct ClusterRouter {
     router: Router,
+    authorize: PeerAuthorization,
     id: PeerId,
     role: Role,
     ca_fingerprint: [u8; 32],
     allow_enrollment: bool,
 }
 
-fn authenticated(
-    router: Router,
-    authorize: impl Fn(AuthenticatedPeer) -> bool + Clone + Send + Sync + 'static,
-) -> Router {
+fn authenticated(router: Router, authorize: PeerAuthorization) -> Router {
     router.layer(middleware::from_fn(
         move |Extension(connection): Extension<ConnectionInfo>,
               mut request: Request,
@@ -202,6 +201,7 @@ fn server_config(credentials: &TlsCredentials, allow_enrollment: bool) -> Result
 /// future handshakes; in-flight streams retain their authenticated identity.
 pub struct ClusterListener {
     config: RwLock<Arc<SslContext>>,
+    mesh: Arc<crate::mesh::Mesh>,
     handshakes: Semaphore,
     id: PeerId,
     role: Role,
@@ -234,6 +234,7 @@ impl ClusterListener {
     fn with_enrollment(credentials: &TlsCredentials, allow_enrollment: bool) -> Result<Self> {
         Ok(Self {
             config: RwLock::new(Arc::new(server_config(credentials, allow_enrollment)?)),
+            mesh: credentials.mesh()?,
             handshakes: Semaphore::new(
                 std::thread::available_parallelism()
                     .map_or(1, std::num::NonZeroUsize::get)
@@ -277,6 +278,13 @@ impl ClusterListener {
         ensure!(self.role == Role::Scheduler, "not a scheduler listener");
         let allow_enrollment = self.allow_enrollment;
         let authorization = Arc::clone(&enrollment);
+        let authorize: PeerAuthorization = Arc::new(move |peer| {
+            authorization
+                .authority
+                .registry()
+                .is_active(peer.id, peer.role)
+                .unwrap_or(false)
+        });
         let renewal = Arc::clone(&enrollment);
         let protected = authenticated(
             Router::new()
@@ -297,13 +305,7 @@ impl ClusterListener {
                     ),
                 )
                 .fallback_service(data),
-            move |peer| {
-                authorization
-                    .authority
-                    .registry()
-                    .is_active(peer.id, peer.role)
-                    .unwrap_or(false)
-            },
+            Arc::clone(&authorize),
         );
         let router = Router::new()
             .route(
@@ -315,7 +317,7 @@ impl ClusterListener {
                 enrollment_route(enrollment, Role::Client, allow_enrollment),
             )
             .fallback_service(protected);
-        Ok(self.bind_router(router))
+        Ok(self.bind_router(router, authorize))
     }
 
     /// Prepare worker application routes. All requests require an authorized
@@ -328,15 +330,20 @@ impl ClusterListener {
         data: Router,
     ) -> Result<ClusterRouter> {
         ensure!(self.role == Role::Worker, "not a worker listener");
-        Ok(self.bind_router(authenticated(
-            Router::new().route(PROBE, probe()).fallback_service(data),
+        let authorize: PeerAuthorization = Arc::new(authorize);
+        Ok(self.bind_router(
+            authenticated(
+                Router::new().route(PROBE, probe()).fallback_service(data),
+                Arc::clone(&authorize),
+            ),
             authorize,
-        )))
+        ))
     }
 
-    const fn bind_router(&self, router: Router) -> ClusterRouter {
+    fn bind_router(&self, router: Router, authorize: PeerAuthorization) -> ClusterRouter {
         ClusterRouter {
             router,
+            authorize,
             id: self.id,
             role: self.role,
             ca_fingerprint: self.ca_fingerprint,
@@ -390,24 +397,17 @@ impl ClusterListener {
             })
             .transpose()?;
         drop(handshake);
-        let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-            let mut request = request.map(Body::new);
-            request
-                .extensions_mut()
-                .insert(ConnectionInfo { peer, address });
-            let future = router.router.clone().oneshot(request);
-            let path_header = path_header.clone();
-            async move {
-                let mut response = match future.await {
-                    Ok(response) => response,
-                    Err(never) => match never {},
-                };
-                if peer.is_some() {
-                    response.headers_mut().insert(PATH_HEADER, path_header);
-                }
-                Ok::<_, Infallible>(response)
-            }
-        });
+        let local_expiry = crate::tls::certificate_expiry(
+            stream
+                .ssl()
+                .certificate()
+                .context("missing local TLS leaf")?
+                .not_after(),
+        )?;
+        let upgrade = Arc::new(Mutex::new(None));
+        let authorize = Arc::clone(&router.authorize);
+        let service =
+            mesh_upgrade::service(router, peer, address, path_header, Arc::clone(&upgrade));
         http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(CONTROL_TIMEOUT)
@@ -416,7 +416,16 @@ impl ClusterListener {
                 TokioIo::new(idle_write::IdleWrite::new(stream, Duration::from_secs(90))),
                 service,
             )
+            .with_upgrades()
             .await?;
+        let upgraded = upgrade
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(upgrade) = upgraded {
+            let peer = peer.context("mesh upgrade has no authenticated peer")?;
+            mesh_upgrade::serve(&self.mesh, upgrade, peer, local_expiry, authorize).await?;
+        }
         Ok(())
     }
 }

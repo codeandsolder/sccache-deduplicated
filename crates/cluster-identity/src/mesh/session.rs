@@ -1,0 +1,334 @@
+use super::{
+    Link, Mesh, Policy, RemotePeer,
+    link::{MAX_CALLS, Queues},
+    wire::{self, Fault, Frame, Hello, MAX_BODY, WireMessage},
+};
+use crate::{NetworkPath, PeerId, Role};
+use anyhow::{Result, ensure};
+use futures::{Sink, Stream, StreamExt as _};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{task::JoinSet, time::Instant};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) type Authorization = Arc<dyn Fn() -> bool + Send + Sync>;
+
+impl Mesh {
+    pub(crate) async fn accept<S, M, E>(
+        self: &Arc<Self>,
+        mut socket: S,
+        peer: PeerId,
+        role: Role,
+        path: NetworkPath,
+        authorized: Authorization,
+    ) -> Result<()>
+    where
+        S: Stream<Item = std::result::Result<M, E>> + Sink<M, Error = E> + Unpin + Send + 'static,
+        M: WireMessage + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let hello = tokio::time::timeout(
+            self.policy.handshake,
+            wire::read::<Hello, _, _, _>(&mut socket),
+        )
+        .await??;
+        ensure!(
+            hello.peer == peer
+                && hello.role == role
+                && hello.peer_path == path
+                && hello.path.valid(),
+            "mesh hello does not match authenticated peer/path"
+        );
+        ensure!(
+            peer != self.local && authorized(),
+            "mesh peer is not authorized"
+        );
+        let local = Hello {
+            peer: self.local,
+            role: self.role,
+            path,
+            peer_path: hello.path,
+            nonce: hello.nonce,
+        };
+        tokio::time::timeout(self.policy.handshake, wire::write(&mut socket, &local)).await??;
+        let remote = RemotePeer {
+            id: peer,
+            role,
+            local_path: path,
+            remote_path: hello.path,
+        };
+        let (candidate, queues) = Link::new(self.local, remote, peer, hello.nonce);
+        let active = self.install(Arc::clone(&candidate))?;
+        if Arc::ptr_eq(&active, &candidate) {
+            run(
+                Arc::downgrade(self),
+                candidate,
+                socket,
+                queues,
+                self.policy,
+                authorized,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn initiate<S, M, E>(
+        self: &Arc<Self>,
+        mut socket: S,
+        remote: RemotePeer,
+        authorized: Authorization,
+    ) -> Result<Arc<Link>>
+    where
+        S: Stream<Item = std::result::Result<M, E>> + Sink<M, Error = E> + Unpin + Send + 'static,
+        M: WireMessage + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        ensure!(
+            remote.id != self.local
+                && remote.local_path.valid()
+                && remote.remote_path.valid()
+                && authorized(),
+            "invalid mesh path or credentials"
+        );
+        let mut nonce = [0; 16];
+        btls::rand::rand_bytes(&mut nonce)?;
+        let hello = Hello {
+            peer: self.local,
+            role: self.role,
+            path: remote.local_path,
+            peer_path: remote.remote_path,
+            nonce,
+        };
+        let answer = tokio::time::timeout(self.policy.handshake, async {
+            wire::write(&mut socket, &hello).await?;
+            wire::read::<Hello, _, _, _>(&mut socket).await
+        })
+        .await??;
+        ensure!(
+            answer.peer == remote.id
+                && answer.role == remote.role
+                && answer.path == remote.remote_path
+                && answer.peer_path == remote.local_path
+                && answer.nonce == nonce,
+            "mesh hello response does not match TLS path"
+        );
+        let (candidate, queues) = Link::new(self.local, remote, self.local, nonce);
+        let active = self.install(Arc::clone(&candidate))?;
+        if Arc::ptr_eq(&active, &candidate) {
+            let mesh = Arc::downgrade(self);
+            let policy = self.policy;
+            tokio::spawn(async move {
+                let _ = run(mesh, candidate, socket, queues, policy, authorized).await;
+            });
+        }
+        Ok(active)
+    }
+}
+
+struct Registration {
+    mesh: Weak<Mesh>,
+    link: Arc<Link>,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.link.close();
+        if let Some(mesh) = self.mesh.upgrade() {
+            mesh.remove(&self.link);
+        }
+    }
+}
+
+async fn run<S, M, E>(
+    mesh: Weak<Mesh>,
+    link: Arc<Link>,
+    socket: S,
+    queues: Queues,
+    policy: Policy,
+    authorized: Authorization,
+) -> Result<()>
+where
+    S: Stream<Item = std::result::Result<M, E>> + Sink<M, Error = E> + Unpin + Send + 'static,
+    M: WireMessage + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let _registration = Registration {
+        mesh: mesh.clone(),
+        link: Arc::clone(&link),
+    };
+    let (writer, reader) = socket.split();
+    tokio::select! {
+        () = link.stop.cancelled() => Ok(()),
+        result = write_loop(writer, queues) => result,
+        result = read_loop(mesh, &link, reader, policy, authorized) => result,
+    }
+}
+
+async fn write_loop<S, M, E>(mut writer: S, (mut data, mut priority): Queues) -> Result<()>
+where
+    S: Sink<M, Error = E> + Unpin,
+    M: WireMessage,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    loop {
+        let frame = tokio::select! { biased; frame = priority.recv() => frame, frame = data.recv() => frame };
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        wire::write(&mut writer, &frame).await?;
+    }
+}
+
+struct Heartbeat {
+    next: u64,
+    pending: Option<(u64, Instant)>,
+    smoothed: Option<Duration>,
+    deviation: Duration,
+}
+impl Heartbeat {
+    const fn new() -> Self {
+        Self {
+            next: 1,
+            pending: None,
+            smoothed: None,
+            deviation: Duration::ZERO,
+        }
+    }
+    fn tick(&mut self, link: &Link, policy: Policy) -> Result<()> {
+        if let Some((_, sent)) = self.pending {
+            let limit = self
+                .smoothed
+                .map_or(policy.handshake, |rtt| {
+                    rtt.saturating_add(self.deviation.saturating_mul(4))
+                })
+                .clamp(policy.heartbeat.saturating_mul(2), policy.response_ceiling);
+            ensure!(sent.elapsed() < limit, "mesh round-trip watchdog expired");
+        } else {
+            let id = self.next;
+            self.next = self.next.wrapping_add(1);
+            link.control
+                .try_send(Frame::Ping(id))
+                .map_err(|_| anyhow::anyhow!("mesh heartbeat queue unavailable"))?;
+            self.pending = Some((id, Instant::now()));
+        }
+        Ok(())
+    }
+    fn pong(&mut self, link: &Link, id: u64) -> Result<()> {
+        let Some((pending, sent)) = self.pending.take() else {
+            anyhow::bail!("unsolicited mesh pong");
+        };
+        ensure!(
+            pending == id,
+            "mesh pong does not match outstanding challenge"
+        );
+        let sample = sent.elapsed();
+        if let Some(prior) = self.smoothed {
+            self.deviation = (self.deviation.saturating_mul(3) + prior.abs_diff(sample)) / 4;
+            self.smoothed = Some((prior.saturating_mul(7) + sample) / 8);
+        } else {
+            self.smoothed = Some(sample);
+            self.deviation = sample / 2;
+        }
+        link.record_rtt(sample);
+        Ok(())
+    }
+}
+
+struct Incoming {
+    calls: HashMap<u64, CancellationToken>,
+    tasks: JoinSet<u64>,
+}
+impl Incoming {
+    fn new() -> Self {
+        Self {
+            calls: HashMap::new(),
+            tasks: JoinSet::new(),
+        }
+    }
+    fn start(
+        &mut self,
+        mesh: &Weak<Mesh>,
+        link: &Arc<Link>,
+        id: u64,
+        method: u16,
+        body: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(
+            !self.calls.contains_key(&id) && body.len() <= MAX_BODY,
+            "invalid mesh RPC request"
+        );
+        if self.calls.len() >= MAX_CALLS {
+            link.out
+                .try_send(Frame::Reply {
+                    id,
+                    reply: Err(Fault::Busy),
+                })
+                .map_err(|_| anyhow::anyhow!("mesh reply queue unavailable"))?;
+            return Ok(());
+        }
+        let handler = mesh.upgrade().and_then(|mesh| mesh.handler(method));
+        let cancel = CancellationToken::new();
+        self.calls.insert(id, cancel.clone());
+        let link = Arc::clone(link);
+        self.tasks.spawn(async move {
+            let operation = async {
+                let reply = match handler {
+                    Some(handler) => match handler(link.remote, body).await {
+                        Ok(bytes) if bytes.len() <= MAX_BODY => Ok(bytes),
+                        Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
+                        Err(error) => {
+                            let mut message = format!("{error:#}");
+                            message.truncate(message.floor_char_boundary(2048));
+                            Err(Fault::Rejected(message))
+                        }
+                    },
+                    None => Err(Fault::Rejected("unknown mesh RPC method".to_owned())),
+                };
+                let _ = link.out.send(Frame::Reply { id, reply }).await;
+            };
+            tokio::select! { () = cancel.cancelled() => {}, () = operation => {} }
+            id
+        });
+        Ok(())
+    }
+}
+
+async fn read_loop<S, M, E>(
+    mesh: Weak<Mesh>,
+    link: &Arc<Link>,
+    mut reader: S,
+    policy: Policy,
+    authorized: Authorization,
+) -> Result<()>
+where
+    S: Stream<Item = std::result::Result<M, E>> + Unpin,
+    M: WireMessage,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let mut heartbeat = Heartbeat::new();
+    let mut ticker = tokio::time::interval(policy.heartbeat);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut incoming = Incoming::new();
+    loop {
+        ensure!(authorized(), "mesh authorization expired or revoked");
+        tokio::select! {
+            _ = ticker.tick() => heartbeat.tick(link, policy)?,
+            done = incoming.tasks.join_next(), if !incoming.tasks.is_empty() => {
+                if let Some(done) = done { incoming.calls.remove(&done?); }
+            }
+            frame = wire::read::<Frame, _, _, _>(&mut reader) => {
+                ensure!(authorized(), "mesh authorization expired or revoked");
+                match frame? {
+                    Frame::Ping(id) => link.control.try_send(Frame::Pong(id)).map_err(|_| anyhow::anyhow!("mesh heartbeat queue unavailable"))?,
+                    Frame::Pong(id) => heartbeat.pong(link, id)?,
+                    Frame::Call { id, method, body } => incoming.start(&mesh, link, id, method, body)?,
+                    Frame::Reply { id, reply } => link.reply(id, reply),
+                    Frame::Cancel(id) => if let Some(cancel) = incoming.calls.get(&id) { cancel.cancel(); },
+                }
+            }
+        }
+    }
+}

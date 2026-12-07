@@ -210,6 +210,13 @@ impl TlsCredentials {
         self.identity.id()
     }
 
+    /// Share the authenticated control plane across transports of this identity.
+    /// # Errors
+    /// Returns an error if identity or trust anchor encoding fails.
+    pub fn mesh(&self) -> Result<std::sync::Arc<crate::mesh::Mesh>> {
+        crate::mesh::Mesh::shared(self)
+    }
+
     /// Whether renewal is due before the supplied horizon.
     #[must_use = "expired credentials must not authenticate new requests"]
     pub fn renewal_due(&self, within: Duration) -> bool {

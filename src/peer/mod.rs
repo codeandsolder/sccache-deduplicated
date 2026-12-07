@@ -4087,9 +4087,9 @@ mod scheduler_tests {
         scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Complete)?;
         let status = scheduler.handle_status()?;
         assert_eq!(status.in_progress, 0);
-        // Completion releases the scheduler assignment, but the worker still
-        // owns the terminal reply until its next drained queue snapshot.
-        assert_eq!(status.available_jobs, status.max_jobs - 1);
+        // Completed results are retained separately from execution credits,
+        // even before another heartbeat confirms the worker's snapshot.
+        assert_eq!(status.available_jobs, status.max_jobs);
         register_test_server(&scheduler, worker, nonce);
         let status = scheduler.handle_status()?;
         assert_eq!(status.available_jobs, status.max_jobs);

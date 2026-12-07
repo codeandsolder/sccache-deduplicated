@@ -1,8 +1,12 @@
 //! Enrollment client that authenticates the scheduler before sending a token.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::SystemTime,
+};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use btls::x509::X509;
 use futures::StreamExt;
@@ -16,7 +20,10 @@ use wreq::tls::{
 };
 
 use super::{CONTROL_LIMIT, CONTROL_TIMEOUT, ENROLL_CLIENT, ENROLL_WORKER, RENEW, codec};
-use crate::{EnrollmentRequest, EnrollmentResponse, Identity, PeerId, Role, TlsCredentials};
+use crate::{
+    EnrollmentRequest, EnrollmentResponse, Identity, NetworkPath, PeerId, Role, TlsCredentials,
+    mesh::{Link, MAX_FRAME, Mesh, PATH, PROTOCOL, RemotePeer},
+};
 
 // A single result batch can have eight independent HTTP/1.1 responses.
 // Retain that batch's connections for subsequent transfers rather than
@@ -28,6 +35,17 @@ const IDLE_CONNECTIONS_PER_ROUTE: usize = 8;
 pub struct ClusterHttpClient {
     client: wreq::Client,
     authority: Authority,
+    mesh: Option<MeshConnector>,
+}
+
+struct MeshConnector {
+    mesh: Arc<Mesh>,
+    peer: PeerId,
+    role: Role,
+    address: SocketAddr,
+    source: Option<IpAddr>,
+    expires: SystemTime,
+    dial: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +119,7 @@ impl ClusterHttpClient {
             .tls_min_version(TlsVersion::TLS_1_3)
             .tls_max_version(TlsVersion::TLS_1_3)
             .http1_only()
+            .tls_info(true)
             .resolve(name, address)
             .no_proxy()
             .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_ROUTE)
@@ -126,7 +145,111 @@ impl ClusterHttpClient {
             let _ = device;
         }
         let client = builder.build()?;
-        Ok(Self { client, authority })
+        let mesh = match trust {
+            Trust::Bootstrap(_) => None,
+            Trust::Member(credentials) => Some(MeshConnector {
+                mesh: credentials.mesh()?,
+                peer: expected,
+                role,
+                address,
+                source: source.map(|(ip, _)| ip),
+                expires: credentials.expires,
+                dial: tokio::sync::Mutex::new(()),
+            }),
+        };
+        Ok(Self {
+            client,
+            authority,
+            mesh,
+        })
+    }
+
+    /// Reuse or establish the authenticated duplex link for this interface pair.
+    /// # Errors
+    /// Returns an error if the route is unreachable or authentication fails.
+    pub async fn mesh_link(&self) -> Result<Arc<Link>> {
+        let connector = self
+            .mesh
+            .as_ref()
+            .context("enrollment transport cannot open mesh links")?;
+        let find = || {
+            connector.mesh.find(
+                connector.peer,
+                connector.role,
+                connector.address.ip(),
+                connector.source,
+            )
+        };
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        let _dial = connector.dial.lock().await;
+        if let Some(link) = find() {
+            return Ok(link);
+        }
+        tokio::time::timeout(
+            connector.mesh.policy.handshake,
+            self.connect_mesh(connector),
+        )
+        .await?
+    }
+
+    async fn connect_mesh(&self, connector: &MeshConnector) -> Result<Arc<Link>> {
+        let uri = Uri::builder()
+            .scheme("wss")
+            .authority(self.authority.clone())
+            .path_and_query(PATH)
+            .build()?;
+        let reply = self
+            .client
+            .websocket(uri)
+            .protocols([PROTOCOL])
+            .max_message_size(MAX_FRAME)
+            .max_frame_size(MAX_FRAME)
+            .write_buffer_size(0)
+            .max_write_buffer_size(MAX_FRAME * 2)
+            .send()
+            .await?;
+        let local = reply
+            .local_addr()
+            .context("missing local mesh socket address")?;
+        let remote = reply
+            .remote_addr()
+            .context("missing remote mesh socket address")?;
+        let peer_path = reply
+            .headers()
+            .get(super::PATH_HEADER)
+            .context("missing authenticated mesh path")?
+            .to_str()?
+            .parse()?;
+        let leaf = reply
+            .extensions()
+            .get::<wreq::tls::TlsInfo>()
+            .and_then(wreq::tls::TlsInfo::peer_certificate)
+            .context("missing mesh peer certificate")?;
+        let leaf = X509::from_der(leaf)?;
+        ensure!(
+            crate::authenticated_peer_role(&leaf)? == (connector.peer, connector.role),
+            "mesh TLS peer mismatch"
+        );
+        let remote_expiry = crate::tls::certificate_expiry(leaf.not_after())?;
+        let local_expiry = connector.expires;
+        connector
+            .mesh
+            .initiate(
+                reply.into_websocket().await?,
+                RemotePeer {
+                    id: connector.peer,
+                    role: connector.role,
+                    local_path: NetworkPath::new(local.ip(), remote.ip()),
+                    remote_path: peer_path,
+                },
+                Arc::new(move || {
+                    let now = SystemTime::now();
+                    now < local_expiry && now < remote_expiry
+                }),
+            )
+            .await
     }
 
     /// Build an HTTPS request from an origin-form RPC path and the pinned authority.

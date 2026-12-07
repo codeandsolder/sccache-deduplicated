@@ -461,3 +461,5 @@ async fn valid_persisted_member_does_not_need_bootstrap_token_or_scheduler() -> 
     assert!(!called.load(Ordering::Relaxed));
     Ok(())
 }
+
+mod mesh;

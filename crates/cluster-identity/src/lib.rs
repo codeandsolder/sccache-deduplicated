@@ -327,6 +327,8 @@ pub fn scheduler_registry(directory: &Path) -> Result<Registry> {
     }
 }
 
+pub mod mesh;
+
 mod http;
 pub use http::{
     AuthenticatedPeer, ClusterHttpClient, ClusterListener, ClusterRouter, EnrollmentClient,
