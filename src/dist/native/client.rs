@@ -89,7 +89,7 @@ use crate::{latency_trace::TraceContext, protocol::NativeBuildSource};
 /// A semantic cache receipt cannot authorize delivery of physical diagnostics.
 /// The compiler planner retries using the exact execution identity instead.
 #[derive(Debug)]
-pub(crate) struct PhysicalDiagnosticsRequired;
+pub struct PhysicalDiagnosticsRequired;
 
 impl std::fmt::Display for PhysicalDiagnosticsRequired {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

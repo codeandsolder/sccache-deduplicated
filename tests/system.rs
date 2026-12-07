@@ -1604,6 +1604,10 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             verify_native_relocated_diagnostics,
         ),
         ("unmapped builtin file names", verify_unmapped_builtin_file),
+        (
+            "serialized compiler source coordinates",
+            verify_native_serialized_coordinates,
+        ),
     ])
 }
 
@@ -2254,5 +2258,44 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
         });
     }
     assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    Ok(())
+}
+
+fn verify_native_serialized_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for (index, name) in ["lto-first", "lto-second", "lto-second"].iter().enumerate() {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("source.c");
+            fs::write(&input, "int f(int x) { return x * 7; }\n")?;
+            let mut command = sccache_command();
+            command
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-O2", "-flto", "-c"])
+                .arg(format!("-fmacro-prefix-map={}/=", cwd.display()))
+                .arg(&input)
+                .args(["-o", "source.o"]);
+            if index == 2 {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            command.assert().success();
+            objects.push(fs::read(cwd.join("source.o"))?);
+            if index == 1 {
+                get_stats(|info| {
+                    assert_eq!(2, info.stats.cache_misses.all());
+                    assert_eq!(0, info.stats.cache_hits.all());
+                });
+            }
+        }
+        // The serialized source filename differs even after debug mapping.
+        // A forced execution in the same source namespace is reproducible.
+        assert_ne!(objects[0], objects[1]);
+        assert_eq!(objects[1], objects[2]);
+    }
     Ok(())
 }

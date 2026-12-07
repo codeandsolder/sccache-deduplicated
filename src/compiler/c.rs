@@ -2386,10 +2386,40 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
+        // Preserve the actual filesystem and option identity when the
+        // compiler can serialize paths that are not ordinary debug markers.
+        // We still realize the requested/default debug maps, and still use
+        // deterministic backend options, but cannot alias these receipts.
+        let exact_source_coordinates = native_identity
+            && (super::canonical_native::serialized_compiler_paths(&parsed_args)
+                || (canonical_native.is_some()
+                    && super::canonical_native::assembly_observes_coordinates(
+                        parsed_args.language,
+                        &preprocessor_output,
+                    )));
+        if exact_source_coordinates {
+            let mut digest = CompilerKeyHasher::audited("c-serialized-source-coordinates");
+            digest.delimiter(b"native-c-physical-source-coordinates-v1");
+            hash_length_prefixed(&mut digest, cwd.as_os_str().as_encoded_bytes());
+            hash_length_prefixed(
+                &mut digest,
+                parsed_args.input.as_os_str().as_encoded_bytes(),
+            );
+            for arguments in [
+                &parsed_args.preprocessor_args,
+                &parsed_args.common_args,
+                &parsed_args.arch_args,
+            ] {
+                hash_arguments(&mut digest, arguments, &[]);
+            }
+            extra_hashes.push(digest.finish());
+        }
+
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let relative = source_observation
-            .as_ref()
-            .is_some_and(|(_, _, absolute)| !absolute);
+        let relative = !exact_source_coordinates
+            && source_observation
+                .as_ref()
+                .is_some_and(|(_, _, absolute)| !absolute);
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let relative = false;
         let analysis = {
@@ -2401,7 +2431,7 @@ where
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source_replay = source_observation.map(|(_, paths, absolute_identity)| {
-            let prefix_maps = if absolute_identity {
+            let prefix_maps = if absolute_identity || exact_source_coordinates {
                 Vec::new()
             } else {
                 let mut maps = NativeSourcePaths::relative_source_maps(
@@ -2453,7 +2483,9 @@ where
             }
             canonical_assembly.as_deref().map_or_else(
                 || {
-                    if debug_compilation_dir.is_some() || native_source {
+                    if exact_source_coordinates {
+                        Cow::Borrowed(preprocessor_output.as_slice())
+                    } else if debug_compilation_dir.is_some() || native_source {
                         Cow::Borrowed(mapped_input.as_ref())
                     } else {
                         NativeSourcePaths::native_line_marker_identity(&mapped_input)

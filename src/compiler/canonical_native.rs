@@ -472,17 +472,14 @@ impl NativeSourcePaths {
         // Explicit assembler file directives may also encode a path with
         // escapes, and command-line recording can record the map flags.
         digest.audit_field("sccache.key.physical_maps");
-        let physical_options_observable = match args.language {
-            Language::Assembler | Language::AssemblerToPreprocess => {
-                assembler_may_observe_map(preprocessed)
-            }
-            _ => inline_assembly_matches(preprocessed, assembler_may_observe_map),
-        } || args.common_args.iter().any(|arg| {
-            let bytes = arg.as_encoded_bytes();
-            bytes.starts_with(b"-frecord-gcc-switches")
-                || bytes.starts_with(b"-grecord-command-line")
-                || bytes.starts_with(b"-frecord-command-line")
-        });
+        let physical_options_observable =
+            assembly_observes_coordinates(args.language, preprocessed)
+                || args.common_args.iter().any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    bytes.starts_with(b"-frecord-gcc-switches")
+                        || bytes.starts_with(b"-grecord-command-line")
+                        || bytes.starts_with(b"-frecord-command-line")
+                });
         for map in &self.maps {
             if physical_options_observable
                 || memchr::memmem::find(preprocessed, map.physical.as_bytes()).is_some()
@@ -622,6 +619,58 @@ fn explicit_debug_coordinates(argument: &str) -> bool {
     ]
     .iter()
     .any(|prefix| argument.starts_with(prefix))
+}
+
+/// Serialized compiler state is more than native code and ordinary debug
+/// information. GCC LTO retains unremapped filenames in its declaration
+/// stream; LLVM IR retains its original source filename. PCH and module
+/// artifacts similarly carry source-manager state. Until their execution
+/// namespace is lowered, the physical coordinates remain real inputs.
+pub(super) fn serialized_compiler_paths(args: &ParsedArguments) -> bool {
+    if args.language.is_c_like_header() || args.language == Language::CxxModule {
+        return true;
+    }
+    let mut lto = false;
+    let mut bitcode = false;
+    for arg in args
+        .preprocessor_args
+        .iter()
+        .chain(&args.common_args)
+        .chain(&args.arch_args)
+    {
+        let bytes = arg.as_encoded_bytes();
+        match bytes {
+            b"-fno-lto" => lto = false,
+            b"-flto" => lto = true,
+            b"-fembed-bitcode=off" => bitcode = false,
+            b"-fembed-bitcode" | b"-fembed-bitcode-marker" => bitcode = true,
+            b"-emit-llvm"
+            | b"-emit-pch"
+            | b"-emit-module"
+            | b"-emit-module-interface"
+            | b"-emit-header-unit" => return true,
+            _ if bytes.starts_with(b"-flto=") => lto = true,
+            _ if bytes.starts_with(b"-fembed-bitcode=") => bitcode = true,
+            _ if bytes.starts_with(b"-fmodule-output")
+                || bytes.starts_with(b"-fmodule-file")
+                || bytes == b"-include-pch" =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    lto || bitcode
+}
+
+/// Explicit assembler file directives can observe remaps independently of
+/// genuine source locations. Preserve the actual remap namespace when a
+/// template may synthesize such a directive.
+pub(super) fn assembly_observes_coordinates(language: Language, bytes: &[u8]) -> bool {
+    match language {
+        Language::Assembler | Language::AssemblerToPreprocess => assembler_may_observe_map(bytes),
+        _ => inline_assembly_matches(bytes, assembler_may_observe_map),
+    }
 }
 
 /// A regular, independent object may be produced at the sandbox's stable

@@ -421,7 +421,7 @@ pub async fn run_action(
             );
             let completed = result
                 .as_ref()
-                .map_or_else(|error| error.is::<PhysicalDiagnosticsRequired>(), |_| true);
+                .map_or_else(anyhow::Error::is::<PhysicalDiagnosticsRequired>, |_| true);
             let request = if completed {
                 TransferRequest::NativeEnd
             } else {
