@@ -44,9 +44,13 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             println!("submission={submission} worker={worker}");
             Ok(0)
         }
-        NodeCommand::Status(config, timeouts) => {
+        NodeCommand::Status {
+            config,
+            maintenance,
+            timeouts,
+        } => {
             sccache::config::configure_timeouts(timeouts.as_deref())?;
-            super::cluster_status_with_config(*config)
+            super::cluster_status_with_config(*config, maintenance)
         }
     }
 }

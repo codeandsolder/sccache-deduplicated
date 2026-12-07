@@ -1361,7 +1361,6 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let fleet = Fleet::start(root, BTreeMap::new())?;
-    let worker_address = fleet.worker_address;
     let cache_url = fleet.cache_url.clone();
     let client = NativeCacheClient::new(
         &cache_url,
@@ -1391,16 +1390,15 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let (root_tree, source_tree) =
         prepare_assembler_trees(&source_dir, &input, include_path, &reference)?;
     let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
-    let manifest = verify_cold_assembler_execution(
+    verify_assembler_maintenance(
+        &fleet,
         &client,
+        root,
         &spec,
         &root_tree,
         &source_tree,
-        worker_address,
         &reference,
     )?;
-    verify_assembler_recipe_identity(&client, &spec, &source_tree, &manifest)?;
-    assert_eq!(fleet.status()?.in_progress, 0);
 
     let inputs = [root_tree, source_tree];
     let policy = NativeBuildPolicy {
@@ -8815,6 +8813,69 @@ fn assembler_fixture_spec(
     })
 }
 
+fn verify_assembler_maintenance(
+    fleet: &Fleet,
+    client: &NativeCacheClient,
+    root: &Path,
+    spec: &ExecutionSpec,
+    root_tree: &sccache::build_runtime::PreparedTree,
+    source_tree: &sccache::build_runtime::PreparedTree,
+    reference: &Path,
+) -> Result<()> {
+    use std::io::Read as _;
+    let config = provisioning_config(root, fleet)?;
+    let status = || -> Result<sccache::dist::SchedulerMaintenanceStatus> {
+        let output = seed::service_command(executable::sccache())
+            .args(["--peer", "cluster-status", "--client-config"])
+            .arg(&config)
+            .arg("--maintenance")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "maintenance status: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let first = client.open_retention()?;
+    let second = client.open_retention()?;
+    let marker = root.join("maintenance-drain");
+    fs::write(&marker, b"test")?;
+    let pending = status()?;
+    assert!(pending.requested && !pending.frozen && !pending.ready);
+    assert_eq!(pending.build_retention_groups, 2);
+    assert!(fleet.status()?.available_jobs > 0);
+
+    let manifest = verify_cold_assembler_execution(
+        client,
+        spec,
+        root_tree,
+        source_tree,
+        fleet.worker_address,
+        reference,
+        first,
+    )?;
+    client.close_retention(second)?;
+    let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
+        anyhow::bail!("expected file output");
+    };
+    let mut retained = Vec::new();
+    client
+        .download_retained(first, *blob)?
+        .read_to_end(&mut retained)?;
+    assert_eq!(retained, fs::read(reference)?);
+    assert!(!status()?.ready);
+    verify_assembler_recipe_identity(client, spec, source_tree, &manifest)?;
+    client.close_retention(first)?;
+    wait_for(|| Ok(status()?.ready.then_some(())))?;
+    assert_eq!(fleet.status()?.available_jobs, 0);
+    assert!(client.open_retention().is_err());
+    fs::remove_file(marker)?;
+    assert!(!status()?.frozen);
+    assert!(fleet.status()?.available_jobs > 0);
+    Ok(())
+}
+
 fn verify_cold_assembler_execution(
     client: &NativeCacheClient,
     spec: &ExecutionSpec,
@@ -8822,6 +8883,7 @@ fn verify_cold_assembler_execution(
     source_tree: &sccache::build_runtime::PreparedTree,
     worker_address: SocketAddr,
     reference: &Path,
+    retention: sccache::build_runtime::wire::Ticket,
 ) -> Result<sccache::build_runtime::ResultManifest> {
     assert_eq!(
         client.admit(
@@ -8876,6 +8938,7 @@ fn verify_cold_assembler_execution(
     };
     client.download_result(ticket, *blob, &mut bytes)?;
     assert_eq!(bytes, fs::read(reference)?);
+    client.retain_result(retention, ticket, manifest.id()?)?;
     client.close(ticket)?;
     Ok(manifest)
 }
@@ -9732,7 +9795,7 @@ fn fixture_scheduler_config(
         server_auth: scheduler::ServerAuth::Token {
             token: WORKER_TOKEN.into(),
         },
-        maintenance_drain_file: None,
+        maintenance_drain_file: Some(root.join("maintenance-drain")),
         dashboard: None,
         native_cache,
     }

@@ -730,6 +730,21 @@ pub struct SchedulerStatusResult {
     pub available_jobs: usize,
 }
 
+/// Authoritative scheduler maintenance state. Only a frozen barrier with
+/// no outstanding capabilities allows a coordinated service replacement.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulerMaintenanceStatus {
+    pub requested: bool,
+    pub frozen: bool,
+    pub ready: bool,
+    pub native_requests: usize,
+    pub assigned_jobs: usize,
+    pub actions_and_admissions: usize,
+    pub build_retention_groups: usize,
+    pub tree_offers: usize,
+}
+
 #[cfg(feature = "dist-server")]
 type ExtResult<T, E> = ::std::result::Result<T, E>;
 
@@ -1057,11 +1072,10 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         &self,
         sender: std::sync::mpsc::SyncSender<()>,
     ) -> ExtResult<(), Error>;
-    // Additive maintenance metadata. Existing scheduler implementations remain
-    // non-draining unless they explicitly opt into a drain source.
-    fn handle_is_draining(&self) -> bool {
-        false
-    }
+    /// Root-managed request for a quiescent maintenance barrier.
+    fn maintenance_drain_file(&self) -> Option<&std::path::Path>;
+    /// Publish the barrier state to placement and dashboard observers.
+    fn set_maintenance_frozen(&self, frozen: bool);
 }
 
 /// An exact worker blob, either resident physical CAS encoding or an

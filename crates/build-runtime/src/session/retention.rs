@@ -69,6 +69,10 @@ impl RetentionGroups {
             .map_err(|_| anyhow!("native retention map poisoned"))
     }
 
+    pub(super) fn count(&self) -> Result<usize> {
+        Ok(self.lock()?.groups.len())
+    }
+
     pub(super) fn reap(&self, now: Instant) -> Result<usize> {
         let expired = {
             let mut state = self.lock()?;

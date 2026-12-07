@@ -89,6 +89,8 @@ struct TestEndpoint {
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
     pause_owner: Arc<OwnerPause>,
+    maintenance: Arc<MaintenanceGate>,
+    maintenance_marker: std::path::PathBuf,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -547,6 +549,44 @@ fn fixture_worker_state(
     ))
 }
 
+fn fixture_enrollment(
+    authority: EnrollmentAuthority,
+    worker: ServerId,
+    replica_id: ServerId,
+) -> Arc<SchedulerEnrollment> {
+    Arc::new(SchedulerEnrollment::new(
+        authority,
+        move |role, id, _, token| match role {
+            Role::Client => token == "client-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
+            Role::Scheduler => false,
+        },
+    ))
+}
+
+fn fixture_worker_listener(
+    worker: &PeerCredentials,
+    scheduler: ServerId,
+    worker_state: &FixtureWorkerState,
+) -> Result<Listener> {
+    let worker_credential = worker.current()?;
+    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+    revocations.update(Vec::new());
+    Listener::bind(
+        "127.0.0.1:0".parse()?,
+        Arc::new(ClusterListener::new(&worker_credential)?),
+        ListenerRole::Worker {
+            scheduler,
+            revocations,
+        },
+        4,
+        fixture_worker_router(worker_state),
+    )
+}
+
 fn with_native_service(
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
@@ -596,19 +636,26 @@ fn with_native_service_timeout(
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
     let sources = Arc::new(Mutex::new(BTreeMap::<ContentId, Vec<BlobSource>>::new()));
+    let maintenance_marker = directory.path().join("maintenance");
+    let maintenance = MaintenanceGate::new(
+        Arc::clone(&sessions),
+        Some(maintenance_marker.clone()),
+        || Ok(0),
+        |_| {},
+    );
     let server = Listener::bind(
         "127.0.0.1:0".parse()?,
         tls,
         ListenerRole::Scheduler(enrollment),
         4,
-        fixture_native_router(
+        maintenance.protect(fixture_native_router(
             &sessions,
             &network,
             &observations,
             &sources,
             &worker_state,
             allocation_timeout,
-        ),
+        )),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -624,19 +671,7 @@ fn with_native_service_timeout(
         let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Worker, || {
             Ok("worker-token".into())
         })?;
-        let worker_credential = worker.current()?;
-        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-        revocations.update(Vec::new());
-        let peer = Listener::bind(
-            "127.0.0.1:0".parse()?,
-            Arc::new(ClusterListener::new(&worker_credential)?),
-            ListenerRole::Worker {
-                scheduler,
-                revocations,
-            },
-            4,
-            fixture_worker_router(&worker_state),
-        )?;
+        let peer = fixture_worker_listener(&worker, scheduler, &worker_state)?;
         let worker_routes = sccache_peer_identity::RouteSet::new(peer.local_addr()?, []);
         *worker_state.route.lock().unwrap() = Some(worker_routes.clone());
         let (stop_peer, stopped_peer) = tokio::sync::oneshot::channel();
@@ -657,14 +692,18 @@ fn with_native_service_timeout(
             reject_schedule: worker_state.reject_schedule,
             pause_schedule: worker_state.pause_schedule,
             pause_owner: worker_state.pause_owner,
+            maintenance: Arc::clone(&maintenance),
+            maintenance_marker,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
+        drop(endpoint);
         let _ = stop_peer.send(());
         peer_handle
             .join()
             .map_err(|_| anyhow::anyhow!("worker peer test listener panicked"))??;
         outcome
     })();
+    drop(maintenance);
     let _ = stop.send(());
     handle
         .join()
@@ -809,6 +848,84 @@ fn fixture_native_router(
         &commit_routes,
         1024 * 1024,
     )
+}
+
+#[test]
+fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_requests()
+-> Result<()> {
+    use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+    with_native_service(|endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let left = client.open_retention()?;
+        let right = client.open_retention()?;
+        let transport = endpoint.transport(&endpoint.client)?;
+        let runtime = crate::http_client::io_runtime()?;
+        let control = |operation: &str, body: Vec<u8>| -> Result<wreq::Response> {
+            Ok(runtime.block_on(
+                transport
+                    .request(
+                        http::Method::POST,
+                        &format!("/api/v5/native/client/{operation}"),
+                    )?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(body)
+                    .timeout(Duration::from_secs(5))
+                    .send(),
+            )?)
+        };
+        // There are no scheduled jobs. Both build owners must nevertheless
+        // prevent the maintenance fence from closing between compiler actions.
+        std::fs::write(&endpoint.maintenance_marker, b"")?;
+        let pending = endpoint.maintenance.status()?;
+        assert!(pending.requested && !pending.ready && !pending.frozen);
+        assert_eq!(pending.build_retention_groups, 2);
+        client.close_retention(left)?;
+        let renewed = control("retain_renew", codec().serialize(&right)?)?;
+        assert_eq!(renewed.status(), StatusCode::OK);
+        let _: LeaseRenewal = codec().deserialize(&runtime.block_on(renewed.bytes())?)?;
+        assert_eq!(endpoint.maintenance.status()?.build_retention_groups, 1);
+
+        // A still-admitted build can start subsequent native work while
+        // maintenance is pending. The fence does not reject its allocations.
+        let reservation = Reservation::open(&client, Duration::from_secs(2))?;
+        let tree = TreeManifest {
+            root: bulk_upload_fixture_metadata(),
+            entries: BTreeMap::new(),
+        };
+        let offer = client.offer_tree(&tree)?;
+        client.commit_tree(offer.ticket)?;
+        client.close_retention(right)?;
+        let pending = endpoint.maintenance.status()?;
+        assert!(!pending.ready);
+        assert_eq!(pending.build_retention_groups, 0);
+        assert_eq!(pending.actions_and_admissions, 1);
+        assert_eq!(pending.tree_offers, 1);
+
+        drop(reservation);
+        assert!(!endpoint.maintenance.status()?.ready);
+        client.close_tree(offer.ticket)?;
+        let ready = endpoint.maintenance.status()?;
+        assert!(ready.requested && ready.frozen && ready.ready);
+        assert_eq!(ready.native_requests, 0);
+        for operation in ["retain_open", "admission_open"] {
+            assert_eq!(
+                control(operation, codec().serialize(&())?)?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(
+            control("tree_offer", codec().serialize(&tree)?)?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        std::fs::remove_file(&endpoint.maintenance_marker)?;
+        // A new request also observes removal without a status poll.
+        let reopened: Ticket = client.open_retention()?;
+        client.close_retention(reopened)?;
+        let running = endpoint.maintenance.status()?;
+        assert!(!running.requested && !running.frozen && !running.ready);
+        Ok(())
+    })
 }
 
 #[test]
