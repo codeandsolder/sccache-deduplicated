@@ -228,7 +228,9 @@ impl LinkCapture {
         }
         plan.extend_inputs(vec![
             mapping.prepare()?,
-            tools.into_native_mapping()?.prepare_with_cache(cache)?,
+            tools
+                .into_native_mapping()?
+                .prepare_with_cache(cache, None)?,
         ])?;
 
         let compiler = plan.spec.command.executable.as_bytes().to_vec();

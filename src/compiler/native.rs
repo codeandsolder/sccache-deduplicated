@@ -87,8 +87,14 @@ impl NativePreparation {
         }
     }
 
-    pub(super) fn toolchain_digests(&self) -> Arc<SourceDigestCache> {
-        self.client.toolchain_digests()
+    pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
+        self.client
+            .toolchain_digests
+            .file_digests(paths, Some(&self.observed))
+    }
+
+    fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+        mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
     }
 
     fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
@@ -973,12 +979,12 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 fn prepare_toolchain(
     packager: super::packaging::DeferredToolchain,
     digests: &SourceDigestCache,
+    native: Option<&NativePreparation>,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
 ) -> Result<(PreparedTree, Option<ContentId>)> {
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
-    let before = digests.catalog_hits();
     let start = Instant::now();
     let super::packaging::SelectedToolchain {
         package,
@@ -1032,16 +1038,15 @@ fn prepare_toolchain(
     }
     let prepared = {
         let _interval = TraceInterval::new(IntervalKind::ToolchainDigestCapture);
-        package.mapping.prepare_with_cache(digests)?
+        if let Some(native) = native {
+            native.prepare_toolchain_mapping(package.mapping)?
+        } else {
+            package.mapping.prepare_with_cache(digests, None)?
+        }
     };
-    let after = digests.catalog_hits();
     debug!(
-        "native toolchain preparation took {:.3}s; verified installation memo: {} files, {} bytes (process totals: {} files, {} bytes)",
-        start.elapsed().as_secs_f64(),
-        after.0.saturating_sub(before.0),
-        after.1.saturating_sub(before.1),
-        after.0,
-        after.1
+        "native toolchain preparation took {:.3}s",
+        start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
     Ok((prepared, additional_identity))
@@ -1514,6 +1519,7 @@ impl CompilerPlan {
             prepare_toolchain(
                 toolchain,
                 toolchain_digests,
+                native,
                 &mut command,
                 inputs.manifest(),
             )?
@@ -2146,6 +2152,8 @@ pub(super) async fn compile(
         }));
         result
     };
+    let (files, bytes) = invocation.observed.catalog_reuse();
+    debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
     let (files, bytes) = invocation.observed.reuse();
     debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
     if let Some(artifact) = stdout_artifact {

@@ -105,7 +105,7 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
             MappedMetadata::Normalize(metadata.modified),
         )?;
         Ok(match cache {
-            Some(cache) => mapping.prepare_with_cache(cache)?,
+            Some(cache) => mapping.prepare_with_cache(cache, None)?,
             None => mapping.prepare()?,
         }
         .id())
@@ -129,6 +129,20 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     assert_eq!(local_cache.catalog_hits(), (1, 8));
     assert_eq!(capture(Some(&cache))?, original);
     assert_eq!(cache.catalog_hits(), (1, 8));
+    let invocation = crate::InvocationDigests::default();
+    let independent = crate::InvocationDigests::default();
+    assert_eq!(
+        local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
+        vec![blob],
+    );
+    assert_eq!(invocation.catalog_reuse(), (1, 8));
+    assert_eq!(
+        local_cache.file_digests(std::slice::from_ref(&tool), Some(&invocation))?,
+        vec![blob],
+    );
+    assert_eq!(invocation.catalog_reuse(), (1, 8));
+    assert_eq!(invocation.reuse(), (1, 8));
+    assert_eq!(independent.catalog_reuse(), (0, 0));
     let (mut file, stat) = open_source(&tool)?;
     assert_eq!(cache.digest(&tool, &file, &stat)?, blob);
     assert_eq!(file.stream_position()?, 0);
@@ -136,7 +150,7 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     fs::write(&tool, b"changed!")?;
     assert!(InstallationCatalog::from_prepared(&prepared).is_err());
     assert_ne!(capture(Some(&local_cache))?, original);
-    assert_eq!(local_cache.catalog_hits(), (1, 8));
+    assert_eq!(local_cache.catalog_hits(), (2, 16));
     assert_ne!(capture(Some(&cache))?, original);
     let (_, changed) = InstallationCatalog::attest(&root, &[decoded], Some(&catalog_path))?;
     assert_eq!(changed.reused_files, 0);
