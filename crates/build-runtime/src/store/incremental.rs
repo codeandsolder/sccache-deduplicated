@@ -1,173 +1,242 @@
-//! Bounded, advisory index over ordinary worker-owned CAS trees.
-//! A candidate can be evicted exactly like any other tree.
+//! One replaceable advisory Rust session per compatible family on this node.
+//! Superseded roots are retired durably; ordinary CAS leases protect readers.
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
-use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    TableDefinition, WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 
-use super::{NativeStore, encoding};
-use crate::{ActionKey, ContentId, TreeEntry, TreeId, TreeLease, TreeManifest};
+use super::{NativeStore, TREE_PACKAGES, encoding};
+use crate::{ContentId, TreeId, TreeLease};
 
 const FAMILIES: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("rust_incremental_families_v1");
-const TREE_FAMILY: TableDefinition<'static, &[u8; 32], &[u8; 32]> =
-    TableDefinition::new("rust_incremental_tree_family_v1");
-// Keep branch alternatives without pinning old snapshots or requiring an
-// unbounded scan of the compiler's history on every miss.
-const CANDIDATES_PER_FAMILY: usize = 8;
-const SKETCH_SIZE: usize = 64;
+    TableDefinition::new("rust_incremental_heads");
+pub(super) const TREE_FAMILIES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
+    MultimapTableDefinition::new("rust_incremental_tree_families");
+const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
+    TableDefinition::new("rust_incremental_retired");
+const GENERATION: TableDefinition<'static, u8, u64> =
+    TableDefinition::new("rust_incremental_generation");
 
-/// Bottom-k sample of actual input contents. This is used only to rank
-/// candidate sessions; rustc independently validates every reused query.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputSketch(Vec<u64>);
-
-impl InputSketch {
-    pub(crate) fn from_trees<'a>(trees: impl IntoIterator<Item = &'a TreeManifest>) -> Self {
-        let mut sample = BTreeSet::new();
-        for entry in trees.into_iter().flat_map(|tree| tree.entries.values()) {
-            if let TreeEntry::File { blob, .. } = entry {
-                let mut bytes = [0; 8];
-                bytes.copy_from_slice(&blob.id.0[..8]);
-                sample.insert(u64::from_le_bytes(bytes));
-                if sample.len() > SKETCH_SIZE {
-                    sample.pop_last();
-                }
-            }
-        }
-        Self(sample.into_iter().collect())
-    }
-
-    fn overlap(&self, other: &Self) -> usize {
-        self.0
-            .iter()
-            .filter(|digest| other.0.binary_search(digest).is_ok())
-            .count()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Candidate {
-    origin: ActionKey,
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Head {
     tree: TreeId,
-    inputs: InputSketch,
+    generation: u64,
 }
 
 pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_table(FAMILIES)?;
-    write.open_table(TREE_FAMILY)?;
-    Ok(())
-}
-
-pub(super) fn forget_tree(write: &WriteTransaction, tree: TreeId) -> Result<()> {
-    let Some(family) = write
-        .open_table(TREE_FAMILY)?
-        .remove(&tree.0)?
-        .map(|value| *value.value())
-    else {
-        return Ok(());
-    };
-    let mut families = write.open_table(FAMILIES)?;
-    let mut candidates: Vec<Candidate> = encoding().deserialize(
-        families
-            .get(&family)?
-            .context("missing incremental candidate family")?
-            .value(),
-    )?;
-    let previous = candidates.len();
-    candidates.retain(|candidate| candidate.tree != tree);
-    ensure!(
-        candidates.len() + 1 == previous,
-        "inconsistent incremental candidate index"
-    );
-    if candidates.is_empty() {
-        families.remove(&family)?;
-    } else {
-        families.insert(&family, encoding().serialize(&candidates)?.as_slice())?;
+    write.open_multimap_table(TREE_FAMILIES)?;
+    write.open_table(RETIRED)?;
+    let mut generations = write.open_table(GENERATION)?;
+    if generations.get(0)?.is_none() {
+        generations.insert(0, 0)?;
     }
     Ok(())
 }
 
+pub(super) fn generation(db: &Database) -> Result<u64> {
+    let read = db.begin_read()?;
+    let table = read.open_table(GENERATION)?;
+    let generation = table
+        .get(0)?
+        .context("missing incremental generation")?
+        .value();
+    Ok(generation)
+}
+
+pub(super) fn has_retired(db: &Database) -> Result<bool> {
+    let read = db.begin_read()?;
+    Ok(read
+        .open_table(RETIRED)?
+        .iter()?
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+pub(super) fn forget_tree(write: &WriteTransaction, tree: TreeId) -> Result<()> {
+    let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
+    let mut families = write.open_table(FAMILIES)?;
+    for family in reverse.remove_all(&tree.0)? {
+        let family = *family?.value();
+        let head: Head = encoding().deserialize(
+            families
+                .get(&family)?
+                .context("missing incremental head")?
+                .value(),
+        )?;
+        ensure!(head.tree == tree, "inconsistent incremental head index");
+        families.remove(&family)?;
+    }
+    write.open_table(RETIRED)?.remove(&tree.0)?;
+    Ok(())
+}
+
+// The check is inside the tree eviction transaction, so a concurrent head
+// publication cannot resurrect a tree between the check and root removal.
+pub(super) fn still_retired(write: &WriteTransaction, tree: TreeId) -> Result<bool> {
+    let mut retired = write.open_table(RETIRED)?;
+    if retired.get(&tree.0)?.is_none() {
+        return Ok(false);
+    }
+    if !write
+        .open_multimap_table(TREE_FAMILIES)?
+        .get(&tree.0)?
+        .is_empty()
+        || !write
+            .open_multimap_table(TREE_PACKAGES)?
+            .get(&tree.0)?
+            .is_empty()
+    {
+        retired.remove(&tree.0)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 impl NativeStore {
-    pub(crate) fn incremental_seed(
-        &self,
-        family: ContentId,
-        origin: ActionKey,
-        inputs: &InputSketch,
-    ) -> Result<Option<TreeLease>> {
-        let candidates = {
-            let read = self.inner.db.begin_read()?;
-            let families = read.open_table(FAMILIES)?;
-            let Some(value) = families.get(&family.0)? else {
-                return Ok(None);
-            };
-            encoding().deserialize::<Vec<Candidate>>(value.value())?
+    pub(crate) fn begin_incremental(&self) -> Result<u64> {
+        self.inner
+            .incremental_generation
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                previous.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| anyhow::anyhow!("incremental generation overflow"))
+    }
+
+    pub(crate) fn incremental_seed(&self, family: ContentId) -> Result<Option<TreeLease>> {
+        let pins = self.inner.lock_pins()?;
+        let read = self.inner.db.begin_read()?;
+        let families = read.open_table(FAMILIES)?;
+        let Some(value) = families.get(&family.0)? else {
+            return Ok(None);
         };
-        // Most recent candidate wins ties. A candidate may have been evicted
-        // since this read: only a subsequently acquired exact tree lease
-        // authorizes consuming its content.
-        let mut ranked = candidates.into_iter().enumerate().collect::<Vec<_>>();
-        ranked.sort_by_cached_key(|(index, candidate)| {
-            std::cmp::Reverse((
-                candidate.origin == origin,
-                candidate.inputs.overlap(inputs),
-                *index,
-            ))
-        });
-        for (_, candidate) in ranked {
-            if let Some(lease) = self.lookup_tree(candidate.tree)? {
-                return Ok(Some(lease));
-            }
-        }
-        Ok(None)
+        let head: Head = encoding().deserialize(value.value())?;
+        // Resolve the current head and acquire its lease in one consistent
+        // index snapshot, before eviction can remove the root.
+        self.lookup_tree_in(head.tree, &read, pins)
     }
 
     pub(crate) fn remember_incremental(
         &self,
         family: ContentId,
-        origin: ActionKey,
-        inputs: InputSketch,
-        tree: &TreeLease,
+        generation: u64,
+        tree: TreeLease,
     ) -> Result<()> {
         ensure!(
             tree.belongs_to(self) && tree.is_indexed(),
-            "incremental candidate requires an indexed local tree"
+            "incremental head requires an indexed local tree"
         );
-        // A snapshot has one owning family. This bounds the index by the
-        // number of live CAS tree roots even if unrelated requests produce
-        // identical snapshots; the payload itself remains freely deduplicated.
         let id = tree.id();
+        let mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
-        forget_tree(&write, id)?;
-        {
+        // A single transaction updates the head and the invalidation list.
+        // The reverse relation permits identical snapshots in several families.
+        let superseded = {
             let mut families = write.open_table(FAMILIES)?;
-            let mut reverse = write.open_table(TREE_FAMILY)?;
-            let mut candidates = families
+            let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
+            let mut retired = write.open_table(RETIRED)?;
+            let current = families
                 .get(&family.0)?
-                .map(|value| encoding().deserialize::<Vec<Candidate>>(value.value()))
-                .transpose()?
-                .unwrap_or_default();
-            if let Some(index) = candidates
-                .iter()
-                .position(|candidate| candidate.origin == origin)
-            {
-                let previous = candidates.remove(index);
-                reverse.remove(&previous.tree.0)?;
+                .map(|value| encoding().deserialize::<Head>(value.value()))
+                .transpose()?;
+            let obsolete = if current.is_some_and(|head| head.generation >= generation) {
+                // An older execution completed after a newer one. Its
+                // private snapshot is not the active head.
+                id
+            } else {
+                let previous = current.map(|head| head.tree);
+                if let Some(previous) = previous {
+                    ensure!(
+                        reverse.remove(&previous.0, &family.0)?,
+                        "missing incremental reverse reference"
+                    );
+                }
+                families.insert(
+                    &family.0,
+                    encoding()
+                        .serialize(&Head {
+                            tree: id,
+                            generation,
+                        })?
+                        .as_slice(),
+                )?;
+                reverse.insert(&id.0, &family.0)?;
+                retired.remove(&id.0)?;
+                previous.unwrap_or(id)
+            };
+            if reverse.get(&obsolete.0)?.is_empty() {
+                retired.insert(&obsolete.0, ())?;
+                Some(obsolete)
+            } else {
+                None
             }
-            if candidates.len() == CANDIDATES_PER_FAMILY {
-                let previous = candidates.remove(0);
-                reverse.remove(&previous.tree.0)?;
+        };
+        {
+            let mut generations = write.open_table(GENERATION)?;
+            let previous = generations
+                .get(0)?
+                .context("missing incremental generation")?
+                .value();
+            if generation > previous {
+                generations.insert(0, generation)?;
             }
-            candidates.push(Candidate {
-                origin,
-                tree: id,
-                inputs,
-            });
-            families.insert(&family.0, encoding().serialize(&candidates)?.as_slice())?;
-            reverse.insert(&id.0, &family.0)?;
         }
         write.commit()?;
+        if superseded.is_some() {
+            self.inner
+                .incremental_retirement_pending
+                .store(true, Ordering::Release);
+        }
+        drop(mutation);
+        drop(tree);
+        if let Some(obsolete) = superseded {
+            // Evict immediately if unleased; otherwise the durable retirement
+            // queue will be retried by maintenance after the final pin drops.
+            let result = self.evict_retired_incremental(obsolete);
+            self.inner.space_wakeup.notify_one();
+            result?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reclaim_retired_incremental(&self, limit: usize) -> Result<()> {
+        if !self
+            .inner
+            .incremental_retirement_pending
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let candidates = {
+            let read = self.inner.db.begin_read()?;
+            let retired = read.open_table(RETIRED)?;
+            let mut candidates = Vec::new();
+            for entry in retired.iter()? {
+                if candidates.len() >= limit {
+                    break;
+                }
+                let (tree, _) = entry?;
+                let id = TreeId(*tree.value());
+                if !self.inner.lock_pins()?.trees.contains_key(&id) {
+                    candidates.push(id);
+                }
+            }
+            candidates
+        };
+        for id in candidates {
+            self.evict_retired_incremental(id)?;
+        }
+        // Serialize clearing the wakeup flag with new retirement publications.
+        let _mutation = self.inner.lock_mutations()?;
+        self.inner
+            .incremental_retirement_pending
+            .store(has_retired(&self.inner.db)?, Ordering::Release);
         Ok(())
     }
 }
@@ -175,7 +244,8 @@ impl NativeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::Path};
+    use crate::{ActionFingerprint, ActionMode, Artifact, BlobRef, Eviction, ResultManifest};
+    use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
     fn snapshot(store: &NativeStore, root: &Path, name: &str) -> Result<TreeLease> {
         fs::write(root.join("query-cache"), name)?;
@@ -183,54 +253,179 @@ mod tests {
     }
 
     #[test]
-    fn branch_candidates_survive_restart_and_follow_cas_eviction() -> Result<()> {
+    fn supersession_reclaims_previous_state_preserving_pins_and_shared_blobs() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("session");
         fs::create_dir(&root)?;
+        fs::write(root.join("shared-object"), b"common work product")?;
         let location = temp.path().join("cas");
         let store = NativeStore::open(&location)?;
         let family = ContentId::of(b"compiler and crate");
-        let other_family = ContentId::of(b"different crate");
+        fs::write(root.join("obsolete-only"), b"obsolete data")?;
         let first = snapshot(&store, &root, "branch-a")?;
-        let second = snapshot(&store, &root, "branch-b")?;
-        let a = ActionKey([1; 32]);
-        let b = ActionKey([2; 32]);
-        let a_inputs = InputSketch(vec![1, 2, 3]);
-        let b_inputs = InputSketch(vec![4, 5, 6]);
-        store.remember_incremental(family, a, a_inputs.clone(), &first)?;
-        store.remember_incremental(family, b, b_inputs, &second)?;
         let first_id = first.id();
+        let first_blob = ContentId::of(b"branch-a");
+        let shared = ContentId::of(b"common work product");
+        // A result independently owns a blob in the superseded snapshot.
+        let exact = store.publish(
+            &ActionFingerprint {
+                schema: "test".into(),
+                components: BTreeMap::new(),
+            },
+            &ResultManifest {
+                outputs: BTreeMap::from([(
+                    "object".into(),
+                    Artifact::File {
+                        blob: BlobRef {
+                            id: first_blob,
+                            size: 8,
+                        },
+                        mode: None,
+                    },
+                )]),
+                stdout: None,
+                stderr: None,
+            },
+            vec![],
+            ActionMode::Reuse,
+        )?;
+        fs::remove_file(root.join("obsolete-only"))?;
+        store.remember_incremental(family, store.begin_incremental()?, first)?;
+        let pinned = store
+            .incremental_seed(family)?
+            .context("missing initial session")?;
+        let second = snapshot(&store, &root, "branch-b")?;
         let second_id = second.id();
-        drop(first);
-        drop(second);
-        drop(store);
-
-        let store = NativeStore::open(&location)?;
-        let seed = store
-            .incremental_seed(family, ActionKey([3; 32]), &a_inputs)?
-            .context("similar branch lost its session")?;
-        assert_eq!(seed.id(), first_id);
-        assert!(
+        store.remember_incremental(family, store.begin_incremental()?, second)?;
+        assert_eq!(
             store
-                .incremental_seed(other_family, a, &a_inputs)?
-                .is_none()
+                .incremental_seed(family)?
+                .context("missing replacement")?
+                .id(),
+            second_id
         );
-        assert_eq!(store.evict_tree(first_id)?, crate::Eviction::Pinned);
-        drop(seed);
+        let mut bytes = Vec::new();
+        pinned.open_blob(first_blob)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"branch-a");
+        store.maintain_space()?;
+        assert!(store.lookup_tree(first_id)?.is_some());
+        drop(pinned);
+        // Retirement survives restart before the deferred pass.
+        drop(store);
+        let store = NativeStore::open(&location)?;
+        store.maintain_space()?;
+        store.collect_garbage(32)?;
+        assert!(store.lookup_tree(first_id)?.is_none());
+        assert_eq!(store.stats()?.blobs, 3);
+        assert!(
+            !store
+                .inner
+                .blob_path(ContentId::of(b"obsolete data"))
+                .exists()
+        );
+        let exact = store
+            .lookup(exact.action)?
+            .context("supersession removed exact result")?;
+        bytes.clear();
+        exact.open_blob(first_blob)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"branch-a");
+        let seed = store
+            .incremental_seed(family)?
+            .context("replacement lost after restart")?;
+        assert_eq!(seed.id(), second_id);
+        bytes.clear();
+        seed.open_blob(shared)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"common work product");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_completion_and_shared_head_do_not_delete_current_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        let store = NativeStore::open(&temp.path().join("cas"))?;
+        let a = ContentId::of(b"family-a");
+        let b = ContentId::of(b"family-b");
+        let first = snapshot(&store, &root, "first")?;
+        let first_id = first.id();
+        store.remember_incremental(a, store.begin_incremental()?, first)?;
+        store.remember_incremental(
+            b,
+            store.begin_incremental()?,
+            store
+                .lookup_tree(first_id)?
+                .context("missing shared head")?,
+        )?;
+        let older = store.begin_incremental()?;
+        let newer = store.begin_incremental()?;
+        let next = snapshot(&store, &root, "next")?;
+        let next_id = next.id();
+        store.remember_incremental(a, newer, next)?;
+        let stale = snapshot(&store, &root, "stale")?;
+        let stale_id = stale.id();
+        store.remember_incremental(a, older, stale)?;
+        assert!(store.lookup_tree(stale_id)?.is_none());
+        assert_eq!(
+            store.incremental_seed(a)?.context("missing new head")?.id(),
+            next_id
+        );
+        assert_eq!(
+            store
+                .incremental_seed(b)?
+                .context("missing shared head")?
+                .id(),
+            first_id
+        );
+        store.remember_incremental(
+            b,
+            store.begin_incremental()?,
+            store.lookup_tree(next_id)?.context("missing next head")?,
+        )?;
+        assert!(store.lookup_tree(first_id)?.is_none());
+        // A retired but pinned snapshot can become current again. The old
+        // invalidation must not remove this newly published head.
+        let pin = store.incremental_seed(a)?.context("missing head")?;
+        let replacement = snapshot(&store, &root, "replacement")?;
+        let replacement_id = replacement.id();
+        store.remember_incremental(a, store.begin_incremental()?, replacement)?;
+        store.remember_incremental(
+            b,
+            store.begin_incremental()?,
+            store
+                .lookup_tree(replacement_id)?
+                .context("missing replacement")?,
+        )?;
+        store.remember_incremental(
+            a,
+            store.begin_incremental()?,
+            store
+                .lookup_tree(next_id)?
+                .context("missing pinned predecessor")?,
+        )?;
+        drop(pin);
+        store.maintain_space()?;
+        assert_eq!(
+            store
+                .incremental_seed(a)?
+                .context("reactivated head was deleted")?
+                .id(),
+            next_id
+        );
+        store.remember_incremental(
+            b,
+            store.begin_incremental()?,
+            store
+                .lookup_tree(next_id)?
+                .context("missing reactivated tree")?,
+        )?;
+        assert!(store.lookup_tree(replacement_id)?.is_none());
         assert!(matches!(
-            store.evict_tree(first_id)?,
-            crate::Eviction::Removed { .. }
+            store.evict_tree(next_id)?,
+            Eviction::Removed { .. }
         ));
-        let fallback = store
-            .incremental_seed(family, a, &a_inputs)?
-            .context("other branch lost")?;
-        assert_eq!(fallback.id(), second_id);
-        drop(fallback);
-        assert!(matches!(
-            store.evict_tree(second_id)?,
-            crate::Eviction::Removed { .. }
-        ));
-        assert!(store.incremental_seed(family, a, &a_inputs)?.is_none());
+        assert!(store.incremental_seed(a)?.is_none());
+        assert!(store.incremental_seed(b)?.is_none());
         Ok(())
     }
 }

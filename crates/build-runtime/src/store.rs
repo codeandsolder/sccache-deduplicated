@@ -801,6 +801,10 @@ struct Inner {
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     space_wakeup: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    incremental_generation: AtomicU64,
+    #[cfg(target_os = "linux")]
+    incremental_retirement_pending: AtomicBool,
     // Releases never acquire the space admission lock, avoiding lock-order
     // inversion with transactional publication and eviction.
     space_released: space::SpaceReleases,
@@ -1573,6 +1577,10 @@ impl NativeStore {
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
+        #[cfg(target_os = "linux")]
+        let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
+        #[cfg(target_os = "linux")]
+        let incremental_retirement_pending = AtomicBool::new(incremental::has_retired(&db)?);
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1591,6 +1599,10 @@ impl NativeStore {
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
+            #[cfg(target_os = "linux")]
+            incremental_generation,
+            #[cfg(target_os = "linux")]
+            incremental_retirement_pending,
             space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
         });
@@ -2963,7 +2975,7 @@ impl<L> Seek for LeasedReader<'_, L> {
 mod duplicate_results;
 mod history;
 #[cfg(target_os = "linux")]
-pub mod incremental;
+mod incremental;
 pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;

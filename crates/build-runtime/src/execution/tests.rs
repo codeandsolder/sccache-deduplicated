@@ -1367,7 +1367,7 @@ fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires Linux Bubblewrap and ldd"]
-async fn incremental_execution_restores_private_branch_sessions() -> Result<()> {
+async fn incremental_execution_restores_private_sessions_and_supersedes_previous() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
     let compiler = br#"#!/bin/sh
@@ -1436,8 +1436,8 @@ printf '%s\n' "$source" > "$state/previous"
     let again = run("a")?;
     assert!(again.incremental_seed_used());
     assert_eq!(
-        again.diagnostics().0.context("missing branch session")?.id,
-        ContentId::of(b"a")
+        again.diagnostics().0.context("missing latest session")?.id,
+        ContentId::of(b"c")
     );
     Ok(())
 }
@@ -1476,6 +1476,23 @@ fn incremental_rustc_root(store: &NativeStore) -> Result<TreeId> {
                 path.strip_prefix("/")?.to_path_buf()
             };
             files.insert(target, path);
+        }
+    }
+    for entry in fs::read_dir(sysroot.join("lib"))? {
+        let path = entry?.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.starts_with("libLLVM") || name.starts_with("librustc_driver-")
+                })
+        {
+            files.insert(
+                PathBuf::from("compiler/lib")
+                    .join(path.file_name().context("missing library basename")?),
+                path,
+            );
         }
     }
     for entry in fs::read_dir(&libdir)? {
@@ -1524,6 +1541,11 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     policy.timeout = Duration::from_secs(120);
     policy.max_result_bytes = 16 * 1024 * 1024;
     spec.command.executable = BuildPath::new(b"/compiler/bin/rustc".to_vec())?;
+    spec.command.cwd = BuildPath::new(b"/out/nested".to_vec())?;
+    // The relocated fixture has no host loader cache.
+    spec.command
+        .environment
+        .insert(b"LD_LIBRARY_PATH".to_vec(), b"/compiler/lib".to_vec());
     spec.command.arguments = [
         crate::RUST_INCREMENTAL_ARGUMENT,
         "--sysroot=/compiler",
@@ -1542,7 +1564,7 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
         fs::write(
             source.join("source.rs"),
             format!(
-                "#![no_std]\\npub fn value() -> u32 {{ {value} }}\\npub fn unchanged() -> u32 {{ 17 }}\\n"
+                "#![no_std]\npub fn value() -> u32 {{ {value} }}\npub fn unchanged() -> u32 {{ 17 }}\n"
             ),
         )?;
         let source_tree = store.capture_tree(&source)?;
@@ -1561,6 +1583,8 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     };
     let cold = run(43)?;
     assert!(!cold.incremental_seed_used());
+    let cold_again = run(43)?;
+    assert!(!cold_again.incremental_seed_used());
     let mut first = run(42)?;
     assert!(!first.incremental_seed_used());
     first
@@ -1568,6 +1592,50 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
         .await?;
     let warm = run(43)?;
     assert!(warm.incremental_seed_used());
+    if warm.successful_result() != cold.successful_result() {
+        use object::{Object, ObjectSection, read::archive::ArchiveFile};
+        let inspect = |result: &CapturedExecution| -> Result<()> {
+            let blob = result
+                .successful_result()
+                .context("missing archive")?
+                .outputs["object"]
+                .test_file_blob();
+            let mut bytes = Vec::new();
+            result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+            let archive = ArchiveFile::parse(bytes.as_slice())?;
+            for member in archive.members() {
+                let member = member?;
+                let data = member.data(bytes.as_slice())?;
+                eprintln!(
+                    "member {:?}: {} {}",
+                    String::from_utf8_lossy(member.name()),
+                    data.len(),
+                    blake3::hash(data).to_hex()
+                );
+                if let Ok(elf) = object::File::parse(data) {
+                    for section in elf.sections() {
+                        let data = section.data()?;
+                        eprintln!(
+                            "  section {:?}: {} {}",
+                            section.name(),
+                            data.len(),
+                            blake3::hash(data).to_hex()
+                        );
+                        if section.name().is_ok_and(|name| name == ".rmeta-link") {
+                            eprintln!("  rmeta-link bytes: {:?}", String::from_utf8_lossy(data));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        eprintln!("cold archive:");
+        inspect(&cold)?;
+        eprintln!("second cold archive:");
+        inspect(&cold_again)?;
+        eprintln!("warm archive:");
+        inspect(&warm)?;
+    }
     assert_eq!(warm.successful_result(), cold.successful_result());
     assert_ne!(warm.successful_result(), first.successful_result());
     Ok(())

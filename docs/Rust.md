@@ -226,16 +226,24 @@ derives a separate incremental family identity from the compiler toolchain,
 platform, realized command environment and stable arguments. Changed source
 and extern contents remain in the exact result identity. Extern paths are
 excluded from the advisory family identity, but binding names and modifiers
-are retained. The worker ranks its own bounded recent branch candidates by
-exact originating action, input-content overlap and recency.
+are retained. A worker keeps one active session per family. Concurrent
+builds have private workspaces; a late completion cannot replace a head
+published by a more recently started build on that worker.
 
 A selected CAS tree is leased, materialized as a private writable directory,
 and bound to the reserved incremental path in the sandbox. The compiler
 validates its own query and work-product cache. Neither this tree nor its
 contents become part of the result manifest. Successful executions may
 retain a new immutable session tree in the same worker CAS after exact
-publication; ordinary tree eviction removes its advisory index entry.
-Retention and seed restoration failures do not replace exact results.
+publication. The replacement and prior-tree invalidation are recorded
+atomically. Superseded roots are immediately evicted unless leased or
+still shared by another family or package; a durable retirement queue
+retries pinned roots on maintenance, including after restart. Normal CAS
+garbage collection reclaims unreferenced blobs without touching shared
+exact results. Ordinary tree eviction removes the corresponding advisory
+head. Reclaimable advisory sessions rank below exact results and ordinary
+input trees under cache pressure. Retention and seed restoration failures do
+not replace exact results.
 There is no shared mutable compiler session or separate payload cache.
 
 Qualification must establish real rustc/Clippy behavior including warm and
