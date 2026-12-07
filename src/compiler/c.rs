@@ -1293,16 +1293,12 @@ where
 
         Ok(Self {
             executable,
-            executable_digest: {
-                if let Some(version) = compiler.version() {
-                    let mut m = CompilerKeyHasher::new();
-                    m.update(digest.as_bytes());
-                    m.update(version.as_bytes());
-                    m.finish()
-                } else {
-                    digest
-                }
-            },
+            executable_digest: compiler.version().map_or(digest, |version| {
+                let mut m = CompilerKeyHasher::new();
+                m.update(digest.as_bytes());
+                m.update(version.as_bytes());
+                m.finish()
+            }),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             script_driver,
             compiler,

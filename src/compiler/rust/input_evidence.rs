@@ -44,14 +44,13 @@ fn extern_fields(externs: &[(String, ExternIdentity)]) -> Vec<(String, ContentId
             let name = label("extern", OsStr::new(&group[0].0));
             group.iter().enumerate().map(move |(index, (_, identity))| {
                 let field = format!("{name}/{index:04x}");
-                let digest = match identity {
-                    ExternIdentity::Selected(id) => *id,
-                    _ => {
-                        let mut digest = CompilerKeyHasher::new();
-                        digest.delimiter(b"rust-name-only-extern-v2");
-                        identity.hash(&mut digest);
-                        digest.finish()
-                    }
+                let digest = if let ExternIdentity::Selected(id) = identity {
+                    *id
+                } else {
+                    let mut digest = CompilerKeyHasher::new();
+                    digest.delimiter(b"rust-name-only-extern-v2");
+                    identity.hash(&mut digest);
+                    digest.finish()
                 };
                 (field, digest)
             })

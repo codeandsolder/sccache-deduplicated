@@ -9412,8 +9412,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             })
             .wait()
             .unwrap();
-        let m = CompilerKeyHasher::new();
-        let empty_digest = m.finish();
+        let empty_digest = ContentId::of(b"");
 
         let mut m = CompilerKeyHasher::new();
         // Version.
@@ -9429,7 +9428,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         ];
         hash_rust_argument_pairs(&mut m, args.len(), args.iter());
         // Source inputs, extern crates, archives and target JSON retain their
-        // group identities even when their digest strings happen to match.
+        // group identities even when their digests happen to match.
         // Ordinary compilation binds the normalized source names as well as
         // their contents. Encode the expected record format independently.
         m.delimiter(b"rust-observable-source-bindings-v2");
