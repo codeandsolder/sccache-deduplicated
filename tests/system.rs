@@ -1899,7 +1899,6 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
             ("S", false, ".section .rodata\n.ascii __FILE__\n"),
             ("S", true, ".section .rodata\n.ascii __FILE__\n"),
         ] {
-            let shares_across_roots = compiler_name != "clang" || extension != "S" || !debug;
             zero_stats();
             let mut objects = Vec::new();
             for (i, name) in ["pkg-first", "pkg-first", "pkg-second", "pkg-third"]
@@ -1947,23 +1946,15 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
                         assert_eq!(1, info.stats.cache_hits.all());
                     });
                 } else if i == 2 {
-                    get_stats(move |info| {
-                        assert_eq!(
-                            if shares_across_roots { 1 } else { 2 },
-                            info.stats.cache_misses.all()
-                        );
-                        assert_eq!(
-                            1 + u64::from(shares_across_roots),
-                            info.stats.cache_hits.all()
-                        );
+                    get_stats(|info| {
+                        assert_eq!(1, info.stats.cache_misses.all());
+                        assert_eq!(2, info.stats.cache_hits.all());
                     });
                 }
             }
             assert_eq!(objects[0], objects[1]);
-            if shares_across_roots {
-                assert_eq!(objects[0], objects[2]);
-                assert_eq!(objects[0], objects[3]);
-            }
+            assert_eq!(objects[0], objects[2]);
+            assert_eq!(objects[0], objects[3]);
         }
     }
     Ok(())
