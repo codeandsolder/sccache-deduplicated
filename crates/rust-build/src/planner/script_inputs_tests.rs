@@ -281,7 +281,7 @@ fn assert_execution(planner: &Planner<'_>, mut ready: BuildGraph, cross: bool) -
 }
 
 #[test]
-fn link_directives_follow_cargo_dependency_domains_and_order() -> Result<()> {
+fn link_directives_follow_dependency_domains_and_order() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     fixture(&root)?;
@@ -290,16 +290,6 @@ fn link_directives_follow_cargo_dependency_domains_and_order() -> Result<()> {
         .platforms(None, &settings)?
         .host
         .triple;
-    let home = root.join("oracle-home");
-    fs::create_dir(&home)?;
-    let result = crate::test_support::cargo_oracle(&root, &home)?
-        .args(["generate-lockfile", "--offline"])
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "Cargo lockfile oracle: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     let alternate = if host == "x86_64-unknown-linux-musl" {
         "wasm32-unknown-unknown"

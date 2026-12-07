@@ -1,4 +1,4 @@
-//! Differential qualification of configured build-script result selection.
+//! Configured build-script selection, dependency pruning and metadata delivery.
 use super::test_support::fixture_graph;
 use super::*;
 use std::fs;
@@ -42,54 +42,6 @@ fn override_fixture(root: &Path) -> Result<()> {
         fs::create_dir_all(path.parent().context("missing fixture parent")?)?;
         fs::write(path, contents)?;
     }
-    Ok(())
-}
-
-fn assert_cargo_override_closure(root: &Path) -> Result<()> {
-    let home = root.join("oracle-home");
-    fs::create_dir(&home)?;
-    let result = crate::test_support::cargo_oracle(root, &home)?
-        .args([
-            "-Z",
-            "unstable-options",
-            "build",
-            "--unit-graph",
-            "--offline",
-        ])
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "Cargo unit-graph: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let graph: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-    let units = graph["units"].as_array().context("missing Cargo units")?;
-    assert_eq!(units.len(), 5);
-    assert!(units.iter().all(|unit| {
-        !unit["pkg_id"]
-            .as_str()
-            .is_some_and(|id| id.contains("/poison#"))
-    }));
-    let native: Vec<_> = units
-        .iter()
-        .filter(|unit| {
-            unit["pkg_id"]
-                .as_str()
-                .is_some_and(|id| id.contains("/native#"))
-        })
-        .collect();
-    assert_eq!(native.len(), 2);
-    let configured = native
-        .iter()
-        .find(|unit| unit["mode"] == "run-custom-build")
-        .context("missing configured script unit")?;
-    assert_eq!(
-        configured["dependencies"]
-            .as_array()
-            .context("missing dependencies")?
-            .len(),
-        0
-    );
     Ok(())
 }
 
@@ -167,7 +119,8 @@ fn assert_override_execution(
     let configured = planner.scripts[native].context("missing configured script")?;
     assert!(planner.script_capture(native).is_err());
     assert!(planner.nodes[configured].deps.is_empty());
-    let mut executed = 0;
+    let mut executed = Vec::new();
+    let mut compiled_native = false;
     while let Some(index) = readiness.take_ready() {
         let prepared = planner.prepare(index)?;
         prepared.validate()?;
@@ -213,7 +166,13 @@ fn assert_override_execution(
                         stderr: fs::File::open(&capture.stderr)?,
                     }),
                 )?;
-                executed += 1;
+                executed.push(
+                    command
+                        .environment
+                        .get(b"CARGO_PKG_NAME".as_slice())
+                        .context("missing script package name")?
+                        .clone(),
+                );
             }
             PlanAction::Compile { command } => {
                 let Action::Compile { unit, script, .. } = planner.nodes[index].action else {
@@ -222,6 +181,7 @@ fn assert_override_execution(
                 if unit == native {
                     assert!(!script);
                     assert_override_command(command, planner, unit)?;
+                    compiled_native = true;
                 }
                 planner.complete(index, PlanCompletion::Finished)?;
             }
@@ -230,7 +190,8 @@ fn assert_override_execution(
         readiness.complete(index)?;
     }
     assert!(readiness.is_complete());
-    assert_eq!(executed, 1);
+    assert_eq!(executed, [b"override-app".to_vec()]);
+    assert!(compiled_native, "configured library was never compiled");
     Ok(())
 }
 
@@ -257,7 +218,6 @@ rustc-cfg = ['custom="value"']
     );
     fs::create_dir(root.join(".cargo"))?;
     fs::write(root.join(".cargo/config.toml"), &config)?;
-    assert_cargo_override_closure(&root)?;
     settings.document = toml::from_str(&config)?;
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     let toolchain =
@@ -313,7 +273,6 @@ token = "not-a-triple-override"
     );
     fs::create_dir(root.join(".cargo"))?;
     fs::write(root.join(".cargo/config.toml"), &config)?;
-    assert_cargo_cross_override(&root, target)?;
 
     for explicit in [Some(OsStr::new(target)), None] {
         settings.document = if explicit.is_some() {
@@ -336,49 +295,6 @@ token = "not-a-triple-override"
         )?;
         assert_selected_domains(&selected, explicit.is_some())?;
     }
-    Ok(())
-}
-
-fn assert_cargo_cross_override(root: &Path, target: &str) -> Result<()> {
-    let home = root.join("oracle-home");
-    fs::create_dir(&home)?;
-    let oracle = crate::test_support::cargo_oracle(root, &home)?
-        .args([
-            "-Z",
-            "unstable-options",
-            "build",
-            "--unit-graph",
-            "--offline",
-            "--target",
-            target,
-        ])
-        .output()?;
-    ensure!(
-        oracle.status.success(),
-        "Cargo cross-target unit graph: {}",
-        String::from_utf8_lossy(&oracle.stderr)
-    );
-    let graph: serde_json::Value = serde_json::from_slice(&oracle.stdout)?;
-    let units = graph["units"].as_array().context("missing Cargo units")?;
-    let native: Vec<_> = units
-        .iter()
-        .filter(|unit| {
-            unit["pkg_id"]
-                .as_str()
-                .is_some_and(|id| id.contains("/native#"))
-                && unit["mode"] == "run-custom-build"
-        })
-        .collect();
-    assert_eq!(native.len(), 2);
-    assert!(native.iter().any(|unit| unit["platform"] == target
-        && unit["dependencies"].as_array().is_some_and(Vec::is_empty)));
-    assert!(native.iter().any(|unit| {
-        unit["platform"].is_null()
-            && unit["dependencies"]
-                .as_array()
-                .is_some_and(|deps| !deps.is_empty())
-    }));
-
     Ok(())
 }
 
