@@ -16,7 +16,12 @@ pub(in crate::dist) struct Reservation<'a> {
 
 impl<'a> Reservation<'a> {
     pub(in crate::dist) fn open(client: &'a NativeCacheClient, timeout: Duration) -> Result<Self> {
-        let ticket = client.control_with_timeout("admission_open", &(), timeout)?;
+        let timeout = client.action_timeout(timeout.min(client.timeout))?;
+        let ticket = crate::http_client::io_runtime()?.block_on(client.action_wait(Box::pin(
+            super::retry_busy(timeout, || {
+                client.control_with_timeout_async("admission_open", &(), timeout)
+            }),
+        )))?;
         Ok(Self {
             client,
             ticket: Some(ticket),

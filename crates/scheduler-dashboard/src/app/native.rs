@@ -894,6 +894,7 @@ fn ServiceStatus(service: NativeService) -> impl IntoView {
         {service.tickets.map(|tickets|view!{
             <div class=styles::stats>
                 <Stat label="Action / tree tickets" value=format!("{} / {}",tickets.action,tickets.tree)/>
+                <Stat label="Admission reservations" value=tickets.admitting.to_string()/>
                 <Stat label="Pending / publishing" value=format!("{} / {}",tickets.pending,tickets.publishing)/>
                 <Stat label="Ready / failed" value=format!("{} / {}",tickets.ready,tickets.failed)/>
                 <Stat label="Expired (not reaped)" value=tickets.expired.to_string()/>

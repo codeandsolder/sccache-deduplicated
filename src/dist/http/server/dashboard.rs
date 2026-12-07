@@ -13,6 +13,7 @@ fn service(status: SessionStatus) -> NativeService {
             registered: tickets.registered,
             action: tickets.action,
             tree: tickets.tree,
+            admitting: tickets.admitting,
             pending: tickets.pending,
             publishing: tickets.publishing,
             ready: tickets.ready,

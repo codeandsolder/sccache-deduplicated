@@ -100,6 +100,7 @@ pub struct TicketStatus {
     pub registered: usize,
     pub action: usize,
     pub tree: usize,
+    pub admitting: usize,
     pub pending: usize,
     pub publishing: usize,
     pub ready: usize,
@@ -160,7 +161,8 @@ impl NativeSessions {
                         Kind::Tree => status.tree += 1,
                     }
                     match session.phase {
-                        Phase::Admitting(_) | Phase::Pending(_) => status.pending += 1,
+                        Phase::Admitting(_) => status.admitting += 1,
+                        Phase::Pending(_) => status.pending += 1,
                         Phase::Publishing(_) => status.publishing += 1,
                         Phase::Ready(_) => status.ready += 1,
                         Phase::Failed => status.failed += 1,

@@ -304,6 +304,7 @@ fn telemetry(phase: u64) -> NativeTelemetry {
                 registered: 3,
                 action: 2,
                 tree: 1,
+                admitting: 0,
                 pending: 1,
                 publishing: 0,
                 ready: 2,
