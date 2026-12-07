@@ -9,7 +9,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use super::{
     ACTIONS, ActionRecord, Attachment, BLOB_LAYOUTS, BLOBS, BlobIndex, NativeStore,
     PENDING_DELETIONS, Publication, Published, RESULT_ACTIONS, RESULTS, ResultLease,
-    ResultSnapshot, StagedBlob, duplicate_results, encoding, history, space::Root,
+    ResultSnapshot, StagedBlob, duplicate_results, encoding, history, space::UsageRoot,
 };
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, BlobRef, ContentId, ResultId, ResultManifest,
@@ -211,13 +211,14 @@ impl<'a> PreparedResult<'a> {
             actions.insert(&self.action.0, encoding().serialize(&record)?.as_slice())?;
             result_actions.insert(&self.result.0, &self.action.0)?;
             if let Some(previous) = &plan.previous {
-                NativeStore::release_result_reference(
+                let (_, retired) = NativeStore::release_result_reference(
                     write,
                     &mut results,
                     &mut result_actions,
                     self.action,
                     previous.result,
                 )?;
+                publication.retired_results.extend(retired);
             }
         }
         drop(result_actions);
@@ -242,7 +243,7 @@ impl<'a> PreparedResult<'a> {
         let lease = pins
             .pin_result(&store.inner, self.action, self.result, &mut prepared)?
             .context("missing prepared result snapshot")?;
-        pins.touch(Root::Action(self.action));
+        pins.touch(UsageRoot::Result(self.result));
         drop(pins);
         Ok(lease)
     }

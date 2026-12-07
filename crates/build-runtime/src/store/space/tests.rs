@@ -67,6 +67,14 @@ fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
         .action)
 }
 
+fn result_usage(store: &NativeStore, action: ActionKey) -> Result<UsageRoot> {
+    let read = store.inner.db.begin_read()?;
+    let actions = read.open_table(ACTIONS)?;
+    let value = actions.get(&action.0)?.context("missing action")?;
+    let record: ActionRecord = encoding().deserialize(value.value())?;
+    Ok(UsageRoot::Result(record.result))
+}
+
 fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<Root>> {
     Ok(store
         .eviction_candidates(count)?
@@ -187,6 +195,228 @@ fn managed_staging_reservations_are_released_and_oversize_rejected() -> Result<(
     Ok(())
 }
 
+fn remote_access(
+    owners: &crate::OwnerLeases,
+    object: &crate::wire::OwnerObject,
+    count: usize,
+) -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, Ticket};
+    for _ in 0..count {
+        let group = Ticket(rand::random());
+        assert!(matches!(
+            owners.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: true,
+                object: object.clone(),
+            })?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert_eq!(
+            owners.handle(OwnerLeaseRequest::Release { group })?,
+            OwnerLeaseReply::Released
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn distributed_reuse_survives_alias_eviction_and_restart() -> Result<()> {
+    use crate::wire::OwnerObject;
+    let temp = tempfile::tempdir()?;
+    let (hot, cold, result) = {
+        let store = NativeStore::open(temp.path())?;
+        let (first, manifest) = crate::owner_test_support::publish(&store, "hot", b"hot")?;
+        let alias = ActionFingerprint {
+            schema: "test".into(),
+            components: BTreeMap::from([("source".into(), ContentId::of(b"alias"))]),
+        };
+        let hot = store
+            .publish(&alias, &manifest, vec![], crate::ActionMode::Reuse)?
+            .action;
+        let result = manifest.id()?;
+        let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+        remote_access(
+            &owners,
+            &OwnerObject::Result {
+                id: result,
+                manifest: Arc::new(manifest),
+            },
+            32,
+        )?;
+        // Both aliases describe the same immutable output, so dropping the
+        // original must not lose the reuse evidence.
+        assert!(matches!(
+            store.evict(first.key()?)?,
+            Eviction::Removed {
+                unreferenced_logical_bytes: 0
+            }
+        ));
+        let cold = publish(&store, "cold")?;
+        // A little local use should not outscore the many genuine remote hits.
+        for _ in 0..4 {
+            drop(store.lookup(cold)?.context("missing cold action")?);
+        }
+        store.checkpoint_usage()?;
+        (hot, cold, result)
+    };
+    let store = NativeStore::open(temp.path())?;
+    let mut limit = policy();
+    limit.max_evictions_per_pass = 1;
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
+        |_| {},
+    )?;
+    assert_eq!(report.evicted_roots, 1);
+    assert!(store.lookup(hot)?.is_some());
+    assert!(store.lookup(cold)?.is_none());
+    store.evict(hot)?;
+    store.checkpoint_usage()?;
+    drop(store);
+    let restored = NativeStore::open(temp.path())?;
+    assert!(
+        !restored
+            .inner
+            .lock_pins()?
+            .usage
+            .contains_key(&UsageRoot::Result(result))
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_remote_tree_reuse_keeps_hot_tree_under_pressure() -> Result<()> {
+    use crate::wire::OwnerObject;
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let metadata = TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        },
+    };
+    let publish_tree = |data: &[u8]| -> Result<(TreeId, TreeManifest)> {
+        let staged = store.stage(data)?;
+        let manifest = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([(
+                TreePath::new(b"file".to_vec())?,
+                TreeEntry::File {
+                    blob: staged.reference(),
+                    metadata,
+                },
+            )]),
+        };
+        let id = store.publish_tree(&manifest, vec![staged])?;
+        Ok((id, manifest))
+    };
+    let (hot, manifest) = publish_tree(b"hot")?;
+    let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+    remote_access(
+        &owners,
+        &OwnerObject::Tree {
+            id: hot,
+            manifest: Arc::new(manifest),
+        },
+        32,
+    )?;
+    let (cold, _) = publish_tree(b"cold")?;
+    for _ in 0..4 {
+        drop(store.lookup_tree(cold)?.context("missing cold tree")?);
+    }
+    let mut limit = policy();
+    limit.max_evictions_per_pass = 1;
+    assert_eq!(
+        store
+            .reclaim(
+                limit,
+                || Ok(forecast(0)),
+                incoming_forecast(0),
+                || Ok(if store.stats()?.trees == 2 { 0 } else { 300 }),
+                |_| {},
+            )?
+            .evicted_roots,
+        1
+    );
+    assert!(store.lookup_tree(hot)?.is_some());
+    assert!(store.lookup_tree(cold)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn remote_usage_counts_distinct_admissions_without_ghost_roots() -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket};
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let (action, manifest) = crate::owner_test_support::publish(&store, "original", b"old")?;
+    let original = manifest.id()?;
+    let object = OwnerObject::Result {
+        id: original,
+        manifest: Arc::new(manifest),
+    };
+    let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+    let group = Ticket(rand::random());
+    let request = OwnerLeaseRequest::Acquire {
+        group,
+        create: true,
+        object: object.clone(),
+    };
+    let before = store.cache_distribution()?.total.touches;
+    for _ in 0..4 {
+        assert!(matches!(
+            owners.handle(request.clone())?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+    }
+    assert!(matches!(
+        owners.handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Renewed(_)
+    ));
+    assert_eq!(store.cache_distribution()?.total.touches, before + 1);
+    // Capacity refusal does not establish reuse.
+    let limited = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 1024)?;
+    assert_eq!(
+        limited.handle(OwnerLeaseRequest::Acquire {
+            group: Ticket(rand::random()),
+            create: true,
+            object: object.clone(),
+        })?,
+        OwnerLeaseReply::Capacity
+    );
+    assert_eq!(store.cache_distribution()?.total.touches, before + 1);
+
+    // Refresh removes the old last indexed result, but the group still
+    // pins its bytes. Another authorized group can acquire those bytes
+    // without recreating a retired usage root.
+    crate::owner_test_support::publish(&store, "original", b"new")?;
+    remote_access(&owners, &object, 2)?;
+    store.checkpoint_usage()?;
+    let current = store
+        .lookup(action.key()?)?
+        .context("missing refreshed action")?;
+    assert_eq!(
+        current.manifest().outputs["obj"].test_file_blob().id,
+        ContentId::of(b"new")
+    );
+    assert!(
+        !store
+            .inner
+            .lock_pins()?
+            .usage
+            .contains_key(&UsageRoot::Result(original))
+    );
+    assert_eq!(
+        owners.handle(OwnerLeaseRequest::Release { group })?,
+        OwnerLeaseReply::Released
+    );
+    store.collect_garbage(32)?;
+    assert_eq!(store.stats()?.results, 1);
+    Ok(())
+}
+
 #[test]
 fn reuse_favors_a_hot_root_over_a_newer_cold_root() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -239,7 +469,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
             .inner
             .lock_pins()?
             .dirty_usage
-            .contains(&Root::Action(key))
+            .contains(&result_usage(&store, key)?)
     );
     store.maintain_space()?;
     assert!(store.inner.lock_pins()?.dirty_usage.is_empty());
@@ -259,8 +489,8 @@ fn usage_checkpoint_preserves_touches_after_its_snapshot() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let key = publish(&store, "data")?;
-    let root = Root::Action(key);
-    let unchanged = Root::Action(publish(&store, "unchanged")?);
+    let root = result_usage(&store, key)?;
+    let unchanged = result_usage(&store, publish(&store, "unchanged")?)?;
     let snapshot = store.inner.lock_pins()?.usage_snapshot();
     let before = store.inner.lock_pins()?.usage[&root];
     drop(store.lookup(key)?.context("missing result")?);
@@ -300,15 +530,10 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
         (hot, cold)
     };
     let store = NativeStore::open(temp.path())?;
+    let hot_usage = result_usage(&store, hot)?;
+    let cold_usage = result_usage(&store, cold)?;
     let usage = store.inner.lock_pins()?;
-    assert!(
-        usage
-            .usage
-            .get(&Root::Action(hot))
-            .context("usage lost")?
-            .hits
-            > 32
-    );
+    assert!(usage.usage.get(&hot_usage).context("usage lost")?.hits > 32);
     drop(usage);
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
@@ -324,13 +549,7 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
     assert!(store.lookup(cold)?.is_none());
     drop(store);
     let restored = NativeStore::open(temp.path())?;
-    assert!(
-        !restored
-            .inner
-            .lock_pins()?
-            .usage
-            .contains_key(&Root::Action(cold))
-    );
+    assert!(!restored.inner.lock_pins()?.usage.contains_key(&cold_usage));
     Ok(())
 }
 
@@ -411,10 +630,11 @@ fn clean_shutdown_checkpoints_unflushed_accesses() -> Result<()> {
         key
     };
     let reopened = NativeStore::open(temp.path())?;
+    let root = result_usage(&reopened, hot)?;
     let pins = reopened.inner.lock_pins()?;
     assert!(
         pins.usage
-            .get(&Root::Action(hot))
+            .get(&root)
             .context("orderly shutdown lost usage")?
             .hits
             >= 7

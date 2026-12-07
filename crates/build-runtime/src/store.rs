@@ -46,7 +46,7 @@ const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("tree_packages_v1");
 const TREES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("trees_v1");
 const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blobs_v1");
-const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v1");
+const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v2");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
 // Filesystem detection is used only by cross-filesystem tests.
@@ -648,8 +648,8 @@ struct Pins {
     blobs: BTreeMap<ContentId, usize>,
     results: BTreeMap<ResultId, Weak<ResultContent>>,
     evicting: Option<space::Root>,
-    usage: BTreeMap<space::Root, space::UsageRecord>,
-    dirty_usage: BTreeSet<space::Root>,
+    usage: BTreeMap<space::UsageRoot, space::UsageRecord>,
+    dirty_usage: BTreeSet<space::UsageRoot>,
     last_usage_checkpoint: Option<Instant>,
 }
 
@@ -705,7 +705,7 @@ impl Pins {
 
 // A single batched transaction serves both periodic checkpoints and orderly
 // shutdown, without holding the shared pin lock across a database write.
-fn persist_usage(db: &Database, records: &[(space::Root, space::UsageRecord)]) -> Result<()> {
+fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord)]) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -873,12 +873,34 @@ struct Publication {
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
     allocations: Vec<(ContentId, Option<u64>)>,
+    retired_results: BTreeSet<ResultId>,
 }
 
 impl Publication {
-    fn commit(self, inner: &Inner, write: WriteTransaction) -> Result<()> {
+    fn commit(mut self, inner: &Inner, write: WriteTransaction) -> Result<()> {
+        // A batch can retire and reattach the same result under another
+        // alias. Discard its history only if the final committed view has
+        // lost the immutable root, not during intermediate mutations.
+        if !self.retired_results.is_empty() {
+            let results = write.open_table(RESULTS)?;
+            let mut usage = write.open_table(USAGE)?;
+            let mut retired = BTreeSet::new();
+            for result in self.retired_results {
+                if results.get(&result.0)?.is_none() {
+                    usage.remove(&space::UsageRoot::Result(result).key())?;
+                    retired.insert(result);
+                }
+            }
+            self.retired_results = retired;
+        }
         inner.sync_publication_directories(&self.directories)?;
         write.commit()?;
+        if !self.retired_results.is_empty() {
+            let mut pins = inner.lock_pins()?;
+            for &result in &self.retired_results {
+                pins.forget_usage(space::UsageRoot::Result(result));
+            }
+        }
         inner.mark_allocations(&self.allocations);
         inner.publications.notify(&self.changed);
         // Only release staging reservations after the live accounting commit.
@@ -892,8 +914,7 @@ impl Publication {
 // this root stops accepting new delivery pins until the claim is released.
 struct EvictionClaim<'a> {
     inner: &'a Inner,
-    root: space::Root,
-    committed: bool,
+    retired_usage: Option<space::UsageRoot>,
     _mutation: MutexGuard<'a, ()>,
 }
 
@@ -901,9 +922,8 @@ impl Drop for EvictionClaim<'_> {
     fn drop(&mut self) {
         match self.inner.lock_pins() {
             Ok(mut pins) => {
-                if self.committed {
-                    pins.usage.remove(&self.root);
-                    pins.dirty_usage.remove(&self.root);
+                if let Some(root) = self.retired_usage {
+                    pins.forget_usage(root);
                 }
                 pins.evicting = None;
             }
@@ -950,8 +970,7 @@ impl Inner {
         drop(pins);
         Ok(Some(EvictionClaim {
             inner: self,
-            root,
-            committed: false,
+            retired_usage: None,
             _mutation: mutation,
         }))
     }
@@ -1331,7 +1350,7 @@ impl NativeStore {
         let read = db.begin_read()?;
         for entry in read.open_table(USAGE)?.iter()? {
             let (key, value) = entry?;
-            let root = space::Root::from_key(*key.value())?;
+            let root = space::UsageRoot::from_key(*key.value())?;
             let record: space::UsageRecord = encoding().deserialize(value.value())?;
             pins.usage.insert(root, record);
         }
@@ -1415,6 +1434,9 @@ impl NativeStore {
         write.open_multimap_table(TREE_PACKAGES)?;
         write.open_multimap_table(BLOB_PACKAGES)?;
         write.open_table(BLOBS)?;
+        // The old action-key counters cannot represent alias-independent
+        // result reuse. Discard only those advisory counters, never payloads.
+        write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
@@ -1920,7 +1942,7 @@ impl NativeStore {
         }
         self.inner
             .lock_pins()?
-            .touch(space::Root::Action(published.action));
+            .touch(space::UsageRoot::Result(published.result));
         Ok(published)
     }
 
@@ -2234,7 +2256,7 @@ impl NativeStore {
             if !self.blobs_present(lease.blobs())? {
                 return Ok(None);
             }
-            self.inner.lock_pins()?.touch(space::Root::Action(action));
+            self.record_indexed_usage(space::UsageRoot::Result(lease.content.id))?;
             return Ok(Some(lease));
         }
     }
@@ -2345,7 +2367,7 @@ impl NativeStore {
             return Ok(Eviction::Pinned);
         };
         let write = self.inner.db.begin_write()?;
-        let unreferenced_logical_bytes;
+        let (unreferenced_logical_bytes, retired_result);
         {
             let mut actions = write.open_table(ACTIONS)?;
             let mut results = write.open_table(RESULTS)?;
@@ -2375,7 +2397,7 @@ impl NativeStore {
             } else {
                 duplicate_results::forget(&write, action)?;
             }
-            unreferenced_logical_bytes = Self::release_result_reference(
+            (unreferenced_logical_bytes, retired_result) = Self::release_result_reference(
                 &write,
                 &mut results,
                 &mut result_actions,
@@ -2383,14 +2405,15 @@ impl NativeStore {
                 record.result,
             )?;
         }
-        // Remove the matching usage record in the same transaction.
-        write
-            .open_table(USAGE)?
-            .remove(&space::Root::Action(action).key())?;
+        if let Some(result) = retired_result {
+            write
+                .open_table(USAGE)?
+                .remove(&space::UsageRoot::Result(result).key())?;
+        }
         // Durable deletion intent precedes physical deletion. The collector
         // can batch work and retry failures without scanning the live store.
         write.commit()?;
-        claim.committed = true;
+        claim.retired_usage = retired_result.map(space::UsageRoot::Result);
         drop(claim);
         Ok(Eviction::Removed {
             unreferenced_logical_bytes,
@@ -2403,19 +2426,22 @@ impl NativeStore {
         aliases: &mut redb::MultimapTable<'_, &[u8; 32], &[u8; 32]>,
         action: ActionKey,
         result: ResultId,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<ResultId>)> {
         ensure!(
             aliases.remove(&result.0, &action.0)?,
             "missing result reverse reference"
         );
         if aliases.get(&result.0)?.next().transpose()?.is_some() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let manifest = results
             .remove(&result.0)?
             .context("missing indexed result")?;
         let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
-        Self::detach_blobs(write, &result.0, manifest.blobs()?)
+        Ok((
+            Self::detach_blobs(write, &result.0, manifest.blobs()?)?,
+            Some(result),
+        ))
     }
 
     fn detach_blobs(

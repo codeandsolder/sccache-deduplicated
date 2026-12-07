@@ -326,7 +326,7 @@ impl OwnerLeases {
             expirations.insert((expires, ticket));
             *bytes += charge;
             drop(state);
-            return Ok(OwnerLeaseReply::Acquired(self.renewal()));
+            return Ok(self.acquired(id));
         }
         let Some(group) = groups
             .get_mut(&ticket)
@@ -365,7 +365,17 @@ impl OwnerLeases {
         *bytes += charge;
         State::touch(expirations, ticket, group, deadline);
         drop(state);
-        Ok(OwnerLeaseReply::Acquired(self.renewal()))
+        Ok(self.acquired(id))
+    }
+
+    fn acquired(&self, id: OwnerObjectId) -> OwnerLeaseReply {
+        // Scoring is advisory. Do not lose an already committed lease if a
+        // cache usage observation fails, and never hold the registry lock
+        // across an index lookup.
+        if let Err(error) = self.store.record_owner_usage(id) {
+            log::warn!("could not record native owner reuse: {error:#}");
+        }
+        OwnerLeaseReply::Acquired(self.renewal())
     }
 }
 
