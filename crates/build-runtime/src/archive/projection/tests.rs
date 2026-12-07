@@ -600,3 +600,100 @@ mod owners {
         Ok(())
     }
 }
+
+#[test]
+fn large_symbol_name_stream_is_an_original_range() -> Result<()> {
+    let mut metadata = b"rust\0\0\0\x0c".to_vec();
+    metadata.resize(40, 0);
+    metadata.extend_from_slice(b"compiler-only bytes");
+    let wrapper = wrapper(true, false, &metadata, 12);
+    let projected_wrapper = elf::project(&wrapper).context("expected projected wrapper")?;
+    let objects = [b"first code".as_slice(), b"second code"];
+    let names = (0..4096)
+        .map(|index| {
+            format!("_RNv_{index:04}_{}", "long_mangled_rust_symbol_".repeat(7)).into_bytes()
+        })
+        .collect::<Vec<_>>();
+    let symbols = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_slice(), 1 + index % 2))
+        .collect::<Vec<_>>();
+    let members = |wrapper: &[u8]| {
+        [
+            (b"lib.rmeta".as_slice(), Cow::Owned(wrapper.to_vec())),
+            (b"first.o".as_slice(), Cow::Borrowed(objects[0])),
+            (b"second.o".as_slice(), Cow::Borrowed(objects[1])),
+        ]
+    };
+    let source = write_gnu_archive(&members(&wrapper), Some(&symbols))?;
+    let expected = write_gnu_archive(&members(&projected_wrapper), Some(&symbols))?;
+    let recipe = derive(&source)?;
+    let names_len = symbols
+        .iter()
+        .map(|(name, _)| name.len() + 1)
+        .sum::<usize>();
+    let names_offset = u64::try_from(68 + 4 * (symbols.len() + 1))?;
+    let range_length = u64::try_from(names_len)?;
+    assert!(recipe.segments.iter().any(|segment| matches!(
+        segment, Segment::Original { offset, length } if
+            *offset == names_offset && *length == range_length
+    )));
+    let encoded = bincode::serialize(&recipe)?;
+    eprintln!(
+        "symbol names: {names_len} bytes, entire recipe: {} bytes",
+        encoded.len()
+    );
+    assert!(encoded.len() < names_len / 8, "symbol names were copied");
+    let mut actual = Vec::new();
+    recipe.materialize(recipe.original(), &mut Cursor::new(&source), &mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn gnu64_symbol_names_reuse_original_range_after_index_narrowing() -> Result<()> {
+    // A valid small GNU64 archive need not keep its original 64-bit index
+    // width. Keep duplicate symbol names, recompute offsets, and ignore
+    // extra padding inside the original index body.
+    let metadata = b"rust\0\0\0\x0c\0\0\0\0";
+    let mut payload = metadata.to_vec();
+    payload.resize(40, 0);
+    let original_wrapper = wrapper(true, false, &payload, 12);
+    let members = [
+        (b"lib.rmeta".as_slice(), Cow::Owned(original_wrapper)),
+        (b"one.o".as_slice(), Cow::Borrowed(b"one".as_slice())),
+        (b"two.o".as_slice(), Cow::Borrowed(b"two".as_slice())),
+    ];
+    let symbols = [
+        (b"same".as_slice(), 1),
+        (b"same".as_slice(), 2),
+        (b"odd".as_slice(), 2),
+    ];
+    let narrow = write_gnu_archive(&members, Some(&symbols))?;
+    let old_len: usize = std::str::from_utf8(&narrow[56..66])?.trim_ascii().parse()?;
+    let old = &narrow[68..68 + old_len];
+    let count = usize::try_from(u32::from_be_bytes(old[..4].try_into()?))?;
+    let words = count + 1;
+    let extra_padding = 2;
+    let delta = u64::try_from(4 * words + extra_padding)?;
+    let mut index = u64::try_from(count)?.to_be_bytes().to_vec();
+    for offset in old[4..words * 4].as_chunks::<4>().0 {
+        index.extend_from_slice(&(u64::from(u32::from_be_bytes(*offset)) + delta).to_be_bytes());
+    }
+    index.extend_from_slice(&old[words * 4..]);
+    index.extend_from_slice(&[0; 2]);
+    let mut wide = object::archive::MAGIC.to_vec();
+    super::super::append_gnu_record(&mut wide, b"/SYM64/", &index, true)?;
+    wide.extend_from_slice(&narrow[68 + old_len + old_len % 2..]);
+    let expected = derive(&narrow)?;
+    let actual = derive(&wide)?;
+    assert_eq!(actual.projected(), expected.projected());
+    let name_offset = u64::try_from(68 + 8 * words)?;
+    let name_len = u64::try_from(old_len - 4 * words)?;
+    assert!(actual.segments.iter().any(|segment| matches!(
+        segment, Segment::Original { offset, length } if *offset == name_offset && *length == name_len
+    )));
+    actual.materialize(actual.original(), &mut Cursor::new(&wide), &mut io::sink())?;
+    Ok(())
+}

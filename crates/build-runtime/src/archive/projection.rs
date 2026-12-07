@@ -4,7 +4,7 @@
 //! excluded metadata wrapper need synthesized bytes. The exact frontend blob
 //! remains the authority for Rust metadata and is never modified.
 
-use super::{parse_gnu_archive, serialize_gnu_archive};
+use super::{parse_gnu_archive, serialize_gnu_archive, write_symbol_names};
 use crate::{BlobRef, ContentId};
 use anyhow::{Context, Result, ensure};
 use object::read::{ReadCache, ReadRef, archive::ArchiveMember};
@@ -194,6 +194,45 @@ fn member_range(member: &ArchiveMember<'_>) -> Result<(u64, Segment)> {
     Ok((start, Segment::Original { offset, length }))
 }
 
+/// GNU stores the symbol-name stream in the first special archive member,
+/// after the count and member-offset words. Reuse its exact bytes when
+/// canonical serialization emits that same ordered stream. Ignore original
+/// trailing padding; the serializer owns the new index width and padding.
+fn original_symbol_names<'a, R: ReadRef<'a>>(
+    data: R,
+    symbols: &[(&[u8], usize)],
+    name_bytes: usize,
+) -> Option<Segment> {
+    let mut offset = 8;
+    let header = data.read::<object::archive::Header>(&mut offset).ok()?;
+    let word = match header.name.trim_ascii() {
+        b"/" => 4_usize,
+        b"/SYM64/" => 8,
+        _ => return None,
+    };
+    let length: u64 = std::str::from_utf8(&header.size)
+        .ok()?
+        .trim_ascii()
+        .parse()
+        .ok()?;
+    let offsets = word.checked_mul(symbols.len().checked_add(1)?)?;
+    // Use the entire table slice already cached by the archive parser, not
+    // a second overlapping read of a potentially multi-megabyte string table.
+    let index = data.read_bytes_at(offset, length).ok()?;
+    let names = index.get(offsets..offsets.checked_add(name_bytes)?)?;
+    let mut remaining = names;
+    for (name, _) in symbols {
+        remaining = remaining.strip_prefix(*name)?.strip_prefix(&[0])?;
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+    Some(Segment::Original {
+        offset: offset.checked_add(u64::try_from(offsets).ok()?)?,
+        length: u64::try_from(name_bytes).ok()?,
+    })
+}
+
 fn projection_recipe(source: &mut (impl Read + Seek)) -> Result<Option<RecipeWriter>> {
     let cache = ReadCache::new(source);
     if (&cache)
@@ -239,6 +278,16 @@ fn projection_recipe(source: &mut (impl Read + Seek)) -> Result<Option<RecipeWri
         archive.symbols.as_deref(),
         Segment::len,
         RecipeWriter::append_member,
+        |output, symbols, name_bytes| {
+            if name_bytes == 0 {
+                return Ok(());
+            }
+            if let Some(range) = original_symbol_names(&cache, symbols, name_bytes) {
+                output.append_member(&range)
+            } else {
+                write_symbol_names(output, symbols)
+            }
+        },
     )?;
     Ok(Some(recipe))
 }
