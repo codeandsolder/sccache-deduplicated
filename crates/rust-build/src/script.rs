@@ -4,7 +4,8 @@ use crate::TargetKind;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::File,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
@@ -41,10 +42,10 @@ impl ScriptOutput {
     /// # Errors
     /// Unreadable output or malformed directives.
     pub fn read(path: &Path) -> Result<Self> {
-        Self::parse(
-            &fs::read(path)
-                .with_context(|| format!("read build script output {}", path.display()))?,
-        )
+        let file = File::open(path)
+            .with_context(|| format!("open build script output {}", path.display()))?;
+        Self::parse_reader(BufReader::new(file))
+            .with_context(|| format!("read build script output {}", path.display()))
     }
 
     /// Parse ordered build-script directives and dependency metadata.
@@ -52,8 +53,18 @@ impl ScriptOutput {
     /// # Errors
     /// Invalid recognized directive syntax or values.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_reader(bytes)
+    }
+
+    fn parse_reader(mut reader: impl BufRead) -> Result<Self> {
         let mut output = Self::default();
-        for line in bytes.split(|b| *b == b'\n') {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let (line, modern) = if let Some(line) = line.strip_prefix(b"cargo::") {
                 (line, true)
@@ -62,96 +73,117 @@ impl ScriptOutput {
             } else {
                 continue;
             };
-            let line = std::str::from_utf8(line).context("invalid UTF-8 build script directive")?;
-            let (key, value) = line
-                .split_once('=')
-                .context("build script directive lacks '='")?;
-            match key {
-                "rustc-env" | "metadata" => {
-                    let (name, value) = value
-                        .split_once('=')
-                        .context("build script key/value directive lacks '='")?;
-                    ensure!(
-                        !name.is_empty() && !name.contains('\0'),
-                        "invalid build script variable"
-                    );
-                    if key == "rustc-env" {
-                        output.env.insert(name.into(), value.into());
-                    } else {
-                        output.metadata.insert(name.into(), value.into());
-                    }
-                }
-                "rustc-cfg" => output.cfg.push(value.into()),
-                "rustc-check-cfg" => output.check_cfg.push(value.into()),
-                "rustc-link-search" => output.links.push(LinkDirective::Search(value.into())),
-                "rustc-link-lib" => output.links.push(LinkDirective::Library(value.into())),
-                "rustc-link-arg" => output
-                    .links
-                    .push(LinkDirective::Argument(LinkScope::All, value.into())),
-                "rustc-link-arg-bin" => {
-                    let (name, arg) = value
-                        .split_once('=')
-                        .context("missing link argument for binary")?;
-                    output.links.push(LinkDirective::Argument(
-                        LinkScope::Binary(name.into()),
-                        arg.into(),
-                    ));
-                }
-                "rustc-link-arg-bins" => output.links.push(LinkDirective::Argument(
-                    LinkScope::Kind(TargetKind::Binary),
-                    value.into(),
-                )),
-                "rustc-link-arg-tests" => output.links.push(LinkDirective::Argument(
-                    LinkScope::Kind(TargetKind::Test),
-                    value.into(),
-                )),
-                "rustc-link-arg-examples" => output.links.push(LinkDirective::Argument(
-                    LinkScope::Kind(TargetKind::Example),
-                    value.into(),
-                )),
-                "rustc-link-arg-benches" => output.links.push(LinkDirective::Argument(
-                    LinkScope::Kind(TargetKind::Bench),
-                    value.into(),
-                )),
-                "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => output
-                    .links
-                    .push(LinkDirective::Argument(LinkScope::Cdylib, value.into())),
-                "rustc-flags" => {
-                    let mut flags = value.split_whitespace();
-                    while let Some(flag) = flags.next() {
-                        let (key, value) = if flag == "-l" || flag == "-L" {
-                            (flag, flags.next().context("missing rustc-flags value")?)
-                        } else {
-                            ensure!(
-                                flag.len() > 2 && flag.is_char_boundary(2),
-                                "invalid rustc-flags"
-                            );
-                            flag.split_at(2)
-                        };
-                        match key {
-                            "-l" => output.links.push(LinkDirective::Library(value.into())),
-                            "-L" => output.links.push(LinkDirective::Search(value.into())),
-                            _ => bail!("unsupported rustc-flags option {key}"),
-                        }
-                    }
-                }
-                "warning" => output.warnings.push(value.into()),
-                "error" => bail!("build script: {value}"),
-                "rerun-if-changed" => output.tracked_paths.push(PathBuf::from(value)),
-                "rerun-if-env-changed" => output.tracked_env.push(value.into()),
-                _ if !modern => {
-                    output.metadata.insert(key.into(), value.into());
-                }
-                _ => bail!("unknown build script directive {key}"),
-            }
+            output.directive(line, modern)?;
         }
         Ok(output)
+    }
+
+    fn directive(&mut self, line: &[u8], modern: bool) -> Result<()> {
+        let line = std::str::from_utf8(line).context("invalid UTF-8 build script directive")?;
+        let (key, value) = line
+            .split_once('=')
+            .context("build script directive lacks '='")?;
+        match key {
+            "rustc-env" | "metadata" => {
+                let (name, value) = value
+                    .split_once('=')
+                    .context("build script key/value directive lacks '='")?;
+                ensure!(
+                    !name.is_empty() && !name.contains('\0'),
+                    "invalid build script variable"
+                );
+                if key == "rustc-env" {
+                    self.env.insert(name.into(), value.into());
+                } else {
+                    self.metadata.insert(name.into(), value.into());
+                }
+            }
+            "rustc-cfg" => self.cfg.push(value.into()),
+            "rustc-check-cfg" => self.check_cfg.push(value.into()),
+            "rustc-link-search" => self.links.push(LinkDirective::Search(value.into())),
+            "rustc-link-lib" => self.links.push(LinkDirective::Library(value.into())),
+            "rustc-link-arg" => self
+                .links
+                .push(LinkDirective::Argument(LinkScope::All, value.into())),
+            "rustc-link-arg-bin" => {
+                let (name, arg) = value
+                    .split_once('=')
+                    .context("missing link argument for binary")?;
+                self.links.push(LinkDirective::Argument(
+                    LinkScope::Binary(name.into()),
+                    arg.into(),
+                ));
+            }
+            "rustc-link-arg-bins" => self.links.push(LinkDirective::Argument(
+                LinkScope::Kind(TargetKind::Binary),
+                value.into(),
+            )),
+            "rustc-link-arg-tests" => self.links.push(LinkDirective::Argument(
+                LinkScope::Kind(TargetKind::Test),
+                value.into(),
+            )),
+            "rustc-link-arg-examples" => self.links.push(LinkDirective::Argument(
+                LinkScope::Kind(TargetKind::Example),
+                value.into(),
+            )),
+            "rustc-link-arg-benches" => self.links.push(LinkDirective::Argument(
+                LinkScope::Kind(TargetKind::Bench),
+                value.into(),
+            )),
+            "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => self
+                .links
+                .push(LinkDirective::Argument(LinkScope::Cdylib, value.into())),
+            "rustc-flags" => {
+                let mut flags = value.split_whitespace();
+                while let Some(flag) = flags.next() {
+                    let (key, value) = if flag == "-l" || flag == "-L" {
+                        (flag, flags.next().context("missing rustc-flags value")?)
+                    } else {
+                        ensure!(
+                            flag.len() > 2 && flag.is_char_boundary(2),
+                            "invalid rustc-flags"
+                        );
+                        flag.split_at(2)
+                    };
+                    match key {
+                        "-l" => self.links.push(LinkDirective::Library(value.into())),
+                        "-L" => self.links.push(LinkDirective::Search(value.into())),
+                        _ => bail!("unsupported rustc-flags option {key}"),
+                    }
+                }
+            }
+            "warning" => self.warnings.push(value.into()),
+            "error" => bail!("build script: {value}"),
+            "rerun-if-changed" => self.tracked_paths.push(PathBuf::from(value)),
+            "rerun-if-env-changed" => self.tracked_env.push(value.into()),
+            _ if !modern => {
+                self.metadata.insert(key.into(), value.into());
+            }
+            _ => bail!("unknown build script directive {key}"),
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_reader_handles_partial_lines_and_non_utf8_logs() -> Result<()> {
+        let bytes = b"\xff ordinary\r\ncargo::rustc-env=TOKEN=a=b\r\ncargo:root=/some/path\ncargo::rustc-link-lib=foo\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-lib=bar";
+        for capacity in 1..=16 {
+            let result =
+                ScriptOutput::parse_reader(BufReader::with_capacity(capacity, bytes.as_slice()))?;
+            assert_eq!(result.env["TOKEN"], "a=b");
+            assert_eq!(result.metadata["root"], "/some/path");
+            assert!(
+                matches!(result.links.as_slice(), [LinkDirective::Library(a), LinkDirective::Search(b), LinkDirective::Library(c)] if a == "foo" && b == "native=/a" && c == "bar")
+            );
+        }
+        assert!(ScriptOutput::parse(b"cargo::rustc-env=TOKEN=\xff").is_err());
+        Ok(())
+    }
+
     #[test]
     fn directives_keep_link_order_and_metadata() -> Result<()> {
         let output = ScriptOutput::parse(b"ordinary output\ncargo:root=/some/path\ncargo::metadata=token=a=b\ncargo::rustc-link-lib=foo\ncargo:rustc-link-search=native=/a\ncargo::rustc-link-lib=bar\ncargo::rustc-env=TOKEN=x=y\n")?;

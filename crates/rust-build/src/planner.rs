@@ -18,9 +18,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Action {
     Compile {
         unit: usize,
@@ -37,6 +38,7 @@ enum Action {
         stdout: PathBuf,
         stderr: PathBuf,
         out: PathBuf,
+        result: OnceLock<Box<ScriptOutput>>,
     },
     Publish {
         compiler: usize,
@@ -622,6 +624,7 @@ impl<'a> Planner<'a> {
                         stdout: stdout.clone(),
                         stderr: stderr.clone(),
                         out,
+                        result: OnceLock::new(),
                     },
                     deps: BTreeSet::from([compiler]),
                     outputs: vec![stdout, stderr],
@@ -1139,14 +1142,19 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn read_script(&self, unit: usize) -> Result<Option<ScriptOutput>> {
+    fn script_result(&self, unit: usize) -> Result<Option<&ScriptOutput>> {
         let Some(node) = self.scripts[unit] else {
             return Ok(None);
         };
-        let Action::Script { stdout, .. } = &self.nodes[node].action else {
+        let Action::Script { result, .. } = &self.nodes[node].action else {
             bail!("invalid script action")
         };
-        Ok(Some(ScriptOutput::read(stdout)?))
+        Ok(Some(result.get().map(Box::as_ref).with_context(|| {
+            format!(
+                "build script for {} has not completed",
+                self.unit_manifest(unit).package.name
+            )
+        })?))
     }
 
     fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
@@ -1292,7 +1300,7 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<String>> {
+    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<&str>> {
         let mut seen = BTreeSet::new();
         let mut stack = self.graph.units[unit]
             .edges
@@ -1305,10 +1313,10 @@ impl<'a> Planner<'a> {
             if !seen.insert(dep) {
                 continue;
             }
-            if let Some(script) = self.read_script(dep)? {
-                for directive in script.links {
+            if let Some(script) = self.script_result(dep)? {
+                for directive in &script.links {
                     if let LinkDirective::Search(value) = directive {
-                        result.push(value);
+                        result.push(value.as_str());
                     }
                 }
             }
@@ -1497,16 +1505,16 @@ impl<'a> Planner<'a> {
         args: &mut Vec<OsString>,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
-        if let Some(output) = self.read_script(unit)? {
-            env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
-            for cfg in output.cfg {
+        if let Some(output) = self.script_result(unit)? {
+            env.extend(output.env.iter().map(|(k, v)| (k.into(), v.into())));
+            for cfg in &output.cfg {
                 args.extend(["--cfg".into(), cfg.into()]);
             }
-            for cfg in output.check_cfg {
+            for cfg in &output.check_cfg {
                 args.extend(["--check-cfg".into(), cfg.into()]);
             }
             let has_lib = self.libraries[unit].is_some();
-            for directive in output.links {
+            for directive in &output.links {
                 match directive {
                     LinkDirective::Search(value) => args.extend(["-L".into(), value.into()]),
                     LinkDirective::Library(value)
@@ -1514,7 +1522,7 @@ impl<'a> Planner<'a> {
                     {
                         args.extend(["-l".into(), value.into()]);
                     }
-                    LinkDirective::Argument(scope, value) if applies(&scope, target, test) => {
+                    LinkDirective::Argument(scope, value) if applies(scope, target, test) => {
                         args.extend(["-C".into(), format!("link-arg={value}").into()]);
                     }
                     _ => {}
@@ -1601,15 +1609,15 @@ impl<'a> Planner<'a> {
     ) -> Result<()> {
         let mut directories = vec![self.output_dir(host)];
         for search in self.native_search(unit, kinds)? {
-            let path = PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
+            let path = PathBuf::from(search.split_once('=').map_or(search, |(_, p)| p));
             if path.starts_with(&self.intermediate) {
                 directories.push(path);
             }
         }
         if !kinds.contains(&DependencyKind::Build)
-            && let Some(script) = self.read_script(unit)?
+            && let Some(script) = self.script_result(unit)?
         {
-            for link in script.links {
+            for link in &script.links {
                 if let LinkDirective::Search(search) = link {
                     let path =
                         PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
@@ -1658,11 +1666,11 @@ impl<'a> Planner<'a> {
             }
             let dependency = self.unit_manifest(edge.unit);
             if let Some(links) = &dependency.package.links
-                && let Some(output) = self.read_script(edge.unit)?
+                && let Some(output) = self.script_result(edge.unit)?
             {
-                for (name, value) in output.metadata {
+                for (name, value) in &output.metadata {
                     env.insert(
-                        format!("DEP_{}_{}", envify(links), envify(&name)).into(),
+                        format!("DEP_{}_{}", envify(links), envify(name)).into(),
                         value.into(),
                     );
                 }
@@ -1778,6 +1786,49 @@ impl<'a> Planner<'a> {
         })
     }
 
+    fn run_action(
+        &self,
+        unit: usize,
+        compiler: usize,
+        publication: Option<usize>,
+    ) -> Result<PlanAction> {
+        let executable = self.nodes[publication.unwrap_or(compiler)]
+            .outputs
+            .first()
+            .context("missing executable")?;
+        let Action::Compile { target, test, .. } = self.nodes[compiler].action else {
+            bail!("invalid test compiler")
+        };
+        let target = self.target(unit, target);
+        let mut env = self.env(unit, target);
+        if let Some(output) = self.script_result(unit)? {
+            env.extend(output.env.iter().map(|(k, v)| (k.into(), v.into())));
+        }
+        env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
+        let host = self.host(unit, false);
+        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        let cwd = &self.unit_manifest(unit).root;
+        let (executable, arguments) =
+            if let Some((runner, mut arguments)) = self.settings.runner(platform, cwd)? {
+                arguments.push(executable.as_os_str().to_owned());
+                arguments.extend(self.options.trailing.iter().cloned());
+                (runner, arguments)
+            } else {
+                (executable.clone(), self.options.trailing.clone())
+            };
+        Ok(PlanAction::Process {
+            command: command(&executable, cwd, arguments, env)?,
+            stdout: None,
+            stderr: None,
+            inherit_stdin: self.options.mode == Mode::Run,
+        })
+    }
+
     /// Materialize a ready action using its completed prerequisite outputs.
     ///
     /// # Errors
@@ -1792,6 +1843,7 @@ impl<'a> Planner<'a> {
                 stdout,
                 stderr,
                 out,
+                ..
             } => self.script_action(*unit, *compiler, stdout, stderr, out)?,
             Action::Publish { compiler } => PlanAction::Publish {
                 artifacts: self.nodes[*compiler]
@@ -1811,48 +1863,7 @@ impl<'a> Planner<'a> {
                 unit,
                 compiler,
                 publication,
-            } => {
-                let executable = self.nodes[publication.unwrap_or(*compiler)]
-                    .outputs
-                    .first()
-                    .context("missing executable")?;
-                let Action::Compile { target, test, .. } = self.nodes[*compiler].action else {
-                    bail!("invalid test compiler")
-                };
-                let target = self.target(*unit, target);
-                let mut env = self.env(*unit, target);
-                if let Some(output) = self.read_script(*unit)? {
-                    env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
-                }
-                env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
-                let host = self.host(*unit, false);
-                self.runtime_libraries(
-                    *unit,
-                    host,
-                    dependency_kinds(target, false, test),
-                    &mut env,
-                )?;
-                let platform = if host {
-                    &self.toolchain.host
-                } else {
-                    &self.toolchain.target
-                };
-                let cwd = &self.unit_manifest(*unit).root;
-                let (executable, arguments) =
-                    if let Some((runner, mut arguments)) = self.settings.runner(platform, cwd)? {
-                        arguments.push(executable.as_os_str().to_owned());
-                        arguments.extend(self.options.trailing.iter().cloned());
-                        (runner, arguments)
-                    } else {
-                        (executable.clone(), self.options.trailing.clone())
-                    };
-                PlanAction::Process {
-                    command: command(&executable, cwd, arguments, env)?,
-                    stdout: None,
-                    stderr: None,
-                    inherit_stdin: self.options.mode == Mode::Run,
-                }
-            }
+            } => self.run_action(*unit, *compiler, *publication)?,
         };
         let mut directories = node
             .outputs
@@ -1891,9 +1902,21 @@ impl<'a> Planner<'a> {
     /// Invalid action ID or unreadable or malformed build-script output.
     pub fn complete(&self, index: usize) -> Result<()> {
         let node = self.nodes.get(index).context("unknown build action")?;
-        if let Action::Script { stdout, .. } = &node.action {
+        if let Action::Script { stdout, result, .. } = &node.action {
+            ensure!(
+                result.get().is_none(),
+                "build script completed twice: {}",
+                node.label
+            );
             let output = ScriptOutput::read(stdout)?;
-            for warning in output.warnings {
+            result
+                .set(Box::new(output))
+                .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
+            for warning in &result
+                .get()
+                .context("missing completed build script result")?
+                .warnings
+            {
                 eprintln!("warning: {}: {warning}", node.label);
             }
         }
@@ -2248,6 +2271,72 @@ default-run = "shared"
         );
     }
 
+    fn assert_script_completion(planner: &Planner<'_>, index: usize) -> Result<()> {
+        let Action::Script { unit, stdout, .. } = &planner.nodes[index].action else {
+            bail!("not a script action");
+        };
+        assert!(planner.script_result(*unit).is_err());
+        fs::write(stdout, b"cargo::error=broken\n")?;
+        assert!(planner.complete(index).is_err());
+        assert!(planner.script_result(*unit).is_err());
+        fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
+        planner.complete(index)?;
+        let output = planner.script_result(*unit)?.context("missing result")?;
+        assert_eq!(output.env["TEST_VALUE"], "123");
+        fs::remove_file(stdout)?;
+        assert!(planner.complete(index).is_err());
+        assert!(std::ptr::eq(
+            std::ptr::from_ref(output),
+            std::ptr::from_ref(
+                planner
+                    .script_result(*unit)?
+                    .context("result disappeared")?
+            )
+        ));
+        assert!(
+            matches!(output.links.as_slice(), [LinkDirective::Search(a),LinkDirective::Search(b)] if a == "native=/a" && b == "native=/b")
+        );
+        Ok(())
+    }
+
+    fn assert_script_consumer(
+        planner: &Planner<'_>,
+        index: usize,
+        command: &PlanCommand,
+    ) -> Result<()> {
+        let Action::Compile {
+            unit,
+            script: false,
+            ..
+        } = planner.nodes[index].action
+        else {
+            return Ok(());
+        };
+        if planner.script_result(unit)?.is_some() {
+            assert!(
+                command
+                    .environment
+                    .iter()
+                    .any(|change| change.name == b"TEST_VALUE"
+                        && change.value.as_deref() == Some(b"123"))
+            );
+            let searches = command
+                .arguments
+                .windows(2)
+                .filter_map(|pair| {
+                    (pair[0] == b"-L" && matches!(pair[1].as_slice(), b"native=/a" | b"native=/b"))
+                        .then_some(pair[1].as_slice())
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                searches
+                    .windows(2)
+                    .any(|pair| pair == [b"native=/a", b"native=/b"])
+            );
+        }
+        Ok(())
+    }
+
     fn assert_dispatch(
         planner: &Planner<'_>,
         mut ready: BuildGraph,
@@ -2263,6 +2352,7 @@ default-run = "shared"
             }
             let prepared = planner.prepare(index)?;
             if let PlanAction::Compile { command } = &prepared.action {
+                assert_script_consumer(planner, index, command)?;
                 assert!(
                     command
                         .arguments
@@ -2283,7 +2373,11 @@ default-run = "shared"
                         .all(|p| seen.contains(p))
                 );
             }
-            planner.complete(index)?;
+            if matches!(node.action, Action::Script { .. }) {
+                assert_script_completion(planner, index)?;
+            } else {
+                planner.complete(index)?;
+            }
             seen.insert(index);
             ready.complete(index)?;
         }
