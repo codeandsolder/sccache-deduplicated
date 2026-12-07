@@ -3185,6 +3185,13 @@ fn publish_replica_fixture(
     Ok(())
 }
 
+// Incompressible data exposes accidental scheduler relay or storage.
+fn replica_fixture_output() -> Vec<u8> {
+    let mut output = vec![0; 2 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut output);
+    output
+}
+
 #[test]
 fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()> {
     use crate::build_runtime::wire::{ReplicaPull, ReplicaReply};
@@ -3199,9 +3206,7 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("replica");
         let store = NativeStore::open(&path)?;
-        // Incompressible data exposes accidental scheduler relay or storage.
-        let mut output = vec![0; 2 * 1024 * 1024];
-        blake3::Hasher::new().finalize_xof().fill(&mut output);
+        let output = replica_fixture_output();
         let payloads = [b"already resident".as_slice(), output.as_slice()].map(|bytes| {
             (
                 BlobRef {
@@ -3275,11 +3280,7 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
             runtime.block_on(receiver.pull(valid.clone()))?,
             ReplicaReply::Retained
         );
-        let closure = payloads
-            .iter()
-            .map(|(blob, _)| (blob.id, blob.size))
-            .collect();
-        let root = NativeStore::replica_retention_manifest(&closure)?.id()?;
+        let root = replica_fixture_root(&payloads)?;
         assert!(store.lookup_tree(root)?.is_some());
         // Replay succeeds without any source, and does not invent an action.
         let mut replay = valid;
@@ -3297,6 +3298,14 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         drop(runtime);
         verify_reopened_replica(endpoint, network, &path, root, &payloads, baseline)
     })
+}
+
+fn replica_fixture_root(payloads: &[(BlobRef, &[u8])]) -> Result<crate::build_runtime::TreeId> {
+    let closure = payloads
+        .iter()
+        .map(|(blob, _)| (blob.id, blob.size))
+        .collect();
+    NativeStore::replica_retention_manifest(&closure)?.id()
 }
 
 fn verify_reopened_replica(
