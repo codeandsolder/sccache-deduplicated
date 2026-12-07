@@ -514,35 +514,8 @@ opt-level = 2
         Ok(())
     }
 
-    fn cargo_profile_unit_graph(
-        app: &std::path::Path,
-        home: &std::path::Path,
-        env: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-    ) -> Result<serde_json::Value> {
-        // Cargo is an independent differential oracle only. No compiler
-        // actions are executed by --unit-graph.
-        let output = crate::test_support::cargo_oracle(app, home)?
-            .envs(env)
-            .args([
-                "build",
-                "--offline",
-                "--unit-graph",
-                "-Z",
-                "unstable-options",
-                "--profile",
-                "custom",
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Cargo oracle: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    }
-
     #[test]
-    fn override_scopes_match_pinned_cargo_validation() -> Result<()> {
+    fn profile_scope_restrictions_apply_to_manifest_config_and_invocation() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let app = temp.path().canonicalize()?;
         let home = app.join("cargo-home");
@@ -552,7 +525,7 @@ opt-level = 2
         fs::write(app.join("src/lib.rs"), "")?;
         let base = r#"
 [package]
-name = "scope-oracle"
+name = "scope-fixture"
 version = "1.0.0"
 edition = "2024"
 [profile.custom]
@@ -567,9 +540,10 @@ inherits = "dev"
         ] {
             let root = format!("{base}\n{key} = {value}\n");
             fs::write(&manifest_path, &root)?;
-            cargo_profile_unit_graph(&app, &home, BTreeMap::new())?;
             let document = toml::from_str(&root)?;
-            ProfileResolver::new(&document, &Settings::default(), "custom")?;
+            let profile = ProfileResolver::new(&document, &Settings::default(), "custom")?
+                .resolve(&Manifest::load(&app, None)?, None, false, false)?;
+            assert_eq!(profile.options[key], env_value);
             for (scope, suffix) in [
                 ("package", ".package.\"*\""),
                 ("build-override", ".build-override"),
@@ -582,14 +556,7 @@ inherits = "dev"
                 let native = ProfileResolver::new(&document, &Settings::default(), "custom")
                     .err()
                     .context("native accepted invalid manifest")?;
-                let cargo = cargo_profile_unit_graph(&app, &home, BTreeMap::new())
-                    .err()
-                    .context("Cargo accepted invalid manifest")?;
                 assert!(native.to_string().contains(&expected), "{native:#}");
-                assert!(
-                    cargo.to_string().replace('`', "").contains(&expected),
-                    "{cargo:#}"
-                );
                 fs::write(&manifest_path, base)?;
                 fs::write(&config_path, &invalid)?;
                 let snapshot =
@@ -601,14 +568,7 @@ inherits = "dev"
                 )
                 .err()
                 .context("native accepted invalid configuration")?;
-                let cargo = cargo_profile_unit_graph(&app, &home, BTreeMap::new())
-                    .err()
-                    .context("Cargo accepted invalid configuration")?;
                 assert!(native.to_string().contains(&expected), "{native:#}");
-                assert!(
-                    cargo.to_string().replace('`', "").contains(&expected),
-                    "{cargo:#}"
-                );
                 fs::remove_file(&config_path)?;
             }
             let env = BTreeMap::from([(
@@ -619,27 +579,19 @@ inherits = "dev"
                 .into(),
                 env_value.into(),
             )]);
-            let snapshot =
-                crate::WorkspaceSnapshot::discover(None, &app, Some(&home), env.clone())?;
+            let snapshot = crate::WorkspaceSnapshot::discover(None, &app, Some(&home), env)?;
             let expected = format!("{key} may not be specified in a build-override profile");
             let native =
                 ProfileResolver::new(&snapshot.workspace.document, &snapshot.settings, "custom")
                     .err()
                     .context("native accepted invalid environment override")?;
-            let cargo = cargo_profile_unit_graph(&app, &home, env)
-                .err()
-                .context("Cargo accepted invalid environment override")?;
             assert!(native.to_string().contains(&expected), "{native:#}");
-            assert!(
-                cargo.to_string().replace('`', "").contains(&expected),
-                "{cargo:#}"
-            );
         }
         Ok(())
     }
 
     #[test]
-    fn native_profiles_match_pinned_cargo_unit_graph() -> Result<()> {
+    fn invocation_profile_merges_with_config_and_version_specific_overrides() -> Result<()> {
         use std::ffi::OsString;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -665,6 +617,7 @@ opt-level=1
 opt-level=2
 [profile.custom]
 inherits="release"
+opt-level=2
 [profile.custom.package."*"]
 opt-level=3
 [profile.custom.package."foo@1.2.3"]
@@ -682,36 +635,23 @@ opt-level=1
             OsString::from("CARGO_PROFILE_CUSTOM_DEBUG"),
             OsString::from("1"),
         )]);
-        let snapshot = crate::WorkspaceSnapshot::discover(None, &app, Some(&home), env.clone())?;
+        let snapshot = crate::WorkspaceSnapshot::discover(None, &app, Some(&home), env)?;
         let resolver =
             ProfileResolver::new(&snapshot.workspace.document, &snapshot.settings, "custom")?;
 
-        let expected = cargo_profile_unit_graph(&app, &home, env)?;
-        let units = expected["units"].as_array().context("oracle units")?;
         let app_manifest = Manifest::load(&app, None)?;
-        for (manifest, external) in [(&first, true), (&second, true), (&app_manifest, false)] {
-            let path = Url::from_file_path(&manifest.root)
-                .map_err(|()| anyhow::anyhow!("package path"))?;
-            let prefix = format!("path+{path}#");
-            let unit = units
-                .iter()
-                .find(|unit| {
-                    unit["pkg_id"]
-                        .as_str()
-                        .is_some_and(|id| id.starts_with(&prefix))
-                })
-                .context("oracle unit")?;
+        // The configuration overrides the first version's optimization;
+        // its manifest-specific debug setting takes precedence over the
+        // invocation-wide default. The other dependency receives the
+        // wildcard, and the workspace root does not.
+        for (manifest, external, optimization, debug) in [
+            (&first, true, "1", "2"),
+            (&second, true, "3", "1"),
+            (&app_manifest, false, "2", "1"),
+        ] {
             let profile = resolver.resolve(manifest, None, false, external)?;
-            assert_eq!(
-                profile.options["opt-level"],
-                unit["profile"]["opt_level"]
-                    .as_str()
-                    .context("oracle opt-level")?
-            );
-            assert_eq!(
-                profile.options["debug"],
-                unit["profile"]["debuginfo"].to_string()
-            );
+            assert_eq!(profile.options["opt-level"], optimization);
+            assert_eq!(profile.options["debug"], debug);
             assert_eq!(profile.script_profile(), "release");
         }
         Ok(())

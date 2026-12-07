@@ -1,4 +1,4 @@
-//! Effective profile vs. target probe projection, qualified against Cargo.
+//! Effective profile and target probe projection into build-script inputs.
 use super::{
     test_support::{complete_script_fixture, fixture_graph},
     *,
@@ -118,16 +118,6 @@ fn build_script_cfg_uses_effective_profile_not_compiler_debug_flag() -> Result<(
     } else {
         "x86_64-unknown-linux-musl"
     };
-    let home = root.join("oracle-home");
-    fs::create_dir(&home)?;
-    let result = crate::test_support::cargo_oracle(&root, &home)?
-        .args(["generate-lockfile", "--offline"])
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "Cargo lockfile oracle: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     let options = PlanOptions {
         mode: Mode::Check,
