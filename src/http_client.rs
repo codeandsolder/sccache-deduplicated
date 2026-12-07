@@ -6,14 +6,11 @@
 
 use crate::errors::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
-use std::time::Duration;
 
 /// Maximum size of a provider JWKS response.
 pub const JWKS_LIMIT: usize = 1024 * 1024;
 /// Maximum size of OAuth and metadata token responses.
 pub const TOKEN_JSON_LIMIT: usize = 64 * 1024;
-/// Total deadline for authentication requests.
-pub const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Public-CA HTTP client; storage operations set their own deadlines.
 pub(crate) fn new_http_client_builder() -> wreq::ClientBuilder {
@@ -160,6 +157,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn http_builders_load_trust_roots() -> crate::errors::Result<()> {

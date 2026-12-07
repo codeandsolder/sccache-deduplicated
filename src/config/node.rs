@@ -27,11 +27,15 @@ impl Submission {
             !self.config.client_side_mode,
             "node submission cannot use caller-owned compilation"
         );
-        let config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
-        anyhow::ensure!(
-            config.dist.native.is_some(),
-            "node submission requires native CAS"
-        );
+        let mut config = Config::from_env_and_file_configs(EnvConfig::default(), self.config)?;
+        let native = config
+            .dist
+            .native
+            .as_mut()
+            .context("node submission requires native CAS")?;
+        native
+            .scheduler_recovery_state
+            .get_or_insert_with(|| self.socket.with_file_name("scheduler-state"));
         Ok((self.socket, config))
     }
 }
@@ -39,6 +43,8 @@ impl Submission {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub timeouts: Option<sccache_timing::Timeouts>,
     pub submission: Option<Submission>,
     pub worker: Option<server::Config>,
     pub cas_codec: Option<PathBuf>,
@@ -61,6 +67,14 @@ impl NodeConfig {
         mut worker: server::Config,
         trace_source: Option<TraceSource>,
     ) -> Result<Self> {
+        let client_timeouts = submission.config.timeouts.take();
+        let worker_timeouts = worker.timeouts.take();
+        anyhow::ensure!(
+            client_timeouts.is_none()
+                || worker_timeouts.is_none()
+                || client_timeouts == worker_timeouts,
+            "submission and worker specify different process timeout policies; set them at node scope"
+        );
         let client_codec = submission.config.dist.cas_codec.take();
         let worker_codec = worker.cas_codec.take();
         anyhow::ensure!(
@@ -92,6 +106,7 @@ impl NodeConfig {
                 .get_or_insert(server::ExecutionPriority::BACKGROUND);
         }
         let node = Self {
+            timeouts: client_timeouts.or(worker_timeouts),
             submission: Some(submission),
             worker: Some(worker),
             cas_codec: client_codec.or(worker_codec),
@@ -116,6 +131,7 @@ impl NodeConfig {
     /// # Errors
     /// Invalid or incompatible capability settings.
     pub fn validate(&self) -> Result<()> {
+        super::validate_timeouts(self.timeouts.as_ref())?;
         anyhow::ensure!(
             self.submission.is_some() || self.worker.is_some(),
             "node must enable submission or worker capability"
@@ -123,15 +139,17 @@ impl NodeConfig {
         if let Some(submission) = &self.submission {
             submission.clone().into_config()?;
             anyhow::ensure!(
-                submission.config.traces.is_none() && submission.config.dist.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not submission scope"
+                submission.config.traces.is_none()
+                    && submission.config.dist.cas_codec.is_none()
+                    && submission.config.timeouts.is_none(),
+                "configure traces, CAS codec and timeouts at node scope, not submission scope"
             );
         }
         if let Some(worker) = &self.worker {
             worker.validate_native_store()?;
             anyhow::ensure!(
-                worker.traces.is_none() && worker.cas_codec.is_none(),
-                "configure traces and CAS codec at node scope, not worker scope"
+                worker.traces.is_none() && worker.cas_codec.is_none() && worker.timeouts.is_none(),
+                "configure traces, CAS codec and timeouts at node scope, not worker scope"
             );
         }
         if let (Some(submission), Some(worker)) = (&self.submission, &self.worker) {
@@ -196,6 +214,38 @@ max_result_bytes = 1073741824
             spool_directory: PathBuf::from("/tmp").join(instance),
             max_spool_bytes: 4096,
         }
+    }
+
+    #[test]
+    fn node_submission_publishes_recovery_state_beside_socket() -> Result<()> {
+        let (mut client, _) = roles()?;
+        let (_, config) = client.clone().into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(PathBuf::from("/run/sccache/scheduler-state"))
+        );
+        let custom = PathBuf::from("/run/custom/recovery");
+        client
+            .config
+            .dist
+            .native
+            .as_mut()
+            .context("missing native config")?
+            .scheduler_recovery_state = Some(custom.clone());
+        let (_, config) = client.into_config()?;
+        assert_eq!(
+            config
+                .dist
+                .native
+                .context("missing native config")?
+                .scheduler_recovery_state,
+            Some(custom)
+        );
+        Ok(())
     }
 
     #[test]

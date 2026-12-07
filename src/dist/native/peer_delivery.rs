@@ -237,13 +237,17 @@ impl RouteBudget {
             route
                 .setup
                 .saturating_mul(4)
-                .saturating_add(Duration::from_millis(250))
-                .clamp(Duration::from_secs(1), Duration::from_secs(5))
+                .saturating_add(sccache_timing::timeouts().peer_header_margin())
+                .clamp(
+                    sccache_timing::timeouts().peer_header_min(),
+                    sccache_timing::timeouts().peer_header_max(),
+                )
         } else {
-            Duration::from_secs(2)
+            sccache_timing::timeouts().peer_header_unmeasured()
         }
         .min(remaining);
-        let total = Duration::from_secs(5)
+        let total = sccache_timing::timeouts()
+            .peer_transfer_margin()
             .saturating_add(Duration::from_nanos(
                 u64::try_from(route.cost.saturating_mul(4)).unwrap_or(u64::MAX),
             ))
@@ -831,7 +835,7 @@ impl<'a> ResultDelivery<'a> {
     }
 
     fn refresh(&mut self, blob: BlobRef) {
-        if self.obtained.elapsed() >= Duration::from_secs(45) {
+        if self.obtained.elapsed() >= sccache_timing::timeouts().peer_source_lifetime() {
             self.plans.clear();
             self.cursor = std::ops::Bound::Unbounded;
             self.obtained = Instant::now();

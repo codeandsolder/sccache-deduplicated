@@ -45,7 +45,7 @@ measure() {
   # This is process-level elapsed/CPU time (includes fixture setup); the
   # Rust workload prints its own narrower measurements and correctness checks.
   local TIMEFORMAT=$'%3R\t%3U\t%3S'
-  if ! { time timeout 180 "$binary" --exact --ignored --nocapture --test-threads=1 "$case_name" > "$log" 2>&1; } 2> "$timing"; then
+  if ! { time timeout "$case_timeout" "$binary" --exact --ignored --nocapture --test-threads=1 "$case_name" > "$log" 2>&1; } 2> "$timing"; then
     cat "$log" >&2
     return 1
   fi
@@ -65,7 +65,8 @@ median() {
 }
 
 compare() {
-  local baseline=$1 candidate=$2 inventory=$3 report=$4 samples=$5
+  local baseline=$1 candidate=$2 inventory=$3 report=$4 samples=$5 case_timeout=${6:-180}
+  [[ "$case_timeout" =~ ^[1-9][0-9]{0,5}$ ]]
   [[ "$baseline" == /* && "$candidate" == /* && "$inventory" == /* && "$report" == /* ]]
   [[ "$samples" == 1 || "$samples" == 3 || "$samples" == 5 ]]
   local -a cases=()
@@ -109,6 +110,6 @@ compare() {
 
 case "${1:-}" in
   build) [[ $# == 4 ]]; build "$2" "$3" "$4" ;;
-  compare) [[ $# == 6 ]]; compare "$2" "$3" "$4" "$5" "$6" ;;
-  *) printf 'Usage: %s build SOURCE BINARY LOG | compare BASELINE CANDIDATE INVENTORY REPORT SAMPLES\n' "$0" >&2; exit 2 ;;
+  compare) [[ $# == 6 || $# == 7 ]]; compare "${@:2}" ;;
+  *) printf 'Usage: %s build SOURCE BINARY LOG | compare BASELINE CANDIDATE INVENTORY REPORT SAMPLES [CASE_TIMEOUT_SECONDS]\n' "$0" >&2; exit 2 ;;
 esac

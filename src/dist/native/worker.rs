@@ -14,10 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{
-    LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress,
-    retryable_transport_error,
-};
+use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
     NativeStore, PackageImportLimits, PackageOffer, PackagePreparation, PackageRoute,
@@ -527,18 +524,18 @@ impl NativeCacheClient {
     {
         let started = Instant::now();
         let deadline = started
-            .checked_add(policy.timeout)
+            .checked_add(sccache_timing::timeouts().native_staging())
             .context("native input staging deadline overflow")?;
         let lease = WorkerLease::start(
             self.clone(),
             ticket,
             spec,
-            policy.timeout,
+            deadline.min(started + sccache_timing::timeouts().native_authorization()),
             delivery.renewal_interval,
             preparation.cancelled,
         )
         .await?;
-        let result = async {
+        let staging = async {
             lease.check()?;
             (preparation.on_authorized)().await?;
             lease.check()?;
@@ -590,27 +587,30 @@ impl NativeCacheClient {
             }
             // Complete tree leases now own the closure.
             drop(pins);
-            warm &= self
-                .announce_worker_inputs(
-                    ticket,
-                    deadline.saturating_duration_since(Instant::now()),
-                    check,
-                )
-                .await?;
+            warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             let warm_staging = warm.then(|| started.elapsed());
-            let incremental_predecessors = if let Some(identity) = request.incremental {
-                self.prepare_incremental(ticket, identity, store, delivery, policy.timeout, &lease)
-                    .await?
-            } else {
-                Vec::new()
-            };
             Ok(PreparedExecution {
-                incremental_predecessors,
+                incremental_predecessors: Vec::new(),
                 request,
                 inputs,
                 grace: delivery.artifact_grace.clone(),
                 warm_staging,
             })
+        };
+        let result = super::wait_for_worker_phase(
+            (deadline, &|| lease.check()),
+            "input staging",
+            Box::pin(staging),
+        )
+        .await;
+        let result = async {
+            let mut prepared = result?;
+            if let Some(identity) = prepared.request.incremental {
+                prepared.incremental_predecessors = self
+                    .prepare_incremental(ticket, identity, store, delivery, deadline, &lease)
+                    .await?;
+            }
+            Ok(prepared)
         }
         .await;
         match result {
@@ -632,15 +632,20 @@ impl NativeCacheClient {
         identity: crate::build_runtime::IncrementalIdentity,
         store: &NativeStore,
         delivery: WorkerDelivery<'_>,
-        timeout: Duration,
+        staging_deadline: Instant,
         lease: &WorkerLease,
     ) -> Result<Vec<crate::build_runtime::IncrementalPredecessor>> {
         // Advisory discovery and transfer share the cost-derived budget.
         // Observe predecessor incarnations before compilation, including
         // when a compatible local seed makes remote content unnecessary.
-        let budget =
-            Duration::from_nanos(delivery.transport.snapshot().execution_estimate()).min(timeout);
-        let deadline = Instant::now()
+        let now = Instant::now();
+        let budget = Duration::from_nanos(delivery.transport.snapshot().execution_estimate())
+            .min(staging_deadline.saturating_duration_since(now));
+        if budget.is_zero() {
+            lease.check()?;
+            return Ok(Vec::new());
+        }
+        let deadline = now
             .checked_add(budget)
             .context("incremental budget overflow")?;
         let check = &|| {
@@ -651,14 +656,25 @@ impl NativeCacheClient {
             );
             Ok(())
         };
-        let (observed, imported) = tokio::join!(
-            self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
-                "incremental_observe", &ticket, budget.min(self.timeout)),
-            self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check)),
-        );
-        if let Err(error) = imported {
-            log::debug!("optional incremental delivery unavailable: {error:#}");
-        }
+        let work = async {
+            let (observed, imported) = tokio::join!(
+                self.control_with_timeout_async::<_, Vec<crate::build_runtime::IncrementalPredecessor>>(
+                    "incremental_observe", &ticket, budget.min(self.timeout)),
+                self.prepare_incremental_seed(ticket, identity, store, delivery, (deadline, check)),
+            );
+            if let Err(error) = imported {
+                log::debug!("optional incremental delivery unavailable: {error:#}");
+            }
+            observed
+        };
+        let observed = super::wait_for_worker_phase(
+            (deadline, &|| lease.check()),
+            "incremental staging",
+            Box::pin(work),
+        )
+        .await;
+        // A seed is advisory: exhausting its staging budget must never
+        // discard a successfully staged required input closure.
         lease.check()?;
         Ok(observed.unwrap_or_else(|error| {
             log::debug!("incremental predecessor discovery unavailable: {error:#}");
@@ -737,27 +753,13 @@ impl NativeCacheClient {
     async fn announce_worker_inputs(
         &self,
         ticket: Ticket,
-        timeout: Duration,
+        deadline: Instant,
         check: &LeaseCheck<'_>,
     ) -> Result<bool> {
-        let mut warm = true;
-        let announced = Instant::now();
-        loop {
-            check()?;
-            match self
-                .control_with_timeout_async::<_, ()>("inputs_staged", &ticket, self.timeout)
-                .await
-            {
-                Ok(()) => return Ok(warm),
-                Err(error)
-                    if retryable_transport_error(&error) && announced.elapsed() < timeout =>
-                {
-                    warm = false;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        super::retry_staging_control((deadline, check), self.timeout, |timeout| {
+            self.control_with_timeout_async("inputs_staged", &ticket, timeout)
+        })
+        .await
     }
 
     async fn publish_execution(
@@ -778,69 +780,78 @@ impl NativeCacheClient {
         };
         let publication_started = Instant::now();
         let deadline = publication_started
-            .checked_add(context.policy.timeout)
+            .checked_add(sccache_timing::timeouts().native_publication())
             .context("native publication deadline overflow")?;
-        // Compilation has finished. Publication needs the result descriptors,
-        // not leases over the compiler's input closure.
-        prepared.inputs.clear();
-        prepared.request.validate_result(&manifest)?;
-        let mut captured = captured;
-        let retained = prepared
-            .grace
-            .publish(
-                context.store.clone(),
-                prepared.request.action_fingerprint()?,
-                &mut captured,
-                self.timeout,
-                check,
-            )
-            .await?;
-        let publication_setup = publication_started.elapsed();
-        let result_bytes = manifest
-            .blobs()?
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .context("result size overflow")?;
-        check()?;
-        super::retry_publication(deadline, || async {
-            check()?;
-            self.begin_result(ticket, manifest.clone()).await
-        })
-        .await?;
-        let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-        let worker_timing = transport.map(|tracker| {
-            tracker.observe_publication(publication_setup, result_bytes);
-            tracker.snapshot()
-        });
-        let request = super::CommitRequest {
-            ticket,
-            retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
-                .unwrap_or(u64::MAX),
-            observation: Some(ActionObservation {
-                worker_timing,
-                warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
-                publication_setup_nanoseconds: service_nanoseconds(publication_setup),
-                execution_nanoseconds: u64::try_from(duration.as_nanos())
-                    .unwrap_or(u64::MAX)
-                    .max(1),
-            }),
-        };
-        let committed: crate::build_runtime::ResultManifest =
-            super::retry_publication(deadline, || async {
+        super::wait_for_worker_phase(
+            (deadline, check),
+            "result publication",
+            Box::pin(async {
+                // Compilation has finished. Publication needs the result descriptors,
+                // not leases over the compiler's input closure.
+                prepared.inputs.clear();
+                prepared.request.validate_result(&manifest)?;
+                let mut captured = captured;
+                let retained = prepared
+                    .grace
+                    .publish(
+                        context.store.clone(),
+                        prepared.request.action_fingerprint()?,
+                        &mut captured,
+                        deadline,
+                        check,
+                    )
+                    .await?;
+                let publication_setup = publication_started.elapsed();
+                let result_bytes = manifest
+                    .blobs()?
+                    .values()
+                    .copied()
+                    .try_fold(0_u64, u64::checked_add)
+                    .context("result size overflow")?;
                 check()?;
-                self.control_with_timeout_async("commit", &request, self.timeout)
-                    .await
-            })
-            .await?;
-        ensure!(
-            committed == manifest,
-            "native publication manifest mismatch"
-        );
-        drop(retained.lease);
-        Ok(captured)
+                super::retry_publication(deadline, || async {
+                    check()?;
+                    self.begin_result(ticket, manifest.clone()).await
+                })
+                .await?;
+                let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                let worker_timing = transport.map(|tracker| {
+                    tracker.observe_publication(publication_setup, result_bytes);
+                    tracker.snapshot()
+                });
+                let request = super::CommitRequest {
+                    ticket,
+                    retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
+                        .unwrap_or(u64::MAX),
+                    observation: Some(ActionObservation {
+                        worker_timing,
+                        warm_staging_nanoseconds: prepared
+                            .warm_staging
+                            .and_then(service_nanoseconds),
+                        publication_setup_nanoseconds: service_nanoseconds(publication_setup),
+                        execution_nanoseconds: u64::try_from(duration.as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .max(1),
+                    }),
+                };
+                let committed: crate::build_runtime::ResultManifest =
+                    super::retry_publication(deadline, || async {
+                        check()?;
+                        self.control_with_timeout_async("commit", &request, self.timeout)
+                            .await
+                    })
+                    .await?;
+                ensure!(
+                    committed == manifest,
+                    "native publication manifest mismatch"
+                );
+                drop(retained.lease);
+                Ok(captured)
+            }),
+        )
+        .await
     }
 }
 
@@ -952,6 +963,7 @@ struct WorkerLease {
     ticket: Ticket,
     renewals: Option<super::renewal::Renewal>,
     cancelled: Arc<AtomicBool>,
+    armed: bool,
 }
 
 impl WorkerLease {
@@ -959,7 +971,7 @@ impl WorkerLease {
         client: NativeCacheClient,
         ticket: Ticket,
         spec: &ExecutionSpec,
-        timeout: Duration,
+        deadline: Instant,
         interval: Duration,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -968,48 +980,42 @@ impl WorkerLease {
             ticket,
             renewals: None,
             cancelled,
+            armed: true,
         };
         // Verification is the delegation barrier: the scheduler cannot
         // authorize this worker until its assignment RPC has returned and
         // the session has installed the delegated publisher.
-        let result = async {
-            let started = Instant::now();
-            let mut delay = Duration::from_millis(10);
-            loop {
-                ensure!(
-                    !lease.cancelled.load(Ordering::Acquire),
-                    "native worker assignment cancelled"
-                );
-                let remaining = timeout.saturating_sub(started.elapsed());
-                ensure!(
-                    !remaining.is_zero(),
-                    "native assignment authorization timed out"
-                );
-                match lease
-                    .client
-                    .control_with_timeout_async::<_, ()>(
-                        "verify",
-                        &super::ExecutionRequest {
-                            ticket,
-                            spec: spec.clone(),
-                        },
-                        remaining,
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) if retryable_transport_error(&error) => {
-                        debug!("retrying native assignment authorization: {error:#}");
-                        tokio::time::sleep(delay.min(remaining)).await;
-                        delay = (delay * 2).min(Duration::from_millis(200));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let renewals = super::renewal::Renewal::start(lease.client.clone(), ticket, interval)?;
-
-            Ok(renewals)
-        }
+        let check = || {
+            ensure!(
+                !lease.cancelled.load(Ordering::Acquire),
+                "native worker assignment cancelled"
+            );
+            Ok(())
+        };
+        let request = super::ExecutionRequest {
+            ticket,
+            spec: spec.clone(),
+        };
+        let result = super::wait_for_worker_phase(
+            (deadline, &check),
+            "assignment authorization",
+            Box::pin(async {
+                super::retry_staging_control(
+                    (deadline, &check),
+                    lease
+                        .client
+                        .timeout
+                        .min(sccache_timing::timeouts().cluster_control()),
+                    |timeout| {
+                        lease
+                            .client
+                            .control_with_timeout_async("verify", &request, timeout)
+                    },
+                )
+                .await?;
+                super::renewal::Renewal::start(lease.client.clone(), ticket, interval)
+            }),
+        )
         .await;
         match result {
             Ok(renewals) => {
@@ -1017,10 +1023,7 @@ impl WorkerLease {
                 Ok(lease)
             }
             Err(error) => {
-                let _ = lease
-                    .client
-                    .control_with_timeout_async::<_, ()>("fail", &ticket, lease.client.timeout)
-                    .await;
+                lease.fail().await;
                 Err(error)
             }
         }
@@ -1069,6 +1072,7 @@ impl WorkerLease {
     }
 
     async fn finish(mut self) {
+        self.armed = false;
         if let Some(renewals) = self.renewals.take()
             && let Err(error) = renewals.finish_async().await
         {
@@ -1077,27 +1081,24 @@ impl WorkerLease {
     }
 
     async fn fail(mut self) {
-        if let Some(renewals) = self.renewals.take() {
-            drop(renewals);
-            let _ = self
-                .client
-                .control_with_timeout_async::<_, ()>("fail", &self.ticket, self.client.timeout)
-                .await;
-        }
+        drop(self.renewals.take());
+        let _ = self
+            .client
+            .cleanup_control_async::<_, ()>("fail", &self.ticket)
+            .await;
+        self.armed = false;
     }
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(renewals) = self.renewals.take() {
-            drop(renewals);
+        drop(self.renewals.take());
+        if self.armed {
             let client = self.client.clone();
             let ticket = self.ticket;
             if let Ok(runtime) = crate::http_client::io_runtime() {
                 runtime.spawn(async move {
-                    let _ = client
-                        .control_with_timeout_async::<_, ()>("fail", &ticket, client.timeout)
-                        .await;
+                    let _ = client.cleanup_control_async::<_, ()>("fail", &ticket).await;
                 });
             }
         }

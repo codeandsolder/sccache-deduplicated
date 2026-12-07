@@ -249,21 +249,19 @@ impl Request {
             admission: AdmissionPools::new(1)
                 .acquire(AdmissionClass::Bulk)
                 .expect("test admission"),
-            body_deadline: tokio::time::Instant::now() + METADATA_BODY_TIMEOUT,
+            body_deadline: tokio::time::Instant::now()
+                + sccache_timing::timeouts().http_metadata_body(),
         }
     }
 }
 
 // Streaming artifacts may make progress for arbitrarily many idle intervals.
 // Bounded metadata has a separate absolute deadline measured from admission.
-const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const METADATA_BODY_TIMEOUT: Duration = Duration::from_secs(90);
-const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn idle_bounded_body(body: Body) -> impl futures::Stream<Item = io::Result<Bytes>> + Send {
     stream::unfold(Some(body.into_data_stream()), |state| async move {
         let mut data = state?;
-        match tokio::time::timeout(BODY_IDLE_TIMEOUT, data.next()).await {
+        match tokio::time::timeout(sccache_timing::timeouts().http_body_idle(), data.next()).await {
             Ok(Some(Ok(bytes))) => Some((Ok(bytes), Some(data))),
             Ok(Some(Err(error))) => Some((Err(io::Error::other(error)), None)),
             Ok(None) => None,
@@ -319,10 +317,12 @@ pub(super) enum AdmissionClass {
 }
 
 impl AdmissionClass {
-    const fn metadata_body_timeout(self) -> Duration {
+    fn metadata_body_timeout(self) -> Duration {
         match self {
-            Self::Control => CONTROL_BODY_TIMEOUT,
-            Self::Metadata | Self::Dispatch | Self::Watch | Self::Bulk => METADATA_BODY_TIMEOUT,
+            Self::Control => sccache_timing::timeouts().http_control_body(),
+            Self::Metadata | Self::Dispatch | Self::Watch | Self::Bulk => {
+                sccache_timing::timeouts().http_metadata_body()
+            }
         }
     }
 }
@@ -777,7 +777,8 @@ impl Revocations {
     pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
             current.as_ref().is_some_and(|(updated, revoked)| {
-                updated.elapsed() < super::HEARTBEAT_TIMEOUT && !revoked.contains(&peer)
+                updated.elapsed() < sccache_timing::timeouts().cluster_peer_expiry()
+                    && !revoked.contains(&peer)
             })
         })
     }
@@ -1115,7 +1116,7 @@ mod revocation_tests {
         assert!(state.permits(a));
         assert!(!state.permits(b));
         if let Some((updated, _)) = state.0.write().unwrap().as_mut() {
-            *updated -= super::super::HEARTBEAT_TIMEOUT;
+            *updated -= sccache_timing::timeouts().cluster_peer_expiry();
         }
         assert!(!state.permits(a));
         state.update(Vec::new());
@@ -1136,13 +1137,16 @@ mod streaming_tests {
         let mut body = std::pin::pin!(idle_bounded_body(Body::from_stream(source)));
         assert_eq!(body.next().await.transpose()?, Some(prefix));
         let start = tokio::time::Instant::now();
-        let Some(Err(error)) =
-            tokio::time::timeout(BODY_IDLE_TIMEOUT + Duration::from_secs(1), body.next()).await?
+        let Some(Err(error)) = tokio::time::timeout(
+            sccache_timing::timeouts().http_body_idle() + Duration::from_secs(1),
+            body.next(),
+        )
+        .await?
         else {
             anyhow::bail!("unfinished request must time out");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() >= BODY_IDLE_TIMEOUT);
+        assert!(start.elapsed() >= sccache_timing::timeouts().http_body_idle());
         assert!(body.next().await.is_none());
         Ok(())
     }
@@ -1151,7 +1155,7 @@ mod streaming_tests {
     async fn progressing_body_may_exceed_one_idle_interval() -> Result<()> {
         let chunks = [b"one".as_slice(), b"two", b"three"];
         let source = stream::iter(chunks).then(|chunk| async move {
-            tokio::time::sleep(BODY_IDLE_TIMEOUT / 2).await;
+            tokio::time::sleep(sccache_timing::timeouts().http_body_idle() / 2).await;
             Ok::<_, io::Error>(Bytes::from_static(chunk))
         });
         let mut body = std::pin::pin!(idle_bounded_body(Body::from_stream(source)));
@@ -1163,7 +1167,7 @@ mod streaming_tests {
             );
         }
         assert!(body.next().await.is_none());
-        assert!(start.elapsed() > BODY_IDLE_TIMEOUT);
+        assert!(start.elapsed() > sccache_timing::timeouts().http_body_idle());
         Ok(())
     }
 
@@ -1195,7 +1199,10 @@ mod streaming_tests {
         request.buffer_body(1024).await;
         let error = request.read_buffered(1024).expect_err("absolute deadline");
         assert_eq!(error.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(start.elapsed(), CONTROL_BODY_TIMEOUT);
+        assert_eq!(
+            start.elapsed(),
+            sccache_timing::timeouts().http_control_body()
+        );
         drop(request);
         assert!(pools.acquire(AdmissionClass::Control).is_some());
         Ok(())

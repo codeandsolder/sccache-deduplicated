@@ -18,10 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const ADVERTISEMENT_LIFETIME: Duration = Duration::from_secs(90);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
-
 fn request_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
 }
@@ -86,7 +82,8 @@ pub(super) struct RouteDiscoveryState {
 impl RouteDiscoveryState {
     fn refresh_due(&self, now: Instant) -> bool {
         self.last_attempt.is_none_or(|attempted| {
-            now.saturating_duration_since(attempted) >= DISCOVERY_RETRY_INTERVAL
+            now.saturating_duration_since(attempted)
+                >= sccache_timing::timeouts().native_route_refresh()
         })
     }
 
@@ -105,7 +102,10 @@ impl RouteDiscoveryState {
     fn usable_routes(&self, now: Instant) -> Option<&RouteSet> {
         self.advertisement
             .as_ref()
-            .filter(|ad| now.saturating_duration_since(ad.received_at) < ADVERTISEMENT_LIFETIME)
+            .filter(|ad| {
+                now.saturating_duration_since(ad.received_at)
+                    < sccache_timing::timeouts().native_route_lifetime()
+            })
             .map(|ad| &ad.routes)
     }
 
@@ -206,24 +206,25 @@ impl NativeCacheClient {
         struct Reply {
             routes: RouteSet,
         }
-        let fetched = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let client = self.routes.endpoint(
-                self.peer.scheduler_id(),
-                Role::Scheduler,
-                crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-            )?;
-            let response = client
-                .request(http::Method::GET, "/api/v1/scheduler/native_routes")?
-                .header(http::header::ACCEPT, "application/octet-stream")
-                .timeout(DISCOVERY_TIMEOUT)
-                .send()
-                .await?
-                .error_for_status()?;
-            let reply: Reply = decode_response_async(response, 4096).await?;
-            ensure!(reply.routes.valid(), "invalid scheduler routes");
-            Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
-        })
-        .await;
+        let fetched =
+            tokio::time::timeout(sccache_timing::timeouts().native_route_discovery(), async {
+                let client = self.routes.endpoint(
+                    self.peer.scheduler_id(),
+                    Role::Scheduler,
+                    crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
+                )?;
+                let response = client
+                    .request(http::Method::GET, "/api/v1/scheduler/native_routes")?
+                    .header(http::header::ACCEPT, "application/octet-stream")
+                    .timeout(sccache_timing::timeouts().native_route_discovery())
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let reply: Reply = decode_response_async(response, 4096).await?;
+                ensure!(reply.routes.valid(), "invalid scheduler routes");
+                Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
+            })
+            .await;
         let fetched = match fetched {
             Ok(Ok(routes)) => Some(routes),
             Ok(Err(error)) => {
@@ -259,7 +260,7 @@ impl NativeCacheClient {
             .and_then(|cached| cached.pending.clone());
         if let Some(mut pending) = pending {
             let _ = deadline
-                .capped(DISCOVERY_TIMEOUT)
+                .capped(sccache_timing::timeouts().native_route_discovery())
                 .run(async {
                     // The sender is dropped on every task exit, including failure.
                     let _ = pending.changed().await;
@@ -451,16 +452,38 @@ impl NativeCacheClient {
         data: bytes::Bytes,
         deadline: RequestDeadline,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
-        Box::pin(self.action_wait(deadline.run(async move {
-            let (response, _) = self
-                .send_to_cache_async(operation, data, deadline, None)
-                .await?;
-            crate::http_client::read_bounded_bytes_async(
-                response.error_for_status()?,
-                usize::try_from(self.metadata_limit)?,
-            )
-            .await
-        })))
+        Box::pin(async move {
+            let result = self
+                .action_wait(deadline.run(async move {
+                    let (response, _) = self
+                        .send_to_cache_async(operation, data, deadline, None)
+                        .await?;
+                    crate::http_client::read_bounded_bytes_async(
+                        response.error_for_status()?,
+                        usize::try_from(self.metadata_limit)?,
+                    )
+                    .await
+                }))
+                .await;
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            if let Some(recovery) = &self.recovery
+                && result.as_ref().is_err_and(|error| {
+                    retryable_transport_error(error)
+                        || error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status)
+                            .is_some_and(|status| {
+                                matches!(
+                                    status,
+                                    http::StatusCode::GONE | http::StatusCode::CONFLICT
+                                )
+                            })
+                })
+            {
+                recovery.confirm(self).await;
+            }
+            result
+        })
     }
 
     // Only call for operations whose server-side mutation is replayable
@@ -542,15 +565,18 @@ mod tests {
         assert!(state.usable_routes(start).is_none());
         assert!(state.claim(start));
         state.finish(start, start, Some(routes.clone()));
-        let failed_at = start + Duration::from_secs(85);
+        let failed_at = start
+            + sccache_timing::timeouts()
+                .native_route_lifetime()
+                .saturating_sub(sccache_timing::timeouts().native_route_refresh() / 2);
         assert!(state.refresh_due(failed_at));
         assert!(state.claim(failed_at));
         state.finish(failed_at, failed_at, None);
         assert_eq!(state.usable_routes(failed_at), Some(&routes));
-        let expired_at = start + ADVERTISEMENT_LIFETIME;
+        let expired_at = start + sccache_timing::timeouts().native_route_lifetime();
         assert!(!state.refresh_due(expired_at));
         assert!(state.usable_routes(expired_at).is_none());
-        let retry_at = failed_at + DISCOVERY_RETRY_INTERVAL;
+        let retry_at = failed_at + sccache_timing::timeouts().native_route_refresh();
         assert!(state.refresh_due(retry_at));
         assert!(state.claim(retry_at));
         state.finish(retry_at, retry_at, None);
@@ -566,18 +592,18 @@ mod tests {
         state.finish(start, start, None);
         assert!(!state.refresh_due(start));
         assert!(state.usable_routes(start).is_none());
-        let refreshed_at = start + DISCOVERY_RETRY_INTERVAL;
+        let refreshed_at = start + sccache_timing::timeouts().native_route_refresh();
         assert!(state.refresh_due(refreshed_at));
         assert!(state.claim(refreshed_at));
         state.finish(refreshed_at, refreshed_at, Some(routes.clone()));
         assert!(!state.refresh_due(refreshed_at));
         assert_eq!(
-            state.usable_routes(start + ADVERTISEMENT_LIFETIME),
+            state.usable_routes(start + sccache_timing::timeouts().native_route_lifetime()),
             Some(&routes)
         );
         assert!(
             state
-                .usable_routes(refreshed_at + ADVERTISEMENT_LIFETIME)
+                .usable_routes(refreshed_at + sccache_timing::timeouts().native_route_lifetime())
                 .is_none()
         );
     }
@@ -588,7 +614,7 @@ mod tests {
         let mut state = RouteDiscoveryState::default();
         assert!(state.claim(start));
         assert!(!state.claim(start + Duration::from_secs(1)));
-        let next = start + DISCOVERY_RETRY_INTERVAL;
+        let next = start + sccache_timing::timeouts().native_route_refresh();
         assert!(state.claim(next));
         let routes = advertisement();
         state.finish(next, next, Some(routes.clone()));
@@ -610,6 +636,7 @@ mod tests {
     async fn discovery_fixture(
         root: &std::path::Path,
         release: std::sync::Arc<tokio::sync::Notify>,
+        extra: axum::Router,
     ) -> Result<(
         NativeCacheClient,
         RouteSet,
@@ -666,7 +693,8 @@ mod tests {
                 .route(
                     "/api/v5/native/client/route_test",
                     axum::routing::post(|| std::future::ready(vec![7_u8])),
-                ),
+                )
+                .merge(extra),
         )?;
         let server = crate::util::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -710,8 +738,12 @@ mod tests {
     -> Result<()> {
         let directory = tempfile::tempdir()?;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (client, advertised, _server) =
-            discovery_fixture(directory.path(), std::sync::Arc::clone(&release)).await?;
+        let (client, advertised, _server) = discovery_fixture(
+            directory.path(),
+            std::sync::Arc::clone(&release),
+            axum::Router::new(),
+        )
+        .await?;
         assert_eq!(client.cache_routes(), RouteSet::new(advertised.primary, []));
         // The discovery reply cannot arrive until the control future has
         // selected the unreachable configured route. Recovery must wait for
@@ -722,6 +754,43 @@ mod tests {
         );
         assert_eq!(reply?, 7);
         assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-server", target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn cancelled_tree_owner_closes_ticket_over_authenticated_transport() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let routes = axum::Router::new().route(
+            "/api/v5/native/client/close",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    let _ = sent.send(body);
+                    Vec::<u8>::new()
+                }
+            }),
+        );
+        let (client, _, _server) =
+            discovery_fixture(directory.path(), release.clone(), routes).await?;
+        release.notify_one();
+        client
+            .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
+            .await?;
+        let control = super::super::action::ActionControl::new(Duration::from_secs(60))?;
+        let client = client.for_action(control.clone());
+        let ticket = crate::build_runtime::wire::Ticket([7; 32]);
+        let guard = super::super::TreeReadGuard { client, ticket };
+        control.cancellation().cancel();
+        drop(guard);
+        let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await?
+            .context("cancelled tree ticket was not closed")?;
+        let request: super::super::CloseRequest = codec().deserialize(&body)?;
+        assert_eq!(request.ticket, ticket);
+        assert!(request.delivery.is_none());
         Ok(())
     }
 

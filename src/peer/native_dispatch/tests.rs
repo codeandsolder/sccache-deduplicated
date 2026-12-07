@@ -53,6 +53,7 @@ fn worker(
 
 fn assignment(marker: u8) -> Result<NativeAssignment> {
     Ok(NativeAssignment {
+        scheduler_incarnation: 41,
         trace: None,
         estimated_result_bytes: None,
         receiver: None,
@@ -224,7 +225,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         assert!(dispatcher.native_metadata_limit() > 0);
         assert_eq!(dispatcher.tree_ingress().active_uploads(), 0);
         assert_eq!(
-            dispatcher.handle_reconcile_assignments(&[], Instant::now())?,
+            dispatcher.handle_reconcile_assignments(41, &[], Instant::now())?,
             0
         );
         assert!(!directory.path().join("scratch").exists());
@@ -509,11 +510,11 @@ fn verify_cancelled_delegation(
     // A cancelled staging job keeps its reservation until the
     // outstanding authorization drains, and never starts a compiler.
     assert_eq!(
-        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
         1
     );
     assert_eq!(
-        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        dispatcher.reconcile(41, &HashSet::from([first]), Instant::now()),
         0
     );
     assert!(
@@ -588,7 +589,7 @@ fn verify_stale_heartbeat_delegation(
     let cutoff = Instant::now();
     dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
     assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
-    assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
+    assert_eq!(dispatcher.reconcile(41, &HashSet::new(), cutoff), 0);
     assert!(states.try_recv().is_err());
     verify_terminal_expiry(dispatcher, second, third)?;
     delegation_tx
@@ -625,7 +626,7 @@ fn verify_terminal_expiry(
         matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
     );
     let old = Instant::now()
-        .checked_sub(RESULT_RETENTION + Duration::from_secs(1))
+        .checked_sub(sccache_timing::timeouts().worker_result_replay() + Duration::from_secs(1))
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();

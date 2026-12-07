@@ -2052,6 +2052,40 @@ fn verify_cargo_native_relocated_objects_and_depfiles(
     Ok(())
 }
 
+#[test]
+fn configured_ipc_connection_deadline_bounds_real_cli() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket_path = directory.path().join("saturated.sock");
+    let config_path = directory.path().join("config.toml");
+    fs::write(&config_path, "[timeouts]\nipc_connect_ms = 50\n")?;
+    let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    listener.bind(&socket2::SockAddr::unix(&socket_path)?)?;
+    listener.listen(0)?;
+    let _queued = std::os::unix::net::UnixStream::connect(&socket_path)?;
+    let mut child = sccache_command()
+        .arg("--active-compiles")
+        .env("SCCACHE_CONF", config_path)
+        .env("SCCACHE_SERVER_UDS", socket_path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if child.try_wait()?.is_some() {
+            let output = child.wait_with_output()?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.to_lowercase().contains("timed out"), "{stderr}");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("client ignored configured connection deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
@@ -2885,6 +2919,74 @@ fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result
         .assert()
         .success();
     assert!(cwd.join("coff.exe").is_file());
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_codeview_provenance() -> anyhow::Result<()> {
+    run_warm_regressions(&[("CodeView provenance", verify_native_codeview_provenance)])
+}
+
+fn verify_native_codeview_provenance(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let linker = which("lld-link")?;
+    let mut objects = Vec::new();
+    let mut executables = Vec::new();
+    let mut databases = Vec::new();
+    zero_stats();
+    for (index, root) in ["cv-a", "cv-b", "cv-b"].iter().enumerate() {
+        let cwd = case.root.path().join(root);
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(&cwd).args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-Werror",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ]);
+        if index == 1 {
+            command.arg("-gno-codeview-command-line");
+        }
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        objects.push(fs::read(cwd.join("unit.obj"))?);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+        Command::new(&linker)
+            .current_dir(&cwd)
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([
+                "/entry:f",
+                "/subsystem:console",
+                "/nodefaultlib",
+                "/debug",
+                "/pdbaltpath:%_PDB%",
+                "/pdbsourcepath:/canonical",
+                "/out:unit.exe",
+                "/pdb:unit.pdb",
+                "unit.obj",
+            ])
+            .assert()
+            .success();
+        executables.push(fs::read(cwd.join("unit.exe"))?);
+        databases.push(fs::read(cwd.join("unit.pdb"))?);
+    }
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(executables.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(databases.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }
 

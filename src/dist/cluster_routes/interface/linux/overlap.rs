@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TTL: Duration = Duration::from_mins(10);
 const MAX_FLOWS: usize = 256;
 const MAX_PAIRS: usize = 64;
 const MIN_RATE: u64 = 64 << 10;
@@ -82,7 +81,9 @@ impl Record {
         if active {
             self.seen = now;
         }
-        if now.saturating_duration_since(self.isolated_at) >= TTL {
+        if now.saturating_duration_since(self.isolated_at)
+            >= sccache_timing::timeouts().route_overlap_lifetime()
+        {
             self.isolated = 0;
         }
         Window {
@@ -146,8 +147,10 @@ impl Learner {
             })
             .collect::<BTreeMap<_, _>>();
         let clean = elapsed <= Duration::from_secs(2) && windows.keys().copied().all(clean);
-        self.flows
-            .retain(|_, record| now.saturating_duration_since(record.seen) < TTL);
+        self.flows.retain(|_, record| {
+            now.saturating_duration_since(record.seen)
+                < sccache_timing::timeouts().route_overlap_lifetime()
+        });
         self.pairs.retain(|keys, evidence| {
             let observed = keys
                 .iter()
@@ -157,7 +160,8 @@ impl Learner {
                 .sum::<u64>();
             // Contradictory clean windows invalidate the ceiling even when
             // only one of the previously constrained flows is active.
-            now.saturating_duration_since(evidence.seen) < TTL
+            now.saturating_duration_since(evidence.seen)
+                < sccache_timing::timeouts().route_overlap_lifetime()
                 && (!clean || observed <= evidence.max.saturating_mul(115) / 100)
         });
         if !clean
@@ -246,7 +250,9 @@ impl Learner {
         self.pairs
             .iter()
             .filter(|(_, evidence)| {
-                evidence.count >= 3 && now.saturating_duration_since(evidence.seen) < TTL
+                evidence.count >= 3
+                    && now.saturating_duration_since(evidence.seen)
+                        < sccache_timing::timeouts().route_overlap_lifetime()
             })
             .map(|(&flows, evidence)| EndpointOverlap {
                 flows,

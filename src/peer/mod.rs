@@ -200,6 +200,7 @@ fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeC
     };
     let config: FileConfig =
         try_read_config_file(client_config)?.context("client configuration unavailable")?;
+    sccache::config::configure_timeouts(config.timeouts.as_ref())?;
     let native = config
         .dist
         .native
@@ -348,14 +349,14 @@ unsafe fn run(command: Command) -> Result<i32> {
             max_entries,
             max_expanded_bytes,
             max_tar_bytes,
+            decoder_timeout_secs,
             manifest_output,
         } => import_rust_package(
             &store,
             archive,
             source,
-            max_entries,
-            max_expanded_bytes,
-            max_tar_bytes,
+            (max_entries, max_expanded_bytes, max_tar_bytes),
+            Duration::from_secs(decoder_timeout_secs),
             manifest_output,
         ),
         #[cfg(target_os = "linux")]
@@ -526,9 +527,8 @@ fn import_rust_package(
     store: &Path,
     archive: Option<PathBuf>,
     source: sccache::build_runtime::PackageSource,
-    max_entries: usize,
-    max_expanded_bytes: u64,
-    max_tar_bytes: u64,
+    (max_entries, max_expanded_bytes, max_tar_bytes): (usize, u64, u64),
+    decoder_timeout: Duration,
     manifest_output: Option<PathBuf>,
 ) -> Result<i32> {
     use sccache::build_runtime::{ArchiveLength, NativeStore, PackagePolicy};
@@ -557,7 +557,7 @@ fn import_rust_package(
                 sccache::build_runtime::PackageDecoder::Isolated {
                     executable: &std::env::current_exe()?,
                     memory_bytes: 512 * 1024 * 1024,
-                    timeout: Duration::from_secs(600),
+                    timeout: decoder_timeout,
                 },
             )?,
             false,
@@ -733,6 +733,7 @@ fn cluster_status(client_config: &Path, maintenance: bool) -> Result<i32> {
     use sccache::config::{FileConfig, try_read_config_file};
     let config: FileConfig =
         try_read_config_file(client_config)?.context("client configuration unavailable")?;
+    sccache::config::configure_timeouts(config.timeouts.as_ref())?;
     cluster_status_with_config(config.dist, maintenance)
 }
 
@@ -769,7 +770,7 @@ fn cluster_status_with_config(
         let response = transport
             .request(http::Method::GET, path)?
             .header("Accept", "application/json")
-            .timeout(Duration::from_secs(5))
+            .timeout(sccache_timing::timeouts().cluster_status())
             .send()
             .await?
             .error_for_status()?;
@@ -811,6 +812,7 @@ unsafe fn start_scheduler(
     // initialize an async runtime, so authentication must be set up later.
     unsafe { daemonize(&activation.raw_fds()) }?;
     let scheduler_config::Config {
+        timeouts,
         cluster_directory,
         dashboard,
         public_addr,
@@ -822,6 +824,7 @@ unsafe fn start_scheduler(
         traces,
     } = config;
 
+    sccache::config::configure_timeouts(timeouts.as_ref())?;
     let check_client_auth: Box<dyn dist::http::ClientAuthCheck> = match client_auth {
         scheduler_config::ClientAuth::Insecure => Box::new(token_check::EqCheck::new(
             INSECURE_DIST_CLIENT_TOKEN.to_owned(),
@@ -919,6 +922,7 @@ fn start_worker(
     config: server_config::Config,
     socket: Option<std::net::TcpListener>,
 ) -> Result<i32> {
+    sccache::config::configure_timeouts(config.timeouts.as_ref())?;
     sccache::config::configure_cas_codec(config.cas_codec.as_deref())?;
     sccache::latency_trace::configure(config.traces.as_ref())?;
     match worker_server(config)?.start(socket)? {}
@@ -927,6 +931,7 @@ fn start_worker(
 #[cfg(target_os = "linux")]
 fn worker_server(config: server_config::Config) -> Result<dist::http::Server<NativeDispatcher>> {
     let server_config::Config {
+        timeouts: _,
         cluster,
         public_addr,
         bind_address,
@@ -1016,8 +1021,6 @@ fn peer_logging_respects_explicit_filter_without_default_override() {
 
 // Temporary fleet relief for slow input staging and toolchain uploads.
 // Track progress explicitly instead of holding unclaimed reservations in #333.
-const UNCLAIMED_PENDING_TIMEOUT: Duration = Duration::from_mins(15);
-const UNCLAIMED_READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Copy, Clone)]
 struct JobDetail {
@@ -1049,8 +1052,8 @@ impl JobDetail {
     fn is_stale_unclaimed(self, now: Instant) -> bool {
         let age = now.duration_since(self.state_since);
         match self.state {
-            JobState::Pending => age > UNCLAIMED_PENDING_TIMEOUT,
-            JobState::Ready => age >= UNCLAIMED_READY_TIMEOUT,
+            JobState::Pending => age > sccache_timing::timeouts().scheduler_unclaimed_pending(),
+            JobState::Ready => age >= sccache_timing::timeouts().scheduler_unclaimed_ready(),
             // Started jobs are owned by execution, not the unclaimed-job timeout.
             JobState::Started | JobState::Complete => false,
         }
@@ -1062,7 +1065,8 @@ impl JobDetail {
     }
 
     fn recently_active(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_activity) <= dist::http::HEARTBEAT_TIMEOUT
+        now.saturating_duration_since(self.last_activity)
+            <= sccache_timing::timeouts().cluster_peer_expiry()
     }
 
     const fn transition_to(&mut self, state: JobState, now: Instant) {
@@ -1072,7 +1076,6 @@ impl JobDetail {
     }
 }
 
-const COMPLETION_ACK_RETRY_WINDOW: Duration = Duration::from_secs(600);
 const MAX_COMPLETION_ACKS: usize = 16_384;
 
 // Keep only terminal acknowledgments, not a second copy of active job state.
@@ -1085,11 +1088,9 @@ struct CompletedJobAcks {
 
 impl CompletedJobAcks {
     fn prune(&mut self, now: Instant) {
-        while self
-            .recent
-            .front()
-            .is_some_and(|&(_, _, when)| now.duration_since(when) > COMPLETION_ACK_RETRY_WINDOW)
-        {
+        while self.recent.front().is_some_and(|&(_, _, when)| {
+            now.duration_since(when) > sccache_timing::timeouts().scheduler_completion_replay()
+        }) {
             self.recent.pop_front();
         }
     }
@@ -1245,11 +1246,13 @@ impl ServerDetails {
 
     fn source_available(&self, id: ServerId, producer: Option<ServerId>) -> bool {
         producer == Some(id)
-            || (self.last_seen.elapsed() < Duration::from_secs(20) && self.last_error.is_none())
+            || (self.last_seen.elapsed()
+                < sccache_timing::timeouts().scheduler_placement_freshness()
+                && self.last_error.is_none())
     }
 
     fn replica_available(&self, total: u64) -> bool {
-        self.last_seen.elapsed() < dist::http::HEARTBEAT_TIMEOUT
+        self.last_seen.elapsed() < sccache_timing::timeouts().cluster_assignment_freshness()
             && self.last_error.is_none()
             && self
                 .capabilities
@@ -1260,7 +1263,8 @@ impl ServerDetails {
     }
 
     fn native_headroom(&self) -> usize {
-        if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT {
+        // Stop placing new work on a silent peer well before destroying its active jobs.
+        if self.last_seen.elapsed() > sccache_timing::timeouts().cluster_assignment_freshness() {
             return 0;
         }
         // A failed assignment requires a fresh heartbeat and one successful
@@ -1359,7 +1363,9 @@ impl Scheduler {
 
         let mut dead_servers = Vec::new();
         for (&server_id, details) in servers.iter_mut() {
-            if now.duration_since(details.last_seen) <= dist::http::HEARTBEAT_TIMEOUT {
+            if now.duration_since(details.last_seen)
+                <= sccache_timing::timeouts().cluster_peer_expiry()
+            {
                 continue;
             }
             // A missing telemetry heartbeat cannot revoke a job that is
@@ -1838,6 +1844,7 @@ impl Scheduler {
         network: &NetworkSnapshot,
         packages: &Arc<sccache::build_runtime::PackageCatalog>,
     ) -> Result<AllocJobResult> {
+        assignment.scheduler_incarnation = self.job_id_base;
         let (assignment, reservation, guard, assigned_at) = loop {
             // Register before observing capacity to avoid losing a heartbeat
             // or completion between the failed reservation and the wait.
@@ -2116,7 +2123,8 @@ fn reconcile_stale_assignments(
                         false
                     } else {
                         let since = detail.missing_since.get_or_insert(now);
-                        now.duration_since(*since) >= dist::http::HEARTBEAT_TIMEOUT
+                        now.duration_since(*since)
+                            >= sccache_timing::timeouts().cluster_peer_expiry()
                     }
                 } else if active.contains(job_id) {
                     // Renew the inactivity lease, not the maximum
@@ -2129,10 +2137,9 @@ fn reconcile_stale_assignments(
                 }
             }
             Some(_) => false,
-            None => details
-                .jobs_assigning
-                .get(job_id)
-                .is_some_and(|&since| now.duration_since(since) > UNCLAIMED_PENDING_TIMEOUT),
+            None => details.jobs_assigning.get(job_id).is_some_and(|&since| {
+                now.duration_since(since) > sccache_timing::timeouts().scheduler_unclaimed_pending()
+            }),
         })
         .collect();
 
@@ -2296,7 +2303,8 @@ impl SchedulerIncoming for Scheduler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             clients.retain(|_, (seen, _)| {
-                now.saturating_duration_since(*seen) <= dist::http::HEARTBEAT_TIMEOUT
+                now.saturating_duration_since(*seen)
+                    <= sccache_timing::timeouts().cluster_peer_expiry()
             });
             clients.insert(*id, (now, rates.clone()));
             drop(clients);
@@ -2880,6 +2888,10 @@ impl SchedulerIncoming for Scheduler {
     #[cfg(feature = "scheduler-dashboard")]
     fn handle_dashboard_snapshot(&self) -> Result<sccache_dashboard::Snapshot> {
         dashboard::snapshot(self)
+    }
+
+    fn incarnation(&self) -> u64 {
+        self.job_id_base
     }
 
     #[expect(
@@ -3492,6 +3504,7 @@ mod scheduler_tests {
             TreeTimestamp, wire::Ticket,
         };
         Ok(NativeAssignment {
+            scheduler_incarnation: 0,
             trace: None,
             ticket: Ticket([42; 32]),
             input_closure: input_blobs.clone().into(),
@@ -3951,6 +3964,69 @@ mod scheduler_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn stale_heartbeat_pauses_placement_without_losing_running_job() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let peer = ServerId::from_digest([3; 32]);
+        let nonce = ServerNonce::new();
+        let caps = fixture_queue_capabilities(test_platform());
+        scheduler.handle_heartbeat_server(
+            peer,
+            nonce.clone(),
+            1.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            caps.clone(),
+        )?;
+        let assignment = native_test_assignment(test_platform(), BTreeMap::new())?;
+        let running = fixture_allocate_native(&scheduler, assignment.clone()).await?;
+        scheduler.handle_update_job_state(running.job_id, peer, JobState::Ready)?;
+        scheduler.handle_update_job_state(running.job_id, peer, JobState::Started)?;
+        assert_eq!(scheduler.handle_status()?.available_jobs, 1);
+
+        // Model a missed heartbeat without waiting in wall-clock time.
+        let stale_timestamp = Instant::now()
+            .checked_sub(
+                sccache_timing::timeouts().cluster_assignment_freshness() + Duration::from_secs(1),
+            )
+            .context("heartbeat timestamp underflow")?;
+        scheduler
+            .servers
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .context("missing worker")?
+            .last_seen = stale_timestamp;
+        let status = scheduler.handle_status()?;
+        assert_eq!(
+            (
+                status.num_servers,
+                status.in_progress,
+                status.available_jobs
+            ),
+            (1, 1, 0)
+        );
+        let waiting = fixture_allocate_native(&scheduler, assignment);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        scheduler.handle_heartbeat_server(
+            peer,
+            nonce,
+            1.0,
+            &[running.job_id],
+            Box::new(TestJobAuthorizer),
+            caps,
+        )?;
+        let next = tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        assert_eq!(next.server_id, peer);
+        assert_eq!(scheduler.handle_status()?.in_progress, 2);
+        Ok(())
+    }
+
     fn fixture_queue_capabilities(
         platform: sccache::build_runtime::ContentId,
     ) -> dist::WorkerCapabilities {
@@ -4402,7 +4478,10 @@ mod scheduler_tests {
                 let mut servers = self.scheduler.servers.lock().unwrap();
                 let details = servers.get_mut(&server_id).unwrap();
                 *details.jobs_assigning.get_mut(&job_id).unwrap() = Instant::now()
-                    .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                    .checked_sub(
+                        sccache_timing::timeouts().scheduler_unclaimed_pending()
+                            + Duration::from_secs(1),
+                    )
                     .unwrap();
                 drop(servers);
             }
@@ -4441,7 +4520,10 @@ mod scheduler_tests {
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_id).unwrap().state_since = Instant::now()
-                .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_pending()
+                        + Duration::from_secs(1),
+                )
                 .unwrap();
         }
 
@@ -4465,7 +4547,9 @@ mod scheduler_tests {
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_id).unwrap().state_since = Instant::now()
-                .checked_sub(UNCLAIMED_READY_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_ready() + Duration::from_secs(1),
+                )
                 .unwrap();
         }
         scheduler
@@ -4501,7 +4585,10 @@ mod scheduler_tests {
                 .get_mut(&job_id)
                 .unwrap()
                 .state_since = Instant::now()
-                .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_pending()
+                        + Duration::from_secs(1),
+                )
                 .unwrap();
         };
         backdate(&scheduler);
@@ -4553,7 +4640,10 @@ mod scheduler_tests {
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_alloc.job_id).unwrap().state_since = Instant::now()
-                .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_pending()
+                        + Duration::from_secs(1),
+                )
                 .unwrap();
         }
         scheduler
@@ -4583,7 +4673,10 @@ mod scheduler_tests {
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_alloc.job_id).unwrap().state_since = Instant::now()
-                .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_pending()
+                        + Duration::from_secs(1),
+                )
                 .unwrap();
         }
         scheduler
@@ -4892,7 +4985,10 @@ mod scheduler_tests {
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_id).unwrap().state_since = Instant::now()
-                .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
+                .checked_sub(
+                    sccache_timing::timeouts().scheduler_unclaimed_pending()
+                        + Duration::from_secs(1),
+                )
                 .unwrap();
         }
         // Running compilation can exceed every unclaimed-job timeout.
@@ -4924,7 +5020,9 @@ mod scheduler_tests {
             let mut jobs = scheduler.jobs.lock().unwrap();
             jobs.get_mut(&job_id).unwrap().missing_since = Some(
                 Instant::now()
-                    .checked_sub(dist::http::HEARTBEAT_TIMEOUT + Duration::from_secs(1))
+                    .checked_sub(
+                        sccache_timing::timeouts().cluster_peer_expiry() + Duration::from_secs(1),
+                    )
                     .unwrap(),
             );
         }
@@ -4968,7 +5066,7 @@ mod scheduler_tests {
             ids.push(id);
         }
         let expired = Instant::now()
-            .checked_sub(dist::http::HEARTBEAT_TIMEOUT + Duration::from_secs(1))
+            .checked_sub(sccache_timing::timeouts().cluster_peer_expiry() + Duration::from_secs(1))
             .unwrap();
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
@@ -5084,7 +5182,8 @@ mod scheduler_tests {
         assert!(!acks.contains(JobId(0), owner, now));
         assert!(acks.contains(JobId(1), owner, now));
 
-        let expired = now + COMPLETION_ACK_RETRY_WINDOW + Duration::from_secs(1);
+        let expired =
+            now + sccache_timing::timeouts().scheduler_completion_replay() + Duration::from_secs(1);
         assert!(!acks.contains(JobId(1), owner, expired));
         assert_eq!(acks.recent, VecDeque::new());
     }
