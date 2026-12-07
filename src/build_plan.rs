@@ -3,8 +3,7 @@
 //! content-addressed artifacts. No compiler wrapper process is spawned per node.
 
 use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
@@ -25,31 +24,6 @@ use sccache_build::{
 
 use crate::commands::{CompileInvocation, CompileSession};
 
-fn environment(command: &PlanCommand) -> Vec<(OsString, OsString)> {
-    let mut env: BTreeMap<_, _> = if command.inherit_environment {
-        std::env::vars_os().collect()
-    } else {
-        BTreeMap::new()
-    };
-    for change in &command.environment {
-        let name = OsStr::from_bytes(&change.name);
-        match &change.value {
-            Some(value) => {
-                env.insert(name.to_owned(), OsStr::from_bytes(value).to_owned());
-            }
-            None => {
-                env.remove(name);
-            }
-        }
-    }
-    // Never inherit a stale external Cargo/make jobserver. Local actions use
-    // the session's jobserver instead; remote jobs use worker admission.
-    for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
-        env.remove(OsStr::new(name));
-    }
-    env.into_iter().collect()
-}
-
 fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
     CompileInvocation {
         exe: command.executable.as_path(),
@@ -59,7 +33,16 @@ fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
             .iter()
             .map(|arg| OsStr::from_bytes(arg).to_owned())
             .collect(),
-        env_vars: environment(command),
+        env_vars: command
+            .environment
+            .iter()
+            .map(|(name, value)| {
+                (
+                    OsStr::from_bytes(name).to_owned(),
+                    OsStr::from_bytes(value).to_owned(),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -121,6 +104,18 @@ fn local_command(command: &PlanCommand, inherit_stdin: bool) -> Command {
     process
 }
 
+fn script_command(command: &PlanCommand, timeout_secs: u64) -> Result<Command> {
+    let spec = sccache_build::CommandSpec {
+        umask: crate::util::current_umask().context("read local script umask")?,
+        executable: command.executable.clone(),
+        stdin: None,
+        arguments: command.arguments.clone(),
+        cwd: command.cwd.clone(),
+        environment: command.environment.clone(),
+    };
+    crate::script_supervisor::command(&spec, timeout_secs)
+}
+
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     (left.dev(), left.ino(), left.file_type()) == (right.dev(), right.ino(), right.file_type())
 }
@@ -158,7 +153,7 @@ fn capture_stream(path: &Path) -> Result<(fs::File, fs::File)> {
 /// Initialize a fresh script-owned tree and streams, never silently reuse or
 /// truncate previous outputs. The process remains in the managed local lease.
 fn execute_script(
-    command: &PlanCommand,
+    mut process: Command,
     outputs: &ScriptOutputs,
     run: impl FnOnce(Command) -> Result<std::process::ExitStatus>,
 ) -> Result<ScriptCompletion> {
@@ -167,7 +162,6 @@ fn execute_script(
         .with_context(|| format!("create fresh build script tree {}", tree.display()))?;
     let (stdout_write, mut stdout) = capture_stream(outputs.stdout.as_path())?;
     let (stderr_write, mut stderr) = capture_stream(outputs.stderr.as_path())?;
-    let mut process = local_command(command, false);
     process.stdout(stdout_write).stderr(stderr_write);
     let status = run(process)?;
     if !status.success() {
@@ -203,21 +197,10 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
     match &node.action {
         PlanAction::Noop => {}
         PlanAction::Compile { command } => {
-            let mut invocation = invocation(command);
-            // The site wrapper opts Cargo invocations into canonical path
-            // identity. Preserve that policy when it is no longer a subprocess.
-            let cargo = invocation
-                .env_vars
-                .iter()
-                .any(|(key, _)| key == "CARGO_MANIFEST_DIR");
-            if cargo {
-                invocation
-                    .env_vars
-                    .retain(|(key, _)| key != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST");
-                invocation
-                    .env_vars
-                    .push(("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()));
-            }
+            let invocation = invocation(command);
+            let cargo = command
+                .environment
+                .contains_key(b"CARGO_MANIFEST_DIR".as_slice());
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let code = session.execute(invocation, &mut stdout, &mut stderr)?;
@@ -237,6 +220,7 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
             ensure!(status.success(), "process exited with {status}");
         }
         PlanAction::BuildScript { command, outputs } => {
+            let command = script_command(command, session.script_timeout_secs())?;
             return execute_script(command, outputs, |process| session.execute_process(process))
                 .map(PlanCompletion::BuildScript);
         }
@@ -330,11 +314,10 @@ mod tests {
             executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,
             cwd: sccache_build::BuildPath::new(root.as_os_str().as_encoded_bytes().to_vec())?,
             arguments: vec![b"-c".to_vec(), body.as_bytes().to_vec()],
-            inherit_environment: false,
-            environment: vec![sccache_build::EnvironmentChange {
-                name: b"OUT_DIR".to_vec(),
-                value: Some(outputs.tree.as_bytes().to_vec()),
-            }],
+            environment: std::collections::BTreeMap::from([(
+                b"OUT_DIR".to_vec(),
+                outputs.tree.as_bytes().to_vec(),
+            )]),
         };
         Ok((command, outputs))
     }
@@ -366,7 +349,9 @@ mod tests {
             "test -d \"$OUT_DIR\" && printf data > \"$OUT_DIR/generated\" && printf 'cargo::rustc-env=X=1\n' && printf diagnostic >&2",
         )?;
         let mut completed =
-            execute_script(&command, &outputs, |mut process| Ok(process.status()?))?;
+            execute_script(local_command(&command, false), &outputs, |mut process| {
+                Ok(process.status()?)
+            })?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut completed.stdout, &mut bytes)?;
         assert_eq!(bytes, b"cargo::rustc-env=X=1\n");
@@ -379,7 +364,7 @@ mod tests {
         assert_eq!(fs::read(outputs.stderr.as_path())?, b"diagnostic");
         let ran = AtomicBool::new(false);
         assert!(
-            execute_script(&command, &outputs, |_| {
+            execute_script(local_command(&command, false), &outputs, |_| {
                 ran.store(true, Ordering::Relaxed);
                 anyhow::bail!("unexpected execution")
             })
@@ -397,7 +382,9 @@ mod tests {
             root.path(),
             "mkdir next; printf fresh > next/data; rmdir \"$OUT_DIR\"; mv next \"$OUT_DIR\"",
         )?;
-        execute_script(&command, &outputs, |mut process| Ok(process.status()?))?;
+        execute_script(local_command(&command, false), &outputs, |mut process| {
+            Ok(process.status()?)
+        })?;
         assert_eq!(fs::read(outputs.tree.as_path().join("data"))?, b"fresh");
         Ok(())
     }
@@ -412,7 +399,9 @@ mod tests {
         ] {
             let root = tempfile::tempdir()?;
             let (command, outputs) = script_fixture(root.path(), body)?;
-            let result = execute_script(&command, &outputs, |mut process| Ok(process.status()?));
+            let result = execute_script(local_command(&command, false), &outputs, |mut process| {
+                Ok(process.status()?)
+            });
             assert!(result.is_err(), "accepted replaced output: {body}");
         }
         Ok(())

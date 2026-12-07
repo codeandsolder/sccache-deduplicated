@@ -3,7 +3,10 @@
 
 #[cfg(unix)]
 use std::path::Path;
-use std::{collections::BTreeSet, fs::File};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+};
 
 use anyhow::{Result, ensure};
 
@@ -100,15 +103,11 @@ impl ScriptOutputs {
             "build script must declare exactly its generated tree and captured streams"
         );
         ensure!(
-            !command.inherit_environment,
-            "build script requires an explicit environment"
-        );
-        let out_dir = command
-            .environment
-            .iter()
-            .find(|change| change.name == b"OUT_DIR");
-        ensure!(
-            out_dir.and_then(|change| change.value.as_deref()) == Some(self.tree.as_bytes()),
+            command
+                .environment
+                .get(b"OUT_DIR".as_slice())
+                .map(Vec::as_slice)
+                == Some(self.tree.as_bytes()),
             "build script OUT_DIR differs from its declared generated tree"
         );
         Ok(())
@@ -121,53 +120,34 @@ pub struct ArtifactPublication {
     pub destination: BuildPath,
 }
 
+/// Session-owned resource controls are injected at process launch, never
+/// supplied by the frontend's declared command environment.
+pub const PLAN_JOBSERVER_ENV: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
 #[derive(Debug, Clone)]
 pub struct PlanCommand {
     pub executable: BuildPath,
     pub cwd: BuildPath,
     pub arguments: Vec<Vec<u8>>,
-    /// Overlay on the invoking environment, or on an empty environment when
-    /// inheritance is false. Byte arrays preserve non-UTF-8 POSIX strings.
-    pub inherit_environment: bool,
-    pub environment: Vec<EnvironmentChange>,
-}
-
-#[derive(Debug, Clone)]
-pub struct EnvironmentChange {
-    pub name: Vec<u8>,
-    /// None removes a variable.
-    pub value: Option<Vec<u8>>,
+    /// Fully resolved byte-exact environment. No ambient inheritance or
+    /// deferred overlay can change the command after frontend preparation.
+    pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl PlanCommand {
     fn validate(&self) -> Result<()> {
-        self.executable.validate()?;
-        self.cwd.validate()?;
+        crate::spec::validate_command_operands(
+            &self.executable,
+            &self.cwd,
+            &self.arguments,
+            &self.environment,
+        )?;
         ensure!(
-            self.executable.as_bytes() != b"/",
-            "root is not an executable"
+            PLAN_JOBSERVER_ENV
+                .iter()
+                .all(|name| !self.environment.contains_key(name.as_bytes())),
+            "plan command must not declare jobserver resources"
         );
-        ensure!(
-            self.arguments.iter().all(|arg| !arg.contains(&0)),
-            "NUL in plan argument"
-        );
-        let mut names = BTreeSet::new();
-        for change in &self.environment {
-            ensure!(
-                !change.name.is_empty()
-                    && !change.name.contains(&0)
-                    && !change.name.contains(&b'='),
-                "invalid plan environment name"
-            );
-            ensure!(names.insert(&change.name), "duplicate environment change");
-            ensure!(
-                change
-                    .value
-                    .as_ref()
-                    .is_none_or(|value| !value.contains(&0)),
-                "NUL in plan environment value"
-            );
-        }
         Ok(())
     }
 }
@@ -291,11 +271,7 @@ mod tests {
             executable: path(b"/lease/build-script")?,
             cwd: path(b"/source")?,
             arguments: Vec::new(),
-            inherit_environment: false,
-            environment: vec![EnvironmentChange {
-                name: b"OUT_DIR".to_vec(),
-                value: Some(outputs.tree.as_bytes().to_vec()),
-            }],
+            environment: BTreeMap::from([(b"OUT_DIR".to_vec(), outputs.tree.as_bytes().to_vec())]),
         };
         Ok(PlanNode {
             label: "build script".into(),
@@ -330,13 +306,17 @@ mod tests {
         let PlanAction::BuildScript { command, .. } = &mut wrong.action else {
             anyhow::bail!("invalid fixture");
         };
-        command.environment[0].value = Some(b"/other".to_vec());
+        command
+            .environment
+            .insert(b"OUT_DIR".to_vec(), b"/other".to_vec());
         assert!(wrong.validate().is_err());
         let mut inherited = node.clone();
         let PlanAction::BuildScript { command, .. } = &mut inherited.action else {
             anyhow::bail!("invalid fixture");
         };
-        command.inherit_environment = true;
+        command
+            .environment
+            .insert(b"CARGO_MAKEFLAGS".to_vec(), b"stale".to_vec());
         assert!(inherited.validate().is_err());
         let mut nested = node;
         let PlanAction::BuildScript { outputs, .. } = &mut nested.action else {
@@ -361,15 +341,19 @@ mod tests {
                     executable: path(b"/tool/rustc")?,
                     cwd: path(b"/source")?,
                     arguments: vec![vec![0xff]],
-                    inherit_environment: true,
-                    environment: vec![EnvironmentChange {
-                        name: b"REMOVED".to_vec(),
-                        value: None,
-                    }],
+                    environment: BTreeMap::from([(b"EXACT".to_vec(), vec![0xff])]),
                 },
             },
         };
         node.validate()?;
+        let mut malformed = node.clone();
+        let PlanAction::Compile { command } = &mut malformed.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command
+            .environment
+            .insert(b"INVALID=NAME".to_vec(), b"value".to_vec());
+        assert!(malformed.validate().is_err());
         node.required_outputs.push(path(b"/output")?);
         assert!(node.validate().is_err());
         Ok(())

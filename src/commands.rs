@@ -1122,6 +1122,11 @@ impl<'a> CompileSession<'a> {
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) const fn script_timeout_secs(&self) -> u64 {
+        self.config.compile_limits.execution_timeout_secs
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) fn execute_process(
         &self,
         mut command: process::Command,
