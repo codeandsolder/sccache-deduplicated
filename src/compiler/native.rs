@@ -2428,13 +2428,11 @@ pub(super) async fn compile(
         execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
-        let outcome = Arc::clone(client)
+        let (result, executed_key) = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
-            .await;
+            .await?;
         if let Some(replay) = physical_replay
-            && outcome
-                .as_ref()
-                .is_ok_and(|(result, _)| !result.output.status.success())
+            && !result.output.status.success()
         {
             let admission = client.acquire_preparation().await?;
             return Box::pin(compile(
@@ -2447,9 +2445,8 @@ pub(super) async fn compile(
             ))
             .await;
         }
-        let (result, key) = outcome?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
-            key,
+            key: executed_key,
             mode,
             source: result.source,
             stage: if direct_link {

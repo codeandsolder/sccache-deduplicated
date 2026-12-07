@@ -175,12 +175,16 @@ impl ExecutionProjection {
         let after = macro_maps(projected.iter().map(String::as_bytes));
         let mut matches = true;
         rewrite_linemarkers(original, |name| {
-            if let Ok(name_str) = std::str::from_utf8(name)
-                && let Some(mapped) = self.path(Path::new(name_str))
-                && mapped.as_bytes() != name
-            {
+            // Match the exact marker spelling expected by the preprocessing
+            // proof, including GCC's working-directory marker with trailing
+            // slashes. Path component normalization is for actual operands,
+            // not compiler prefix substitutions.
+            if let Some(mapped) = self.maps.iter().rev().find_map(|map| {
+                name.strip_prefix(map.physical.as_bytes())
+                    .map(|suffix| [map.canonical.as_bytes(), suffix].concat())
+            }) {
                 let lhs = possible_macro_names(name, &before);
-                let rhs = possible_macro_names(mapped.as_bytes(), &after);
+                let rhs = possible_macro_names(&mapped, &after);
                 // When several overlapping maps would give different results,
                 // their actual precedence may differ across compiler families.
                 // Require a uniquely determined unchanged value.
