@@ -56,18 +56,43 @@ impl State {
         expired
     }
 
-    fn additional(&self, contents: &Contents) -> Result<u64> {
-        contents.iter().try_fold(0_u64, |sum, (&id, &size)| {
+    // A CAS allocation can settle after publication (e.g. a deferred ZFS
+    // transaction). Reconcile observations of already protected content,
+    // even if the new result cannot be admitted. Existing leases are not
+    // shortened when the measured allocation grows above the grace budget.
+    fn admission_total(&mut self, contents: &Contents, limit: u64) -> Result<Option<u64>> {
+        let mut previous_total = 0_u64;
+        let mut observed_total = 0_u64;
+        let mut additional = 0_u64;
+        for (&id, &size) in contents {
             if let Some(&(previous, count)) = self.refs.get(&id) {
-                ensure!(
-                    previous == size && count < usize::MAX,
-                    "invalid grace content accounting"
-                );
-                Ok(sum)
+                ensure!(count < usize::MAX, "grace reference count overflow");
+                previous_total = previous_total
+                    .checked_add(previous)
+                    .context("grace bytes overflow")?;
+                observed_total = observed_total
+                    .checked_add(size)
+                    .context("grace bytes overflow")?;
             } else {
-                sum.checked_add(size).context("grace bytes overflow")
+                additional = additional
+                    .checked_add(size)
+                    .context("grace bytes overflow")?;
             }
-        })
+        }
+        let reconciled = self
+            .bytes
+            .checked_sub(previous_total)
+            .and_then(|bytes| bytes.checked_add(observed_total))
+            .context("invalid grace content accounting")?;
+        for (&id, &size) in contents {
+            if let Some((previous, _)) = self.refs.get_mut(&id) {
+                *previous = size;
+            }
+        }
+        self.bytes = reconciled;
+        Ok(reconciled
+            .checked_add(additional)
+            .filter(|total| *total <= limit))
     }
 }
 
@@ -112,24 +137,28 @@ impl ArtifactGrace {
 
     #[cfg(test)]
     fn fits(&self, contents: &Contents) -> Result<bool> {
-        self.with_reaped(|state| Ok(state.additional(contents)? <= self.max_bytes - state.bytes))
+        self.with_reaped(|state| Ok(state.admission_total(contents, self.max_bytes)?.is_some()))
     }
 
     fn try_commit(&self, lease: Arc<ResultLease>) -> Result<Option<Instant>> {
-        let contents = lease.allocated_blobs()?;
         let mut lease = Some(lease);
         self.with_reaped(|state| {
-            let additional = state.additional(&contents)?;
-            if additional > self.max_bytes - state.bytes {
+            // Read the current allocation snapshot under the grace mutex so
+            // concurrent admissions cannot restore an older observation.
+            let contents = lease
+                .as_ref()
+                .context("missing grace lease")?
+                .allocated_blobs()?;
+            let Some(total) = state.admission_total(&contents, self.max_bytes)? else {
                 return Ok(None);
-            }
+            };
             let expires = Instant::now()
                 .checked_add(self.duration)
                 .context("grace deadline overflow")?;
             for (&id, &size) in &contents {
                 state.refs.entry(id).or_insert((size, 0)).1 += 1;
             }
-            state.bytes += additional;
+            state.bytes = total;
             state.results.push_back(ProtectedResult {
                 expires,
                 contents,
@@ -239,6 +268,36 @@ mod tests {
             ActionMode::Refresh,
         )?;
         Ok((fingerprint, lease))
+    }
+
+    #[test]
+    fn reconciled_allocation_preserves_existing_leases_and_admission_budget() -> Result<()> {
+        let shared = ContentId::of(b"shared");
+        let new = ContentId::of(b"new");
+        let mut state = State {
+            refs: BTreeMap::from([(shared, (8192, 2))]),
+            bytes: 8192,
+            ..State::default()
+        };
+        let observed = BTreeMap::from([(shared, 4096), (new, 4096)]);
+        assert_eq!(state.admission_total(&observed, 8192)?, Some(8192));
+        assert_eq!(state.bytes, 4096);
+        assert_eq!(state.refs[&shared], (4096, 2));
+        // A later upward settlement may put existing leases above budget.
+        // Decline the extension, but keep both outstanding references.
+        let grown = BTreeMap::from([(shared, 12288)]);
+        assert_eq!(state.admission_total(&grown, 8192)?, None);
+        assert_eq!(state.bytes, 12288);
+        assert_eq!(state.refs[&shared], (12288, 2));
+        // Old result snapshots retain their earlier charge, but releasing
+        // them must subtract the current charge exactly once.
+        let original = BTreeMap::from([(shared, 8192)]);
+        state.release(&original);
+        assert_eq!(state.bytes, 12288);
+        state.release(&original);
+        assert_eq!(state.bytes, 0);
+        assert!(state.refs.is_empty());
+        Ok(())
     }
 
     #[test]
