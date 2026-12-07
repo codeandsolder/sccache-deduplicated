@@ -1520,7 +1520,8 @@ mod server {
                     result_transport,
                     config.session_limits()?.peer_discovery_timeout,
                     crate::build_runtime::wire::MAX_BLOB_SOURCES,
-                )?;
+                )?
+                .with_duplicate_observer(super::trace_duplicate_publication);
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
@@ -2381,4 +2382,61 @@ mod server {
             assert!(!debug.contains("query-secret"));
         }
     }
+}
+
+#[cfg(feature = "dist-server")]
+fn trace_duplicate_publication(
+    parent: crate::latency_trace::TraceContext,
+    admission: Option<u64>,
+    publication: crate::build_runtime::analytics::DuplicatePublication,
+) {
+    use crate::build_runtime::analytics::DuplicateOutputClass;
+    if !crate::latency_trace::enabled() {
+        return;
+    }
+    let mut span = crate::latency_trace::SpanGuard::new(
+        parent,
+        "sccache-scheduler",
+        "native_duplicate_publication",
+    );
+    let hex = |digest| blake3::Hash::from_bytes(digest).to_hex().to_string();
+    span.attribute("sccache.action_key", hex(publication.action.0));
+    span.attribute("sccache.result_id", hex(publication.result.0));
+    span.attribute("sccache.producer", publication.producer.to_string());
+    span.attribute(
+        "sccache.duplicate_class",
+        match publication.class {
+            DuplicateOutputClass::Payload => "payload",
+            DuplicateOutputClass::ZeroByte => "zero_byte",
+            DuplicateOutputClass::NoArtifacts => "no_artifacts",
+        }
+        .into(),
+    );
+    for (matched, fields) in [
+        (
+            publication.output_match,
+            [
+                "sccache.duplicate_output_action",
+                "sccache.duplicate_output_producer",
+                "sccache.duplicate_output_before_admission",
+            ],
+        ),
+        (
+            publication.result_match,
+            [
+                "sccache.duplicate_result_action",
+                "sccache.duplicate_result_producer",
+                "sccache.duplicate_result_before_admission",
+            ],
+        ),
+    ] {
+        if let Some(matched) = matched {
+            span.attribute(fields[0], hex(matched.action.0));
+            span.attribute(fields[1], matched.producer.to_string());
+            if let Some(admission) = admission {
+                span.attribute(fields[2], (matched.generation < admission).to_string());
+            }
+        }
+    }
+    span.succeed();
 }

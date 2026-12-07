@@ -8,7 +8,7 @@ use crate::{
     ActionFingerprint, ActionKey, ActionMode, OwnerDirectory, OwnerDiscovery, OwnerLeaseError,
     OwnerLeaseTransport, OwnerMissEvidence, PeerId, RemoteResult, ResultCatalog,
     ResultCatalogStats, ResultId, ResultManifest, ResultReceipt, VerifiedOwnerManifest,
-    analytics::DuplicateMisses,
+    analytics::{DuplicateMisses, DuplicatePublication},
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
     wire::{RecomputeWitness, TraceContext},
 };
@@ -65,6 +65,8 @@ pub struct OwnerCompilePermit {
     mode: ActionMode,
     recompute_target: Option<PeerId>,
     results: OwnerResults,
+    trace: Option<TraceContext>,
+    admission_generation: Option<u64>,
 }
 
 impl OwnerCompilePermit {
@@ -114,7 +116,7 @@ impl OwnerCompilePermit {
             .context("producing worker does not own its declared result")?;
         ensure!(lease.valid(), OwnerLeaseError::Expired);
         tokio::task::spawn_blocking(move || {
-            let id = results.catalog.publish(
+            let (id, duplicate) = results.catalog.publish(
                 &self.fingerprint,
                 &verified,
                 producer,
@@ -126,6 +128,11 @@ impl OwnerCompilePermit {
                 "published receipt differs from owner lease"
             );
             ensure!(lease.valid(), OwnerLeaseError::Expired);
+            if let (Some(observe), Some(trace), Some(duplicate)) =
+                (results.duplicate_observer, self.trace, duplicate)
+            {
+                observe(trace, self.admission_generation, duplicate);
+            }
             // Explicit drop keeps the complete permit alive through commit.
             drop(self);
             Ok::<_, anyhow::Error>(lease)
@@ -139,6 +146,7 @@ impl OwnerCompilePermit {
 /// ordering and worker discovery.
 #[derive(Clone)]
 pub struct OwnerResults {
+    duplicate_observer: Option<fn(TraceContext, Option<u64>, DuplicatePublication)>,
     catalog: Arc<ResultCatalog>,
     owners: OwnerDirectory,
     flights: ActionFlights,
@@ -154,10 +162,21 @@ impl OwnerResults {
         max_parallel_probes: usize,
     ) -> Result<Self> {
         Ok(Self {
+            duplicate_observer: None,
             catalog: Arc::new(catalog),
             owners: OwnerDirectory::new(transport, hedge_delay, max_parallel_probes)?,
             flights: ActionFlights::default(),
         })
+    }
+
+    /// Attach bounded evidence for committed new-key duplicate publications.
+    #[must_use = "use the result service with its observation sink"]
+    pub fn with_duplicate_observer(
+        mut self,
+        observer: fn(TraceContext, Option<u64>, DuplicatePublication),
+    ) -> Self {
+        self.duplicate_observer = Some(observer);
+        self
     }
 
     /// Reserve a single compilation before examining the durable receipt.
@@ -186,6 +205,20 @@ impl OwnerResults {
             }
             (self.previous(key).await?, None)
         };
+        // The watermark is taken before releasing the compile permit to
+        // scheduling. Matches published later are not evidence of an
+        // already-existing cache entry at admission.
+        let admission_generation = if mode == ActionMode::Reuse
+            && previous.is_none()
+            && trace.is_some()
+            && self.duplicate_observer.is_some()
+            && matches!(&reservation, FlightAdmission::Reserved(_))
+        {
+            let catalog = Arc::clone(&self.catalog);
+            Some(tokio::task::spawn_blocking(move || catalog.generation_watermark()).await??)
+        } else {
+            None
+        };
         Ok(match reservation {
             FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
             FlightAdmission::Reserved(flight) => OwnerAdmission::Compile(OwnerCompilePermit {
@@ -196,6 +229,8 @@ impl OwnerResults {
                 mode,
                 recompute_target: None,
                 results: self.clone(),
+                trace,
+                admission_generation,
             }),
         })
     }
@@ -266,6 +301,8 @@ impl OwnerResults {
             mode: ActionMode::Refresh,
             recompute_target: Some(target),
             results: self.clone(),
+            trace,
+            admission_generation: None,
         }))
     }
 
