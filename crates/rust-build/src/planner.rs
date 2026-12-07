@@ -1246,7 +1246,13 @@ impl<'a> Planner<'a> {
         let deps = self
             .nodes
             .iter()
-            .map(|node| node.deps.iter().copied().collect())
+            .map(|node| {
+                node.deps
+                    .iter()
+                    .copied()
+                    .map(sccache_build::BuildDependency::Complete)
+                    .collect()
+            })
             .collect::<Vec<_>>();
         let costs = self
             .nodes

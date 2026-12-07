@@ -43,7 +43,7 @@ pub mod analytics;
 #[cfg(feature = "archive")]
 pub mod archive;
 mod graph;
-pub use graph::BuildGraph;
+pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
     ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,

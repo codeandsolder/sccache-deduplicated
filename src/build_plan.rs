@@ -19,7 +19,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use sccache_build::{
-    BuildGraph, CommandSpec, PlanAction, PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
+    BuildGraph, BuildPath, CommandSpec, PlanAction, PlanCompletion, PlanNode, ScriptCompletion,
+    ScriptOutputs,
 };
 
 use crate::commands::{CompileInvocation, CompileSession};
@@ -259,8 +260,12 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
 pub fn dispatch(
     mut graph: BuildGraph,
     max_in_flight: NonZeroUsize,
-    execute: impl Fn(usize) -> Result<()> + Sync,
+    execute: impl Fn(usize, &dyn Fn(&BuildPath) -> Result<()>) -> Result<()> + Sync,
 ) -> Result<()> {
+    enum Event {
+        Artifact { producer: usize, path: BuildPath },
+        Finished(usize, Result<()>),
+    }
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let mut active = 0;
@@ -275,27 +280,41 @@ pub fn dispatch(
                 thread::Builder::new().spawn_scoped(scope, move || {
                     // A worker panic must not leave the dispatcher blocked on
                     // a completion message that can never be sent.
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(index)))
-                            .unwrap_or_else(|_| {
-                                Err(anyhow::anyhow!("build node {index} panicked"))
-                            });
-                    let _ = send.send((index, result));
+                    let notify = |path: &BuildPath| -> Result<()> {
+                        send.send(Event::Artifact {
+                            producer: index,
+                            path: path.clone(),
+                        })?;
+                        Ok(())
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute(index, &notify)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("build node {index} panicked")));
+                    let _ = send.send(Event::Finished(index, result));
                 })?;
                 active += 1;
             }
             if active == 0 {
                 break;
             }
-            let (index, result) = receiver.recv()?;
-            active -= 1;
-            match result {
-                Ok(()) => graph.complete(index)?,
-                Err(error) => {
+            let result = match receiver.recv()? {
+                Event::Artifact { producer, path } => {
                     if failure.is_none() {
-                        failure = Some(error);
+                        graph.artifact_ready(producer, &path)
+                    } else {
+                        Ok(())
                     }
                 }
+                Event::Finished(index, result) => {
+                    active -= 1;
+                    result.and_then(|()| graph.complete(index))
+                }
+            };
+            if let Err(error) = result
+                && failure.is_none()
+            {
+                failure = Some(error);
             }
         }
         if let Some(error) = failure {
@@ -447,13 +466,13 @@ mod tests {
 
     #[test]
     fn independent_nodes_run_concurrently_and_join_observes_completion() -> Result<()> {
-        let graph = BuildGraph::new(&[vec![], vec![], vec![0, 1]], &[1, 1, 1])?;
+        let graph = BuildGraph::new(&[vec![], vec![], vec![0.into(), 1.into()]], &[1, 1, 1])?;
         let barrier = Barrier::new(2);
         let completed = Mutex::new(Vec::new());
         dispatch(
             graph,
             NonZeroUsize::new(2).context("invalid width")?,
-            |index| {
+            |index, _| {
                 if index < 2 {
                     barrier.wait();
                 } else {
@@ -484,9 +503,9 @@ mod tests {
 
     #[test]
     fn failed_node_never_releases_dependents() -> Result<()> {
-        let graph = BuildGraph::new(&[vec![], vec![0]], &[1, 1])?;
+        let graph = BuildGraph::new(&[vec![], vec![0.into()]], &[1, 1])?;
         let attempted = AtomicBool::new(false);
-        let result = dispatch(graph, NonZeroUsize::MIN, |index| {
+        let result = dispatch(graph, NonZeroUsize::MIN, |index, _| {
             if index == 0 {
                 anyhow::bail!("failure");
             }
@@ -499,9 +518,56 @@ mod tests {
     }
 
     #[test]
+    fn late_producer_failure_blocks_publication_after_consumer_execution() -> Result<()> {
+        use sccache_build::BuildDependency;
+        let metadata = BuildPath::new(b"/out/libproducer.rmeta".to_vec())?;
+        let graph = BuildGraph::new(
+            &[
+                vec![],
+                vec![BuildDependency::Artifact {
+                    producer: 0,
+                    path: metadata.clone(),
+                }],
+                vec![BuildDependency::Complete(1)],
+            ],
+            &[10, 5, 1],
+        )?;
+        let (consumer_done, done) = mpsc::sync_channel(1);
+        let done = Mutex::new(done);
+        let attempted = AtomicBool::new(false);
+        let result = dispatch(
+            graph,
+            NonZeroUsize::new(2).context("invalid width")?,
+            |index, artifact_ready| match index {
+                0 => {
+                    artifact_ready(&metadata)?;
+                    done.lock()
+                        .map_err(|_| anyhow::anyhow!("completion channel poisoned"))?
+                        .recv_timeout(std::time::Duration::from_secs(5))?;
+                    anyhow::bail!("producer failed during code generation");
+                }
+                1 => {
+                    consumer_done.send(())?;
+                    Ok(())
+                }
+                _ => {
+                    attempted.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            result
+                .is_err_and(|error| error.to_string() == "producer failed during code generation")
+        );
+        assert!(!attempted.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
     fn panic_is_reported_instead_of_waiting_for_a_lost_message() -> Result<()> {
         let graph = BuildGraph::new(&[vec![]], &[1])?;
-        let result = dispatch(graph, NonZeroUsize::MIN, |_| {
+        let result = dispatch(graph, NonZeroUsize::MIN, |_, _| {
             std::panic::resume_unwind(Box::new("injected unwind"))
         });
         assert!(result.is_err());

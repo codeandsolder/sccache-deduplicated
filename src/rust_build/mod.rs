@@ -930,7 +930,7 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index, _artifact_ready| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
