@@ -17,13 +17,11 @@ use std::{
 };
 
 pub const PROBE_PATH: &str = "/api/v1/cluster/probe";
-pub const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
-const SUCCESS_TTL: Duration = Duration::from_secs(60);
-const FAILURE_TTL: Duration = Duration::from_secs(10);
+
 const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PATHS: usize = 4096;
 const MAX_PROBES: usize = 16;
-const RATE_TTL: Duration = Duration::from_secs(180);
+
 const MIN_SAMPLE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_RATE: u64 = 16 * 1024 * 1024;
 static PROBES: AtomicUsize = AtomicUsize::new(0);
@@ -233,7 +231,7 @@ fn updated_rate(
         quality: connection.quality,
         wire_per_mille: previous.map_or(1000, |rate| rate.wire_per_mille),
         bytes_per_second: rate,
-        expires: now + RATE_TTL,
+        expires: now + sccache_timing::timeouts().route_rate_lifetime(),
     }
 }
 
@@ -424,7 +422,7 @@ impl RouteBook {
                 rates: [None; 2],
                 verified: [None; 2],
             });
-            sample.pending_until = now + FAILURE_TTL;
+            sample.pending_until = now + sccache_timing::timeouts().route_failure_lifetime();
             pending.push(probe);
         }
         drop(samples);
@@ -444,7 +442,7 @@ impl RouteBook {
             let interval = if sample.recovering && sample.expires > now {
                 RECOVERY_PROBE_INTERVAL
             } else {
-                FAILURE_TTL
+                sccache_timing::timeouts().route_failure_lifetime()
             };
             sample.pending_until = now + interval;
         }
@@ -508,9 +506,9 @@ impl RouteBook {
             sample.caller_path = connection.caller_path;
             sample.expires = now
                 + if elapsed.is_some() {
-                    SUCCESS_TTL
+                    sccache_timing::timeouts().route_success_lifetime()
                 } else {
-                    FAILURE_TTL
+                    sccache_timing::timeouts().route_failure_lifetime()
                 };
         }
         drop(samples);
@@ -551,7 +549,7 @@ impl RouteBook {
             verified: [None; 2],
         });
         if sample.measured.is_some() {
-            sample.expires = now + SUCCESS_TTL;
+            sample.expires = now + sccache_timing::timeouts().route_success_lifetime();
         }
         let slot = &mut sample.rates[transfer.index()];
         *slot = Some(updated_rate(*slot, connection, observed, now));
@@ -864,9 +862,10 @@ impl RouteBook {
             .filter_map(|(address, sample)| {
                 let rtt = (sample.expires > now
                     || (sample.pending_until > now
-                        && now.saturating_duration_since(sample.expires) < FAILURE_TTL))
-                    .then_some(sample.measured)
-                    .flatten()?;
+                        && now.saturating_duration_since(sample.expires)
+                            < sccache_timing::timeouts().route_failure_lifetime()))
+                .then_some(sample.measured)
+                .flatten()?;
                 let known =
                     transfer.and_then(|transfer| sample.estimated_rate(role, transfer, now));
                 let cost = rtt.as_nanos()

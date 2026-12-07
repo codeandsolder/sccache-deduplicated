@@ -86,7 +86,7 @@ impl SavedDelivery {
         elapsed: u64,
     ) -> Option<(super::receiver::Key, super::receiver::Sample)> {
         let age = Duration::from_millis(elapsed.saturating_add(self.age_millis));
-        if age >= super::receiver::TTL {
+        if age >= sccache_timing::timeouts().scheduler_delivery_sample_lifetime() {
             return None;
         }
         let sample = super::receiver::Sample {
@@ -161,13 +161,15 @@ impl Snapshot {
                 .iter()
                 .filter_map(|(&key, sample)| {
                     let age = now.saturating_duration_since(sample.seen);
-                    (age < super::receiver::TTL).then(|| SavedDelivery {
-                        key,
-                        selected: sample.selected,
-                        remote: sample.remote,
-                        count: sample.count,
-                        age_millis: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
-                    })
+                    (age < sccache_timing::timeouts().scheduler_delivery_sample_lifetime()).then(
+                        || SavedDelivery {
+                            key,
+                            selected: sample.selected,
+                            remote: sample.remote,
+                            count: sample.count,
+                            age_millis: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                        },
+                    )
                 })
                 .collect(),
         }
@@ -450,7 +452,7 @@ mod tests {
             history.observe_delivery(receipt, fresh);
         }
         assert_same_advice(&restored, &book, scope, class, profile, fresh);
-        let delivery_ttl = super::super::receiver::TTL;
+        let delivery_ttl = sccache_timing::timeouts().scheduler_delivery_sample_lifetime();
         let after_delivery = now + delivery_ttl;
         let restored = load(
             &path,

@@ -37,9 +37,6 @@ lto = "off"
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
-backon = { version = "1", default-features = false, features = [
-  "std-blocking-sleep",
-] }
 base64 = "0.23"
 bincode = "1"
 blake3 = "1"
@@ -76,6 +73,7 @@ regex = "1.10.3"
 percent-encoding = "2.3"
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
+sccache-timing = { path = "crates/timing" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
 sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
@@ -108,8 +106,7 @@ walkdir = "2"
 which = { version = "8", default-features = false, features = ["real-sys"] }
 zlib-rs-fast = { package = "zlib-rs", version = "0.6.8", optional = true, default-features = false, features = ["std"] }
 
-# dist-server only
-socket2 = { version = "0.6", optional = true }
+socket2 = "0.6"
 
 [build-dependencies]
 sha2 = "0.11"
@@ -190,7 +187,6 @@ dist-client = [
 # Enables peer service and administration commands in sccache
 dist-server = [
   "dep:rustix",
-  "dep:socket2",
   "dep:sccache-cluster-identity",
   "native-store",
   "url/serde",
@@ -209,7 +205,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
 
 [workspace.package]
 edition = "2024"
@@ -220,11 +216,11 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "b67e9f206e0fd8bab6d632e5e3ee620b41beae0f" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6420856651357877ae73adffea554abdb06adb08" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "61d6a91f6e8031568a7e44f1bf51ae71456ee9d3" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "61d6a91f6e8031568a7e44f1bf51ae71456ee9d3" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "61d6a91f6e8031568a7e44f1bf51ae71456ee9d3" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "efb1f229074e69c2e601693b85bc0e57e6717237", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "51a30c862f91221636fdfd1f8e7532aff1b36688", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]

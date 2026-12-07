@@ -22,10 +22,7 @@ use sccache::{
     },
     dist::{self, ServerId},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Exact missing content union for a worker, excluding advisory resident blobs.
 /// A warm new action does not depend on the unrelated backlog.
@@ -297,7 +294,8 @@ fn direct_input_forecasts(
     for (&receiver, details) in servers {
         let placement = &details.capabilities.native_placement;
         if placement.peer_download_rates.is_empty()
-            || now.duration_since(details.last_seen) >= Duration::from_secs(20)
+            || now.duration_since(details.last_seen)
+                >= sccache_timing::timeouts().scheduler_placement_freshness()
         {
             continue;
         }
@@ -319,7 +317,8 @@ fn direct_input_forecasts(
             };
             if rate.peer == receiver
                 || source.last_error.is_some()
-                || now.duration_since(source.last_seen) >= Duration::from_secs(20)
+                || now.duration_since(source.last_seen)
+                    >= sccache_timing::timeouts().scheduler_placement_freshness()
             {
                 continue;
             }
@@ -499,8 +498,9 @@ fn worker_interfaces(
         .iter()
         .filter_map(|(&id, details)| {
             let placement = &details.capabilities.native_placement;
-            (details.last_seen.elapsed() < Duration::from_secs(20))
-                .then(|| (Peer::Worker(id), placement.interfaces.clone()))
+            (details.last_seen.elapsed()
+                < sccache_timing::timeouts().scheduler_placement_freshness())
+            .then(|| (Peer::Worker(id), placement.interfaces.clone()))
         })
         .collect()
 }
@@ -888,6 +888,7 @@ mod tests {
     };
     use sccache::build_runtime::PeerCapacity;
     use sccache::build_runtime::wire::EndpointFlow;
+    use std::time::Duration;
 
     fn worker(port: u16) -> Peer {
         Peer::Worker(ServerId::from_digest(std::array::from_fn(|index| {

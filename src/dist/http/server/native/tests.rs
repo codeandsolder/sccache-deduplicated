@@ -550,24 +550,6 @@ fn fixture_worker_state(
     ))
 }
 
-fn fixture_enrollment(
-    authority: EnrollmentAuthority,
-    worker: ServerId,
-    replica_id: ServerId,
-) -> Arc<SchedulerEnrollment> {
-    Arc::new(SchedulerEnrollment::new(
-        authority,
-        move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
-                    || (id == replica_id && token == "replica-token")
-            }
-            Role::Scheduler => false,
-        },
-    ))
-}
-
 fn fixture_worker_listener(
     worker: &PeerCredentials,
     scheduler: ServerId,
@@ -589,6 +571,31 @@ fn fixture_worker_listener(
 }
 
 fn with_native_service(
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
+    with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
+}
+
+fn fixture_enrollment(
+    authority: EnrollmentAuthority,
+    worker: ServerId,
+    replica_id: ServerId,
+) -> Arc<SchedulerEnrollment> {
+    Arc::new(SchedulerEnrollment::new(
+        authority,
+        move |role, id, _, token| match role {
+            Role::Client => token == "client-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
+            Role::Scheduler => false,
+        },
+    ))
+}
+
+fn with_native_service_timeout(
+    allocation_timeout: Duration,
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
 ) -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -630,6 +637,7 @@ fn with_native_service(
             &observations,
             &sources,
             &worker_state,
+            allocation_timeout,
         )),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
@@ -730,24 +738,8 @@ fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
     }
 }
 
-fn fixture_native_router(
-    sessions: &Arc<NativeSessions>,
-    network: &Arc<NetworkMeter>,
-    observations: &Arc<Observations>,
-    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
-    worker_state: &FixtureWorkerState,
-) -> Router {
-    let worker = worker_state.id;
-    let sessions = Arc::clone(sessions);
-    let network = Arc::clone(network);
-    let observations = Arc::clone(observations);
-    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
-    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
-    let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(&network);
-    let quote_sessions = Arc::clone(&sessions);
-    let quote_network = Arc::clone(&network);
-    let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
+fn fixture_result_observer(observations: Arc<Observations>) -> Arc<ResultObserver<'static>> {
+    Arc::new(move |server, job, event| {
         let result = match event {
             crate::dist::NativeLifecycleEvent::Delivered(_)
             | crate::dist::NativeLifecycleEvent::Renewed => return,
@@ -760,7 +752,28 @@ fn fixture_native_router(
             } => Observation::Committed(manifest.clone(), retained_after_begin),
         };
         observations.lock().unwrap().push((server, job, result));
-    });
+    })
+}
+
+fn fixture_native_router(
+    sessions: &Arc<NativeSessions>,
+    network: &Arc<NetworkMeter>,
+    observations: &Arc<Observations>,
+    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
+    worker_state: &FixtureWorkerState,
+    allocation_timeout: Duration,
+) -> Router {
+    let worker = worker_state.id;
+    let sessions = Arc::clone(sessions);
+    let network = Arc::clone(network);
+    let observations = Arc::clone(observations);
+    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
+    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
+    let schedule_sessions = Arc::clone(&sessions);
+    let schedule_network = Arc::clone(&network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(&network);
+    let observe_result = fixture_result_observer(observations);
     let source_plan = fixture_source_plan(sources, worker_state);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -798,6 +811,7 @@ fn fixture_native_router(
                     }
                 }),
                 1024 * 1024,
+                allocation_timeout,
             )
         },
         move |request| {
@@ -1697,6 +1711,37 @@ fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()
                 .action,
             0
         );
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service_timeout(Duration::from_millis(250), |endpoint, _, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("expected compile admission");
+        };
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(true, Ordering::Release);
+        assert!(client.schedule(ticket, spec.clone()).is_err());
+        assert!(endpoint.pause_schedule.entered.load(Ordering::Acquire));
+        endpoint
+            .pause_schedule
+            .enabled
+            .store(false, Ordering::Release);
+        assert!(client.schedule(ticket, spec).is_ok());
+        client.close(ticket)?;
         Ok(())
     })
 }

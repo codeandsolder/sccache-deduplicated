@@ -26,10 +26,6 @@ impl ActionControl {
         })
     }
 
-    pub(crate) const fn deadline(&self) -> Instant {
-        self.until
-    }
-
     pub(crate) const fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
@@ -99,9 +95,7 @@ impl<T: Send + 'static> ActionTask<T> {
         let task = self.task.as_mut().context("native action already joined")?;
         // Do not take the handle before the wait: a dropped join future or
         // deadline must leave the actor's cleanup under the same owner.
-        let result = tokio::time::timeout_at(self.control.deadline().into(), task)
-            .await
-            .context("native action deadline exceeded")?;
+        let result = self.control.run(async { Ok(task.await) }).await?;
         self.task.take();
         result?
     }
@@ -175,6 +169,38 @@ mod tests {
         drop(task);
         assert!(control.cancellation().is_cancelled());
         tokio::time::timeout(Duration::from_secs(2), cleanup).await??;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[tokio::test]
+    async fn cancellation_releases_join_wait_without_waiting_for_blocking_actor() -> Result<()> {
+        let control = ActionControl::new(Duration::from_secs(30))?;
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut task = ActionTask::spawn(
+            &tokio::runtime::Handle::current(),
+            control.clone(),
+            move || {
+                started
+                    .send(())
+                    .map_err(|()| anyhow::anyhow!("test owner missing"))?;
+                blocked.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            },
+        );
+        running.await?;
+        let cancel = async {
+            tokio::task::yield_now().await;
+            control.cancellation().cancel();
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(task.join(), cancel)
+        })
+        .await;
+        release.send(())?;
+        let (result, ()) = outcome?;
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
         Ok(())
     }
 

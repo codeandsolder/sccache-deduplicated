@@ -419,7 +419,7 @@ impl Publication {
         let remaining = self
             .deadline
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250));
+            .min(sccache_timing::timeouts().worker_completion_ack());
         if !remaining.is_zero() {
             let _ = pin
                 .client
@@ -1097,7 +1097,7 @@ impl NativeCacheClient {
                 Ok(reply) => return Ok(reply),
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native allocation: {error:#}");
-                    self.action_sleep(delay.min(remaining))?;
+                    self.action_sleep(delay.min(timeout.saturating_sub(start.elapsed())))?;
                     delay = (delay * 2).min(Duration::from_millis(200));
                 }
                 Err(error) => return Err(error),
