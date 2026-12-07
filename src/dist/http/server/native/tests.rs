@@ -174,8 +174,8 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
         Box::pin(async move {
-            ensure!(worker == self.worker, "unknown test worker");
             use crate::build_runtime::wire::OwnerLeaseRequest;
+            ensure!(worker == self.worker, "unknown test worker");
             let acquisition = match &request {
                 OwnerLeaseRequest::Acquire { group, .. } => Some(*group),
                 _ => None,

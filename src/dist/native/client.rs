@@ -903,24 +903,14 @@ impl NativeCacheClient {
                     if resumed {
                         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
                     }
-                    ensure!(!trees.is_empty(), "empty native missing-input response");
-                    for id in trees {
-                        self.check_action()?;
-                        ensure!(
-                            start.elapsed() < policy.timeout,
-                            "native input preparation timed out"
-                        );
-                        ensure!(
-                            input_trees.contains(&id),
-                            "scheduler requested undeclared input tree"
-                        );
-                        let manifest = inputs.manifest(id)?;
-                        ensure!(manifest.id()? == id, "input provider supplied wrong tree");
-                        ensure!(
-                            declared.insert(id, manifest).is_none(),
-                            "scheduler did not accept declared input"
-                        );
-                    }
+                    self.declare_missing_inputs(
+                        &mut declared,
+                        &input_trees,
+                        trees,
+                        inputs,
+                        start,
+                        policy.timeout,
+                    )?;
                 }
                 NativeAdmission::Compile { ticket } => {
                     let pin = self.admission_pin(
@@ -944,6 +934,36 @@ impl NativeCacheClient {
                 }
             }
         }
+    }
+
+    fn declare_missing_inputs(
+        &self,
+        declared: &mut BTreeMap<TreeId, TreeManifest>,
+        input_trees: &BTreeSet<TreeId>,
+        trees: BTreeSet<TreeId>,
+        inputs: &mut impl InputProvider,
+        start: Instant,
+        timeout: Duration,
+    ) -> Result<()> {
+        ensure!(!trees.is_empty(), "empty native missing-input response");
+        for id in trees {
+            self.check_action()?;
+            ensure!(
+                start.elapsed() < timeout,
+                "native input preparation timed out"
+            );
+            ensure!(
+                input_trees.contains(&id),
+                "scheduler requested undeclared input tree"
+            );
+            let manifest = inputs.manifest(id)?;
+            ensure!(manifest.id()? == id, "input provider supplied wrong tree");
+            ensure!(
+                declared.insert(id, manifest).is_none(),
+                "scheduler did not accept declared input"
+            );
+        }
+        Ok(())
     }
 
     fn admission_pin(
