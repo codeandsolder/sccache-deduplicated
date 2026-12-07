@@ -139,7 +139,7 @@ fn submission_services_share_runtime_and_shutdown_independently() {
             };
             let second_service = second.run(second_stop);
             let requests = async {
-                tokio::task::spawn_blocking(move || {
+                let addr = tokio::task::spawn_blocking(move || {
                     let info = request_stats(connect_to_server(&first_addr).unwrap()).unwrap();
                     assert_eq!(0, info.stats.compile_requests);
                     let info = request_stats(connect_to_server(&second_addr).unwrap()).unwrap();
@@ -148,18 +148,15 @@ fn submission_services_share_runtime_and_shutdown_independently() {
                     second_addr
                 })
                 .await
-                .map(|addr| async move {
-                    first_finished.await.unwrap();
-                    tokio::task::spawn_blocking(move || {
-                        let info = request_stats(connect_to_server(&addr).unwrap()).unwrap();
-                        assert_eq!(0, info.stats.compile_requests);
-                    })
-                    .await
-                    .unwrap();
-                    stop_second.send(()).unwrap();
+                .unwrap();
+                first_finished.await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let info = request_stats(connect_to_server(&addr).unwrap()).unwrap();
+                    assert_eq!(0, info.stats.compile_requests);
                 })
-                .unwrap()
-                .await;
+                .await
+                .unwrap();
+                stop_second.send(()).unwrap();
             };
             let ((), second_result, ()) = tokio::join!(first_service, second_service, requests);
             second_result.unwrap();

@@ -70,7 +70,9 @@ mod stats_ingest;
 use stats_ingest::{StatsAccumulator, StatsDelta};
 
 type StartupRunner = Box<
-    dyn FnOnce(tokio_util::sync::CancellationToken) -> future::LocalBoxFuture<'static, io::Result<()>>,
+    dyn FnOnce(
+        tokio_util::sync::CancellationToken,
+    ) -> future::LocalBoxFuture<'static, io::Result<()>>,
 >;
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
 type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
@@ -347,7 +349,10 @@ fn bind_server(
                     "TCP listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
+            Ok((
+                bound_addr,
+                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
+            ))
         }
         #[cfg(unix)]
         crate::net::SocketAddr::Unix(path) => {
@@ -391,7 +396,10 @@ fn bind_server(
                     "Unix listener has no local address",
                 )
             })?;
-            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
+            Ok((
+                bound_addr,
+                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
+            ))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         crate::net::SocketAddr::UnixAbstract(path) => {
@@ -416,7 +424,10 @@ fn bind_server(
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
-            Ok((bound_addr, Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))))
+            Ok((
+                bound_addr,
+                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
+            ))
         }
     }
 }
