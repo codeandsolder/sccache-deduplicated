@@ -2567,24 +2567,28 @@ mod tests {
     }
 
     #[test]
-    fn compiler_key_encoding_is_explicit_and_preserves_every_historical_byte() {
+    fn compiler_key_encoding_is_explicit_and_preserves_every_historical_byte() -> anyhow::Result<()>
+    {
         use super::CompilerKeyDigest;
+        use std::fmt::Write as _;
         for offset in 0..8_u8 {
             let mut raw = [0; 32];
             for (index, byte) in (0..32_u8).zip(&mut raw) {
                 *byte = offset * 32 + index;
             }
-            let expected: String = raw
-                .iter()
-                .map(|byte| format!("{:x}{:x}", byte & 15, byte >> 4))
-                .collect();
-            let canonical: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut expected = String::new();
+            let mut canonical = String::new();
+            for byte in raw {
+                write!(expected, "{:x}{:x}", byte & 15, byte >> 4)?;
+                write!(canonical, "{byte:02x}")?;
+            }
             let digest = CompilerKeyDigest::from_content(crate::build_runtime::ContentId(raw));
             assert_eq!(digest.key_text(), expected);
             assert_eq!(digest.canonical_hex(), canonical);
             assert_eq!(CompilerKeyDigest::from_key_text(&expected), Some(digest));
         }
         assert_eq!(CompilerKeyDigest::from_key_text("not a digest"), None);
+        Ok(())
     }
 
     #[test]
