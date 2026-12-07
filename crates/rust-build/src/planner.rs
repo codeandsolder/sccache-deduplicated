@@ -1846,7 +1846,7 @@ impl<'a> Planner<'a> {
             self.graph.units[unit]
                 .features
                 .iter()
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(",")
                 .into(),
@@ -1871,19 +1871,19 @@ impl<'a> Planner<'a> {
             .context("missing script target")?;
         let mut env = self.env(unit, target);
         env.remove(OsStr::new("RUSTFLAGS"));
-        let platform = if self.graph.units[unit].domain == BuildDomain::Host {
+        let host = self.graph.units[unit].domain == BuildDomain::Host;
+        let platform = if host {
             &self.toolchain.host
         } else {
             &self.toolchain.target
         };
+        let profile = self.profile(unit, false)?;
         env.extend(
             platform
-                .environment()
-                .into_iter()
+                .script_environment(profile.script_debug_assertions())
                 .map(|(k, v)| (k.into(), v.into())),
         );
         self.script_features(unit, &mut env);
-        let profile = self.profile(unit, false)?;
         for (name, value) in [
             ("HOST", self.toolchain.host.triple.clone()),
             ("TARGET", platform.triple.clone()),
@@ -1914,17 +1914,9 @@ impl<'a> Planner<'a> {
             env.insert(name.into(), value.into());
         }
         env.insert("OUT_DIR".into(), out.as_os_str().to_owned());
-        let flags = self
-            .toolchain
-            .rustflags(self.graph.units[unit].domain == BuildDomain::Host);
         env.insert(
             "CARGO_ENCODED_RUSTFLAGS".into(),
-            flags
-                .iter()
-                .map(|v| v.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("\u{1f}")
-                .into(),
+            self.toolchain.encoded_rustflags(host).to_owned(),
         );
         self.script_dependency_metadata(unit, &mut env)?;
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
@@ -2115,6 +2107,8 @@ fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
 mod configured_scripts_tests;
 #[cfg(test)]
 mod script_inputs_tests;
+#[cfg(test)]
+mod script_profile_tests;
 #[cfg(test)]
 mod test_support;
 

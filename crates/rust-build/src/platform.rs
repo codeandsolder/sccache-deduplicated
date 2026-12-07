@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use cargo_platform::{Cfg, Platform as CargoPlatform};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// A validated Cargo target selector, retaining its manifest spelling for
 /// metadata and lock/source diagnostics.
@@ -55,7 +58,7 @@ impl TargetSelector {
     /// Evaluate this previously validated selector against rustc's cfg set.
     #[must_use = "the result determines whether this dependency is active"]
     pub fn matches(&self, platform: &Platform) -> bool {
-        self.parsed.matches(&platform.triple, &platform.cfg)
+        self.parsed.matches(&platform.triple, &platform.cfg.values)
     }
 }
 
@@ -63,7 +66,13 @@ impl TargetSelector {
 #[derive(Debug, Clone)]
 pub struct Platform {
     pub triple: String,
-    cfg: Vec<Cfg>,
+    cfg: Arc<PlatformCfg>,
+}
+
+#[derive(Debug)]
+struct PlatformCfg {
+    values: Vec<Cfg>,
+    environment: BTreeMap<String, String>,
 }
 
 impl Platform {
@@ -80,11 +89,18 @@ impl Platform {
                     .with_context(|| format!("invalid rustc cfg {line:?}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { triple, cfg })
+        let environment = Self::cfg_environment(&cfg);
+        Ok(Self {
+            triple,
+            cfg: Arc::new(PlatformCfg {
+                values: cfg,
+                environment,
+            }),
+        })
     }
 
     pub(crate) fn cfg_identity(&self) -> BTreeSet<String> {
-        self.cfg.iter().map(ToString::to_string).collect()
+        self.cfg.values.iter().map(ToString::to_string).collect()
     }
 
     /// Evaluate a target triple or cfg expression.
@@ -95,18 +111,30 @@ impl Platform {
         Ok(TargetSelector::parse(selector)?.matches(self))
     }
 
-    /// Generate the compiler-reported build-script cfg variables.
-    #[must_use = "apply the target configuration variables"]
-    pub fn environment(&self) -> BTreeMap<String, String> {
+    /// Project the target probe into the build-script environment. Debug
+    /// assertions are exceptional: Cargo derives them from the unit profile.
+    pub(crate) fn script_environment(
+        &self,
+        debug_assertions: bool,
+    ) -> impl Iterator<Item = (&str, &str)> {
+        self.cfg
+            .environment
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .chain(debug_assertions.then_some(("CARGO_CFG_DEBUG_ASSERTIONS", "")))
+    }
+
+    fn cfg_environment(cfgs: &[Cfg]) -> BTreeMap<String, String> {
         let mut values = BTreeMap::<_, BTreeSet<&str>>::new();
-        for cfg in &self.cfg {
+        for cfg in cfgs {
             match cfg {
-                Cfg::Name(name) => {
+                Cfg::Name(name) if name.as_str() != "debug_assertions" => {
                     values.entry(name.as_str()).or_default();
                 }
-                Cfg::KeyPair(name, value) => {
+                Cfg::KeyPair(name, value) if name.as_str() != "debug_assertions" => {
                     values.entry(name.as_str()).or_default().insert(value);
                 }
+                _ => {}
             }
         }
         values
@@ -138,7 +166,10 @@ mod tests {
         assert!(p.matches("cfg(all())")?);
         assert!(p.matches("cfg(all(unix,))")?);
         assert!(p.matches("cfg(not(unix,windows))").is_err());
-        assert_eq!(p.environment()["CARGO_CFG_TARGET_FEATURE"], "sse,sse2");
+        assert_eq!(
+            p.script_environment(false).collect::<BTreeMap<_, _>>()["CARGO_CFG_TARGET_FEATURE"],
+            "sse,sse2"
+        );
         Ok(())
     }
 
