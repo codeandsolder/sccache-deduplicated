@@ -201,7 +201,7 @@ impl TestOwnerTransport {
         use sccache_cluster_identity::mesh::{decode, encode};
         let transport = self.transport(worker)?;
         let link = transport.mesh_link().await?;
-        let reply = link.call(method, encode(&request)?).await?;
+        let reply = link.call_control(method, encode(&request)?).await?;
         decode::<std::result::Result<R, LeaseRenewalFailure>>(&reply)?.map_err(Into::into)
     }
 }
@@ -982,12 +982,14 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
             use sccache_cluster_identity::mesh::{decode, encode};
             let link = peer.mesh_link().await?;
             let payload = encode(&WorkerLeaseControl::Release(group))?;
-            let response = link.call(MESH_WORKER_OWNER_LEASE, payload.clone()).await?;
+            let response = link
+                .call_control(MESH_WORKER_OWNER_LEASE, payload.clone())
+                .await?;
             assert_eq!(
                 decode::<std::result::Result<OwnerLeaseReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)
             );
-            let response = link.call(MESH_WORKER_TREE_LEASE, payload).await?;
+            let response = link.call_control(MESH_WORKER_TREE_LEASE, payload).await?;
             assert_eq!(
                 decode::<std::result::Result<TreeIngressReply, LeaseRenewalFailure>>(&response)?,
                 Err(LeaseRenewalFailure::Unauthorized)

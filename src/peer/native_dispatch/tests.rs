@@ -466,7 +466,7 @@ fn register_renewal_fixture(
     tls: &sccache_cluster_identity::ClusterListener,
 ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
     use sccache_cluster_identity::Role;
-    tls.mesh().register(
+    tls.mesh().register_control(
         sccache::build_runtime::wire::MESH_RENEW_LEASE,
         |peer, body| async move {
             use sccache::build_runtime::wire::{

@@ -1,5 +1,5 @@
 use super::{
-    LinkInfo, RemotePeer,
+    Lane, LinkInfo, RemotePeer,
     wire::{CHUNK, Fault, FragmentKind, Frame, MAX_BODY, MAX_MESSAGE, Reply},
 };
 use crate::PeerId;
@@ -17,10 +17,16 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CALLS: usize = 1024;
+pub(super) const MAX_CONTROL_CALLS: usize = 64;
+pub(super) const MAX_CONTROL_BODY: usize = 4096;
 const QUEUE_DEPTH: usize = 16;
 pub(super) const LARGE_CALLS: usize = 4;
 static REPLY_BYTES: Semaphore = Semaphore::const_new(256 * 1024 * 1024);
-pub(super) type Queues = (mpsc::Receiver<Frame>, mpsc::Receiver<Frame>);
+pub(super) type Queues = (
+    mpsc::Receiver<Frame>,
+    mpsc::Receiver<Frame>,
+    mpsc::Receiver<Frame>,
+);
 type Rank = (bool, [u8; 16]);
 
 /// A duplex authenticated path. RPCs are multiplexed and may complete out of
@@ -32,8 +38,10 @@ pub struct Link {
     pub(super) stop: CancellationToken,
     pub(super) out: mpsc::Sender<Frame>,
     pub(super) control: mpsc::Sender<Frame>,
+    lifecycle: mpsc::Sender<Frame>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     slots: Semaphore,
+    control_slots: Semaphore,
     large: Semaphore,
     pub(super) pending_changed: Notify,
     next_id: AtomicU64,
@@ -53,6 +61,7 @@ impl Link {
     ) -> (Arc<Self>, Queues) {
         let (out, data) = mpsc::channel(QUEUE_DEPTH);
         let (control, priority) = mpsc::channel(QUEUE_DEPTH);
+        let (lifecycle, urgent) = mpsc::channel(MAX_CONTROL_CALLS);
         let rank = (initiated_by != local.min(remote.id), nonce);
         (
             Arc::new(Self {
@@ -62,14 +71,16 @@ impl Link {
                 stop: CancellationToken::new(),
                 out,
                 control,
+                lifecycle,
                 pending: Mutex::default(),
                 slots: Semaphore::new(MAX_CALLS),
+                control_slots: Semaphore::new(MAX_CONTROL_CALLS),
                 large: Semaphore::new(LARGE_CALLS),
                 pending_changed: Notify::new(),
                 next_id: AtomicU64::new(1),
                 rtt_ns: AtomicU64::new(0),
             }),
-            (data, priority),
+            (data, urgent, priority),
         )
     }
 
@@ -134,26 +145,45 @@ impl Link {
             .contains_key(&id)
     }
 
-    async fn send(&self, frame: Frame) -> Result<()> {
+    pub(super) fn queue(&self, lane: Lane) -> &mpsc::Sender<Frame> {
+        match lane {
+            Lane::Ordinary => &self.out,
+            Lane::Control => &self.lifecycle,
+        }
+    }
+
+    async fn send(&self, frame: Frame, lane: Lane) -> Result<()> {
         tokio::select! {
             () = self.stop.cancelled() => Err(disconnected().into()),
-            result = self.out.send(frame) => result.map_err(|_| disconnected().into()),
+            result = self.queue(lane).send(frame) => result.map_err(|_| disconnected().into()),
         }
     }
 
     async fn parts(&self, id: u64, reply: bool, bytes: &[u8]) -> Result<()> {
         for part in bytes.chunks(CHUNK) {
-            self.send(Frame::Part {
-                id,
-                reply,
-                bytes: part.to_vec(),
-            })
+            self.send(
+                Frame::Part {
+                    id,
+                    reply,
+                    bytes: part.to_vec(),
+                },
+                Lane::Ordinary,
+            )
             .await?;
         }
         Ok(())
     }
 
-    pub(super) async fn send_reply(&self, id: u64, reply: Reply) -> Result<()> {
+    pub(super) async fn send_reply(&self, id: u64, reply: Reply, lane: Lane) -> Result<()> {
+        if lane == Lane::Control {
+            let reply = match reply {
+                Ok(bytes) if bytes.len() > MAX_CONTROL_BODY => Err(Fault::Rejected(
+                    "mesh lifecycle reply exceeds limit".to_owned(),
+                )),
+                reply => reply,
+            };
+            return self.send(Frame::Reply { id, reply }, lane).await;
+        }
         match reply {
             Ok(bytes) if bytes.len() > MAX_BODY => {
                 ensure!(
@@ -162,15 +192,18 @@ impl Link {
                 );
                 let _budget = REPLY_BYTES.try_acquire_many(u32::try_from(bytes.len())?)?;
                 let _large = self.large.acquire().await?;
-                self.send(Frame::Start {
-                    id,
-                    kind: FragmentKind::Reply,
-                    length: u32::try_from(bytes.len())?,
-                })
+                self.send(
+                    Frame::Start {
+                        id,
+                        kind: FragmentKind::Reply,
+                        length: u32::try_from(bytes.len())?,
+                    },
+                    lane,
+                )
                 .await?;
                 self.parts(id, true, &bytes).await
             }
-            reply => self.send(Frame::Reply { id, reply }).await,
+            reply => self.send(Frame::Reply { id, reply }, lane).await,
         }
     }
 
@@ -179,8 +212,27 @@ impl Link {
     /// # Errors
     /// Returns an error on disconnect, remote rejection or invalid message size.
     pub async fn call(&self, method: u16, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.call_lane(method, body, Lane::Ordinary).await
+    }
+
+    /// Send a small lifecycle request using capacity reserved independently of watches.
+    /// # Errors
+    /// Returns an error on disconnect, remote rejection or oversized request.
+    pub async fn call_control(&self, method: u16, body: Vec<u8>) -> Result<Vec<u8>> {
+        ensure!(
+            body.len() <= MAX_CONTROL_BODY,
+            "mesh lifecycle request exceeds limit"
+        );
+        self.call_lane(method, body, Lane::Control).await
+    }
+
+    async fn call_lane(&self, method: u16, body: Vec<u8>, lane: Lane) -> Result<Vec<u8>> {
         ensure!(body.len() <= MAX_MESSAGE, "mesh RPC body exceeds limit");
-        let _slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = self.slots.acquire() => permit? };
+        let slots = match lane {
+            Lane::Ordinary => &self.slots,
+            Lane::Control => &self.control_slots,
+        };
+        let _slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = slots.acquire() => permit? };
         let id = self
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -193,13 +245,17 @@ impl Link {
         } else {
             None
         };
-        let permit = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.out.reserve() => result.map_err(|_| disconnected())? };
+        let permit = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), result = self.queue(lane).reserve() => result.map_err(|_| disconnected())? };
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, sender);
-        let _pending = Pending { link: self, id };
+        let _pending = Pending {
+            link: self,
+            id,
+            lane,
+        };
         if large.is_some() {
             permit.send(Frame::Start {
                 id,
@@ -228,6 +284,7 @@ impl Link {
 struct Pending<'a> {
     link: &'a Link,
     id: u64,
+    lane: Lane,
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
@@ -243,7 +300,12 @@ impl Drop for Pending<'_> {
         // leaving an unbounded remote operation with no owner.
         if pending {
             self.link.pending_changed.notify_one();
-            if self.link.out.try_send(Frame::Cancel(self.id)).is_err() {
+            if self
+                .link
+                .queue(self.lane)
+                .try_send(Frame::Cancel(self.id))
+                .is_err()
+            {
                 self.link.close();
             }
         }

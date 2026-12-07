@@ -732,7 +732,7 @@ mod server {
         handler: &Arc<S>,
     ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
         let handler = Arc::downgrade(handler);
-        mesh.register(MESH_JOB_STATE, move |peer, body| {
+        mesh.register_control(MESH_JOB_STATE, move |peer, body| {
             let handler = handler.clone();
             async move {
                 anyhow::ensure!(
@@ -1587,7 +1587,7 @@ mod server {
                             })?
                     }
                 };
-                let bytes = link.call(method, body.clone()).await?;
+                let bytes = link.call_control(method, body.clone()).await?;
                 decode::<std::result::Result<R, LeaseRenewalFailure>>(&bytes)?.map_err(Into::into)
             })
             .await;
@@ -2305,7 +2305,7 @@ mod server {
                         .routes
                         .mesh_link(scheduler, Role::Scheduler, &routes)
                         .await?;
-                    let reply = link.call(MESH_JOB_STATE, body.clone()).await?;
+                    let reply = link.call_control(MESH_JOB_STATE, body.clone()).await?;
                     sccache_cluster_identity::mesh::decode::<UpdateJobStateResult>(&reply)
                 })
                 .await;

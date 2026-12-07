@@ -80,6 +80,16 @@ impl Default for Policy {
 type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Ordinary,
+    Control,
+}
+#[derive(Clone)]
+struct Service {
+    handler: Arc<Handler>,
+    lane: Lane,
+}
 type Identity = (PeerId, Role, [u8; 32]);
 type SharedMeshes = Mutex<HashMap<Identity, Weak<Mesh>>>;
 const MAX_LINKS: usize = 4096;
@@ -91,7 +101,7 @@ pub struct Mesh {
     role: Role,
     pub(crate) policy: Policy,
     links: Mutex<BTreeMap<LinkKey, Arc<Link>>>,
-    handlers: Mutex<HashMap<u16, Arc<Handler>>>,
+    handlers: Mutex<HashMap<u16, Service>>,
     authorization: OnceLock<Box<PeerGate>>,
     changed: watch::Sender<u64>,
 }
@@ -179,6 +189,35 @@ impl Mesh {
         F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
     {
+        self.register_lane(method, handler, Lane::Ordinary)
+    }
+
+    /// Register a bounded, short-lived lifecycle operation with reserved capacity.
+    /// Long-running watches must use ordinary registration instead.
+    /// # Errors
+    /// Returns an error if another handler already owns the method.
+    pub fn register_control<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        self.register_lane(method, handler, Lane::Control)
+    }
+
+    fn register_lane<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        handler: F,
+        lane: Lane,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
         let mut handlers = self.handlers.lock().unwrap_or_else(PoisonError::into_inner);
         ensure!(
             !handlers.contains_key(&method),
@@ -186,7 +225,10 @@ impl Mesh {
         );
         handlers.insert(
             method,
-            Arc::new(move |peer, bytes| Box::pin(handler(peer, bytes))),
+            Service {
+                handler: Arc::new(move |peer, bytes| Box::pin(handler(peer, bytes))),
+                lane,
+            },
         );
         drop(handlers);
         Ok(ServiceRegistration {
@@ -195,7 +237,7 @@ impl Mesh {
         })
     }
 
-    fn handler(&self, method: u16) -> Option<Arc<Handler>> {
+    fn handler(&self, method: u16) -> Option<Service> {
         self.handlers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -542,7 +542,9 @@ impl NativeCacheClient {
                 )
                 .await
                 .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
-            let reply = link.call(MESH_RENEW_LEASE, encode(&request)?).await?;
+            let reply = link
+                .call_control(MESH_RENEW_LEASE, encode(&request)?)
+                .await?;
             decode::<std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(&reply)?
                 .map_err(Into::into)
         }))

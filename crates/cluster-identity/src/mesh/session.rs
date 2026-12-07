@@ -1,7 +1,7 @@
 use super::{
-    Link, Mesh, Policy, RemotePeer,
+    Lane, Link, Mesh, Policy, RemotePeer,
     fragments::{Body, Fragments},
-    link::{MAX_CALLS, Queues},
+    link::{MAX_CALLS, MAX_CONTROL_BODY, MAX_CONTROL_CALLS, Queues},
     wire::{self, Fault, FragmentKind, Frame, Hello, MAX_BODY, MAX_MESSAGE, WireMessage},
 };
 use crate::{NetworkPath, PeerId, Role};
@@ -182,14 +182,21 @@ where
     }
 }
 
-async fn write_loop<S, M, E>(mut writer: S, (mut data, mut priority): Queues) -> Result<()>
+async fn write_loop<S, M, E>(
+    mut writer: S,
+    (mut data, mut urgent, mut priority): Queues,
+) -> Result<()>
 where
     S: Sink<M, Error = E> + Unpin,
     M: WireMessage,
     E: std::error::Error + Send + Sync + 'static,
 {
     loop {
-        let frame = tokio::select! { biased; frame = priority.recv() => frame, frame = data.recv() => frame };
+        let frame = tokio::select! {
+            biased;
+            frame = priority.recv() => frame,
+            frame = async { tokio::select! { frame = urgent.recv() => frame, frame = data.recv() => frame } } => frame,
+        };
         let Some(frame) = frame else {
             return Ok(());
         };
@@ -252,7 +259,8 @@ impl Heartbeat {
 }
 
 struct Incoming {
-    calls: HashMap<u64, CancellationToken>,
+    calls: HashMap<u64, (CancellationToken, Lane)>,
+    control_calls: usize,
     tasks: JoinSet<u64>,
     fragments: Fragments,
 }
@@ -260,6 +268,7 @@ impl Incoming {
     fn new() -> Self {
         Self {
             calls: HashMap::new(),
+            control_calls: 0,
             tasks: JoinSet::new(),
             fragments: Fragments::default(),
         }
@@ -276,8 +285,24 @@ impl Incoming {
             !self.calls.contains_key(&id) && body.bytes.len() <= MAX_MESSAGE,
             "invalid mesh RPC request"
         );
-        if self.calls.len() >= MAX_CALLS {
-            link.out
+        let handler = mesh.upgrade().and_then(|mesh| mesh.handler(method));
+        // Only local service registration can classify a method as lifecycle
+        // traffic; a remote caller cannot reserve server capacity for watches.
+        let lane = handler
+            .as_ref()
+            .map_or(Lane::Ordinary, |service| service.lane);
+        let full = match lane {
+            Lane::Ordinary => self.calls.len() - self.control_calls >= MAX_CALLS,
+            Lane::Control => self.control_calls >= MAX_CONTROL_CALLS,
+        };
+        if lane == Lane::Control {
+            ensure!(
+                body.bytes.len() <= MAX_CONTROL_BODY,
+                "oversized mesh lifecycle request"
+            );
+        }
+        if full {
+            link.queue(lane)
                 .try_send(Frame::Reply {
                     id,
                     reply: Err(Fault::Busy),
@@ -285,15 +310,15 @@ impl Incoming {
                 .map_err(|_| anyhow::anyhow!("mesh reply queue unavailable"))?;
             return Ok(());
         }
-        let handler = mesh.upgrade().and_then(|mesh| mesh.handler(method));
         let cancel = CancellationToken::new();
-        self.calls.insert(id, cancel.clone());
+        self.calls.insert(id, (cancel.clone(), lane));
+        self.control_calls += usize::from(lane == Lane::Control);
         let link = Arc::clone(link);
         self.tasks.spawn(async move {
             let operation = async {
                 let Body { bytes, budget } = body;
                 let reply = match handler {
-                    Some(handler) => match handler(link.remote, bytes).await {
+                    Some(service) => match (service.handler)(link.remote, bytes).await {
                         Ok(bytes) if bytes.len() <= MAX_MESSAGE => Ok(bytes),
                         Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
                         Err(error)
@@ -312,7 +337,7 @@ impl Incoming {
                     None => Err(Fault::Rejected("unknown mesh RPC method".to_owned())),
                 };
                 drop(budget);
-                if link.send_reply(id, reply).await.is_err() {
+                if link.send_reply(id, reply, lane).await.is_err() {
                     // A completed mutation with a lost reply is ambiguous, not
                     // a refusal. Close the transport so its caller reconciles.
                     link.close();
@@ -354,7 +379,7 @@ impl Incoming {
             }
             Frame::Cancel(id) => {
                 self.fragments.cancel(id);
-                if let Some(cancel) = self.calls.get(&id) {
+                if let Some((cancel, _)) = self.calls.get(&id) {
                     cancel.cancel();
                 }
             }
@@ -401,7 +426,10 @@ where
             _ = ticker.tick() => heartbeat.tick(link, policy)?,
             () = link.pending_changed.notified() => incoming.fragments.prune_replies(link),
             done = incoming.tasks.join_next(), if !incoming.tasks.is_empty() => {
-                if let Some(done) = done { incoming.calls.remove(&done?); }
+                if let Some(done) = done
+                    && let Some((_, lane)) = incoming.calls.remove(&done?) {
+                    incoming.control_calls -= usize::from(lane == Lane::Control);
+                }
             }
             frame = wire::read::<Frame, _, _, _>(&mut reader) => {
                 ensure!(permitted(), "mesh authorization expired or revoked");

@@ -239,3 +239,66 @@ async fn cancelled_wait_does_not_block_independent_rpc() -> Result<()> {
     assert!(!link.closed());
     Ok(())
 }
+
+#[tokio::test]
+async fn lifecycle_rpc_survives_saturated_subscription_capacity() -> Result<()> {
+    use tokio::sync::Semaphore;
+
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let a = credentials(&ca, identity(&directory, "a")?, Role::Client)?;
+    let b = credentials(&ca, identity(&directory, "b")?, Role::Worker)?;
+    let endpoint = Endpoint::start(&b).await?;
+    let mesh = b.mesh()?;
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let _watch = mesh.register(8, {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_, body| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                entered.add_permits(1);
+                release.acquire().await?.forget();
+                Ok(body)
+            }
+        }
+    })?;
+    let _lifecycle = mesh.register_control(7, |_, body| async move { Ok(body) })?;
+    let client = ClusterHttpClient::new(&a, b.id()?, Role::Worker, endpoint.address)?;
+    let link = client.mesh_link().await?;
+    let mut watches = JoinSet::new();
+    for _ in 0..1024 {
+        let link = Arc::clone(&link);
+        watches.spawn(async move { link.call(8, vec![]).await });
+    }
+    tokio::time::timeout(Duration::from_secs(10), entered.acquire_many(1024))
+        .await??
+        .forget();
+    // Even the server's ordinary capacity is exhausted. A caller cannot
+    // relabel another subscription as lifecycle work to bypass that limit.
+    let refusal = tokio::time::timeout(Duration::from_secs(5), link.call_control(8, vec![]))
+        .await?
+        .expect_err("ordinary subscription bypassed its capacity");
+    assert_eq!(
+        refusal
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), link.call_control(7, vec![42])).await??,
+        [42]
+    );
+    release.add_permits(1024);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(result) = watches.join_next().await {
+            result??;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert!(!link.closed());
+    Ok(())
+}

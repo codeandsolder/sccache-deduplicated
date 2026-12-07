@@ -1314,17 +1314,20 @@ impl NativeCacheClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProducerWait(Option<TraceContext>);
+
 fn report_producer_wait(
     inputs: &mut impl InputProvider,
     trace: Option<crate::latency_trace::TraceContext>,
     producer: Option<crate::latency_trace::TraceContext>,
-    waiting: &mut Option<Option<crate::latency_trace::TraceContext>>,
+    waiting: &mut Option<ProducerWait>,
 ) -> Result<()> {
     let producer =
         producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
-    if *waiting != Some(producer) {
+    if *waiting != Some(ProducerWait(producer)) {
         inputs.progress(NativeProgress::WaitForProducer(producer))?;
-        *waiting = Some(producer);
+        *waiting = Some(ProducerWait(producer));
     }
     Ok(())
 }
