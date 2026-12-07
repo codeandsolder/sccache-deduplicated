@@ -45,6 +45,18 @@ pub struct NativeBuildPolicy {
         Option<std::sync::Arc<crate::compiler::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
+impl NativeBuildPolicy {
+    pub(super) fn artifact_delivery(&self) -> result_staging::ArtifactDelivery<'_> {
+        if let Some(gcov) = &self.gcov_delivery {
+            result_staging::ArtifactDelivery::Gcov(gcov)
+        } else if self.relocate_split_dwarf {
+            result_staging::ArtifactDelivery::SplitDwarf
+        } else {
+            result_staging::ArtifactDelivery::Exact
+        }
+    }
+}
+
 // Exact test reuse is deliberately separate from ordinary compiler cache
 // policy: a cached action key alone is not sufficient to authorize delivery.
 #[derive(Clone, Copy)]
@@ -729,12 +741,8 @@ impl NativeCacheClient {
         let started = Instant::now();
         let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
-        let destinations = super::intermediate::Destinations::new(
-            spec,
-            destinations,
-            policy.relocate_split_dwarf,
-            policy.gcov_delivery.is_some(),
-        )?;
+        let destinations =
+            super::intermediate::Destinations::new(spec, destinations, policy.artifact_delivery())?;
         retained.extend(destinations.sessions());
         let groups = retained
             .into_iter()
@@ -762,8 +770,7 @@ impl NativeCacheClient {
                         &inputs,
                         policy.max_result_bytes,
                         policy.delivery_umask,
-                        policy.relocate_split_dwarf,
-                        policy.gcov_delivery.as_deref(),
+                        policy.artifact_delivery(),
                     )?;
                     if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
@@ -2197,8 +2204,7 @@ mod result_tests {
                 &inputs,
                 4096,
                 None,
-                false,
-                None,
+                super::result_staging::ArtifactDelivery::Exact,
             )?;
             let expected = payloads
                 .iter()
