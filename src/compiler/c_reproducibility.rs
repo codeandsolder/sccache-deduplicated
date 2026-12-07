@@ -487,9 +487,9 @@ mod target {
         let (link, mut stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()?;
         if link.is_some()
             || (!assembler
-                && !stages
+                && stages
                     .first()
-                    .is_some_and(|(_, args)| args.first().is_some_and(|arg| arg == "-cc1")))
+                    .is_none_or(|(_, args)| args.first().is_none_or(|arg| arg != "-cc1")))
         {
             return None;
         }
