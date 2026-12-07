@@ -34,7 +34,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.tier == 'routine' && 15 || (startsWith(inputs.tier, 'release-') && 90 || 30) }}
+    timeout-minutes: ${{ inputs.tier == 'routine' && fromJSON(vars.SCCACHE_CI_ROUTINE_TIMEOUT_MINUTES || '15') || (startsWith(inputs.tier, 'release-') && fromJSON(vars.SCCACHE_CI_RELEASE_TIMEOUT_MINUTES || '90') || fromJSON(vars.SCCACHE_CI_FOCUSED_TIMEOUT_MINUTES || '30')) }}
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"

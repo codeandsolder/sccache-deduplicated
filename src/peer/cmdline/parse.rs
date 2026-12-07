@@ -327,6 +327,7 @@ fn native_package_commands(command: ClapCommand) -> ClapCommand {
                 .arg(flag_infer_long("max-entries").value_parser(clap::value_parser!(usize)).default_value("100000"))
                 .arg(flag_infer_long("max-expanded-bytes").value_parser(clap::value_parser!(u64)).default_value("8589934592"))
                 .arg(flag_infer_long("max-tar-bytes").value_parser(clap::value_parser!(u64)).default_value("9663676416"))
+                .arg(flag_infer_long("decoder-timeout-secs").value_parser(clap::value_parser!(u64).range(1..)).default_value("600"))
         )
         .subcommand(
             package_args(ClapCommand::new("native-provision-package"))
@@ -510,6 +511,7 @@ fn parse_node_command(
             NodeCommand::Status {
                 config: Box::new(submission.config.dist),
                 maintenance: matches.get_flag("maintenance"),
+                timeouts: node.timeouts.map(Box::new),
             }
         }
         _ => unreachable!("node command name is enforced by clap"),
@@ -691,6 +693,9 @@ fn parse_package(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Comma
                 max_tar_bytes: *matches
                     .get_one::<u64>("max-tar-bytes")
                     .context("missing decoded tar limit")?,
+                decoder_timeout_secs: *matches
+                    .get_one::<u64>("decoder-timeout-secs")
+                    .context("missing decoder timeout")?,
                 manifest_output: matches.get_one::<PathBuf>("manifest-output").cloned(),
             }
         }

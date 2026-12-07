@@ -241,15 +241,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
-dependencies = [
- "fastrand",
-]
-
-[[package]]
 name = "base16"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3065,7 +3056,6 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "axum",
- "backon",
  "base64 0.23.1",
  "bincode",
  "blake3",
@@ -3107,6 +3097,7 @@ dependencies = [
  "sccache-dashboard",
  "sccache-peer-identity",
  "sccache-rust-build",
+ "sccache-timing",
  "semver",
  "serde",
  "serde_bytes",
@@ -3160,6 +3151,7 @@ dependencies = [
  "redb",
  "rustix",
  "sccache-peer-identity",
+ "sccache-timing",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3184,6 +3176,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "sccache-peer-identity",
+ "sccache-timing",
  "serde",
  "tempfile",
  "tokio",
@@ -3209,6 +3202,7 @@ dependencies = [
  "log",
  "object",
  "sccache-build",
+ "sccache-timing",
  "send_wrapper",
  "serde",
  "serde_json",
@@ -3251,6 +3245,13 @@ dependencies = [
  "toml",
  "url",
  "which",
+]
+
+[[package]]
+name = "sccache-timing"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

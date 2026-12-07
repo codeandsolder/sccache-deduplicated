@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crate::{
@@ -15,7 +15,6 @@ use anyhow::{Result, anyhow, ensure};
 
 const MAX_REPORTERS: usize = 128;
 const MAX_VISIBLE: usize = 2048;
-const TTL: Duration = Duration::from_secs(10);
 
 struct Report {
     received: Instant,
@@ -34,7 +33,10 @@ impl LiveTraces {
             .reports
             .lock()
             .map_err(|_| anyhow!("live trace registry poisoned"))?;
-        reports.retain(|_, report| now.saturating_duration_since(report.received) < TTL);
+        reports.retain(|_, report| {
+            now.saturating_duration_since(report.received)
+                < sccache_timing::timeouts().scheduler_live_trace_lifetime()
+        });
         let key = (peer, batch.generation);
         if batch.active == 0 {
             reports.remove(&key);
@@ -60,7 +62,10 @@ impl LiveTraces {
             .reports
             .lock()
             .map_err(|_| anyhow!("live trace registry poisoned"))?;
-        reports.retain(|_, report| now.saturating_duration_since(report.received) < TTL);
+        reports.retain(|_, report| {
+            now.saturating_duration_since(report.received)
+                < sccache_timing::timeouts().scheduler_live_trace_lifetime()
+        });
         let current = reports
             .iter()
             .map(|(&(peer, _), report)| (peer, report.received, Arc::clone(&report.batch)))
@@ -132,6 +137,7 @@ impl LiveTraceBatch {
 mod tests {
     use super::*;
     use crate::wire::LiveTraceRequest;
+    use std::time::Duration;
 
     #[test]
     fn report_replaces_expires_and_clears_without_fabricated_completion() -> Result<()> {
@@ -167,15 +173,29 @@ mod tests {
                 .phase,
             "cache_lookup"
         );
+        let expiry = now
+            + Duration::from_secs(2)
+            + sccache_timing::timeouts().scheduler_live_trace_lifetime();
         assert_eq!(
-            registry.snapshot(now + Duration::from_secs(12))?.rows,
+            registry
+                .snapshot(
+                    expiry
+                        .checked_sub(Duration::from_millis(1))
+                        .ok_or_else(|| anyhow::anyhow!("expiry must follow the test instant"))?
+                )?
+                .active,
+            2
+        );
+        assert_eq!(
+            registry.snapshot(expiry)?.rows,
             [] as [crate::wire::LiveTraceRow; 0]
         );
-        registry.report(peer, report.clone(), now + Duration::from_secs(13))?;
+        registry.report(peer, report.clone(), expiry)?;
         report.active = 0;
         report.requests.clear();
-        registry.report(peer, report, now + Duration::from_secs(14))?;
-        assert_eq!(registry.snapshot(now + Duration::from_secs(14))?.active, 0);
+        let cleared = expiry + Duration::from_secs(1);
+        registry.report(peer, report, cleared)?;
+        assert_eq!(registry.snapshot(cleared)?.active, 0);
         Ok(())
     }
 }

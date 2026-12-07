@@ -305,7 +305,7 @@ fn download(address: &str) -> Result<Vec<u8>> {
         let response = crate::http_client::new_http_client_builder()
             .build()?
             .get(url.as_str())
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(sccache_timing::timeouts().registry_index_request())
             .send()
             .await?;
         if response.status() == http::StatusCode::NOT_FOUND {
@@ -412,6 +412,8 @@ fn import_root(
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    let timeout_config = Config::load()?;
+    crate::config::configure_timeouts(timeout_config.timeouts.as_ref())?;
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
         return Ok(0);
     }
