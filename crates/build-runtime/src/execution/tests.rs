@@ -976,10 +976,16 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
 
 #[test]
 fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
+    let stderr = tempfile::tempfile()?;
     let mut child = RunningChild(Command::new("/bin/sh").args(["-c", "exit 17"]).spawn()?);
     assert_eq!(
         child
-            .wait(Instant::now() + Duration::from_secs(5), || Ok(()))?
+            .wait(
+                Instant::now() + Duration::from_secs(5),
+                &stderr,
+                None,
+                &mut || Ok(())
+            )?
             .code(),
         Some(17)
     );
@@ -987,11 +993,19 @@ fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
         let mut child = RunningChild(Command::new("/bin/sleep").arg("30").spawn()?);
         let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
         let result = if timeout {
-            child.wait(Instant::now() + Duration::from_millis(10), || Ok(()))
+            child.wait(
+                Instant::now() + Duration::from_millis(10),
+                &stderr,
+                None,
+                &mut || Ok(()),
+            )
         } else {
-            child.wait(Instant::now() + Duration::from_secs(5), || {
-                anyhow::bail!("cancelled")
-            })
+            child.wait(
+                Instant::now() + Duration::from_secs(5),
+                &stderr,
+                None,
+                &mut || anyhow::bail!("cancelled"),
+            )
         };
         assert!(result.is_err());
         drop(child);
