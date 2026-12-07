@@ -143,6 +143,7 @@ namespace=()
 real_root=0
 if (( EUID == 0 )); then
     real_root=1
+    namespace+=(--cap-add CAP_CHOWN --cap-add CAP_DAC_OVERRIDE --cap-add CAP_FOWNER)
 else
     namespace+=(--unshare-user --uid 0 --gid 0)
 fi

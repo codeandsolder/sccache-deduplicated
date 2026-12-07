@@ -3,6 +3,7 @@
 use super::{FileConfig, server};
 use crate::{config::scheduler, errors::Result};
 use anyhow::{Context, ensure};
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use serde::Serialize;
 use std::{
     fs,
@@ -42,6 +43,94 @@ fn resolved(path: &Path) -> Result<PathBuf> {
 
 fn overlaps(first: &Path, second: &Path) -> bool {
     first.starts_with(second) || second.starts_with(first)
+}
+
+// A bind mount can alias another role without sharing any pathname prefix.
+#[derive(Debug)]
+struct Mount {
+    id: u64,
+    device: String,
+    root: PathBuf,
+    target: PathBuf,
+}
+
+fn mounts() -> Result<Vec<Mount>> {
+    let bytes = fs::read("/proc/self/mountinfo")?;
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut fields = line.split(|&byte| byte == b' ');
+            let id = std::str::from_utf8(fields.next().context("missing mount ID")?)?.parse()?;
+            fields.next().context("missing parent mount ID")?;
+            let device =
+                std::str::from_utf8(fields.next().context("missing mount device")?)?.to_owned();
+            let root =
+                crate::build_runtime::mountinfo_path(fields.next().context("missing mount root")?)?;
+            let target = crate::build_runtime::mountinfo_path(
+                fields.next().context("missing mount target")?,
+            )?;
+            Ok(Mount {
+                id,
+                device,
+                root,
+                target,
+            })
+        })
+        .collect()
+}
+
+fn project(path: &Path, mount: &Mount) -> Result<PathBuf> {
+    Ok(mount.root.join(path.strip_prefix(&mount.target)?))
+}
+
+fn physical<'a>(path: &Path, mounts: &'a [Mount]) -> Result<(&'a str, PathBuf)> {
+    // Missing future paths inherit the mount of their nearest existing ancestor.
+    for ancestor in path.ancestors() {
+        match statx(CWD, ancestor, AtFlags::empty(), StatxFlags::MNT_ID) {
+            Ok(stat) => {
+                ensure!(
+                    stat.stx_mask & StatxFlags::MNT_ID.bits() != 0,
+                    "mount ID unavailable"
+                );
+                let mount = mounts
+                    .iter()
+                    .find(|mount| mount.id == stat.stx_mnt_id)
+                    .context("mount table changed during storage planning")?;
+                return Ok((&mount.device, project(path, mount)?));
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("no existing ancestor of {}", path.display())
+}
+
+fn disjoint(root: &Path, protected: &[PathBuf], mounts: &[Mount]) -> Result<()> {
+    let (device, location) = physical(root, mounts)?;
+    for other in protected {
+        let (other_device, other_location) = physical(other, mounts)?;
+        ensure!(
+            !overlaps(root, other)
+                && (device != other_device || !overlaps(&location, &other_location)),
+            "worker directory {} overlaps protected path {}",
+            root.display(),
+            other.display()
+        );
+        // Protected directories can themselves contain mounted aliases.
+        for mount in mounts
+            .iter()
+            .filter(|mount| mount.target.starts_with(other))
+        {
+            ensure!(
+                mount.device != device || !overlaps(&location, &mount.root),
+                "worker directory {} overlaps mounted protected path {}",
+                root.display(),
+                mount.target.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 impl WorkerStoragePlan {
@@ -109,6 +198,7 @@ impl WorkerStoragePlan {
             .into_iter()
             .map(|path| resolved(path))
             .collect::<Result<Vec<_>>>()?;
+        let mounts = mounts()?;
         let mut worker_roots = Vec::new();
         for root in roots {
             let path = resolved(root)?;
@@ -117,14 +207,7 @@ impl WorkerStoragePlan {
                 "worker migration requires an existing canonical dedicated directory: {}",
                 root.display()
             );
-            for other in &protected {
-                ensure!(
-                    !overlaps(&path, other),
-                    "worker directory {} overlaps protected path {}",
-                    path.display(),
-                    other.display()
-                );
-            }
+            disjoint(&path, &protected, &mounts)?;
             worker_roots.push(path);
         }
         // The native store permits a shared CAS/index directory. Transfer
@@ -134,6 +217,7 @@ impl WorkerStoragePlan {
         let mut minimal: Vec<PathBuf> = Vec::new();
         for root in worker_roots {
             if !minimal.iter().any(|parent| root.starts_with(parent)) {
+                disjoint(&root, &minimal, &mounts)?;
                 minimal.push(root);
             }
         }

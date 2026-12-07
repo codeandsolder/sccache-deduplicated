@@ -241,6 +241,8 @@ if [[ "$worker_owner" != 0:0 ]]; then
     # The worker must be stopped before inventorying transient subtrees.
     # A nested FUSE/bind mount, external hard link or unexpected owner aborts
     # the transaction before ownership mutation.
+    "${storage_plan[@]}" > "$stage/stopped-storage-plan.json"
+    cmp "$stage/worker-storage-plan.json" "$stage/stopped-storage-plan.json"
     storage_verify_tree "$worker_owner" "$worker_owner" "${worker_roots[@]}"
     ownership_touched=1
     storage_transfer "$worker_owner" 0:0 "${worker_roots[@]}"

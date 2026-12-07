@@ -183,7 +183,7 @@ pub use execution::{
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{MountedTree, ResidentInputs};
+pub use store::{MountedTree, ResidentInputs, mountinfo_path};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

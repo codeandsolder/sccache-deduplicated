@@ -2,9 +2,9 @@
 # Real Linux inode ownership and link semantics, entirely in a private fixture.
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'test-node-storage-ownership requires root' >&2; exit 1; }
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
 # shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
-source "$here/node-storage-ownership"
+source contrib/codeandsolder/fleet/node-storage-ownership
 tmp=$(mktemp -d /run/sccache-owner-test.XXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 old=65534:65534
@@ -43,16 +43,20 @@ rm "$tmp/store/set-id"
 
 # A same-device bind mount is still a separate namespace boundary; -xdev
 # alone cannot prevent changing an unrelated target through it.
+mkdir -p "$tmp/contrib/codeandsolder/fleet"
+cp contrib/codeandsolder/fleet/node-storage-ownership "$tmp/contrib/codeandsolder/fleet/"
 mkdir "$tmp/store/mount"
 chown "$old" "$tmp/store/mount"
-unshare --mount --propagation private bash -se -- "$here" "$tmp" "$old" "$new" <<'MOUNT'
+unshare --user --map-root-user --mount --propagation private bash -se -- "$tmp" "$old" "$new" <<'MOUNT'
 set -eu
-here=$1 tmp=$2 old=$3 new=$4
+tmp=$1 old=$2 new=$3
+cd "$tmp"
 # shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
-source "$here/node-storage-ownership"
+source contrib/codeandsolder/fleet/node-storage-ownership
 mount --bind "$tmp/protected" "$tmp/store/mount"
 trap 'umount "$tmp/store/mount"' EXIT
-if storage_transfer "$old" "$new" "$tmp/store" "$tmp/index"; then exit 1; fi
+if error=$(storage_transfer "$old" "$new" "$tmp/store" "$tmp/index" 2>&1); then exit 1; fi
+[[ "$error" == *"nested mount still present"* ]]
 [[ $(stat -c '%u:%g' "$tmp/protected/catalog") == 0:0 ]]
 MOUNT
 rmdir "$tmp/store/mount"

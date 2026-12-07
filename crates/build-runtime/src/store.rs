@@ -62,8 +62,11 @@ const fn is_native_zfs(_path: &Path) -> Result<bool> {
 
 // Linux mountinfo encodes spaces, tabs, newlines, and backslashes with octal
 // escapes. Parse as bytes so non-UTF-8 mountpoint names remain representable.
+/// Decode a Linux mountinfo path, including non-UTF-8 names.
+/// # Errors
+/// Returns an error for an invalid octal escape.
 #[cfg(target_os = "linux")]
-fn mountinfo_path(raw: &[u8]) -> Result<PathBuf> {
+pub fn mountinfo_path(raw: &[u8]) -> Result<PathBuf> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let mut decoded = Vec::with_capacity(raw.len());

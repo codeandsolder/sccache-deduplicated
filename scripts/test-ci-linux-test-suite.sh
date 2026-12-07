@@ -31,7 +31,7 @@ case "$1" in
       --binaries-metadata)
         if [[ "$3" == "$TEST_SCRATCH/target/nextest-release/target/nextest/binaries-metadata.json" ]]; then
           cat "$TEST_SCRATCH/target/nextest-release/target/debug/sccache" >> "$TEST_SCRATCH/smoke-subjects"
-          [[ "${*: -1}" == 'binary(=native_dist) & test(=native_final_binary_smoke)' ]]
+          [[ "${*: -1}" == '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))' ]]
         else
           [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
         fi

@@ -58,13 +58,14 @@ rollout-epoch checks, and rollback policy.
 ## Combined node activation
 
 First publish and install a release containing `node-config-v1`,
-`node-compiler-cgroup-v1`, and `node-ready-notify-v1` under the existing
+`node-compiler-cgroup-v1`, `node-ready-notify-v1`, and `node-storage-plan-v1` under the existing
 split units, following normal release qualification and rollout.
 The process-topology change itself is a same-release transaction: it does
 not change the wire protocol, scheduler service, cache epoch or stored
 content. Use the host tooling from the same reviewed release checkout.
 
-On a host with both roles and root-owned worker storage, run as root:
+On a host with both roles, run as root after coordinating a fleet-wide
+build-lifetime drain (tracked in #1034; do not activate while incomplete):
 
 ```sh
 contrib/codeandsolder/fleet/activate-node plan RELEASE_SHA jan
@@ -90,13 +91,13 @@ and watchdog state. Failed rollback leaves admission closed and prints
 the snapshot location. Successful transaction evidence is retained under
 `/var/lib/sccache-managed-rollout/node-daemon.*`.
 
-Hosts with a non-root worker require a separate, operator-reviewed
-ownership migration of the actual dedicated CAS, index, execution scratch
-and worker identity paths before this procedure. Verify those paths from
-the worker configuration, stop the worker while changing ownership, and
-qualify the same split service as root first. Do not change scheduler-owned
-directories or guess paths from a different host. The activation script
-rejects a non-root split worker instead of performing a recursive chown.
+For a non-root worker, the native storage plan reads the actual role
+configurations and rejects overlaps with protected scheduler and submission
+paths, including bind mounts. After stopping the worker, activation repeats
+the plan, checks for nested mounts, unexpected inode owners, external hard
+links and set-ID files, and transfers only dedicated worker directories.
+Rollback reverses ownership before restoring the original worker. Review
+the printed plan; neither scheduler ownership nor stored bytes change.
 Submission-only hosts do not require this dual-role migration.
 
 ## Native performance contracts
