@@ -223,3 +223,87 @@ fn rejects_catalog_from_before_maturity_at_hash_admission() -> Result<()> {
     assert!(InstallationCatalog::load(&path).is_err());
     Ok(())
 }
+
+#[test]
+fn local_catalog_refresh_reads_only_changed_mature_files() -> Result<()> {
+    use std::cell::Cell;
+    let temp = tempfile::tempdir()?;
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let removed = temp.path().join("removed");
+    fs::write(&a, b"aaaa")?;
+    fs::write(&b, b"bbbb")?;
+    fs::write(&removed, b"old!")?;
+    let initial = [a.clone(), b.clone(), removed];
+    let (fresh, report) = InstallationCatalog::attest_local_with(
+        initial.clone(),
+        None,
+        |_| false,
+        |_, _| anyhow::bail!("fresh file must not be hashed"),
+    )?;
+    assert!(fresh.files.is_empty());
+    assert_eq!(report.verified_files, 0);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let (catalog, report) = InstallationCatalog::attest_local(initial, None)?;
+    assert_eq!(report.verified_files, 3);
+    assert_eq!(report.reused_files, 0);
+    assert!(catalog.packages.is_empty());
+    let path = temp.path().join("catalog");
+    catalog.write(File::create(&path)?)?;
+    let selection = [a.clone(), b.clone(), a.clone()];
+    let (warm, report) = InstallationCatalog::attest_local_with(
+        selection.clone(),
+        Some(&path),
+        version_is_mature,
+        |_, _| anyhow::bail!("warm file must not be hashed"),
+    )?;
+    assert_eq!(report.verified_files, 2);
+    assert_eq!(report.reused_files, 2);
+    assert_eq!(report.reused_bytes, 8);
+    assert_eq!(warm.files.len(), 2);
+    warm.write(File::create(&path)?)?;
+
+    // A changed file is excluded until mature, and never inherits its old
+    // digest. Unselected paths are removed from the refreshed catalog.
+    fs::write(&b, b"cccc")?;
+    let (fresh_edit, report) = InstallationCatalog::attest_local(selection.clone(), Some(&path))?;
+    assert_eq!(report.verified_files, 1);
+    assert_eq!(report.reused_files, 1);
+    assert_eq!(fresh_edit.files.len(), 1);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let hashes = Cell::new(0);
+    let (updated, report) = InstallationCatalog::attest_local_with(
+        selection,
+        Some(&path),
+        version_is_mature,
+        |file, stat| {
+            hashes.set(hashes.get() + 1);
+            hash_open_source(file, stat)
+        },
+    )?;
+    assert_eq!(hashes.get(), 1);
+    assert_eq!(report.reused_files, 1);
+    assert_eq!(report.verified_files, 2);
+    let record = updated
+        .files
+        .get(b.canonicalize()?.as_os_str().as_bytes())
+        .context("missing changed attestation")?;
+    assert_eq!(record.blob.id, ContentId::of(b"cccc"));
+
+    let mut stale = updated;
+    stale.boot = b"previous boot".to_vec();
+    stale.write(File::create(&path)?)?;
+    hashes.set(0);
+    let (_, report) = InstallationCatalog::attest_local_with(
+        [a, b],
+        Some(&path),
+        version_is_mature,
+        |file, stat| {
+            hashes.set(hashes.get() + 1);
+            hash_open_source(file, stat)
+        },
+    )?;
+    assert_eq!(hashes.get(), 2);
+    assert_eq!(report.reused_files, 0);
+    Ok(())
+}

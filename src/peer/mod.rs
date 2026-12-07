@@ -581,7 +581,7 @@ fn attest_installation(
 ) -> Result<i32> {
     use sccache::build_runtime::{InstallationCatalog, InstallationManifest, InstallationRecipe};
     if !local_paths.is_empty() {
-        let (catalog, report) = local_installation(root, local_paths)?;
+        let (catalog, report) = local_installation(root, local_paths, Some(output))?;
         write_installation_metadata(output, |file| catalog.write(file))?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
@@ -606,14 +606,13 @@ fn attest_installation(
 fn local_installation(
     root: &Path,
     paths: &[PathBuf],
+    previous: Option<&Path>,
 ) -> Result<(
     sccache::build_runtime::InstallationCatalog,
     sccache::build_runtime::InstallationReport,
 )> {
-    use sccache::build_runtime::{
-        InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
-    };
-    use std::{collections::BTreeSet, os::unix::ffi::OsStrExt, path::Component};
+    use sccache::build_runtime::InstallationCatalog;
+    use std::{collections::BTreeSet, path::Component};
     let root = root.canonicalize()?;
     anyhow::ensure!(root.is_dir(), "installation root is not a directory");
     let mut files = BTreeSet::new();
@@ -647,16 +646,7 @@ fn local_installation(
         !files.is_empty(),
         "local installation selection contains no regular files"
     );
-    let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-    for physical in files {
-        let relative = physical.strip_prefix(&root)?;
-        mapping.add_file(
-            TreePath::new(relative.as_os_str().as_bytes().to_vec())?,
-            physical,
-            MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
-        )?;
-    }
-    let (catalog, report) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
+    let (catalog, report) = InstallationCatalog::attest_local(files, previous)?;
     anyhow::ensure!(report.verified_files > 0, "no mature local files to attest");
     Ok((catalog, report))
 }
@@ -675,12 +665,15 @@ fn local_attestation_selects_regular_files_without_following_external_links() ->
     fs::write(&external, b"outside")?;
     symlink(&external, root.join("bin/external"))?;
     std::thread::sleep(Duration::from_secs(3));
-    let (catalog, report) =
-        local_installation(&root, &[PathBuf::from("bin"), PathBuf::from("bin/tool")])?;
+    let (catalog, report) = local_installation(
+        &root,
+        &[PathBuf::from("bin"), PathBuf::from("bin/tool")],
+        None,
+    )?;
     assert_eq!(report.verified_files, 1);
     assert_eq!(report.verified_bytes, 8);
-    assert!(local_installation(&root, &[PathBuf::from("bin/external")]).is_err());
-    assert!(local_installation(&root, &[PathBuf::from("../external")]).is_err());
+    assert!(local_installation(&root, &[PathBuf::from("bin/external")], None).is_err());
+    assert!(local_installation(&root, &[PathBuf::from("../external")], None).is_err());
     let path = temp.path().join("installation.catalog");
     catalog.write(fs::File::create(&path)?)?;
     let cache = SourceDigestCache::default().with_catalogs(vec![path]);

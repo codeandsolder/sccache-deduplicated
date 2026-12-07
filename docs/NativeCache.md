@@ -1011,7 +1011,10 @@ For administrator-approved local installations, including custom compiler
 companions that are not upstream Rustup package members, attest the actual
 installed bytes instead. This captures only explicitly selected regular files
 and directories, without following nested symlinks or acquiring packages;
-it does not assert upstream provenance or place content in the CAS:
+it does not assert upstream provenance or place content in the CAS.
+Refreshing the same catalog reuses mature matching file versions from
+the current boot, hashes changed mature files, and drops omitted or
+immature files:
 
 ```sh
 sccache --peer native-attest-installation --root /path/to/installed/sysroot \
