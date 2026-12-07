@@ -24,7 +24,7 @@ struct Observation {
     available: bool,
 }
 
-pub(crate) struct Recovery {
+pub struct Recovery {
     path: PathBuf,
     local: u64,
     next: AtomicU64,
@@ -111,6 +111,7 @@ impl Recovery {
             }
         }
         *current = updated;
+        drop(current);
         Ok(())
     }
 
