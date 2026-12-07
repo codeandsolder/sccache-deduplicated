@@ -77,7 +77,7 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker heartbeats advertise native execution capacity. Protocol 18 introduces
+Worker state updates advertise native execution capacity. Protocol 18 introduces
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by live
 worker connections. Advertisements are hints, not reachability evidence.
@@ -86,14 +86,27 @@ submission-only clients establish outbound links. Mutual TLS authenticates
 both members and the handshake binds both observed socket perspectives.
 Concurrent connections for the same peer/interface pair converge by a stable
 rank. Challenge/response heartbeats measure round-trip time and detect broken
-links; transport cancellation releases remote waiting calls. The client
+links; transport cancellation releases remote waiting calls. The scheduler
+collects revisioned link observations from each peer, and marks a pair verified
+only when the connection identity and socket perspectives agree at both ends.
+An unreachable worker is ineligible for new assignments; its existing leases
+are not cancelled merely by losing a route. Queue changes publish revisioned
+deltas immediately (with short coalescing), independently of sampled CPU,
+storage and network statistics. Reconnects or a missing baseline cause a full
+snapshot, and old worker incarnations and stale revisions cannot overwrite
+newer queue state. Revocation subscriptions carry authoritative registry
+changes over the mesh and fail closed if their owning connection is lost.
+Control messages up to 16 MiB use bounded 64 KiB fragments; the heartbeat
+lane is independent of data fragments. The client
 resubscribes to the current job phase, publication state or input demand after
 reconnection, without issuing recurring status requests. Worker job-state
 updates use this same multiplexed transport. Bulk CAS and large diagnostic
 payloads remain on the existing bounded HTTP data plane; persistent peer
 connectivity does not by itself prove bulk transfer throughput. Execution
 credits are independent of terminal receipt storage and scheduler completion
-reporting. Client-only credentials do not yet accept inbound mesh connections.
+reporting. Terminal receipts are retained until acknowledged by the consumer
+or released by the scheduler's exact action-ticket ownership watch. A transport
+error is not proof of release. Client-only credentials do not yet accept inbound mesh connections.
 Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
 release protocol, rollout epoch and independent persistent cache epoch are recorded in

@@ -1173,14 +1173,20 @@ remote cleanup.
 
 Native run protocol v5 returns short, idempotent, observational status replies
 (queued, staging, ready, executing, awaiting publication or publishing).
-Polling never initiates a job. A terminal result is replayable until the
-client acknowledges it or the five-minute retention expires. The native
+Observation never initiates a job. A terminal result is replayable until the
+client acknowledges it or the scheduler confirms that the exact action ticket
+no longer belongs to the allocation. A failed action still owns its diagnostic
+receipt; neither failure, publication, worker completion nor a broken transport
+is evidence of release. The receipt budget is independent of execution capacity;
+replay identity remains until action ownership and scheduler completion are both
+reconciled. The native
 session retains the original allocation and exact declaration digest even
 after successful or failed execution, so a lost schedule response can be
 retried without assigning another job. The scheduler's verified result
 remains authoritative if the worker's terminal reply is unavailable.
-Heartbeats report active dispatched jobs separately from actual occupied
-compiler slots. Reconciliation signals cancellation of abandoned active
+Revisioned queue reports distinguish active dispatched jobs from actual occupied
+compiler slots. Queue changes wake the scheduler independently of the slower
+placement telemetry samples. Reconciliation signals cancellation of abandoned active
 jobs without prematurely releasing their reservation. The scheduler includes
 the input blobs of outstanding assignments in the transfer backlog before
 those transfers complete (counting shared content once).
