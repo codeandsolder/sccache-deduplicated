@@ -281,7 +281,10 @@ its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
 by arbitrary extension code, rather than treating every tool-selection or
-forwarding argument as an extension. For ordinary GCC and Clang source actions,
+forwarding argument as an extension. Ordinary GCC and Clang drivers omit
+build-system tool selectors (`AS`, `LD`, `AR`, `NM`, `RANLIB`) from their
+execution environment and cache identity; actual tool search and selection
+remain inputs, as does `MAKE` for GCC LTO. For ordinary GCC and Clang source actions,
 implicit macro values (`-DNAME`) use their canonical explicit spelling
 (`-DNAME=1`) in both the key and the worker command, including compiler-recorded
 command-line metadata and verbose diagnostics. Separated macro operands are
