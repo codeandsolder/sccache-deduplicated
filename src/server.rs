@@ -66,6 +66,9 @@ use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
 
 use crate::errors::{Error, HttpClientError, ProcessError, Result, anyhow, bail};
 
+mod stats_ingest;
+use stats_ingest::{StatsAccumulator, StatsDelta};
+
 type ServerRunner<F> = Box<dyn FnOnce(F) -> io::Result<()>>;
 type StartupRunner = ServerRunner<future::Pending<()>>;
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
@@ -755,7 +758,7 @@ where
     request_activity: connection::RequestActivity,
 
     /// Server statistics.
-    stats: Arc<Mutex<ServerStats>>,
+    stats: Arc<Mutex<StatsAccumulator>>,
 
     /// Native execution capability, absent for administrative-only services.
     native_client: NativeClient,
@@ -1014,6 +1017,7 @@ where
                 self.activities.snapshots(),
             ))),
             Request::RecordStats(delta) => {
+                delta.validate_delta()?;
                 self.merge_stats(*delta).await;
                 Ok(Message::WithoutBody(Response::RecordStats))
             }
@@ -1269,7 +1273,11 @@ where
         compile: Compile,
     ) -> Result<PreparedCompile<C>> {
         drop(self.tx.clone().start_send(ServerMessage::Request));
-        self.stats.lock().await.compile_requests += 1;
+        self.merge_stats(ServerStats {
+            compile_requests: 1,
+            ..ServerStats::default()
+        })
+        .await;
         #[cfg(target_os = "linux")]
         if let ConnectionRole::SharedPublic { executor, peer } = role {
             return Ok(PreparedCompile::Ready(Box::new(
@@ -1468,23 +1476,30 @@ where
     }
 
     pub(crate) async fn get_info(&self) -> ServerInfo {
-        let stats = self.stats.lock().await.clone();
+        let stats = self.stats.lock().await.current.clone();
         ServerInfo::new(stats, &self.session)
     }
 
-    /// Zero stats about the cache.
+    #[cfg(feature = "direct-metrics")]
+    pub(crate) async fn lifetime_info(&self) -> ServerInfo {
+        let stats = self.stats.lock().await.lifetime.clone();
+        ServerInfo::new(stats, &self.session)
+    }
+
+    /// Zero CLI stats without resetting the process lifetime counters.
     async fn zero_stats(&self) {
-        *self.stats.lock().await = ServerStats::default();
+        self.stats.lock().await.current = ServerStats::default();
     }
 
     /// Snapshot and reset the current stats (used by client-side processes before exit).
     pub async fn take_stats(&self) -> ServerStats {
         let mut s = self.stats.lock().await;
-        std::mem::take(&mut *s)
+        std::mem::take(&mut s.current)
     }
 
     async fn merge_stats(&self, delta: ServerStats) {
-        *self.stats.lock().await += delta;
+        let delta = StatsDelta::new(delta);
+        self.stats.lock().await.apply(&delta);
     }
 
     /// Handle a compile request from a client.
@@ -1615,7 +1630,11 @@ where
         match compiler {
             Err(e) => {
                 debug!("check_compiler: Unsupported compiler: {e}");
-                self.stats.lock().await.requests_unsupported_compiler += 1;
+                self.merge_stats(ServerStats {
+                    requests_unsupported_compiler: 1,
+                    ..ServerStats::default()
+                })
+                .await;
                 return PreparedCompile::immediate(CompileResponse::UnsupportedCompiler(
                     OsString::from(e.to_string()),
                 ));
@@ -1644,10 +1663,9 @@ where
                             "parse_arguments: CannotCache({why}) ({} arguments)",
                             cmd.len()
                         );
-                        self.stats
-                            .lock()
-                            .await
-                            .record_not_cacheable(why, extra_info.as_deref());
+                        let mut delta = ServerStats::default();
+                        delta.record_not_cacheable(why, extra_info.as_deref());
+                        self.merge_stats(delta).await;
                         return PreparedCompile::immediate(CompileResponse::RejectedCompilation(
                             extra_info
                                 .map_or_else(|| why.to_string(), |extra| format!("{why}: {extra}")),
@@ -1662,7 +1680,11 @@ where
                             );
                         }
                         debug!("parse_arguments: NotCompilation ({} arguments)", cmd.len());
-                        self.stats.lock().await.requests_not_compile += 1;
+                        self.merge_stats(ServerStats {
+                            requests_not_compile: 1,
+                            ..ServerStats::default()
+                        })
+                        .await;
                     }
                 }
             }
@@ -1692,7 +1714,11 @@ where
         env_vars: Vec<(OsString, OsString)>,
     ) -> Result<CompileFinished> {
         activity::phase(Phase::ResolveDistribution);
-        self.stats.lock().await.requests_executed += 1;
+        self.merge_stats(ServerStats {
+            requests_executed: 1,
+            ..ServerStats::default()
+        })
+        .await;
 
         let cache_control = self.cache_control;
 
@@ -1755,13 +1781,13 @@ where
                 ..Default::default()
             };
 
-            let mut stats = me.stats.lock().await;
+            let mut stats = ServerStats::default();
 
             match result {
                 Ok((compile_result, out)) => {
                     match compile_result {
                         CompileResult::Error => {
-                            stats.compile_fails += 1;
+                            stats.compile_fails = stats.compile_fails.saturating_add(1);
                         }
                         CompileResult::Native(reports, duration) => {
                             use crate::protocol::NativeBuildSource;
@@ -1770,33 +1796,33 @@ where
                                 match report.source {
                                     NativeBuildSource::Hit => {
                                         stats.cache_hits.increment(&kind, lang);
-                                        stats.cache_read_hit_duration += report.duration;
+                                        stats.cache_read_hit_duration = stats.cache_read_hit_duration.saturating_add(report.duration);
                                     }
                                     NativeBuildSource::Worker(peer) => {
                                         if report.mode == crate::build_runtime::ActionMode::Refresh {
-                                            stats.forced_recaches += 1;
+                                            stats.forced_recaches = stats.forced_recaches.saturating_add(1);
                                         }
-                                        stats.compilations += 1;
+                                        stats.compilations = stats.compilations.saturating_add(1);
                                         stats.cache_misses.increment(&kind, lang);
-                                        stats.compiler_write_duration += report.duration;
+                                        stats.compiler_write_duration = stats.compiler_write_duration.saturating_add(report.duration);
                                         if report.successful {
-                                            stats.cache_writes += 1;
+                                            stats.cache_writes = stats.cache_writes.saturating_add(1);
                                         }
-                                        *stats.dist_compiles.entry(peer.to_string()).or_insert(0) += 1;
+                                        stats_ingest::record_peer(&mut stats.dist_compiles, &peer.to_string(), 1);
                                     }
                                 }
                             }
                             debug!("[{out_pretty}]: native pipeline took {duration:?}");
                             if !out.status.success() {
-                                stats.compile_fails += 1;
+                                stats.compile_fails = stats.compile_fails.saturating_add(1);
                                 warn!("[{out_pretty}]: compiler exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
                             }
                             res.native = reports;
                         }
                     }
 
-                    // Make sure the write guard has been dropped ASAP.
-                    drop(stats);
+                    // Publish the completed event before returning the result.
+                    me.merge_stats(stats).await;
 
                     let Output {
                         status,
@@ -1825,9 +1851,9 @@ where
                     match err.downcast::<ProcessError>() {
                         Ok(ProcessError(output)) => {
                             warn!("[{out_pretty}]: compiler exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
-                            stats.compile_fails += 1;
-                            // Make sure the write guard has been dropped ASAP.
-                            drop(stats);
+                            stats.compile_fails = stats.compile_fails.saturating_add(1);
+                            // Publish the completed event before returning the result.
+                            me.merge_stats(stats).await;
 
                             match output.status.code() {
                                 Some(code) => res.retcode = Some(code),
@@ -1847,9 +1873,9 @@ where
                         }
                         Err(err) => match err.downcast::<HttpClientError>() {
                             Ok(HttpClientError(msg)) => {
-                                stats.dist_errors += 1;
-                                // Make sure the write guard has been dropped ASAP.
-                                drop(stats);
+                                stats.dist_errors = stats.dist_errors.saturating_add(1);
+                                // Publish the completed event before returning the result.
+                                me.merge_stats(stats).await;
                                 let errmsg = format!("[{out_pretty:?}] http error status: {msg}");
                                 error!("{errmsg}");
                                 res.retcode = Some(1);
@@ -1858,11 +1884,11 @@ where
                             Err(err) => {
                                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                                 if me.native_compiler().is_some() {
-                                    stats.dist_errors += 1;
+                                    stats.dist_errors = stats.dist_errors.saturating_add(1);
                                 }
                                 stats.cache_errors.increment(&kind, lang);
-                                // Make sure the write guard has been dropped ASAP.
-                                drop(stats);
+                                // Publish the completed event before returning the result.
+                                me.merge_stats(stats).await;
 
                                 error!("[{out_pretty:?}] fatal error: {err}");
 
@@ -1894,16 +1920,16 @@ impl PerLanguageCount {
     fn increment(&mut self, kind: &CompilerKind, lang: Language) {
         let lang_comp_key = kind.lang_comp_kind(lang);
         let adv_count = self.adv_counts.entry(lang_comp_key).or_insert(0);
-        *adv_count += 1;
+        *adv_count = adv_count.saturating_add(1);
 
         let lang_key = CompilerKind::lang_kind(lang);
         let count = self.counts.entry(lang_key).or_insert(0);
-        *count += 1;
+        *count = count.saturating_add(1);
     }
 
     #[must_use = "the total is returned without mutating the counters"]
     pub fn all(&self) -> u64 {
-        self.counts.values().sum()
+        self.counts.values().copied().fold(0, u64::saturating_add)
     }
 
     #[must_use = "inspect the returned counter to distinguish a missing key"]
@@ -1929,17 +1955,6 @@ impl PerLanguageCount {
     #[must_use = "the returned counter set must be stored to accumulate statistics"]
     pub fn new() -> Self {
         Self::default()
-    }
-}
-
-impl std::ops::AddAssign for PerLanguageCount {
-    fn add_assign(&mut self, rhs: Self) {
-        for (k, v) in rhs.counts {
-            *self.counts.entry(k).or_default() += v;
-        }
-        for (k, v) in rhs.adv_counts {
-            *self.adv_counts.entry(k).or_default() += v;
-        }
     }
 }
 
@@ -1995,40 +2010,6 @@ pub struct ServerStats {
     pub dist_compiles: HashMap<String, usize>,
     /// The count of distributed execution infrastructure failures
     pub dist_errors: u64,
-}
-
-impl std::ops::AddAssign for ServerStats {
-    fn add_assign(&mut self, rhs: Self) {
-        self.compile_requests += rhs.compile_requests;
-        self.requests_unsupported_compiler += rhs.requests_unsupported_compiler;
-        self.requests_not_compile += rhs.requests_not_compile;
-        self.requests_not_cacheable += rhs.requests_not_cacheable;
-        self.requests_executed += rhs.requests_executed;
-        self.cache_errors += rhs.cache_errors;
-        self.cache_hits += rhs.cache_hits;
-        self.cache_misses += rhs.cache_misses;
-        self.cache_timeouts += rhs.cache_timeouts;
-        self.cache_read_errors += rhs.cache_read_errors;
-        self.non_cacheable_compilations += rhs.non_cacheable_compilations;
-        self.forced_recaches += rhs.forced_recaches;
-        self.cache_write_errors += rhs.cache_write_errors;
-        self.cache_writes += rhs.cache_writes;
-        self.cache_write_duration += rhs.cache_write_duration;
-        self.cache_read_hit_duration += rhs.cache_read_hit_duration;
-        self.compilations += rhs.compilations;
-        self.compiler_write_duration += rhs.compiler_write_duration;
-        self.compile_fails += rhs.compile_fails;
-        for (k, v) in rhs.not_cached {
-            *self.not_cached.entry(k).or_default() += v;
-        }
-        for (k, v) in rhs.not_cached_crate_types {
-            *self.not_cached_crate_types.entry(k).or_default() += v;
-        }
-        for (k, v) in rhs.dist_compiles {
-            *self.dist_compiles.entry(k).or_default() += v;
-        }
-        self.dist_errors += rhs.dist_errors;
-    }
 }
 
 /// Info and stats about the server.
@@ -2152,16 +2133,20 @@ fn write_count_breakdown<T: ServerStatsWriter>(
 
 impl ServerStats {
     fn record_not_cacheable(&mut self, why: &str, extra_info: Option<&str>) {
-        self.requests_not_cacheable += 1;
-        *self.not_cached.entry(why.to_string()).or_insert(0) += 1;
-
-        if why == "crate-type"
-            && let Some(crate_type) = extra_info
-        {
-            *self
-                .not_cached_crate_types
-                .entry(crate_type.to_string())
-                .or_insert(0) += 1;
+        self.requests_not_cacheable = self.requests_not_cacheable.saturating_add(1);
+        stats_ingest::add_count(
+            &mut self.not_cached,
+            stats_ingest::reason(why),
+            1,
+            usize::saturating_add,
+        );
+        if why == "crate-type" {
+            stats_ingest::add_count(
+                &mut self.not_cached_crate_types,
+                stats_ingest::crate_type(extra_info.unwrap_or("No crate-type passed")),
+                1,
+                usize::saturating_add,
+            );
         }
     }
 
@@ -2285,7 +2270,7 @@ impl ServerStats {
         set_percentage_stat(
             stats_vec,
             self.cache_hits.all(),
-            self.cache_misses.all() + self.cache_hits.all(),
+            u128::from(self.cache_misses.all()) + u128::from(self.cache_hits.all()),
             "Cache hits rate",
         );
 
@@ -2326,7 +2311,7 @@ impl ServerStats {
             set_percentage_stat(
                 stats_vec,
                 count_hits,
-                count_hits + count_misses,
+                u128::from(count_hits) + u128::from(count_misses),
                 &format!("Cache hits rate ({lang})"),
             );
         }
@@ -2336,7 +2321,7 @@ impl ServerStats {
 fn set_percentage_stat(
     vec: &mut Vec<(String, String, usize)>,
     count_hits: u64,
-    total: u64,
+    total: u128,
     name: &str,
 ) {
     if total == 0 {
@@ -2344,7 +2329,6 @@ fn set_percentage_stat(
     } else {
         // Hundredths of a percent, rounded to nearest. u128 keeps the multiply exact
         // even when the counters approach u64::MAX.
-        let total = u128::from(total);
         let hundredths = (u128::from(count_hits) * 10_000 + total / 2) / total;
         let whole = hundredths / 100;
         let fraction = hundredths % 100;
@@ -2860,6 +2844,53 @@ mod tests {
             env_vars: vec![],
         };
         (service, request)
+    }
+
+    #[cfg(feature = "direct-metrics")]
+    #[tokio::test]
+    async fn cli_reset_and_executor_drain_do_not_reset_lifetime_metrics() -> Result<()> {
+        let (service, _) = watchdog_fixture(31);
+        let mut first = ServerStats {
+            compile_requests: 3,
+            cache_write_duration: Duration::from_secs(2),
+            ..ServerStats::default()
+        };
+        first
+            .cache_hits
+            .increment(&CompilerKind::Rust, Language::Rust);
+        first.record_not_cacheable("crate-type", Some("bin"));
+        let peer = "12".repeat(32);
+        stats_ingest::record_peer(&mut first.dist_compiles, &peer, 1);
+        first.validate_delta()?;
+        service.merge_stats(first).await;
+        service.zero_stats().await;
+        assert_eq!(service.get_info().await.stats.compile_requests, 0);
+        let mut next = ServerStats {
+            compile_requests: 4,
+            cache_write_duration: Duration::from_secs(3),
+            ..ServerStats::default()
+        };
+        next.cache_hits.increment(
+            &CompilerKind::C(crate::compiler::CCompilerKind::Gcc),
+            Language::C,
+        );
+        next.record_not_cacheable("crate-type", Some("cdylib"));
+        next.validate_delta()?;
+        service.merge_stats(next).await;
+        let old = service.take_stats().await;
+        assert_eq!(old.compile_requests, 4);
+        assert_eq!(old.cache_hits.get("Rust"), None);
+        assert_eq!(service.get_info().await.stats.compile_requests, 0);
+        let lifetime = service.lifetime_info().await.stats;
+        assert_eq!(lifetime.compile_requests, 7);
+        assert_eq!(lifetime.cache_hits.all(), 2);
+        assert_eq!(lifetime.cache_hits.get("Rust"), Some(&1));
+        assert_eq!(lifetime.cache_hits.get("C/C++"), Some(&1));
+        assert_eq!(lifetime.cache_write_duration, Duration::from_secs(5));
+        assert_eq!(lifetime.not_cached_crate_types.get("bin"), Some(&1));
+        assert_eq!(lifetime.not_cached_crate_types.get("cdylib"), Some(&1));
+        assert_eq!(lifetime.dist_compiles.get(&peer), Some(&1));
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

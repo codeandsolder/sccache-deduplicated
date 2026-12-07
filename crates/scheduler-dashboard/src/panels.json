@@ -5,7 +5,7 @@
     "unit": "short",
     "queries": [
       {
-        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"servers\"})",
+        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"servers\"} and on(instance) (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"connected\"})==1))",
         "legend": ""
       }
     ]
@@ -16,7 +16,7 @@
     "unit": "short",
     "queries": [
       {
-        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"cpus\"})",
+        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"cpus\"} and on(instance) (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"connected\"})==1))",
         "legend": ""
       }
     ]
@@ -27,7 +27,7 @@
     "unit": "short",
     "queries": [
       {
-        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"in_progress\"})",
+        "expr": "max(sccache_dist_status{resolution=\"raw\",kind=\"in_progress\"} and on(instance) (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"connected\"})==1))",
         "legend": ""
       }
     ]
@@ -38,7 +38,7 @@
     "unit": "percent",
     "queries": [
       {
-        "expr": "max((100*max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"in_progress\"})/max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"max_jobs\"})) and (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"max_jobs\"})>0))",
+        "expr": "max(((100*max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"in_progress\"})/max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"max_jobs\"})) and (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"max_jobs\"})>0)) and on(instance) (max by(instance)(sccache_dist_status{resolution=\"raw\",kind=\"connected\"})==1))",
         "legend": ""
       }
     ]

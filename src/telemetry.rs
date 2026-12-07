@@ -295,32 +295,22 @@ impl Publisher {
             [("kind", "connected")],
         )?;
         #[cfg(feature = "dist-client")]
-        if let Some(status) = scheduler {
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.num_servers),
-                [("kind", "servers")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.num_cpus),
-                [("kind", "cpus")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.in_progress),
-                [("kind", "in_progress")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.max_jobs),
-                [("kind", "max_jobs")],
-            )?;
-            self.set_u64(
-                "sccache_dist_status",
-                usize_to_u64(status.available_jobs),
-                [("kind", "available_jobs")],
-            )?;
+        {
+            for (kind, value) in [
+                ("servers", scheduler.map_or(0, |status| status.num_servers)),
+                ("cpus", scheduler.map_or(0, |status| status.num_cpus)),
+                (
+                    "in_progress",
+                    scheduler.map_or(0, |status| status.in_progress),
+                ),
+                ("max_jobs", scheduler.map_or(0, |status| status.max_jobs)),
+                (
+                    "available_jobs",
+                    scheduler.map_or(0, |status| status.available_jobs),
+                ),
+            ] {
+                self.set_u64("sccache_dist_status", usize_to_u64(value), [("kind", kind)])?;
+            }
         }
         Ok(())
     }
@@ -351,7 +341,7 @@ where
             if force_heartbeat {
                 next_heartbeat = now + heartbeat_duration;
             }
-            let info = service.get_info().await;
+            let info = service.lifetime_info().await;
 
             // Scheduler status is a network request. Cache it between heartbeat
             // refreshes instead of turning a 2.5 s local statistics sampler into

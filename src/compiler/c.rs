@@ -1192,6 +1192,21 @@ pub enum CCompilerKind {
     TaskingVX,
 }
 
+impl CCompilerKind {
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Gcc,
+        Self::Clang,
+        Self::Diab,
+        Self::Msvc,
+        Self::Nvcc,
+        Self::CudaFE,
+        Self::Cicc,
+        Self::Ptxas,
+        Self::Nvhpc,
+        Self::TaskingVX,
+    ];
+}
+
 /// Line markers are part of the executable preprocessed input contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PreprocessMode {

@@ -686,6 +686,21 @@ root. The read-only scan is best effort for concurrent filesystem changes and
 does not invoke eviction. Per-worker summaries accompany existing heartbeats;
 do not sum replicated host content to infer cluster-wide uniqueness.
 
+Daemon statistics use one ingestion path for local compile outcomes and
+private executor deltas. CLI `--zero-stats` and executor drain reset only the
+current snapshot; direct metrics retain monotonic process-lifetime counters.
+Counters and accumulated durations saturate at their representation limits.
+Compiler rejection and crate-type details are classified into finite labels;
+the optional diagnostic log retains the original invocation detail. Unknown
+language labels collapse to `other`. The first 128 canonical peer identities
+are retained for the daemon lifetime; subsequent identities and invalid peer
+labels aggregate into `other`, including across CLI resets. All counts
+remain represented up to saturation. Inconsistent executor label totals are
+rejected before mutation. Scheduler status is refreshed at the metrics
+heartbeat; a disconnected status clears capacity gauges and fleet maximum
+panels select connected clients only. If a process stops emitting entirely,
+the metrics backend's usual stale-series handling applies.
+
 With direct metrics enabled, the client samples each legacy cache tier every
 five minutes independently of compilation. Disk reports indexed serialized
 objects and LRU modification times; persistent hit frequency is not available.
