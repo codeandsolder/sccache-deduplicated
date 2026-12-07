@@ -543,7 +543,6 @@ impl DistSystem {
 
     /// Start a single process exposing both submission and worker services.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    #[allow(dead_code, reason = "shared harness is also used by worker-only tests")]
     pub fn add_node(&mut self, config: sccache::config::FileConfig) -> ServerHandle {
         let socket = self.tmpdir.join("client.sock");
         let handle = self.add_peer(&[], |worker, path| {
@@ -587,7 +586,6 @@ impl DistSystem {
 
     /// Verify that stopping submission also terminates the worker process.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    #[allow(dead_code, reason = "shared harness is also used by worker-only tests")]
     pub fn wait_node_exit(&mut self, handle: &ServerHandle) {
         let child = &mut self.servers[handle.index].child;
         let deadline = Instant::now() + MAX_STARTUP_WAIT;
