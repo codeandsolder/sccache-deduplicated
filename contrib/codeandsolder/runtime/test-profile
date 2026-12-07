@@ -107,10 +107,11 @@ cat > "$root/bin/native-frontend" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# == 10 && $1 == --native-runtime-packages && $2 == --snapshot && $4 == -- && $5 == +nightly && $6 == build && $7 == --locked && $8 == --offline && $9 == --manifest-path && ${10} == 'path with spaces/Cargo.toml' ]]
-printf 'resolution handoff' > "$3"
+mkdir "$3"
+printf 'resolution handoff' > "$3/resolution"
 printf 'pkg-config\npoppler-utils\n'
 MOCK
 chmod +x "$root/bin/native-frontend"
 [[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project" "$root/native snapshot" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
-[[ $(cat "$root/native snapshot") == 'resolution handoff' ]]
+[[ $(cat "$root/native snapshot/resolution") == 'resolution handoff' ]]
 echo 'Immutable runtime profile normalization, explicit selection, ancestry and atomic registration passed'

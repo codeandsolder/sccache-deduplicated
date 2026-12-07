@@ -5,12 +5,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
-    Dependency, Manifest, Registries, Registry, Workspace, WorkspaceInputs,
+    Dependency, Manifest, Registries, RegistryArchive, RegistryRequest, Workspace, WorkspaceInputs,
     manifest::WorkspaceLocation, workspace_io::Reader,
 };
 
@@ -143,8 +142,7 @@ impl<K: Ord, V: Clone> Memo<K, V> {
 }
 
 type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
-type PackageProjection<'a> =
-    dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
+type PackageProjection<'a> = dyn Fn(&RegistryRequest) -> Result<PathBuf> + Sync + 'a;
 
 struct CachedWorkspace {
     workspace: Workspace,
@@ -198,22 +196,34 @@ impl LocalObservations {
 
 type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
 
+/// Private, invocation-scoped Git object exchange between the host package
+/// preflight and its immutable runtime. Restoration never writes here.
+#[derive(Debug)]
+pub enum GitHandoff {
+    Capture(PathBuf),
+    Restore(PathBuf),
+}
+
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
     lock_index: LockIndex,
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
+    pub git_handoff: Option<GitHandoff>,
     /// Read mutable registry index records (not package payloads).
     pub download: Option<&'a IndexDownload<'a>>,
     /// Registry package acquisition is delegated to the managed source
     /// provider, which must expose a verified, privately leased CAS tree.
     pub package_tree: Option<&'a PackageProjection<'a>>,
-    pub registries: Registries,
-    materialized: Memo<String, PathBuf>,
+    registries: Registries,
+    registry_requests: Memo<usize, Arc<RegistryRequest>>,
+    registry_trees: Memo<RegistryArchive, PathBuf>,
     manifests: Memo<PathBuf, Arc<LocatedManifest>>,
     source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
     local_observations: Mutex<LocalObservations>,
+    git_pins: OnceLock<Result<git::PinIndex, String>>,
+    git_objects: Memo<git::ObjectKey, PathBuf>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
     git_packages: Memo<String, Arc<GitManifestIndex>>,
@@ -243,13 +253,17 @@ impl<'a> Sources<'a> {
             lock,
             import_root,
             scratch,
+            git_handoff: None,
             download: None,
             package_tree: None,
             registries: Registries::default(),
-            materialized: Memo::default(),
+            registry_requests: Memo::default(),
+            registry_trees: Memo::default(),
             manifests: Memo::default(),
             source_workspaces: Memo::default(),
             local_observations: Mutex::default(),
+            git_pins: OnceLock::new(),
+            git_objects: Memo::default(),
             git_checkouts: Memo::default(),
             git_resolutions: Memo::default(),
             git_packages: Memo::default(),
@@ -261,7 +275,21 @@ impl<'a> Sources<'a> {
         &self.lock
     }
 
+    /// Replace registry configuration before resolution. Route requests are
+    /// invalidated; already verified immutable archive projections remain reusable.
+    pub fn set_registries(&mut self, registries: Registries) {
+        self.registries = registries;
+        self.registry_requests = Memo::default();
+    }
+
+    #[must_use = "use the active registry configuration"]
+    pub const fn registries(&self) -> &Registries {
+        &self.registries
+    }
+
     pub fn replace_lock(&mut self, lock: Lockfile) {
+        self.git_pins = OnceLock::new();
+        self.registry_requests = Memo::default();
         self.lock_index = LockIndex::new(&lock);
         self.lock = lock;
     }
@@ -572,10 +600,7 @@ impl<'a> Sources<'a> {
 
     fn matches_source(&self, dep: &Dependency, package: &LockedPackage) -> Result<bool> {
         let original = if dep.git.is_some() {
-            package
-                .source
-                .as_deref()
-                .is_some_and(|source| matches_git_source(dep, source))
+            self.matches_git_source(dep, package.source.as_deref())?
         } else {
             let registry = self.registries.get(dep.registry.as_deref())?;
             package
@@ -593,12 +618,7 @@ impl<'a> Sources<'a> {
             if patch.path.is_some() && package.source.is_none() {
                 return Ok(true);
             }
-            if patch.git.is_some()
-                && package
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| matches_git_source(&patch, source))
-            {
+            if patch.git.is_some() && self.matches_git_source(&patch, package.source.as_deref())? {
                 return Ok(true);
             }
             if patch.registry.is_some() {
@@ -641,84 +661,91 @@ impl<'a> Sources<'a> {
         found.pop_first().context("missing path patch")
     }
 
-    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let checksum = package
-            .checksum
-            .as_deref()
-            .context("registry lock has no checksum")?;
-        let key = format!("{} {checksum}", identity(package));
-        self.materialized
-            .get(key.clone(), || self.registry_uncached(package, &key))
+    pub(crate) fn registry_request(&self, package: &LockedPackage) -> Result<Arc<RegistryRequest>> {
+        let index = self
+            .lock_index
+            .lookup(
+                &self.lock,
+                &package.name,
+                &package.version,
+                package.source.as_deref(),
+            )?
+            .context("registry package absent from lockfile")?;
+        ensure!(
+            self.lock.packages[index].checksum == package.checksum,
+            "registry package checksum differs from lockfile"
+        );
+        self.registry_requests.get(index, || {
+            let source = package
+                .source
+                .as_deref()
+                .context("missing registry source")?;
+            let registry = self.registries.get(Some(source))?;
+            Ok(Arc::new(RegistryRequest::new(package, registry)?))
+        })
     }
 
-    fn registry_uncached(&self, package: &LockedPackage, key: &str) -> Result<PathBuf> {
-        let source = package
-            .source
-            .as_deref()
-            .context("missing registry source")?;
-        let registry = self.registries.get(Some(source))?.clone();
-        let name = &package.name;
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "invalid registry package name"
-        );
-        let stem = format!("{name}-{}", package.version);
-        let tree = self
-            .package_tree
-            .context("registry resolution requires a verified package-tree provider")?;
-        let root = tree(package, &registry, key, &stem)?;
-        ensure!(
-            root.join("Cargo.toml").is_file(),
-            "verified package tree lacks Cargo.toml"
-        );
-        Ok(root)
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+        let request = self.registry_request(package)?;
+        self.registry_trees.get(request.archive().clone(), || {
+            let tree = self
+                .package_tree
+                .context("registry resolution requires a verified package-tree provider")?;
+            let root = tree(&request)?;
+            ensure!(
+                root.file_name()
+                    .is_some_and(|name| name == request.archive().stem())
+                    && root.join("Cargo.toml").is_file(),
+                "verified package tree lacks its exact manifest root"
+            );
+            Ok(root)
+        })
     }
 
     fn git(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let key = identity(package);
-        self.materialized.get(key.clone(), || {
-            let source = package.source.as_deref().context("missing git source")?;
-            let mut found = self
-                .git_manifests(source, &package.name)?
-                .into_iter()
-                .filter(|manifest| manifest.package.version == package.version)
-                .collect::<Vec<_>>();
-            ensure!(
-                found.len() == 1,
-                "cannot locate unique locked git package {key}"
-            );
-            Ok(found.remove(0).root.clone())
-        })
+        let source = package.source.as_deref().context("missing git source")?;
+        let mut found = self
+            .git_manifests(source, &package.name)?
+            .into_iter()
+            .filter(|manifest| manifest.package.version == package.version);
+        let first = found
+            .next()
+            .with_context(|| format!("cannot locate locked git package {}", identity(package)))?;
+        ensure!(
+            found.next().is_none(),
+            "cannot locate unique locked git package {}",
+            identity(package)
+        );
+        Ok(first.root.clone())
     }
 
     /// # Errors
     /// Ambiguous Git pin, invalid reference or source resolution failure.
     pub fn git_source(&self, dep: &Dependency) -> Result<String> {
-        let prefix = git_source_prefix(dep)?;
-        let mut pinned = self
-            .lock
-            .packages
-            .iter()
-            .filter_map(|p| p.source.as_deref())
-            .filter(|source| {
-                source
-                    .split_once('#')
-                    .is_some_and(|(source, _)| source == prefix)
-            })
-            .collect::<BTreeSet<_>>();
-        if pinned.len() == 1 {
-            return Ok(pinned.pop_first().context("missing git pin")?.to_owned());
+        let request = git::SourceRequest::from_dependency(dep)?;
+        let prefix = request.prefix();
+        if let Some(source) = self.git_pin_index()?.unique(&prefix)? {
+            return Ok(source.to_owned());
         }
-        ensure!(
-            pinned.is_empty(),
-            "ambiguous existing Git source pins for {}",
-            dep.alias
-        );
         self.git_resolutions
-            .get(prefix.clone(), || git::resolve(self, dep, &prefix))
+            .get(prefix.clone(), || git::resolve(self, &request, &prefix))
+    }
+
+    fn git_pin_index(&self) -> Result<&git::PinIndex> {
+        self.git_pins
+            .get_or_init(|| {
+                git::PinIndex::from_lock(&self.lock).map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|error| LockMismatch(error.clone()).into())
+    }
+
+    fn matches_git_source(&self, dep: &Dependency, source: Option<&str>) -> Result<bool> {
+        let Some(source) = source.filter(|source| source.starts_with("git+")) else {
+            return Ok(false);
+        };
+        let prefix = git_source_prefix(dep)?;
+        Ok(self.git_pin_index()?.matches(&prefix, source))
     }
 
     pub(crate) fn git_checkout(&self, source: &str) -> Result<PathBuf> {
@@ -726,10 +753,29 @@ impl<'a> Sources<'a> {
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }
 
-    fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
-        let repo = git::object_database_path(&self.scratch, source);
+    fn git_write_root(&self) -> &Path {
+        match &self.git_handoff {
+            Some(GitHandoff::Capture(root)) => root,
+            _ => &self.scratch,
+        }
+    }
+
+    fn git_object_database(&self, key: &git::ObjectKey) -> Result<PathBuf> {
+        self.git_objects
+            .get(key.clone(), || self.acquire_git_objects(key))
+    }
+
+    fn acquire_git_objects(&self, key: &git::ObjectKey) -> Result<PathBuf> {
+        let commit = key.commit();
+        let repo = key.path(self.git_write_root());
         if git::contains_commit(&repo, commit)? {
             return Ok(repo);
+        }
+        if let Some(GitHandoff::Restore(root)) = &self.git_handoff {
+            let shared = key.path(root);
+            if git::contains_commit(&shared, commit)? {
+                return Ok(shared);
+            }
         }
         if let Some(import) = &self.import_root {
             let db = import.join("git/db");
@@ -737,6 +783,9 @@ impl<'a> Sources<'a> {
                 for entry in fs::read_dir(db)? {
                     let path = entry?.path();
                     if git::contains_commit(&path, commit)? {
+                        if matches!(self.git_handoff, Some(GitHandoff::Capture(_))) {
+                            return git::retain_locked(self.git_write_root(), key, &path);
+                        }
                         return Ok(path);
                     }
                 }
@@ -746,56 +795,12 @@ impl<'a> Sources<'a> {
             self.download.is_some(),
             "locked git commit is not available offline"
         );
-        git::fetch_locked(&self.scratch, source, url, commit)
-    }
-
-    fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
-        let listing = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-tree", "-r", "-z", commit])
-            .output()?;
-        ensure!(listing.status.success(), "git tree inspection failed");
-        if listing
-            .stdout
-            .split(|b| *b == 0)
-            .any(|line| line.starts_with(b"160000 "))
-        {
-            ensure!(
-                self.download.is_some(),
-                "locked git submodules require online acquisition"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(root)
-                    .args([
-                        "submodule",
-                        "update",
-                        "--init",
-                        "--recursive",
-                        "--checkout",
-                        "--depth=1"
-                    ])
-                    .status()?
-                    .success(),
-                "cannot acquire pinned git submodules"
-            );
-        }
-        Ok(())
+        git::fetch_locked(self.git_write_root(), key)
     }
 
     fn git_checkout_uncached(&self, source: &str) -> Result<PathBuf> {
-        let (url, commit) = source
-            .strip_prefix("git+")
-            .context("not a git source")?
-            .rsplit_once('#')
-            .context("git lock lacks commit")?;
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid git commit"
-        );
-        let url = url.split('?').next().context("missing git URL")?;
+        let pin = git::PinnedSource::parse(source)?;
+        let commit = pin.commit.as_str();
         let root = self
             .scratch
             .join("git")
@@ -805,58 +810,9 @@ impl<'a> Sources<'a> {
                 fs::remove_dir_all(&root)?;
             }
             fs::create_dir_all(&root)?;
-            let repo = self.git_object_database(source, url, commit)?;
-            // Use an actual isolated checkout rather than git archive:
-            // export-ignore and export-subst must not change source inputs,
-            // and build scripts must be able to query the pinned commit.
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["init", "--quiet"])
-                    .status()?
-                    .success(),
-                "git init failed"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["fetch", "--no-tags", "--depth=1", "--"])
-                    .arg(&repo)
-                    .arg(commit)
-                    .status()?
-                    .success(),
-                "cannot import locked git objects"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["remote", "add", "origin", url])
-                    .status()?
-                    .success(),
-                "cannot configure source origin"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args([
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "core.symlinks=true",
-                        "checkout",
-                        "--detach",
-                        "--force",
-                        commit
-                    ])
-                    .status()?
-                    .success(),
-                "cannot check out locked git commit"
-            );
-            self.checkout_submodules(&root, commit)?;
+            // Preserve real checkout semantics (including build-script Git queries),
+            // not git archive's export-ignore/export-subst semantics.
+            git::checkout_pinned(self, &root, &pin)?;
             fs::write(root.join(".git/sccache-source-ready"), commit)?;
         }
         Ok(root)
@@ -898,25 +854,12 @@ impl<'a> Sources<'a> {
     }
 }
 
-pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
-    let url = dep.git.as_deref().context("missing git source")?;
-    let mut source = format!("git+{url}");
-    if let Some((key, value)) = &dep.git_reference {
-        ensure!(!value.contains(['#', '&', '?']), "ambiguous git reference");
-        source.push('?');
-        source.push_str(key);
-        source.push('=');
-        source.push_str(value);
-    }
-    Ok(source)
+pub fn git_metadata_source(dep: &Dependency) -> Result<String> {
+    Ok(git::SourceRequest::from_dependency(dep)?.metadata_source())
 }
 
-fn matches_git_source(dep: &Dependency, source: &str) -> bool {
-    git_source_prefix(dep).is_ok_and(|prefix| {
-        source
-            .split_once('#')
-            .is_some_and(|(source, _)| source == prefix)
-    })
+pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
+    Ok(git::SourceRequest::from_dependency(dep)?.prefix())
 }
 
 pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
@@ -941,6 +884,74 @@ mod lockfile_tests {
             root.join("Cargo.toml"),
             format!("[package]\nname='{name}'\n{extra}\n"),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn registry_requests_revalidate_routes_and_lock_replacements() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = root.join("app");
+        write_package(&app, "app", "version='1.0.0'\nedition='2024'")?;
+        let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+        let package = |name: &str, checksum: &str, source: &str| LockedPackage {
+            name: name.into(),
+            version: Version::new(1, 0, 0),
+            source: Some(source.into()),
+            checksum: Some(checksum.into()),
+            dependencies: Vec::new(),
+        };
+        let original = package("reg", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let same_bytes_other_root = package("other", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let mut lock = Lockfile {
+            version: Some(4),
+            packages: vec![original.clone(), same_bytes_other_root.clone()],
+        };
+        let count = AtomicUsize::new(0);
+        let project = |request: &RegistryRequest| -> Result<PathBuf> {
+            count.fetch_add(1, Ordering::Relaxed);
+            let archive = request.archive();
+            let path = archive
+                .destination(&root.join("trees"))
+                .join(archive.stem());
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("Cargo.toml"), "fixture")?;
+            Ok(path)
+        };
+        let mut sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
+        sources.package_tree = Some(&project);
+        let first = sources.registry_request(&original)?;
+        assert!(Arc::ptr_eq(&first, &sources.registry_request(&original)?));
+        let first_root = sources.registry(&original)?;
+        assert_ne!(first_root, sources.registry(&same_bytes_other_root)?);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let mut changed = original.clone();
+        changed.checksum = Some("cd".repeat(32));
+        assert!(sources.registry(&changed).is_err());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert_ne!(first_root, sources.registry(&changed)?);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        changed.checksum = Some("invalid".into());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert!(sources.registry(&changed).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        lock.packages[0] = original.clone();
+        sources.replace_lock(lock);
+        let invalid = Registries::from_settings(&toml::from_str(
+            "[registries.crates-io]\nindex='sparse+https://index.crates.io/'\nsccache-upstream='invalid/name'\n",
+        )?)?;
+        sources.set_registries(invalid);
+        assert!(
+            sources.registry(&original).is_err(),
+            "cached tree bypassed route validation"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        sources.set_registries(Registries::default());
+        assert_eq!(sources.registry(&original)?, first_root);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
         Ok(())
     }
 

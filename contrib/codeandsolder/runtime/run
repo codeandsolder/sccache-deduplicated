@@ -298,7 +298,7 @@ if [[ -t 0 && -t 1 ]]; then terminal=(--tty); fi
 if [[ $managed_cargo == true ]]; then
     if [[ $native_rust == true ]]; then
         handoff_args=()
-        if [[ -f $session/native-resolution ]]; then
+        if [[ -f $session/native-resolution/resolution ]]; then
             mounts+=(--mount "type=bind,src=$session/native-resolution,dst=/run/sccache-native-resolution,readonly")
             handoff_args=(--snapshot /run/sccache-native-resolution)
         fi

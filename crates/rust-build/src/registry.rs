@@ -1,7 +1,9 @@
 //! Registry identities are independent of their acquisition endpoints.
 //! The lockfile identifies the source; a configured scheduler upstream
 //! provides immutable, checksum-verified archives.
+use crate::LockedPackage;
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::{PackageCompression, PackageIdentity, PackageOrigin};
 use std::{
     collections::BTreeMap,
     fs,
@@ -10,6 +12,83 @@ use std::{
 use toml::{Table, Value};
 
 pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// Immutable registry projection identity, independent of logical package
+/// source and acquisition route. The root is part of the archive contract.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RegistryArchive {
+    identity: PackageIdentity,
+    stem: String,
+}
+
+impl RegistryArchive {
+    #[must_use = "use the verified archive identity"]
+    pub const fn identity(&self) -> PackageIdentity {
+        self.identity
+    }
+
+    #[must_use = "use the exact archive root"]
+    pub fn stem(&self) -> &str {
+        &self.stem
+    }
+
+    /// Stable private projection destination; never uses a formatted Cargo
+    /// package ID or depends on a registry alias or mirror name.
+    #[must_use = "use the private projection path"]
+    pub fn destination(&self, parent: &Path) -> PathBuf {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"sccache-registry-archive-v1\0");
+        hash.update(&self.identity.sha256);
+        hash.update(self.identity.compression.name().as_bytes());
+        hash.update(b"\0");
+        hash.update(self.stem.as_bytes());
+        parent.join(hash.finalize().to_hex().as_str())
+    }
+}
+
+/// Validated acquisition route for an immutable registry archive. Different
+/// logical registries may publish the same bytes and share one projection.
+#[derive(Debug)]
+pub struct RegistryRequest {
+    archive: RegistryArchive,
+    origin: PackageOrigin,
+}
+
+impl RegistryRequest {
+    pub(crate) fn new(package: &LockedPackage, registry: &Registry) -> Result<Self> {
+        let source = package
+            .source
+            .as_deref()
+            .context("missing registry source")?;
+        ensure!(
+            Registries::matches(registry, source),
+            "registry source does not match acquisition route"
+        );
+        ensure!(valid_name(&package.name), "invalid registry package name");
+        let checksum = package
+            .checksum
+            .as_deref()
+            .context("registry lock has no checksum")?;
+        let identity = PackageIdentity::from_sha256_hex(checksum, PackageCompression::Gzip)?;
+        let version = package.version.to_string();
+        let stem = format!("{}-{version}", package.name);
+        let origin = registry.archive_origin(&package.name, &version, identity)?;
+        Ok(Self {
+            archive: RegistryArchive { identity, stem },
+            origin,
+        })
+    }
+
+    #[must_use = "use the immutable archive contract"]
+    pub const fn archive(&self) -> &RegistryArchive {
+        &self.archive
+    }
+
+    #[must_use = "use the validated upstream route"]
+    pub const fn origin(&self) -> &PackageOrigin {
+        &self.origin
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Registry {
@@ -188,17 +267,19 @@ impl Registry {
     /// Expand the configured checksum-addressed archive path.
     ///
     /// # Errors
-    /// Invalid package name, checksum, template or path component.
-    pub fn archive_path(&self, name: &str, version: &str, checksum: &str) -> Result<String> {
+    /// Invalid package name, template or path component.
+    fn archive_origin(
+        &self,
+        name: &str,
+        version: &str,
+        identity: PackageIdentity,
+    ) -> Result<PackageOrigin> {
         ensure!(
             !self.archive_template.is_empty(),
             "registry {} needs sccache-archive-path",
             self.source
         );
-        ensure!(
-            checksum.len() == 64 && checksum.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid registry archive checksum"
-        );
+        let checksum = std::cell::OnceCell::new();
         let lowerprefix = prefix(&name.to_ascii_lowercase())?;
         let prefix = prefix(name)?;
         let mut path = String::new();
@@ -213,22 +294,18 @@ impl Registry {
                 "version" => version,
                 "prefix" => &prefix,
                 "lowerprefix" => &lowerprefix,
-                "sha256-checksum" => checksum,
+                "sha256-checksum" => checksum.get_or_init(|| identity.checksum_hex()),
                 _ => bail!("unknown registry archive placeholder {field:?}"),
             });
             rest = tail;
         }
         path.push_str(rest);
-        ensure!(
-            !path.is_empty()
-                && path.split('/').all(|segment| !segment.is_empty()
-                    && segment != "."
-                    && segment != ".."
-                    && segment.bytes().all(|b| b.is_ascii_alphanumeric()
-                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'~' | b'@'))),
-            "invalid registry archive relative path"
-        );
-        Ok(path)
+        let origin = PackageOrigin {
+            upstream: self.upstream.clone(),
+            path,
+        };
+        origin.validate()?;
+        Ok(origin)
     }
 
     /// Resolve a package index URL for a sparse registry.
@@ -316,21 +393,25 @@ mod tests {
     fn archive_template_validates_each_placeholder_and_expands_once() -> Result<()> {
         let registries = Registries::default();
         let mut registry = registries.get(None)?.clone();
-        let checksum = "ab".repeat(32);
+        let identity = PackageIdentity {
+            sha256: [0xab; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let checksum = identity.checksum_hex();
         registry.archive_template = "objects/{prefix}/{crate}/{version}/{sha256-checksum}".into();
         assert_eq!(
-            registry.archive_path("Crate", "1.2.3", &checksum)?,
+            registry.archive_origin("Crate", "1.2.3", identity)?.path,
             format!("objects/Cr/at/Crate/1.2.3/{checksum}")
         );
         assert!(
             registry
-                .archive_path("Crate", "{crate}", &checksum)
+                .archive_origin("Crate", "{crate}", identity)
                 .is_err()
         );
         registry.archive_template = "objects/{unknown}".into();
-        assert!(registry.archive_path("Crate", "1.2.3", &checksum).is_err());
+        assert!(registry.archive_origin("Crate", "1.2.3", identity).is_err());
         registry.archive_template = "objects/{crate".into();
-        assert!(registry.archive_path("Crate", "1.2.3", &checksum).is_err());
+        assert!(registry.archive_origin("Crate", "1.2.3", identity).is_err());
         Ok(())
     }
 
@@ -352,9 +433,13 @@ sccache-archive-path = "objects/{lowerprefix}/{crate}/{version}/{sha256-checksum
             registry.sparse_url("My-Crate")?.as_deref(),
             Some("https://registry.example/index/my/-c/my-crate")
         );
-        let checksum = "ab".repeat(32);
+        let identity = PackageIdentity {
+            sha256: [0xab; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let checksum = identity.checksum_hex();
         assert_eq!(
-            registry.archive_path("My-Crate", "1.2.3", &checksum)?,
+            registry.archive_origin("My-Crate", "1.2.3", identity)?.path,
             format!("objects/my/-c/My-Crate/1.2.3/{checksum}.crate")
         );
         assert_eq!(
@@ -363,7 +448,7 @@ sccache-archive-path = "objects/{lowerprefix}/{crate}/{version}/{sha256-checksum
                 .source,
             CRATES_IO
         );
-        assert!(registry.archive_path("../bad", "1", &checksum).is_err());
+        assert!(registry.archive_origin("../bad", "1", identity).is_err());
         assert!(!Registries::matches(registry, CRATES_IO));
         Ok(())
     }

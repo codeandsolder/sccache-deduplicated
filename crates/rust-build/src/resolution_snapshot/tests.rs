@@ -1,6 +1,7 @@
 use super::*;
-use crate::{LockedPackage, Lockfile, Registry, WorkspaceSnapshot};
-use std::{collections::BTreeMap, fs, process::Command};
+use crate::test_support::{add_gitlink, commit_all, git_at as git};
+use crate::{GitHandoff, LockedPackage, Lockfile, RegistryRequest, WorkspaceSnapshot};
+use std::{collections::BTreeMap, fs};
 
 fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
     fs::create_dir_all(root.join("src"))?;
@@ -10,25 +11,6 @@ fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
         format!("[package]\nname={name:?}\nversion='1.0.0'\nedition='2024'\n{extra}"),
     )?;
     Ok(())
-}
-
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "user.name=Audit",
-            "-c",
-            "user.email=audit@example.invalid",
-        ])
-        .args(args)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "git fixture: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 struct Fixture {
@@ -101,6 +83,44 @@ impl Fixture {
         })
     }
 
+    fn add_submodule_package(&mut self) -> Result<()> {
+        let leaf = self.root.join("leaf");
+        package(&leaf, "gitleaf", "")?;
+        git(&leaf, &["init", "--quiet", "--object-format=sha1"])?;
+        let commit = commit_all(&leaf)?;
+        let repo = self.root.join("remote");
+        add_gitlink(&repo, "vendor", "nested/vendor/leaf", "../leaf", &commit)?;
+        package(
+            &repo.join("nested"),
+            "gitdep",
+            "[dependencies]\ngitleaf={path='vendor/leaf'}\n",
+        )?;
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers=['nested','nested/vendor/leaf']\nresolver='3'\n",
+        )?;
+        let commit = commit_all(&repo)?;
+        let url =
+            url::Url::from_file_path(&repo).map_err(|()| anyhow::anyhow!("invalid fixture URL"))?;
+        let source = format!("git+{url}#{commit}");
+        let package = self
+            .lock
+            .packages
+            .iter_mut()
+            .find(|p| p.name == "gitdep")
+            .context("missing Git package")?;
+        package.source = Some(source.clone());
+        package.dependencies.push("gitleaf".into());
+        self.lock.packages.push(LockedPackage {
+            name: "gitleaf".into(),
+            version: Version::new(1, 0, 0),
+            source: Some(source),
+            checksum: None,
+            dependencies: Vec::new(),
+        });
+        Ok(())
+    }
+
     fn workspace(&self) -> Result<WorkspaceSnapshot> {
         WorkspaceSnapshot::discover(None, &self.app, None, BTreeMap::new())
     }
@@ -119,23 +139,24 @@ impl Fixture {
         })
     }
 
-    fn project(lease: &Path, locked: &LockedPackage, stem: &str) -> Result<PathBuf> {
+    fn project(lease: &Path, request: &RegistryRequest) -> Result<PathBuf> {
+        let archive = request.archive();
         ensure!(
-            locked.name == "reg"
-                && locked.checksum.as_deref()
-                    == Some("abababababababababababababababababababababababababababababababab"),
+            archive.stem() == "reg-1.0.0" && archive.identity().sha256 == [0xab; 32],
             "wrong archive identity"
         );
-        let root = lease.join(stem);
-        package(&root, &locked.name, "")?;
+        let root = lease.join(archive.stem());
+        package(&root, "reg", "")?;
         Ok(root)
     }
 
-    fn capture(&self, lease: &Path) -> Result<(Vec<u8>, Vec<Unit>, Vec<usize>)> {
+    fn capture(
+        &self,
+        lease: &Path,
+        handoff: Option<&Path>,
+    ) -> Result<(Vec<u8>, Vec<Unit>, Vec<usize>)> {
         let snapshot = self.workspace()?;
-        let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
-            Self::project(lease, locked, stem)
-        };
+        let project = |request: &RegistryRequest| Self::project(lease, request);
         let download = |_: &str| anyhow::bail!("locked graph must not query an index");
         let mut sources = Sources::new(
             &snapshot.workspace,
@@ -143,6 +164,7 @@ impl Fixture {
             None,
             lease.join("sources"),
         );
+        sources.git_handoff = handoff.map(|path| GitHandoff::Capture(path.to_owned()));
         sources.package_tree = Some(&project);
         sources.download = Some(&download);
         let options = self.options()?;
@@ -158,17 +180,148 @@ impl Fixture {
     }
 }
 
+fn shared_registry_graph(graph: &Graph, root: &Path) -> Result<()> {
+    graph.validate()?;
+    let packages = graph
+        .packages
+        .iter()
+        .enumerate()
+        .filter(|(_, manifest)| manifest.package.name == "reg")
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    ensure!(packages.len() == 2, "logical registry packages collapsed");
+    let left = packages[0];
+    let right = packages[1];
+    assert_ne!(graph.sources[left], graph.sources[right]);
+    assert!(Arc::ptr_eq(&graph.packages[left], &graph.packages[right]));
+    assert_eq!(graph.source_roots[left], graph.source_roots[right]);
+    assert!(graph.source_roots[left].starts_with(root));
+    let root_unit = &graph.units[graph.roots[0]];
+    assert_eq!(root_unit.edges.len(), 2);
+    assert_ne!(root_unit.edges[0].unit, root_unit.edges[1].unit);
+    Ok(())
+}
+
+fn shared_registry_lock() -> Result<(crate::Registries, Lockfile)> {
+    let config = toml::from_str(
+        "[registries.other]\nindex='sparse+https://other.invalid/index/'\nsccache-upstream='other'\nsccache-archive-path='objects/{sha256-checksum}/{crate}-{version}.crate'\n",
+    )?;
+    let registries = crate::Registries::from_settings(&config)?;
+    let registry_sources = [
+        crate::registry::CRATES_IO,
+        registries.get(Some("other"))?.source.as_str(),
+    ];
+    let lock = Lockfile {
+        version: Some(4),
+        packages: std::iter::once(LockedPackage {
+            name: "app".into(),
+            version: Version::new(1, 0, 0),
+            source: None,
+            checksum: None,
+            dependencies: registry_sources
+                .iter()
+                .map(|source| format!("reg 1.0.0 ({source})"))
+                .collect(),
+        })
+        .chain(
+            registry_sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| LockedPackage {
+                    name: "reg".into(),
+                    version: Version::new(1, 0, 0),
+                    source: Some((*source).into()),
+                    checksum: Some(if index == 0 {
+                        "ab".repeat(32)
+                    } else {
+                        "AB".repeat(32)
+                    }),
+                    dependencies: Vec::new(),
+                }),
+        )
+        .collect(),
+    };
+    Ok((registries, lock))
+}
+
+#[test]
+fn registry_aliases_share_archive_projection_without_collapsing_graph_or_snapshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let app = root.join("app");
+    package(
+        &app,
+        "app",
+        "[dependencies]\nleft={package='reg',version='1'}\nright={package='reg',version='1',registry='other'}\n",
+    )?;
+    let (registries, lock) = shared_registry_lock()?;
+    let snapshot = WorkspaceSnapshot::discover(None, &app, None, BTreeMap::new())?;
+    let platform = Platform::parse("host".into(), "unix")?;
+    let options = ResolveOptions {
+        selected: vec![app.clone()],
+        features: BTreeSet::new(),
+        default_features: true,
+        all_features: false,
+        dev_dependencies: false,
+        host: platform.clone(),
+        target: platform,
+        source_jobs: NonZeroUsize::MIN.saturating_add(2),
+    };
+    let old = root.join("old");
+    let count = AtomicUsize::new(0);
+    let project = |request: &RegistryRequest| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Fixture::project(&old, request)
+    };
+    let mut sources = Sources::new(&snapshot.workspace, lock.clone(), None, old.join("sources"));
+    sources.set_registries(registries.clone());
+    sources.package_tree = Some(&project);
+    let graph = Graph::resolve(&sources, options.clone())?;
+    shared_registry_graph(&graph, &old)?;
+    let mut inputs = snapshot.inputs;
+    inputs.merge(sources.local_inputs()?)?;
+    let handoff = ResolutionSnapshot::capture(&graph, &sources, &options, "compiler-v1", inputs)?;
+    let mut bytes = Vec::new();
+    handoff.write(&mut bytes)?;
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "capture projected the same archive twice"
+    );
+    drop(sources);
+    fs::remove_dir_all(&old)?;
+    let current = WorkspaceSnapshot::discover(None, &app, None, BTreeMap::new())?;
+    let new = root.join("new");
+    let project = |request: &RegistryRequest| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Fixture::project(&new, request)
+    };
+    let mut sources = Sources::new(&current.workspace, lock, None, new.join("sources"));
+    sources.set_registries(registries);
+    sources.package_tree = Some(&project);
+    let (restored, _) = ResolutionSnapshot::read(bytes.as_slice())?
+        .restore(&mut sources, &options, "compiler-v1", &current.inputs)?
+        .context("shared registry snapshot invalidated")?;
+    shared_registry_graph(&restored, &new)?;
+    assert_eq!(graph.units, restored.units);
+    assert_eq!(graph.sources, restored.sources);
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        2,
+        "restore projected the same archive twice"
+    );
+    Ok(())
+}
+
 #[test]
 fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed() -> Result<()> {
     let fixture = Fixture::new()?;
     let old = fixture.root.join("lease-old");
     let new = fixture.root.join("lease-new");
-    let (bytes, units, roots) = fixture.capture(&old)?;
+    let (bytes, units, roots) = fixture.capture(&old, None)?;
     fs::remove_dir_all(&old)?;
     let current = fixture.workspace()?;
-    let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
-        Fixture::project(&new, locked, stem)
-    };
+    let project = |request: &RegistryRequest| Fixture::project(&new, request);
     let download = |_: &str| anyhow::bail!("snapshot must not query an index");
     let mut sources = Sources::new(
         &current.workspace,
@@ -212,11 +365,78 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
 }
 
 #[test]
+fn restore_reuses_captured_git_objects_without_remote_or_original_lease() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.add_submodule_package()?;
+    let old = fixture.root.join("lease-old");
+    let handoff = fixture.root.join("handoff");
+    fs::create_dir(&handoff)?;
+    let (bytes, units, roots) = fixture.capture(&old, Some(&handoff))?;
+    let objects = handoff.join("git-objects");
+    assert_eq!(fs::read_dir(&objects)?.count(), 2);
+    fs::remove_dir_all(&old)?;
+    fs::rename(
+        fixture.root.join("remote"),
+        fixture.root.join("unavailable-remote"),
+    )?;
+    fs::remove_dir_all(fixture.root.join("leaf"))?;
+    let current = fixture.workspace()?;
+    let new = fixture.root.join("lease-new");
+    let project = |request: &RegistryRequest| Fixture::project(&new, request);
+    let mut sources = Sources::new(
+        &current.workspace,
+        fixture.lock.clone(),
+        None,
+        new.join("sources"),
+    );
+    sources.git_handoff = Some(GitHandoff::Restore(handoff));
+    sources.package_tree = Some(&project);
+    // Neither an import cache nor online acquisition is available.
+    let (graph, _) = ResolutionSnapshot::read(bytes.as_slice())?
+        .restore(
+            &mut sources,
+            &fixture.options()?,
+            "compiler-v1",
+            &current.inputs,
+        )?
+        .context("valid snapshot invalidated")?;
+    assert_eq!(graph.units, units);
+    assert_eq!(graph.roots, roots);
+    let index = graph
+        .packages
+        .iter()
+        .position(|package| package.package.name == "gitdep")
+        .context("missing Git package")?;
+    assert!(graph.source_roots[index].starts_with(new.join("sources/git")));
+    assert_eq!(
+        fs::read_to_string(graph.packages[index].root.join("src/lib.rs"))?,
+        "pub fn value() {}"
+    );
+    let leaf = graph
+        .packages
+        .iter()
+        .position(|p| p.package.name == "gitleaf")
+        .context("missing submodule package")?;
+    assert_eq!(graph.sources[leaf], graph.sources[index]);
+    assert_eq!(graph.source_roots[leaf], graph.source_roots[index]);
+    assert!(graph.packages[leaf].root.ends_with("nested/vendor/leaf"));
+    assert!(graph.packages[leaf].root.join(".git").is_file());
+    assert_eq!(
+        fs::read_to_string(graph.packages[leaf].root.join("src/lib.rs"))?,
+        "pub fn value() {}"
+    );
+    assert!(!new.join("sources/git-objects").exists());
+    assert_eq!(fs::read_dir(&objects)?.count(), 2);
+    assert!(!old.exists());
+    Ok(())
+}
+
+#[test]
 fn snapshot_rejects_changed_inputs_and_semantic_resolution_options_before_acquisition() -> Result<()>
 {
     let fixture = Fixture::new()?;
     let old = fixture.root.join("lease-old");
-    let (bytes, _, _) = fixture.capture(&old)?;
+    let (bytes, _, _) = fixture.capture(&old, None)?;
     let current = fixture.workspace()?;
     let mut sources = Sources::new(
         &current.workspace,
@@ -267,12 +487,12 @@ fn snapshot_rejects_changed_inputs_and_semantic_resolution_options_before_acquis
 #[test]
 fn changed_projected_manifest_semantics_invalidate_reuse() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (bytes, _, _) = fixture.capture(&fixture.root.join("lease-old"))?;
+    let (bytes, _, _) = fixture.capture(&fixture.root.join("lease-old"), None)?;
     let current = fixture.workspace()?;
     let new = fixture.root.join("lease-new");
-    let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
-        let root = Fixture::project(&new, locked, stem)?;
-        package(&root, &locked.name, "[features]\ndefault=[]\n")?;
+    let project = |request: &RegistryRequest| {
+        let root = Fixture::project(&new, request)?;
+        package(&root, "reg", "[features]\ndefault=[]\n")?;
         Ok(root)
     };
     let download = |_: &str| anyhow::bail!("snapshot must not query an index");
