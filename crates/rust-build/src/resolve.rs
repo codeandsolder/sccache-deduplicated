@@ -162,7 +162,7 @@ pub fn all_features(manifest: &Manifest, names: &mut BTreeSet<String>) {
     );
 }
 
-fn is_proc_macro(manifest: &Manifest) -> bool {
+pub fn is_proc_macro(manifest: &Manifest) -> bool {
     manifest.targets.iter().any(|target| {
         target.kind == TargetKind::Library
             && target.crate_types.iter().any(|kind| kind == "proc-macro")
