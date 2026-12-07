@@ -1983,10 +1983,11 @@ where
                     .iter()
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
             // The original preprocessing and executable closure have already
-            // been observed. GCC defines a bare object-like -DNAME as -DNAME=1.
-            // Normalize only this spelling in both the replay argv and key;
-            // different macro values, ordering and other flags stay distinct.
-            if kind == CCompilerKind::Gcc
+            // been observed. GCC and Clang define bare object-like -DNAME as
+            // -DNAME=1. Use the canonical spelling in the replay argv, key,
+            // and any compiler-recorded command line; retain actual macro
+            // values, ordering, and driver diagnostics.
+            if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
                 && known_executables.is_some()
                 && !opaque
                 && !opaque_executable
@@ -1995,8 +1996,6 @@ where
                 && !arguments.iter().any(|arg| {
                     let bytes = arg.as_encoded_bytes();
                     matches!(bytes, b"-v" | b"--verbose" | b"-###")
-                        || bytes.starts_with(b"-frecord-")
-                        || bytes.starts_with(b"-grecord-")
                 })
             {
                 parsed_args.preprocessor_args =

@@ -4370,8 +4370,8 @@ fn native_staged_source_provenance() -> Result<()> {
             native_gcc_relative_source_replay_identity,
         ),
         (
-            "GCC implicit macro value equivalence",
-            native_gcc_implicit_macro_value_equivalence,
+            "GCC and Clang implicit macro value equivalence",
+            native_implicit_macro_value_equivalence,
         ),
         (
             "GCC fallthrough diagnostics",
@@ -6558,32 +6558,58 @@ fn native_gcc_relative_source_replay_identity(fixture: &DirectCompilerFixture<'_
     Ok(())
 }
 
-fn native_gcc_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let cc = Path::new("/usr/bin/gcc");
+fn native_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let cc = Path::new(compiler);
+        for record in [false, true] {
+            check_implicit_macro_value_equivalence(fixture, cc, record)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_implicit_macro_value_equivalence(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    record: bool,
+) -> Result<()> {
+    use object::{Object as _, ObjectSection as _};
     fs::write(
         fixture.cwd.join("macro.c"),
         "#ifndef FEATURE\n#error missing FEATURE\n#endif\nint probe(void) { return FEATURE; }\n",
     )?;
     let run = |definition: &str, refresh: bool| {
-        fixture.run_configured(
-            cc,
-            &[
-                "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", "macro.o",
-            ],
-            None,
-            |command| {
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            },
-        )
+        let mut args = vec![
+            "-O2", "-g3", "-Wall", "-Werror", definition, "-c", "macro.c", "-o", "macro.o",
+        ];
+        if record {
+            args.push("-frecord-gcc-switches");
+        }
+        fixture.run_configured(cc, &args, None, |command| {
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
     };
     let (key, origin) = action_report(&run("-DFEATURE", false)?)?;
     assert_eq!(origin, "worker");
     let object = fs::read(fixture.cwd.join("macro.o"))?;
+    if record && cc.ends_with("clang") {
+        let file = object::File::parse(object.as_slice())?;
+        let section = file
+            .section_by_name(".GCC.command.line")
+            .context("missing recorded command line")?;
+        let command = std::str::from_utf8(section.data()?)?;
+        assert!(command.contains("FEATURE=1"), "{command}");
+    }
     assert_eq!(
         action_report(&run("-DFEATURE=1", false)?)?,
         (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    assert_eq!(
+        action_report(&run("-DFEATURE", true)?)?,
+        (key.clone(), "worker".into())
     );
     assert_eq!(fs::read(fixture.cwd.join("macro.o"))?, object);
     assert_eq!(
@@ -6595,6 +6621,9 @@ fn native_gcc_implicit_macro_value_equivalence(fixture: &DirectCompilerFixture<'
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(fs::read(fixture.cwd.join("macro.o"))?, object);
+    if record {
+        return Ok(());
+    }
     let failure = fixture.run_raw(
         cc,
         &[

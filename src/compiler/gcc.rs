@@ -195,7 +195,7 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
     )
 }
 
-/// GCC's documented implicit value for a bare object-like definition is 1.
+/// GCC and Clang's implicit value for a bare object-like definition is 1.
 /// Work on parsed options so a flag-like operand to another option is never
 /// rewritten. Do not remove definitions or reorder them: redefinition
 /// diagnostics and intervening undefinitions are observable.
