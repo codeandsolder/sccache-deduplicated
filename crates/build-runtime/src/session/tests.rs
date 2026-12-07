@@ -3559,10 +3559,13 @@ fn incremental_retirement_survives_offline_workers_and_scheduler_restart() -> Re
     let TestService {
         sessions,
         transport,
+        worker,
+        ingress,
         _directory: worker_directory,
-        ..
     } = service;
     drop(sessions);
+    drop(worker);
+    drop(ingress);
     let restarted = test_sessions(&directory.path().join("catalog"), &transport)?;
     {
         let mut routes = transport
