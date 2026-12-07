@@ -137,20 +137,57 @@ mod tests {
         };
         assert_eq!(book.delivery_fraction(requester, final_only, now), SCALE);
         book.observe_delivery(receipt, now);
-        assert_eq!(book.delivery_fraction(requester, final_only, now), 800_000);
-        for _ in 0..3 {
+        let first = book.delivery_fraction(requester, final_only, now);
+        let measured = SCALE / 5;
+        assert!((measured + 1..SCALE).contains(&first));
+        let mut previous = first;
+        for _ in 0..32 {
             book.observe_delivery(receipt, now);
+            let estimate = book.delivery_fraction(requester, final_only, now);
+            assert!((measured..=previous).contains(&estimate));
+            previous = estimate;
         }
-        assert_eq!(book.delivery_fraction(requester, final_only, now), 200_000);
+        assert!(previous.abs_diff(measured) < SCALE / 100);
+        // Bad receipts may not replace or refresh good observations.
+        for (full, selected, direct) in [
+            (0, 0, 0),
+            (1000, 200, 201),
+            (1000, 1001, 200),
+            ((1_u64 << 40) + 1, 400, 200),
+        ] {
+            let invalid = DeliveryReceipt {
+                result_bytes: full,
+                observation: ClientDeliveryObservation {
+                    selected_bytes: selected,
+                    direct_bytes: direct,
+                    ..receipt.observation
+                },
+                ..receipt
+            };
+            book.observe_delivery(
+                invalid,
+                (now + TTL).checked_sub(Duration::from_secs(1)).unwrap(),
+            );
+            assert_eq!(
+                book.delivery_fraction(
+                    requester,
+                    final_only,
+                    (now + TTL).checked_sub(Duration::from_secs(1)).unwrap()
+                ),
+                previous
+            );
+        }
         assert_eq!(book.delivery_fraction(requester, all, now), SCALE);
         assert_eq!(book.delivery_fraction(other, final_only, now), SCALE);
+        let expired = now + TTL;
         assert_eq!(
-            book.delivery_fraction(requester, final_only, now + TTL),
+            book.delivery_fraction(requester, final_only, expired),
             SCALE
         );
+        book.observe_delivery(receipt, expired);
         assert_eq!(
-            book.receivers.samples[&(requester, final_only)].selected,
-            400_000
+            book.delivery_fraction(requester, final_only, expired),
+            first
         );
     }
 }
