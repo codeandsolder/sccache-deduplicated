@@ -397,6 +397,91 @@ enum DriverMode<'a> {
     },
 }
 
+/// A print-only driver needs the names and existence of generated operands,
+/// not a copy of the compiler's transient codegen data. Keep scratch out of
+/// both the immutable closure and the final argument namespace.
+#[derive(Default)]
+struct DriverProbeOperands {
+    scratch: Option<tempfile::TempDir>,
+    original: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl DriverProbeOperands {
+    fn prepare(
+        &mut self,
+        input: &LinkInputs,
+        args: &[OsString],
+        mode: DriverMode<'_>,
+    ) -> Result<Vec<OsString>> {
+        args.iter()
+            .map(|arg| {
+                if let DriverMode::CapturedLink {
+                    generated,
+                    logical_cwd,
+                } = mode
+                    && !arg.as_bytes().starts_with(b"-")
+                    && generated.contains(&logical_cwd.join(arg))
+                {
+                    return self.placeholder(logical_cwd.join(arg));
+                }
+                translate_argument(arg, &|path| input.physical(path))
+            })
+            .collect()
+    }
+
+    fn placeholder(&mut self, logical: PathBuf) -> Result<OsString> {
+        if self.scratch.is_none() {
+            self.scratch = Some(
+                tempfile::Builder::new()
+                    .prefix("sccache-driver-generated-")
+                    .tempdir()?,
+            );
+        }
+        let root = self
+            .scratch
+            .as_ref()
+            .context("missing driver scratch")?
+            .path()
+            .canonicalize()?;
+        let directory = root.join(self.original.len().to_string());
+        std::fs::create_dir(&directory)?;
+        let placeholder = directory.join(logical.file_name().context("generated input basename")?);
+        std::fs::File::create(&placeholder)?;
+        self.original.insert(placeholder.clone(), logical);
+        Ok(placeholder.into_os_string())
+    }
+
+    fn verify(&self, discovery: &mut DiscoveryPaths) -> Result<()> {
+        if let Some(scratch) = &self.scratch {
+            let root = scratch.path().canonicalize()?;
+            ensure!(
+                !discovery
+                    .opened_files
+                    .iter()
+                    .any(|path| path.starts_with(&root)
+                        || path
+                            .canonicalize()
+                            .is_ok_and(|path| path.starts_with(&root))),
+                "driver planning query reads generated input contents"
+            );
+            discovery.exclude_scratch(scratch.path());
+        }
+        Ok(())
+    }
+
+    fn logical(&self, input: &LinkInputs, path: &Path) -> Result<PathBuf> {
+        if let Some(logical) = self.original.get(path) {
+            return Ok(logical.clone());
+        }
+        Ok(PathBuf::from(
+            input
+                .transformer
+                .logical_absolute_path(path)
+                .context("driver path has no native mapping")?,
+        ))
+    }
+}
+
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -413,48 +498,14 @@ fn resolve_driver(
     let (linker, arguments) = if flavor.ends_with("-cc") {
         let driver = locate(linker_name, cwd, environment, input)?;
         tools.insert(driver.clone());
-        // The driver may stat its object operands even in print-only mode.
-        // Generated files are present in the worker namespace, not the
-        // origin's. Represent only verified worker files, never missing
-        // caller inputs, and refuse a probe which consumes their contents.
-        let placeholders = tempfile::Builder::new()
-            .prefix("sccache-driver-generated-")
-            .tempdir()?;
-        let mut original = BTreeMap::new();
-        let mut arguments = Vec::with_capacity(expanded.len());
-        for arg in &expanded {
-            if let DriverMode::CapturedLink {
-                generated,
-                logical_cwd,
-            } = mode
-                && !arg.as_bytes().starts_with(b"-")
-                && generated.contains(&logical_cwd.join(arg))
-            {
-                let logical = logical_cwd.join(arg);
-                let directory = placeholders.path().join(original.len().to_string());
-                std::fs::create_dir(&directory)?;
-                let placeholder =
-                    directory.join(logical.file_name().context("generated input basename")?);
-                std::fs::File::create(&placeholder)?;
-                original.insert(placeholder.clone(), logical);
-                arguments.push(placeholder.into_os_string());
-            } else {
-                arguments.push(translate_argument(arg, &|path| input.physical(path))?);
-            }
-        }
+        let mut operands = DriverProbeOperands::default();
+        let arguments = operands.prepare(input, &expanded, mode)?;
         let private = tempfile::Builder::new()
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
         (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
-        ensure!(
-            !discovery
-                .opened_files
-                .iter()
-                .any(|path| path.starts_with(placeholders.path())),
-            "driver planning query reads generated input contents"
-        );
-        discovery.exclude_scratch(placeholders.path());
+        operands.verify(&mut discovery)?;
         let (link, stages) = dry_commands(&output.stderr)?;
         if let DriverMode::Direct { stdin } = mode {
             let stages = stages
@@ -511,17 +562,7 @@ fn resolve_driver(
         } else {
             program
         };
-        let logical = |path: &Path| -> Result<PathBuf> {
-            if let Some(logical) = original.get(path) {
-                return Ok(logical.clone());
-            }
-            Ok(PathBuf::from(
-                input
-                    .transformer
-                    .logical_absolute_path(path)
-                    .context("driver path has no native mapping")?,
-            ))
-        };
+        let logical = |path: &Path| operands.logical(input, path);
         let arguments = command
             .iter()
             .map(|arg| translate_argument(arg, &logical))

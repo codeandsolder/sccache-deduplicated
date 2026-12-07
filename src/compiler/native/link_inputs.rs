@@ -344,7 +344,6 @@ impl LinkInputs {
     pub(super) fn configure_link_search(
         &self,
         command: &mut crate::build_runtime::CommandSpec,
-        split_codegen: bool,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         for name in [
@@ -354,10 +353,7 @@ impl LinkInputs {
             "LD_LIBRARY_PATH",
             "LD_RUN_PATH",
             "GCC_EXEC_PREFIX",
-        ]
-        .into_iter()
-        .filter(|_| split_codegen)
-        {
+        ] {
             let Some((_, value)) = self.environment.iter().rev().find(|(key, _)| key == name)
             else {
                 if name == "PATH" {
@@ -386,6 +382,11 @@ impl LinkInputs {
                 .environment
                 .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());
         }
+        self.configure_link_alias(command);
+        Ok(())
+    }
+
+    pub(super) fn configure_link_alias(&self, command: &mut crate::build_runtime::CommandSpec) {
         if let Some(argument) = &self.linker_alias {
             let position = command
                 .arguments
@@ -396,7 +397,6 @@ impl LinkInputs {
                 .arguments
                 .insert(position, argument.as_bytes().to_vec());
         }
-        Ok(())
     }
 
     fn query(&self, executable: &Path, args: &[&OsStr]) -> Result<String> {

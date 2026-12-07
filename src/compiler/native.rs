@@ -2086,8 +2086,7 @@ impl NativeLink {
             .into_iter()
             .map(|arg| arg.as_os_str().as_bytes().to_vec())
             .collect();
-        self.inputs
-            .configure_link_search(&mut plan.spec.command, true)?;
+        self.inputs.configure_link_search(&mut plan.spec.command)?;
         plan.spec.validate()?;
         Ok((plan, artifact))
     }
@@ -2461,7 +2460,7 @@ pub(super) async fn compile(
     };
     let whole_link = whole.is_some();
     let failure = if let Some(inputs) = whole {
-        inputs.configure_link_search(&mut plan.spec.command, false)?;
+        inputs.configure_link_alias(&mut plan.spec.command);
         prepare_link_action(&invocation, &mut plan, inputs, mode, pool, &mut reports).await?
     } else {
         None

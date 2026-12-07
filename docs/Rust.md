@@ -223,8 +223,9 @@ are mapped back into the worker namespace before closure discovery. COFF targets
 slash/dash option grammar and response-file quoting, not GNU ld path
 heuristics. Explicit search paths, input files, and output operands are
 classified separately; original linker arguments are retained.
-The final link action consumes the codegen result and declared native
-linker inputs through the same CAS, and publishes only the requested outputs.
+The split final link action consumes the leased codegen result; a whole
+action consumes the original compiler inputs. Both include the discovered
+native linker closure through the same CAS and publish only requested outputs.
 Codegen, link planning and linking each have independently reported action
 identities. Statistics count actions, not just compiler invocations.
 

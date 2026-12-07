@@ -3157,7 +3157,17 @@ fn parse_arguments(
             .iter()
             .any(|kind| matches!(kind.as_str(), "bin" | "dylib" | "proc-macro"));
     let split_link = native_leaf && emit.contains("link") && !metadata_only && native_split;
-    let full_link = native_leaf && emit.contains("link") && native && !native_split;
+    // The target's own component linker is already part of the selected
+    // immutable Rust toolchain, so it needs no external driver planning.
+    let bundled_component_link = target_name.as_deref() == Some("wasm32-wasip2")
+        && crate_types.cdylib
+        && !crate_types.rlib
+        && !crate_types.staticlib
+        && !has_opaque_linker_args
+        && other_crate_types.is_empty()
+        && !test_harness;
+    let full_link =
+        native_leaf && emit.contains("link") && native && !native_split && !bundled_component_link;
     exact_outputs |= full_link;
     if emit.contains("link") && !split_link && !full_link {
         // General linked Rust artifacts remain non-cacheable: their native
@@ -3181,12 +3191,7 @@ fn parse_arguments(
             cannot_cache!("crate-type", "No crate-type passed".to_owned())
         }
         // wasm32-wasip2's component linker ships inside the Rust sysroot.
-        if crate_types.cdylib
-            && (target_name.as_deref() != Some("wasm32-wasip2")
-                || crate_types.rlib
-                || crate_types.staticlib
-                || has_opaque_linker_args)
-        {
+        if crate_types.cdylib && !bundled_component_link {
             cannot_cache!("crate-type", "cdylib".to_owned())
         }
     }
