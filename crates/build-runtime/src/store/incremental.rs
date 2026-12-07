@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 use super::{NativeStore, TREE_PACKAGES, encoding};
-use crate::{TreeId, TreeLease, incremental::IncrementalIdentity};
+use crate::{ContentId, IncrementalHead, TreeId, TreeLease, incremental::IncrementalIdentity};
 
 const FAMILIES: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("rust_incremental_heads");
@@ -18,6 +18,9 @@ pub(super) const TREE_FAMILIES: MultimapTableDefinition<'static, &[u8; 32], &[u8
     MultimapTableDefinition::new("rust_incremental_tree_families");
 const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
     TableDefinition::new("rust_incremental_retired");
+// Keep a compact generation watermark even if the physical head is evicted.
+const WATERMARKS: TableDefinition<'static, &[u8; 32], u64> =
+    TableDefinition::new("rust_incremental_watermarks");
 const GENERATION: TableDefinition<'static, u8, u64> =
     TableDefinition::new("rust_incremental_generation");
 
@@ -28,10 +31,20 @@ struct Head {
     generation: u64,
 }
 
+impl Head {
+    const fn stamp(self) -> IncrementalHead {
+        IncrementalHead {
+            tree: self.tree,
+            generation: self.generation,
+        }
+    }
+}
+
 pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_table(FAMILIES)?;
     write.open_multimap_table(TREE_FAMILIES)?;
     write.open_table(RETIRED)?;
+    write.open_table(WATERMARKS)?;
     let mut generations = write.open_table(GENERATION)?;
     if generations.get(0)?.is_none() {
         generations.insert(0, 0)?;
@@ -71,6 +84,8 @@ pub(super) fn forget_tree(write: &WriteTransaction, tree: TreeId) -> Result<()> 
                 .value(),
         )?;
         ensure!(head.tree == tree, "inconsistent incremental head index");
+        let mut watermarks = write.open_table(WATERMARKS)?;
+        watermarks.insert(&family, head.generation)?;
         families.remove(&family)?;
     }
     write.open_table(RETIRED)?.remove(&tree.0)?;
@@ -161,7 +176,11 @@ impl NativeStore {
                 .get(&family.0)?
                 .map(|value| encoding().deserialize::<Head>(value.value()))
                 .transpose()?;
-            let obsolete = if current.is_some_and(|head| head.generation >= generation) {
+            let mut watermarks = write.open_table(WATERMARKS)?;
+            let previous_generation = watermarks.get(&family.0)?.map(|value| value.value());
+            let obsolete = if previous_generation.is_some_and(|previous| previous >= generation)
+                || current.is_some_and(|head| head.generation >= generation)
+            {
                 // An older execution completed after a newer one. Its
                 // private snapshot is not the active head.
                 id
@@ -173,6 +192,7 @@ impl NativeStore {
                         "missing incremental reverse reference"
                     );
                 }
+                watermarks.insert(&family.0, generation)?;
                 families.insert(
                     &family.0,
                     encoding()
@@ -205,16 +225,69 @@ impl NativeStore {
             }
         }
         write.commit()?;
-        if superseded.is_some() {
+        drop(mutation);
+        drop(tree);
+        self.finish_incremental_retirement(superseded)
+    }
+
+    /// Read only the current head incarnation, including incompatible revisions.
+    /// # Errors
+    /// Local metadata lookup failed.
+    pub fn incremental_head(&self, family: ContentId) -> Result<Option<IncrementalHead>> {
+        let read = self.inner.db.begin_read()?;
+        let families = read.open_table(FAMILIES)?;
+        Ok(families
+            .get(&family.0)?
+            .map(|value| encoding().deserialize::<Head>(value.value()))
+            .transpose()?
+            .map(Head::stamp))
+    }
+
+    /// Compare and retire an observed predecessor. A delayed or replayed
+    /// message must not invalidate a different generation, including an
+    /// identical tree republished by a newer execution.
+    /// # Errors
+    /// Local metadata or retirement failed.
+    pub fn retire_incremental(&self, family: ContentId, expected: IncrementalHead) -> Result<bool> {
+        let mutation = self.inner.lock_mutations()?;
+        let write = self.inner.db.begin_write()?;
+        let obsolete = {
+            let mut families = write.open_table(FAMILIES)?;
+            let current = families
+                .get(&family.0)?
+                .map(|value| encoding().deserialize::<Head>(value.value()))
+                .transpose()?;
+            if current.map(Head::stamp) != Some(expected) {
+                return Ok(false);
+            }
+            families.remove(&family.0)?;
+            let mut watermarks = write.open_table(WATERMARKS)?;
+            watermarks.insert(&family.0, expected.generation)?;
+            let mut reverse = write.open_multimap_table(TREE_FAMILIES)?;
+            ensure!(
+                reverse.remove(&expected.tree.0, &family.0)?,
+                "missing incremental reverse reference"
+            );
+            if reverse.get(&expected.tree.0)?.is_empty() {
+                write.open_table(RETIRED)?.insert(&expected.tree.0, ())?;
+                Some(expected.tree)
+            } else {
+                None
+            }
+        };
+        write.commit()?;
+        drop(mutation);
+        self.finish_incremental_retirement(obsolete)?;
+        Ok(true)
+    }
+
+    fn finish_incremental_retirement(&self, obsolete: Option<TreeId>) -> Result<()> {
+        if let Some(obsolete) = obsolete {
+            // Evict immediately if unleased; otherwise the durable retirement
+            // queue will be retried by maintenance after the final pin drops.
             self.inner
                 .incremental_retirement_pending
                 .store(true, Ordering::Release);
-        }
-        drop(mutation);
-        drop(tree);
-        if let Some(obsolete) = superseded {
-            // Evict immediately if unleased; otherwise the durable retirement
-            // queue will be retried by maintenance after the final pin drops.
             let result = self.evict_retired_incremental(obsolete);
             self.inner.space_wakeup.notify_one();
             result?;
@@ -358,6 +431,61 @@ mod tests {
         bytes.clear();
         seed.open_blob(shared)?.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"common work product");
+        Ok(())
+    }
+
+    #[test]
+    fn remote_retirement_prevents_stale_completion_and_replayed_deletion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        let location = temp.path().join("cas");
+        let store = NativeStore::open(&location)?;
+        let identity = IncrementalIdentity {
+            family: ContentId::of(b"logical crate"),
+            disambiguator: ContentId::of(b"compiler"),
+        };
+        let older = store.begin_incremental()?;
+        let first = snapshot(&store, &root, "published")?;
+        let manifest = first.manifest().clone();
+        let blob = *first.blobs().keys().next().context("missing query cache")?;
+        let first_id = first.id();
+        store.remember_incremental(identity, store.begin_incremental()?, first)?;
+        let observed = store
+            .incremental_head(identity.family)?
+            .context("missing head")?;
+        assert_eq!(observed.tree, first_id);
+        let pin = store
+            .incremental_seed(identity)?
+            .context("missing leased snapshot")?;
+        assert!(store.retire_incremental(identity.family, observed)?);
+        assert!(store.incremental_seed(identity)?.is_none());
+        let mut bytes = Vec::new();
+        pin.open_blob(blob)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"published");
+        let stale = snapshot(&store, &root, "older execution")?;
+        let stale_id = stale.id();
+        store.remember_incremental(identity, older, stale)?;
+        assert!(store.incremental_head(identity.family)?.is_none());
+        assert!(store.lookup_tree(stale_id)?.is_none());
+
+        // Reinstall exactly the same tree bytes with a new generation.
+        let again = store.publish_tree_pinned(&manifest, Vec::new())?;
+        assert_eq!(again.id(), first_id);
+        store.remember_incremental(identity, store.begin_incremental()?, again)?;
+        let current = store
+            .incremental_head(identity.family)?
+            .context("missing new head")?;
+        assert_ne!(observed.generation, current.generation);
+        assert!(!store.retire_incremental(identity.family, observed)?);
+        assert_eq!(store.incremental_head(identity.family)?, Some(current));
+        drop(pin);
+        drop(store);
+        let store = NativeStore::open(&location)?;
+        assert!(!store.retire_incremental(identity.family, observed)?);
+        assert_eq!(store.incremental_head(identity.family)?, Some(current));
+        assert!(store.retire_incremental(identity.family, current)?);
+        assert!(store.incremental_head(identity.family)?.is_none());
         Ok(())
     }
 

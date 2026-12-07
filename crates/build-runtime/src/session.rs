@@ -1441,6 +1441,70 @@ impl NativeSessions {
         Ok(TreeRead { ticket, manifest })
     }
 
+    /// Observe peer head incarnations before a delegated compilation starts.
+    /// # Errors
+    /// Invalid assignment.
+    pub async fn incremental_predecessors(
+        &self,
+        ticket: Ticket,
+        reader: Publisher,
+    ) -> Result<Vec<crate::IncrementalPredecessor>> {
+        let Publisher::Worker { peer, .. } = reader else {
+            bail!("incremental observation requires a worker");
+        };
+        let action = self.get(ticket)?;
+        let identity = {
+            let mut state = Self::lock(&action)?;
+            self.authorize(&mut state, reader)?;
+            let Phase::Pending(pending) = &state.phase else {
+                bail!("native executor action no longer pending");
+            };
+            let identity = pending.request.incremental;
+            drop(state);
+            identity
+        };
+        let Some(identity) = identity else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .tree_offers
+            .incremental_predecessors(peer, identity.family, self.limits.peer_discovery_timeout)
+            .await)
+    }
+
+    /// Forward a causal notice from an authenticated producer. This does
+    /// not require the exact result ticket to outlive its client delivery.
+    /// # Errors
+    /// Invalid notice or successor verification failure.
+    pub async fn supersede_incremental(
+        &self,
+        producer: Publisher,
+        notice: crate::IncrementalSupersession,
+    ) -> Result<usize> {
+        let Publisher::Worker { peer, .. } = producer else {
+            bail!("incremental supersession requires a worker");
+        };
+        let unique: BTreeSet<_> = notice
+            .predecessors
+            .iter()
+            .map(|previous| previous.worker)
+            .collect();
+        ensure!(
+            unique.len() == notice.predecessors.len() && !unique.contains(&peer),
+            "invalid incremental predecessor list"
+        );
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        self.tree_offers
+            .supersede_incremental(
+                peer,
+                notice,
+                self.limits.idle_timeout.min(Duration::from_secs(2)),
+            )
+            .await
+    }
+
     /// Open an optional incremental snapshot for the assigned action.
     /// The authenticated owner lease lasts for the delivery; only its exact
     /// closure is authorized. Unavailable advisory state is a cold compile.
@@ -1465,7 +1529,9 @@ impl NativeSessions {
                 pending.inputs_staged,
                 "incremental discovery before required input staging"
             );
-            pending.request.incremental
+            let identity = pending.request.incremental;
+            drop(state);
+            identity
         };
         let Some(identity) = identity else {
             return Ok(None);

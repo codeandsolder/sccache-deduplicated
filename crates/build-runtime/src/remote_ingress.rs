@@ -356,6 +356,113 @@ impl RemoteTreeOffers {
         }
     }
 
+    /// Observe all reachable heads without fetching their manifests.
+    pub(crate) async fn incremental_predecessors(
+        &self,
+        requester: PeerId,
+        family: crate::ContentId,
+        budget: Duration,
+    ) -> Vec<crate::IncrementalPredecessor> {
+        let Ok(workers) = self.workers() else {
+            return Vec::new();
+        };
+        let requests = workers
+            .into_keys()
+            .filter(|worker| *worker != requester)
+            .map(|worker| (worker, TreeIngressRequest::IncrementalStamp(family)));
+        self.incremental_controls(requests, budget)
+            .await
+            .into_iter()
+            .filter_map(|(worker, reply)| {
+                if let TreeIngressReply::IncrementalStamp(Some(head)) = reply {
+                    Some(crate::IncrementalPredecessor { worker, head })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Retire only explicit predecessors, after verifying the successful
+    /// producer still advertises the successor. Unreachable peers are not
+    /// assumed to have acknowledged retirement.
+    pub(crate) async fn supersede_incremental(
+        &self,
+        producer: PeerId,
+        notice: crate::IncrementalSupersession,
+        budget: Duration,
+    ) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let reply = tokio::time::timeout_at(
+            deadline,
+            self.transport.ingress(
+                producer,
+                TreeIngressRequest::IncrementalStamp(notice.identity.family),
+            ),
+        )
+        .await??;
+        if reply != TreeIngressReply::IncrementalStamp(Some(notice.successor)) {
+            return Ok(0);
+        }
+        let requests = notice
+            .predecessors
+            .into_iter()
+            .filter(|previous| previous.worker != producer)
+            .map(|previous| {
+                (
+                    previous.worker,
+                    TreeIngressRequest::IncrementalRetire {
+                        family: notice.identity.family,
+                        expected: previous.head,
+                    },
+                )
+            });
+        Ok(self
+            .incremental_controls(
+                requests,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await
+            .into_iter()
+            .filter(|(_, reply)| *reply == TreeIngressReply::IncrementalRetired(true))
+            .count())
+    }
+
+    async fn incremental_controls(
+        &self,
+        requests: impl Iterator<Item = (PeerId, TreeIngressRequest)> + Send,
+        budget: Duration,
+    ) -> Vec<(PeerId, TreeIngressReply)> {
+        let mut requests = requests;
+        let mut active = tokio::task::JoinSet::new();
+        let mut replies = Vec::new();
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while active.len() < 4 {
+                let Some((worker, request)) = requests.next() else {
+                    break;
+                };
+                let transport = Arc::clone(&self.transport);
+                active.spawn(async move { (worker, transport.ingress(worker, request).await) });
+            }
+            if active.is_empty() {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, active.join_next()).await {
+                Ok(Some(Ok((worker, Ok(reply))))) => replies.push((worker, reply)),
+                Ok(Some(Ok((_, Err(error))))) => {
+                    log::debug!("incremental peer control unavailable: {error:#}")
+                }
+                Ok(Some(Err(error))) => {
+                    log::debug!("incremental peer control task failed: {error:#}")
+                }
+                _ => break,
+            }
+        }
+        replies.sort_unstable_by_key(|(worker, _)| *worker);
+        replies
+    }
+
     pub(crate) async fn pin_archive(
         &self,
         worker: PeerId,

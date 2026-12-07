@@ -460,6 +460,26 @@ impl TreeIngress {
             request => {
                 let service = Arc::clone(self);
                 tokio::task::spawn_blocking(move || match request {
+                    TreeIngressRequest::IncrementalStamp(family) => {
+                        #[cfg(target_os = "linux")]
+                        let stamp = service.store.incremental_head(family)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let stamp = {
+                            let _ = family;
+                            None
+                        };
+                        Ok(TreeIngressReply::IncrementalStamp(stamp))
+                    }
+                    TreeIngressRequest::IncrementalRetire { family, expected } => {
+                        #[cfg(target_os = "linux")]
+                        let retired = service.store.retire_incremental(family, expected)?;
+                        #[cfg(not(target_os = "linux"))]
+                        let retired = {
+                            let _ = (family, expected);
+                            false
+                        };
+                        Ok(TreeIngressReply::IncrementalRetired(retired))
+                    }
                     TreeIngressRequest::IncrementalHead(identity) => {
                         #[cfg(target_os = "linux")]
                         let manifest = service

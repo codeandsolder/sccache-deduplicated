@@ -17,6 +17,29 @@ pub struct IncrementalIdentity {
     pub(crate) disambiguator: ContentId,
 }
 
+/// Exact, node-local incarnation of an incremental head. The generation
+/// prevents a delayed retirement from deleting an identical republished tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncrementalHead {
+    pub tree: crate::TreeId,
+    pub generation: u64,
+}
+
+/// A head observed on a specific authenticated worker before compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncrementalPredecessor {
+    pub worker: crate::PeerId,
+    pub head: IncrementalHead,
+}
+
+/// Causal retirement notice, published only after retaining a successor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncrementalSupersession {
+    pub identity: IncrementalIdentity,
+    pub successor: IncrementalHead,
+    pub predecessors: Vec<IncrementalPredecessor>,
+}
+
 struct VersionedSource<'a> {
     root: &'a [u8],
     coordinate: Vec<u8>,

@@ -3469,7 +3469,8 @@ mod tests {
         let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
         fixture
             .rt
-            .block_on(baseline.retain_incremental(&fixture.store, Duration::from_secs(60)))?;
+            .block_on(baseline.retain_incremental(&fixture.store, Duration::from_secs(60)))?
+            .context("missing retained incremental successor")?;
         let second = plan("pub fn value() -> u32 { 43 } pub fn other() -> u32 { 17 }")?;
         assert_ne!(
             first.spec.action_request()?.action_fingerprint()?,

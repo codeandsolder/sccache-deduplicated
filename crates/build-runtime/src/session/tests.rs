@@ -76,6 +76,7 @@ struct TestWorker {
     leases: crate::OwnerLeases,
     ingress: Arc<crate::TreeIngress>,
     store: NativeStore,
+    other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -96,10 +97,15 @@ impl crate::OwnerLeaseTransport for TestWorker {
 
 impl crate::TreeIngressTransport for TestWorker {
     fn workers(&self) -> Result<BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>> {
-        Ok(BTreeMap::from([(
-            self.peer,
-            sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
-        )]))
+        let routes = sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []);
+        let others = self
+            .other_workers
+            .lock()
+            .map_err(|_| anyhow!("test routes poisoned"))?;
+        let mut workers = BTreeMap::from([(self.peer, routes.clone())]);
+        workers.extend(others.keys().map(|&peer| (peer, routes.clone())));
+        drop(others);
+        Ok(workers)
     }
     fn package_catalog(
         &self,
@@ -118,8 +124,17 @@ impl crate::TreeIngressTransport for TestWorker {
         request: crate::wire::TreeIngressRequest,
     ) -> crate::TreeIngressFuture<'_> {
         Box::pin(async move {
-            ensure!(worker == self.peer, "unknown test worker");
-            self.ingress.handle(request).await
+            let ingress = if worker == self.peer {
+                Arc::clone(&self.ingress)
+            } else {
+                self.other_workers
+                    .lock()
+                    .map_err(|_| anyhow!("test routes poisoned"))?
+                    .get(&worker)
+                    .cloned()
+                    .context("unknown test worker")?
+            };
+            ingress.handle(request).await
         })
     }
 }
@@ -238,6 +253,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
             .with_package_policy(Some(test_package_policy()?)),
         ingress: Arc::clone(&ingress),
         store: worker.clone(),
+        other_workers: Mutex::default(),
     });
     let results = OwnerResults::new(
         crate::ResultCatalog::open(&catalog_directory, 11, 1024 * 1024)?,
@@ -256,7 +272,7 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
             max_tree_bytes: 1024 * 1024,
             max_tree_blobs: 100,
             max_manifest_cache_bytes: 1024 * 1024,
-            peer_discovery_timeout: Duration::ZERO,
+            peer_discovery_timeout: Duration::from_secs(1),
         },
     )?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
@@ -3269,6 +3285,108 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     };
     service.inputs_staged(ticket, worker)?;
     assert!(run(service.open_incremental(ticket, worker))?.is_none());
+    service.fail(ticket, worker)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incremental_supersession_retires_only_observed_peer_incarnations() -> Result<()> {
+    use crate::{IncrementalHead, IncrementalIdentity, IncrementalSupersession};
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let producer = test_peer(2);
+    let concurrent = test_peer(3);
+    let receiver = NativeStore::open(&directory.path().join("receiver"))?;
+    let other = NativeStore::open(&directory.path().join("concurrent"))?;
+    service
+        .transport
+        .other_workers
+        .lock()
+        .map_err(|_| anyhow!("test routes poisoned"))?
+        .extend([
+            (producer, ingress_service(receiver.clone())?),
+            (concurrent, ingress_service(other.clone())?),
+        ]);
+    let identity = IncrementalIdentity {
+        family: ContentId::of(b"logical crate"),
+        disambiguator: ContentId::of(b"rustc"),
+    };
+    let root = directory.path().join("session");
+    std::fs::create_dir(&root)?;
+    let retain = |store: &NativeStore, identity, bytes: &[u8]| -> Result<IncrementalHead> {
+        std::fs::write(root.join("query-cache"), bytes)?;
+        store.remember_incremental(
+            identity,
+            store.begin_incremental()?,
+            store.capture_tree(&root)?,
+        )?;
+        store
+            .incremental_head(identity.family)?
+            .context("missing published head")
+    };
+    let first = retain(
+        &service.worker,
+        IncrementalIdentity {
+            disambiguator: ContentId::of(b"older rustc"),
+            ..identity
+        },
+        b"old compiler",
+    )?;
+    let racing = retain(&other, identity, b"racing")?;
+    let worker = Publisher::Worker {
+        peer: producer,
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected native compilation")
+    };
+    assert!(run(service.incremental_predecessors(ticket, Publisher::Client)).is_err());
+    let predecessors = run(service.incremental_predecessors(ticket, worker))?;
+    assert_eq!(predecessors.len(), 2);
+    assert!(
+        predecessors
+            .iter()
+            .any(|previous| previous.worker == test_peer(1) && previous.head == first)
+    );
+    assert!(
+        predecessors
+            .iter()
+            .any(|previous| previous.worker == concurrent && previous.head == racing)
+    );
+
+    let newer = retain(&other, identity, b"concurrent replacement")?;
+    let successor = retain(&receiver, identity, b"new compiler")?;
+    let notice = IncrementalSupersession {
+        identity,
+        successor,
+        predecessors,
+    };
+    assert!(run(service.supersede_incremental(Publisher::Client, notice.clone())).is_err());
+    let invalid = IncrementalSupersession {
+        successor: IncrementalHead {
+            generation: successor.generation + 1,
+            ..successor
+        },
+        ..notice.clone()
+    };
+    assert_eq!(run(service.supersede_incremental(worker, invalid))?, 0);
+    assert_eq!(
+        service.worker.incremental_head(identity.family)?,
+        Some(first)
+    );
+    assert_eq!(
+        run(service.supersede_incremental(worker, notice.clone()))?,
+        1
+    );
+    assert!(service.worker.incremental_head(identity.family)?.is_none());
+    assert_eq!(other.incremental_head(identity.family)?, Some(newer));
+    assert_eq!(receiver.incremental_head(identity.family)?, Some(successor));
+    assert_eq!(run(service.supersede_incremental(worker, notice))?, 0);
     service.fail(ticket, worker)?;
     Ok(())
 }

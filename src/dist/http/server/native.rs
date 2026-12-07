@@ -737,6 +737,27 @@ fn native_worker_metadata_routes<F: Send + Sync + 'static>(
             },
         ),
     );
+    for (path, supersede) in [
+        ("/api/v5/native/worker/incremental_observe", false),
+        ("/api/v5/native/worker/incremental_supersede", true),
+    ] {
+        let sessions = Arc::clone(&commits.sessions);
+        router = router.route(
+            path,
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    incremental_control_response(
+                        request,
+                        Arc::clone(&sessions),
+                        metadata_limit,
+                        supersede,
+                    )
+                },
+            ),
+        );
+    }
     let pin = commits.clone();
     router = router.route(
         "/api/v5/native/worker/package_pin",
@@ -1149,6 +1170,36 @@ pub(super) async fn worker_ingress_upload(
         ),
         result => native_response("tree_upload", result),
     }
+}
+
+async fn incremental_control_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+    supersede: bool,
+) -> Response {
+    let publisher = match request_publisher(&request, "worker") {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request.read_bounded(limit).await?;
+        if supersede {
+            let notice = decode_metadata(&data, limit)?;
+            encode(
+                &sessions.supersede_incremental(publisher, notice).await?,
+                limit,
+            )
+        } else {
+            let ticket = decode_metadata(&data, limit)?;
+            encode(
+                &sessions.incremental_predecessors(ticket, publisher).await?,
+                limit,
+            )
+        }
+    }
+    .await;
+    native_response("incremental_control", result)
 }
 
 async fn incremental_open_response(

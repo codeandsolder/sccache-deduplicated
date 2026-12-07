@@ -560,6 +560,13 @@ pub struct RoutedTreeOffer {
 pub enum TreeIngressRequest {
     /// Locate an advisory snapshot on this worker; no content is transferred.
     IncrementalHead(crate::IncrementalIdentity),
+    /// Read the current incarnation even if its compiler is incompatible.
+    IncrementalStamp(crate::ContentId),
+    /// Retire exactly the previously observed incarnation.
+    IncrementalRetire {
+        family: crate::ContentId,
+        expected: crate::IncrementalHead,
+    },
     Offer {
         ticket: Ticket,
         sender: crate::PeerId,
@@ -579,6 +586,8 @@ pub enum TreeIngressRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressReply {
     IncrementalHead(Option<Arc<TreeManifest>>),
+    IncrementalStamp(Option<crate::IncrementalHead>),
+    IncrementalRetired(bool),
     Offered {
         offer: TreeOffer,
         lease: LeaseRenewal,

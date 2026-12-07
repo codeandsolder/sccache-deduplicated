@@ -103,9 +103,9 @@ impl CapturedExecution {
         &mut self,
         store: &NativeStore,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::IncrementalHead>> {
         let Some(workspace) = self.incremental.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let store = store.clone();
         tokio::task::spawn_blocking(move || {
@@ -123,7 +123,15 @@ impl CapturedExecution {
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
             // Always register a committed tree so it remains reclaimable.
-            store.remember_incremental(workspace.identity, workspace.generation, lease)
+            let published = crate::IncrementalHead {
+                tree: lease.id(),
+                generation: workspace.generation,
+            };
+            store.remember_incremental(workspace.identity, workspace.generation, lease)?;
+            Ok(
+                (store.incremental_head(workspace.identity.family)? == Some(published))
+                    .then_some(published),
+            )
         })
         .await?
     }
