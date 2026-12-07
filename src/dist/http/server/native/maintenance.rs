@@ -94,6 +94,24 @@ impl MaintenanceGate {
         self.snapshot(&mut state, self.requested()?)
     }
 
+    /// Advance the barrier even when there are no native or status requests.
+    /// The dashboard and deployment observer must see maintenance transitions
+    /// without generating work just to drive the state machine.
+    pub(in crate::dist::http::server) fn refresh(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("maintenance gate poisoned"))?;
+        if self.requested()? {
+            if !state.frozen && state.requests == 0 {
+                self.snapshot(&mut state, true)?;
+            }
+        } else {
+            self.set_frozen(&mut state, false);
+        }
+        Ok(())
+    }
+
     fn admit(self: &Arc<Self>) -> Result<Option<Arc<ActiveRequest>>> {
         let mut state = self
             .state

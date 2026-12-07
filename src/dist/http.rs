@@ -1047,7 +1047,7 @@ mod server {
             .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
                 let handler = &state.handler;
                 logged(&state.request_count, request, |req_id| {
-                    try_or_500_log!(req_id, state.maintenance.status());
+                    try_or_500_log!(req_id, state.maintenance.refresh());
                     let res: SchedulerStatusResult = try_or_500_log!(req_id, handler.handle_status());
                     prepare_response(request, &res)
                 })

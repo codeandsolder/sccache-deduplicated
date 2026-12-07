@@ -473,6 +473,7 @@ where
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
+    let maintenance_gate = Arc::downgrade(&gate);
     thread::Builder::new()
         .name("native-cache-maintenance".into())
         .spawn(move || {
@@ -484,6 +485,11 @@ where
                     error!("native session reap failed: {error:#}");
                 }
                 drop(sessions);
+                if let Some(gate) = maintenance_gate.upgrade()
+                    && let Err(error) = gate.refresh()
+                {
+                    error!("maintenance barrier refresh failed: {error:#}");
+                }
                 thread::sleep(Duration::from_secs(1));
             }
         })?;
