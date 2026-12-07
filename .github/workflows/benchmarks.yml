@@ -44,7 +44,7 @@ jobs:
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/cargo-target" >> "$GITHUB_ENV"
           echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-performance
@@ -117,4 +117,4 @@ jobs:
           if-no-files-found: warn
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@c394159192617ebec2a91b17d81f603a50f430e1 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ca4a6db6e6aff1d58cbe68e681d5cb787a0ffbf6 # main
