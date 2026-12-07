@@ -28,22 +28,9 @@ WORKER_SERVICE_CONFIG=/etc/sccache-dist/server.conf
 NODE_SERVICE_CONFIG=/etc/sccache/node.toml
 node_mode=0
 node_has_worker=0
-DASHBOARD_LINK=/var/lib/sccache-dashboard/current
-
-dashboard_matches() {
-    (( dashboard_required == 0 )) && return 0
-    [[ -n "$NATIVE_BUNDLE_ROOT" ]] || return 1
-    local directory="$NATIVE_BUNDLE_ROOT/$1"
-    if [[ -r "$state_file" && "$(state_read source_sha)" == "$1" ]]; then
-        "$native_metadata" dashboard-check "$directory" "$DASHBOARD_LINK" <(state_read checksums)
-    else
-        "$native_metadata" dashboard-check "$directory" "$DASHBOARD_LINK" "$directory/SHA256SUMS"
-    fi
-}
-
 dashboard_ready() {
     (( dashboard_required == 0 )) && return 0
-    "$native_metadata" dashboard-ready "$LIVE" "$DASHBOARD_LINK" http://127.0.0.1:10604
+    "$native_metadata" dashboard-ready "$LIVE" http://127.0.0.1:10604
 }
 LOCK="${SCCACHE_AUTOUPDATE_LOCK:-/run/lock/sccache-autoupdate.lock}"
 MODE=apply
@@ -392,7 +379,7 @@ if [[ "$MODE" == apply && -z "$fleet_role" && -r "$state_file" && -x "$LIVE" ]];
           "$managed_tag" == "$tag" &&
           "$managed_hash" == "$live_hash" ]] &&
        capabilities_satisfy_requirements "$live_capabilities" &&
-       dashboard_matches "${tag#"$TAG_PREFIX"}" &&
+       "$LIVE" --peer verify-dashboard >/dev/null &&
        managed_processes_match "$managed_hash"; then
         echo "sccache-release-update: $tag already installed"
         exit 0
@@ -439,6 +426,11 @@ features="$(sed -n 's/^features=//p' "$release_dir/build.txt")"
 dist_protocol="$(sed -n 's/^dist_protocol=//p' "$release_dir/build.txt")"
 rollout_epoch="$(sed -n 's/^rollout_epoch=//p' "$release_dir/build.txt")"
 declared_capabilities="$(sed -n 's/^capabilities=//p' "$release_dir/build.txt")"
+dashboard_generation="$(sed -n 's/^dashboard_generation=//p' "$release_dir/build.txt")"
+[[ "$dashboard_generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]] || {
+    echo "sccache-release-update: missing embedded dashboard generation" >&2
+    exit 1
+}
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "sccache-release-update: invalid source SHA in build.txt" >&2
     exit 1
@@ -456,7 +448,7 @@ tag_sha="${tag#"$TAG_PREFIX"}"
     echo "sccache-release-update: release is not x86-64-v2" >&2
     exit 1
 }
-[[ ",$features," == *",dist-client,"* && ",$features," == *",dist-server,"* ]] || {
+[[ ",$features," == *",dist-client,"* && ",$features," == *",dist-server,"* && ",$features," == *",scheduler-dashboard,"* ]] || {
     echo "sccache-release-update: release is missing required features: $features" >&2
     exit 1
 }
@@ -479,20 +471,18 @@ if [[ -n "$NATIVE_BUNDLE_ROOT" ]]; then
         echo "sccache-release-update: awaiting host-native bundle $native_dir; keeping installed binaries"
         exit 0
     fi
-    native_flags=()
-    if (( dashboard_required )); then native_flags+=(--scheduler-dashboard); fi
-    "$native_metadata" verify "$native_dir" "$release_dir/build.txt" "${native_flags[@]}"
+    "$native_metadata" verify "$native_dir" "$release_dir/build.txt"
     release_dir="$native_dir"
 else
-    if (( dashboard_required )); then
-        echo "sccache-release-update: configured dashboard requires a matching scheduler host-native bundle" >&2
-        exit 1
-    fi
     chmod 0755 "$release_dir/sccache-linux-x86_64-v2"
     ln -sfn "sccache-linux-x86_64-v2" "$release_dir/sccache"
 fi
 version="$("$release_dir/sccache" --version)"
 [[ "$("$release_dir/sccache" --peer --version)" == "$version" ]]
+[[ "$("$release_dir/sccache" --peer verify-dashboard)" == "$dashboard_generation" ]] || {
+    echo "sccache-release-update: executable resource generation mismatch" >&2
+    exit 1
+}
 if ! candidate_capabilities="$("$release_dir/sccache" --capabilities | paste -sd, -)"; then
     echo "sccache-release-update: release binary does not support capability reporting" >&2
     exit 1
@@ -656,7 +646,7 @@ if [[ "$local_exec_start" == *"argv[]=$LIVE --peer node "* ]]; then
 fi
 
 if [[ "$candidate_sha" == "$live_sha" ]] &&
-   dashboard_matches "$source_sha" && managed_processes_match "$candidate_sha"; then
+   "$LIVE" --peer verify-dashboard >/dev/null && managed_processes_match "$candidate_sha"; then
     [[ "$MODE" != apply ]] || record_full_state
     if [[ -n "$fleet_role" ]]; then
         trap 'rc=$?; if (( participant_locked && !participant_committed )); then participant_abort || true; fi; exit "$rc"' EXIT
@@ -791,10 +781,6 @@ smoke=""
 trap 'rc=$?; rm -rf -- "$backup_dir"; exit "$rc"' EXIT
 
 [[ -e "$LIVE" ]] && cp -a "$LIVE" "$backup_dir/sccache"
-if (( dashboard_required )); then
-    [[ ! -e "$DASHBOARD_LINK" || -L "$DASHBOARD_LINK" ]] || exit 1
-    if [[ -L "$DASHBOARD_LINK" ]]; then cp -a "$DASHBOARD_LINK" "$backup_dir/dashboard-current"; fi
-fi
 [[ ! -r "$state_file" ]] || cp -a "$state_file" "$backup_dir/release.json"
 
 # Validate both peer configurations with the exact candidate before touching
@@ -815,7 +801,9 @@ declare -A staged_configs=()
 for role in scheduler worker; do
     if [[ "$role" == worker ]] && (( node_mode )); then continue; fi
     config_path="${peer_config_paths[$role]}"
-    [[ ",$candidate_capabilities," == *",$role-config-v2,"* ]] || continue
+    schema=2
+    if [[ "$role" == scheduler ]]; then schema=3; fi
+    [[ ",$candidate_capabilities," == *",$role-config-v$schema,"* ]] || continue
     service="${peer_config_services[$role]}"
     subcommand="${peer_config_commands[$role]}"
     exec_start="$(systemctl show -p ExecStart --value "$service" 2>/dev/null || true)"
@@ -866,7 +854,6 @@ replace_peer_config() (
 client_services_touched=0
 dist_services_touched=0
 binary_touched=0
-dashboard_touched=0
 state_touched=0
 restore_release_state() {
     if [[ -f "$backup_dir/release.json" ]]; then
@@ -923,13 +910,7 @@ rollback() {
             rm -f -- "$LIVE"
         fi
     fi
-    if (( dashboard_touched )); then
-        if [[ -L "$backup_dir/dashboard-current" ]]; then
-            cp -aT --remove-destination "$backup_dir/dashboard-current" "$DASHBOARD_LINK"
-        else
-            rm -f "$DASHBOARD_LINK"
-        fi
-    fi
+
 
     for role in "${touched_configs[@]}"; do
         replace_peer_config "$backup_dir/$role.conf" "${peer_config_paths[$role]}"
@@ -1046,10 +1027,6 @@ done
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
 
-if (( dashboard_required )); then
-    dashboard_touched=1
-    "$native_metadata" dashboard-select "$release_dir" "$DASHBOARD_LINK"
-fi
 if (( dist_was_active )); then
     start_dist_services
     for _ in $(seq 1 100); do

@@ -13,10 +13,12 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 ui = ["dep:leptos", "dep:leptos_meta", "dep:stylance", "dep:jiff"]
-ssr = ["dep:sha2", "dep:serde_json", "ui", "leptos/ssr", "dep:leptos_axum", "dep:any_spawner", "dep:axum", "dep:tokio", "dep:tower-http", "dep:wreq", "dep:url", "dep:futures", "dep:anyhow", "dep:log"]
+ssr = ["dep:object", "dep:tar", "dep:sha2", "dep:serde_json", "ui", "leptos/ssr", "dep:leptos_axum", "dep:any_spawner", "dep:axum", "dep:tokio", "dep:tower-http", "dep:wreq", "dep:url", "dep:futures", "dep:anyhow", "dep:log"]
 hydrate = ["dep:serde_json", "ui", "leptos/hydrate", "dep:wasm-bindgen", "dep:gloo-events", "dep:web-sys", "dep:send_wrapper", "dep:serde_urlencoded"]
 
 [dependencies]
+object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
+tar = { version = "0.4.40", optional = true }
 sha2 = { version = "0.11", optional = true }
 leptos = { version = "0.8", optional = true }
 leptos_meta = { version = "0.8", optional = true }

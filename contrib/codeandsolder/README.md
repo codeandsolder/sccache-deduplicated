@@ -20,7 +20,7 @@ These are the source-of-truth copies of the machine-wide Cargo/sccache wrappers,
 - The updater validates release capabilities, toolchain, ABI and checksums, requires the accepted rollout epoch, queues systemd stop before forcibly interrupting affected service cgroups, and replaces the binary and prepared configurations. It reopens admission immediately after readiness and durable receipt publication. Telemetry, dashboard HTTP verification and forced compilation smoke are post-commit diagnostics and cannot roll back a generation once unrelated work has resumed.
 - Distributed replacement is a coordinated fleet transaction. Every origin prepares the same release before any interruption, even if its own binary is already current. All generation markers close before service replacement; activation proceeds concurrently and all participants commit before origins reopen concurrently. An unfinished transaction or incompatible protocol is an explicit recovery/migration condition, never a reason to drain active builds.
 - The scheduler's optional quiescence endpoint is diagnostic/manual maintenance infrastructure, not an update prerequisite. The updater never waits for it.
-- The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v2` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
+- The scheduler configuration no longer accepts `job_slack`; worker configuration no longer accepts `builder`. Install the matching updater on every applicable fleet host before deploying releases advertising `scheduler-config-v3` or `worker-config-v2`. It validates both configurations using the candidate's migration commands before stopping services, retains the original files and metadata, and atomically installs or rolls back each configuration together with the binary. These schema-only migrations do not require a rollout/CAS epoch bump. They reserialize the TOML or JSON document without changing unrelated values and refuse non-native legacy worker builders.
 - Peer logging uses the existing stderr/journal logger, with an explicit optional `--log-filter FILTER` argument. The ineffective `--syslog` flag is removed. Before installing a candidate advertising `peer-log-filter-v1`, remove `--syslog info` from managed peer ExecStart arguments and reload the unit definitions. This can be done without restarting the old process; it never successfully installed a second logger. The updater refuses obsolete arguments before stopping services.
 - Canonical bundles also carry a `rollout_epoch`. The updater requires it to match `SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH` (default `2`) before touching live binaries. Increment the release epoch for any change that needs coordinated host-side migration; old hosts then refuse the release until the migration is performed and their expected epoch is advanced. The separate `cache_epoch` records the persistent storage/identity generation and changes only for incompatible stored data; wire-only upgrades preserve the CAS and result catalog.
 
@@ -37,9 +37,11 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow rechecks every required push gate on the exact selected commit
-in main's history, builds the optimized test archive and final LTO peer and
-dashboard bundle from one shared compilation directory, then executes the
-archived tests with the production dashboard assets on the test runner.
+in main's history. Three independent jobs compile the optimized test archive,
+link the native ELF and build the browser assets. Packaging verifies and
+attaches the assets to the native ELF without relinking. Core tests run as
+soon as their archive is ready; final dashboard and executable tests require
+the assembled binary.
 After both pass, publication creates an immutable
 `sccache-ci-<full source SHA>` GitHub Release. Explicitly selecting a previously
 verified main ancestor is supported; if main advances during packaging, the
@@ -195,144 +197,35 @@ interface; no additional cache or resident service is started.
 ## Host-native release policy
 
 The portable GitHub release is the source-revision and protocol authority.
-Run the checked-out revision's build-host-native as the normal managed
-build user, with the existing sccache wrappers (never as an unmanaged
-root Cargo invocation). This stages both binaries with native Rust and
-C/C++ code generation, the machine/CPU fingerprint and checksums. On the
-scheduler host invoke `build-host-native ABSENT_OUTPUT_DIRECTORY --scheduler-dashboard`
-instead: that builds the dashboard-enabled scheduler/worker binary and matching
-WASM/JS/CSS package with the exact publisher toolchain. Ordinary worker bundles
-do not build UI dependencies.
+Run the exact checked-out revision's `build-host-native ABSENT_OUTPUT_DIRECTORY`
+as the normal managed build user. Native Rust/C/C++ compilation and the browser
+build run independently through the existing managed compiler cache. The
+packager then attaches the verified dashboard resources to the same executable
+used by all roles. The output contains three regular files: `sccache`,
+`build.txt`, and `SHA256SUMS`.
 
-After verifying the build, an administrator copies its four regular files
-(sccache, build.txt, SHA256SUMS), and the complete `pkg/` directory
-for a scheduler bundle, into a root-owned,
-non-group/world-writable directory /var/lib/sccache-native-bundles/<full source SHA>.
-Install host-native-metadata beside the managed sccache-release-update.
-Set SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=/var/lib/sccache-native-bundles
-in the updater service environment, and coordinate the protocol epoch separately.
-The updater waits for a matching native build rather than reverting to
-the portable binary. It checks the local checksum manifest, source SHA,
-protocol, toolchain, feature set, capabilities and machine/CPU identity
-against the published release before using its immediate restart/rollback logic.
-The scheduler bundle must be readable by the scheduler service account; all
-files and directories must be root-owned and non-group/world-writable.
-On the managed fleet, `[dashboard]` uses loopback port 10604 and
-`/var/lib/sccache-dashboard/current`. The fleet metrics source is
-`https://liberta.onhir.eu`, with ingress metrics scoped to
-`sccache.onhir.eu`; both are part of the managed scheduler configuration.
-Activation and automatic update verify
-the role-specific feature set and complete asset manifest, including the
-generation identity embedded in the candidate executable and optimized WASM,
-before stopping the scheduler. They select that immutable generation atomically
-alongside the executable and verify HTTP/cluster readiness by comparing all
-three entry assets at generation-specific URLs. Rollback restores the old asset
-symlink and binary and checks service reachability.
-A configured dashboard never falls back to an ordinary portable worker bundle.
-Keep the old selected generation until rollback is no longer needed.
-Build provisioning is separate from the root updater: no automatic root
-compilation and no extra cache daemons.
+An administrator installs the verified bundle under the root-owned,
+non-group/world-writable directory
+`/var/lib/sccache-native-bundles/<full source SHA>`. Install
+`host-native-metadata` beside `sccache-release-update` and set
+`SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=/var/lib/sccache-native-bundles` in
+its service environment. The updater verifies all checksums, CPU identity,
+source, protocol, toolchain, features, capabilities and embedded generation
+against the published metadata before activation. It never silently falls
+back to the portable binary when native bundles are configured.
 
+The scheduler uses loopback port 10604, with the fleet metrics source
+`https://liberta.onhir.eu` scoped to `sccache.onhir.eu`. Its assets come
+from its executing ELF. The generation manifest is validated before service
+interruption and HTTP readiness checks compare all served resource digests.
+Rollback restores the executable and configuration as one generation.
 
-## Protocol 3 → 5 / epoch 4 → 6 cutover
+## Historical protocol migration
 
-This is a coordinated migration, not an ordinary release update. Keep automatic
-updates held throughout preparation, and finish the runtime and browser gates
-on the exact release revision before changing services.
-
-### Prepare without interrupting the fleet
-
-1. Publish the validated `main` revision using the release workflow above.
-   Record the full SHA, immutable release tag, published `build.txt` and release
-   publication timestamp. Check that the revision declares protocol 5 and epoch
-   6. Build that exact clean revision locally on each host using the managed
-   daemon. Use `--scheduler-dashboard` on Asus and the ordinary native bundle
-   elsewhere. Install the resulting files into the trusted SHA directory as
-   described in the host-native policy. Do not overwrite a previous generation.
-2. On Asus, create the private scheduler directory as root, and initialize the
-   identity using the newly staged scheduler binary, as the service account:
-
-   ```sh
-   sudo install -d -o sccache-scheduler -g sccache-scheduler -m 0700 /var/lib/sccache-cluster/scheduler
-   sudo -u sccache-scheduler /var/lib/sccache-native-bundles/RELEASE_SHA/sccache --peer cluster-init --directory /var/lib/sccache-cluster/scheduler
-   ```
-
-   Replace `RELEASE_SHA` with the exact full revision. Save the printed peer ID
-   and distribute only `ca.pem` via an independently authenticated provisioning
-   channel. If worker enrollment uses JWTs, provision the worker keys and new
-   key-bound JWTs first; old address-bound tokens cannot authenticate new peer
-   IDs. Preserve and back up the CA key, scheduler key and enrollment registry
-   together. Do not reset established identities.
-3. Verify the active worker/client bootstrap auth policy and Tailscale endpoint
-   reachability. The existing control listener remains on the configured address;
-   the native data and worker listeners can advertise authenticated LAN routes.
-   Never broaden access to the enrollment endpoint when using an insecure
-   bootstrap policy. Check cache capacity, native filesystem support, kernel
-   shared-daemon support and the actual host service accounts.
-4. From the release checkout, run `sudo contrib/codeandsolder/fleet/prepare-host
-   ROLE CA_PEM SCHEDULER_ID` on each host (`acer`, `asus`, `cold-storage`, `wsl`).
-   Preparation produces a private stage and records checksums of the original
-   configurations without replacing the live files. Install the authenticated
-   release metadata as `published-build.txt` and its publication timestamp as
-   `published-at.txt` in `/var/lib/sccache-managed-rollout/epoch6-20261125`.
-   Never use locally generated metadata as the published release authority.
-
-### Activate using fleet-wide barriers
-
-Run each phase on **every participating host** before advancing to the next
-phase. The following is the command for one host, with the phase and full SHA
-substituted; do not run a whole loop on a single host independently.
-
-```sh
-sudo /var/lib/sccache-managed-rollout/epoch6-20261125/activate-host PHASE RELEASE_SHA
-```
-
-| Phase | Fleet-wide acceptance before advancing |
-| --- | --- |
-| `verify` | All staged checksums, installed protocol and native bundles match. |
-| `snapshot` | Rollback files captured; automatic updaters and Asus watchdog quiesced. |
-| `stop-clients` | All ordinary compiler entrypoints gated and client services stopped. |
-| `stop-dist` | Old workers, scheduler and loopback proxy stopped. |
-| `install` | Unified executable, identity configuration, shared daemon and dashboard assets installed everywhere. |
-| `start-scheduler` | Asus native mTLS status and exact served WASM verified. Other hosts no-op. |
-| `start-worker` | Previously active workers running matching binaries. Cold-storage's intentionally disabled worker stays stopped. |
-| `provision-rust` | Host toolchain catalogs synchronized over authenticated native CAS. |
-| `start-clients` | Root-owned shared service and socket readiness verified. |
-| `smoke` | Real native remote C compile, cross-UID cache hit, output identity and fresh metrics verified. |
-| `commit` | Active executable hashes, selected dashboard and release metadata recorded. |
-| `open-clients` | Only after **all** hosts have committed; reopen ordinary compilation while retaining the automatic updater guard. |
-| `resume-updates` | Only after fleet acceptance below succeeds; restore timers and remove the updater guard. |
-
-Before releasing the hold, check scheduler workers and capabilities, real
-Rust/Clippy/C/C++ builds and BoringSSL/container workloads through the shared
-daemon, direct and scheduler fallback result delivery, and the dashboard via
-its loopback endpoint (SSH forwarding if accessing remotely). Confirm direct
-route measurements rather than assuming advertised addresses are usable.
-After the coordinated change, measure throughput, cache reuse, transfer bytes
-and failure recovery under actual load.
-
-The epoch-6 commit publishes the complete installed release receipt atomically
-as `/var/lib/sccache-autoupdate/release.json` (schema 2). The receipt contains
-one executable digest, protocol, source revision, release metadata and the
-complete checksum manifest. Use this single record for operational checks
-(e.g. `jq -r .source_sha /var/lib/sccache-autoupdate/release.json`).
-The old flat metadata is removed only during the coordinated commit; the
-pre-cutover snapshot retains it for protocol-3 rollback. Subsequent
-same-protocol updates save the previous receipt with the executable backups
-and restore it if any part of activation fails.
-
-### Rollback
-
-If any activation or smoke phase fails, stop advancing. For hosts that have
-successfully captured their rollback snapshots, run the following phases with
-the same fleet-wide barriers: `rollback-stop`, `rollback-restore`,
-`rollback-start-scheduler`, `rollback-start-worker`, `rollback-start-clients`.
-Restore all old binaries and configurations before starting any old transport.
-The previous dashboard link, updater state and Asus watchdog are restored from
-the snapshots. Verify the original protocol, endpoints and active executable
-hashes. Keep new CA/key/registry state private for a subsequent attempt; do not
-remove it as a side effect of rolling back the executable. Preserve snapshots
-and both native bundle generations until acceptance is complete.
+The protocol-3-to-5 / rollout-4-to-6 procedure and frozen helpers are retained
+in [the historical revision](https://github.com/codeandsolder/sccache-deduplicated/tree/c9cbf0023d9a9d78f47c142bd6413b164341b8b1/contrib/codeandsolder).
+They are not current rollout tools. Use the generation-aware fleet transaction
+and the explicitly reviewed migration for the target epoch instead.
 
 ## Full native-cache acceptance
 
@@ -375,39 +268,20 @@ in its unique scratch directory.
 
 ## Unified peer deployment
 
-The client, worker, scheduler and native administration commands now use one
-executable. The release contains `sccache-linux-x86_64-v2`; a dashboard host
-uses the dashboard-enabled build of that same executable, not an additional
-worker binary. The native bundle has one `sccache` file and one binary digest.
-
-An installed split-binary fleet must undergo a coordinated migration before
-using this release updater. The updater intentionally rejects schema-1
-receipts and legacy split-binary releases. The older epoch-6 staging
-instructions above describe a historical protocol-3 migration, not a
-migration from the current deployed fleet.
-
-For the current migration, stage and verify each host-native bundle, snapshot
-the installed binaries, receipt, updater, systemd overrides, worker and
-scheduler configurations and dashboard link, then stop admission and
-automatic updates across all hosts. Stop clients before workers and scheduler.
-Install the unified executable at
-`/usr/local/libexec/sccache-bin/sccache`, switch service commands to:
+Install the same executable for every role at
+`/usr/local/libexec/sccache-bin/sccache`. The release contains the native ELF
+and its embedded browser generation, never a separate scheduler variant.
+The service commands are:
 
 - Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf`
 - Scheduler: `/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf`
 
-Replace the worker's old executable existence check as well. Preserve its
-other prerequisite checks, credentials, service user, limits and scheduling
-policy. Remove the retired executable only after stopping its consumers.
-Select the verified dashboard asset generation on the scheduler.
-Apply any separately required configuration or protocol migration before
-starting the new services. Start scheduler, workers and clients in that order.
-Verify the actual running executable digest for every active managed service
-and a real native compile followed by a cache hit before committing a schema-2
-receipt with `host-native-metadata state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH`.
-Do not convert a receipt in place as a substitute for this migration.
-
-The wire protocol and release epoch are not changed solely for CLI packaging.
-This does not require purging existing CAS data. On failure, restore all
-snapshotted binaries, configurations, unit overrides, dashboard link and
-receipt across the fleet before reopening admission.
+Epoch 20 is a packaging/configuration migration from epoch 19. Stage and verify
+all exact-source bundles, snapshot the executable, configuration, updater,
+receipt and old asset link, and close every origin generation before stopping
+services. The new scheduler configuration migration removes `dashboard.assets`.
+Install the new tooling and binary, start scheduler, workers and clients, verify
+readiness and commit on every host before reopening origins. Retain the old
+asset link and files only in the rollback generation until acceptance. Restore
+all old binaries and configurations before restarting the old generation on
+failure. Neither wire protocol nor CAS epoch changes solely for this migration.

@@ -609,7 +609,7 @@ pub async fn serve(assets: &FsPath) -> Result<()> {
     let telemetry_state = Arc::clone(&fixture.phase);
     let dashboard = sccache_dashboard::server::spawn(
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        assets,
+        sccache_dashboard::server::DashboardAssets::from_directory(assets)?,
         sccache_dashboard::server::TelemetrySources {
             metrics_url: Some(&base),
             metrics_ingress_host: Some("fixture.example"),

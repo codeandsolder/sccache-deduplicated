@@ -102,23 +102,20 @@ case "$tier" in
     exit
     ;;
   smoke)
-    : "${2:?portable peer executable required}"
+    : "${2:?packaged peer executable required}"
     target="$CARGO_TARGET_DIR/nextest-release/target"
     metadata="$target/nextest/binaries-metadata.json"
     subject=$(jq -er '[."rust-build-meta"."non-test-binaries"[][] | select(.name=="sccache" and .kind=="bin-exe")|.path] | if length==1 then .[0] else error("expected one test subject") end' "$metadata")
     subject=$(realpath -e "$target/$subject")
     [[ "$subject" == "$target/"* && -f "$subject" ]]
-    # Reuse the already-extracted test harness to exercise each actual
-    # final-LTO executable; only the application under test changes.
-    for binary in "$2" "$CARGO_TARGET_DIR/scheduler-dashboard/sccache"; do
-      install -m 0755 "$binary" "$subject"
-      cmp "$binary" "$subject"
-      env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
-        --cargo-metadata "$target/nextest/cargo-metadata.json" \
-        --workspace-remap "$PWD" --target-dir-remap "$target" \
-        --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-        -E '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
-    done
+    # Reuse the archived harness to exercise the exact published ELF.
+    install -m 0755 "$2" "$subject"
+    cmp "$2" "$subject"
+    env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" \
+      --cargo-metadata "$target/nextest/cargo-metadata.json" \
+      --workspace-remap "$PWD" --target-dir-remap "$target" \
+      --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
+      -E '(binary(=native_dist) & test(=native_final_binary_smoke)) | (binary(=dist) & test(=test_dist_basic))'
     exit
     ;;
   *) exit 2 ;;
