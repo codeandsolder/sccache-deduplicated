@@ -186,6 +186,17 @@ assert_split() {
         [[ -f "$state/active-$unit" && -f "$state/enabled-$unit" ]]
     done
 }
+# Some hosted bubblewrap installations map only UID 0 even when the
+# outer runner is root. The separate mandatory ownership test executes
+# actual inode migration outside bubblewrap on that runner.
+if (( real_root )); then
+    touch "$state/owner-probe"
+    if ! /usr/bin/chown 65534:65534 "$state/owner-probe"; then
+        echo 'Single-identity sandbox; real inode migration covered by test-node-storage-ownership'
+        real_root=0
+    fi
+    rm -f "$state/owner-probe"
+fi
 reset_fixture
 "$script" plan "$sha" fixture-user
 [[ ! -e "$state/changes" ]]

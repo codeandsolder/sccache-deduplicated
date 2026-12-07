@@ -2,7 +2,6 @@
 # Real Linux inode ownership and link semantics, entirely in a private fixture.
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'test-node-storage-ownership requires root' >&2; exit 1; }
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.."
 # shellcheck source=contrib/codeandsolder/fleet/node-storage-ownership
 source contrib/codeandsolder/fleet/node-storage-ownership
 tmp=$(mktemp -d /run/sccache-owner-test.XXXXXX)
