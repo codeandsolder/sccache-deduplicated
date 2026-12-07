@@ -4,7 +4,8 @@
 use std::{collections::BTreeMap, fs::File, future::Future, sync::Arc, thread, time::Duration};
 
 use super::cluster_http::{
-    AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, routes,
+    AdmissionClass, Listener, ListenerKind, ListenerRole, Request, async_route, binary, path_route,
+    routes,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -472,7 +473,7 @@ where
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
-            if let Err(error) = server.run() {
+            if let Err(error) = server.run(ListenerKind::SchedulerNative) {
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;

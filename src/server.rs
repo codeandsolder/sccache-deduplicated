@@ -558,6 +558,11 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         .enable_all()
         .worker_threads(std::cmp::max(20, 2 * util::num_cpus()))
         .build()?;
+    #[cfg(feature = "direct-metrics")]
+    let _runtime_metrics = crate::telemetry::register_runtime(
+        crate::telemetry::RuntimeRole::Submission,
+        runtime.handle(),
+    );
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
     let service = prepare_submission(
         config,
