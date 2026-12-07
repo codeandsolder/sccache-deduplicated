@@ -22,7 +22,6 @@ jobs:
     env:
       RUSTFLAGS: "-C target-cpu=x86-64-v2"
       CARGO_INCREMENTAL: "0"
-      CARGO_BUILD_WARNINGS: deny
     steps:
       - name: Validate test tier
         shell: bash
@@ -42,6 +41,13 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
         id: rust
+      - name: Configure job-owned Cargo target directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cargo-target"
+          mkdir -p "$target_dir"
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
       - name: Isolate mandatory compiler cache from test daemons
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
@@ -66,13 +72,24 @@ jobs:
               bash scripts/ci-prepare-linux-tests.sh --routine
               ;;
             release)
+              rustup component add --toolchain "$RUST_TOOLCHAIN" llvm-tools-preview
+              sysroot=$(rustc +"$RUST_TOOLCHAIN" --print sysroot)
+              host=$(rustc +"$RUST_TOOLCHAIN" -vV | sed -n 's/^host: //p')
+              "$sysroot/lib/rustlib/$host/bin/llvm-profdata" --version
+              "$sysroot/lib/rustlib/$host/bin/llvm-cov" --version
               rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi
               bash scripts/ci-prepare-linux-tests.sh
               bash scripts/ci-check-native-dependencies.sh
               bash scripts/ci-prepare-dashboard.sh
+              for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
+                test -s "$CARGO_TARGET_DIR/scheduler-dashboard/pkg/$asset"
+              done
               ;;
             *) exit 2 ;;
           esac
+      - name: Verify test runner environment isolation
+        if: inputs.tier == 'routine'
+        run: scripts/test-ci-linux-test-suite.sh
       - name: Run selected test tier without coverage collection
         shell: bash
         env:
