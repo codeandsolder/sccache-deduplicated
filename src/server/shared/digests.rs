@@ -597,7 +597,6 @@ mod tests {
     }
 
     fn descriptor_batch_mixed_hits_and_misses_preserve_order(dir: &Path) -> Result<()> {
-        use std::io::Seek;
         let paths = [dir.join("a"), dir.join("b"), dir.join("c")];
         let (client, server) = UnixStream::pair()?;
         let scope = ContentId::of(b"test scope");
@@ -616,10 +615,33 @@ mod tests {
             &provider,
             &[&File::open(&paths[0])?, &File::open(&paths[1])?],
         )?;
-        let mut b = File::open(&paths[1])?;
-        let mut c = File::open(&paths[2])?;
-        let mut a = File::open(&paths[0])?;
-        let second = request(&provider, &[&b, &c, &a])?;
+        assert_eq!(
+            first,
+            [
+                BlobRef {
+                    id: ContentId::of(&[0]),
+                    size: 1
+                },
+                BlobRef {
+                    id: ContentId::of(&[1]),
+                    size: 1
+                }
+            ]
+        );
+        let files = [
+            File::open(&paths[1])?,
+            File::open(&paths[2])?,
+            File::open(&paths[0])?,
+        ];
+        let inputs = files
+            .iter()
+            .map(|file| (Path::new("/test"), file))
+            .collect::<Vec<_>>();
+        let mut reads = Vec::new();
+        let second = provider(&inputs, &mut |index| {
+            reads.push(index);
+            hash_descriptor(&files[index])
+        })?;
         assert_eq!(
             second,
             [
@@ -631,9 +653,13 @@ mod tests {
                 first[0]
             ]
         );
-        assert_eq!(a.stream_position()?, 0);
-        assert_eq!(b.stream_position()?, 0);
-        assert_eq!(c.stream_position()?, 1);
+        assert_eq!(reads, [1]);
+        assert_eq!(
+            provider(&inputs, &mut |_| anyhow::bail!(
+                "warm digest unexpectedly requires reading source"
+            ))?,
+            second
+        );
         drop(provider);
         worker
             .join()
@@ -645,7 +671,7 @@ mod tests {
         use crate::build_runtime::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
         };
-        use std::{io::Seek, os::unix::ffi::OsStrExt};
+        use std::os::unix::ffi::OsStrExt;
         let path = dir.join("tool");
         let other_path = dir.join("other");
         let path = path.canonicalize()?;
@@ -681,9 +707,9 @@ mod tests {
                 )
             });
             let provider = MemoTransport::new(client).digest_provider();
-            let mut matching = File::open(&path)?;
-            let mut wrong_label = File::open(&path)?;
-            let mut wrong_file = File::open(&other_path)?;
+            let matching = File::open(&path)?;
+            let wrong_label = File::open(&path)?;
+            let wrong_file = File::open(&other_path)?;
             // A non-UTF8, nonexistent path label must survive transport but
             // never be opened by the supervisor.
             let nonexistent = Path::new(std::ffi::OsStr::from_bytes(b"/absent-\xff"));
@@ -692,7 +718,11 @@ mod tests {
                 (nonexistent, &wrong_label),
                 (path.as_path(), &wrong_file),
             ];
-            let result = provider(&inputs, &mut |index| hash_descriptor(inputs[index].1))?;
+            let mut reads = Vec::new();
+            let result = provider(&inputs, &mut |index| {
+                reads.push(index);
+                hash_descriptor(inputs[index].1)
+            })?;
             assert_eq!(
                 result,
                 [
@@ -704,9 +734,7 @@ mod tests {
                     }
                 ]
             );
-            assert_eq!(matching.stream_position()?, 0);
-            assert_eq!(wrong_label.stream_position()?, 8);
-            assert_eq!(wrong_file.stream_position()?, 8);
+            assert_eq!(reads, [1, 2]);
             drop(provider);
             worker
                 .join()
@@ -730,12 +758,17 @@ mod tests {
             )
         });
         let provider = MemoTransport::new(client).digest_provider();
-        let mut modified = File::open(&path)?;
+        let modified = File::open(&path)?;
+        let mut reads = 0;
         assert_eq!(
-            provider(&[(&path, &modified)], &mut |_| hash_descriptor(&modified))?[0].id,
+            provider(&[(&path, &modified)], &mut |_| {
+                reads += 1;
+                hash_descriptor(&modified)
+            })?[0]
+                .id,
             ContentId::of(b"modified")
         );
-        assert_eq!(modified.stream_position()?, 8);
+        assert_eq!(reads, 1);
         drop(provider);
         worker
             .join()
