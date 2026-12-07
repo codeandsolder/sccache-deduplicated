@@ -145,7 +145,7 @@ mod tests {
     #[ignore = "requires systemd delegated cpu/io controllers; release qualification"]
     fn delegated_compiler_cgroup_preserves_daemon_membership() -> Result<()> {
         let daemon = current_group()?;
-        if !daemon.file_name().is_some_and(|name| name == DAEMON_GROUP) {
+        if daemon.file_name().is_none_or(|name| name != DAEMON_GROUP) {
             // Run this same archived test in a real, temporary service. No
             // cgroup mocks or mutation of the ordinary test runner's group.
             let output = Command::new("sudo")

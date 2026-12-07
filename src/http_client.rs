@@ -71,8 +71,9 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
 }
 
 /// Initialize the process-wide reactor before any node capability opens
-/// credentials, creates a transport, or starts a dispatch pipeline. All
-/// synchronous networking boundaries then use this same runtime. Its owner
+/// credentials, creates a transport, or starts a dispatch pipeline.
+///
+/// All synchronous networking boundaries then use this same runtime. Its owner
 /// must outlive the services and their synchronous shutdown hooks.
 /// # Errors
 /// Returns an error if another reactor has already been initialized or the

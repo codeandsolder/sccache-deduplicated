@@ -334,6 +334,29 @@ struct AdmissionPools {
 }
 
 impl AdmissionPools {
+    #[cfg(feature = "direct-metrics")]
+    fn register_metrics(
+        &self,
+        kind: ListenerKind,
+        threads: usize,
+    ) -> Option<crate::telemetry::Registration> {
+        use crate::telemetry::{AdmissionLane, register_admission};
+        register_admission(
+            kind.metrics_role(),
+            [
+                ("control", &self.control),
+                ("metadata", &self.metadata),
+                ("dispatch", &self.dispatch),
+                ("bulk", &self.bulk),
+            ]
+            .map(|(class, permits)| AdmissionLane {
+                class,
+                capacity: threads,
+                permits: Arc::clone(permits),
+            }),
+        )
+    }
+
     fn new(bulk: usize) -> Self {
         Self {
             control: Arc::new(Semaphore::new(bulk)),
@@ -950,23 +973,7 @@ impl Listener {
         let process_connections = process_connections();
         let pools = Arc::new(AdmissionPools::new(threads));
         #[cfg(feature = "direct-metrics")]
-        let _admission_metrics = kind.and_then(|kind| {
-            use crate::telemetry::{AdmissionLane, register_admission};
-            register_admission(
-                kind.metrics_role(),
-                [
-                    ("control", &pools.control),
-                    ("metadata", &pools.metadata),
-                    ("dispatch", &pools.dispatch),
-                    ("bulk", &pools.bulk),
-                ]
-                .map(|(class, permits)| AdmissionLane {
-                    class,
-                    capacity: threads,
-                    permits: Arc::clone(permits),
-                }),
-            )
-        });
+        let _admission_metrics = kind.and_then(|kind| pools.register_metrics(kind, threads));
         #[cfg(not(feature = "direct-metrics"))]
         let _ = kind;
         let router = router.layer(Extension(Arc::clone(&pools)));
@@ -1250,18 +1257,20 @@ mod streaming_tests {
     #[tokio::test]
     async fn shutdown_waits_for_detached_admitted_operation() -> Result<()> {
         let pools = Arc::new(AdmissionPools::new(1));
-        let permit = pools
-            .acquire(AdmissionClass::Control)
-            .context("control permit")?;
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let (finished, completed) = tokio::sync::oneshot::channel();
-        let request = tokio::spawn(blocking_reply(permit, move || {
-            let _ = entered.send(());
-            let _ = blocked.recv();
-            let _ = finished.send(());
-            StatusCode::OK.into_response()
-        }));
+        let request = tokio::spawn(blocking_reply(
+            pools
+                .acquire(AdmissionClass::Control)
+                .context("control permit")?,
+            move || {
+                let _ = entered.send(());
+                let _ = blocked.recv();
+                let _ = finished.send(());
+                StatusCode::OK.into_response()
+            },
+        ));
         started.await?;
         // Simulate cancellation of the connection while its admitted
         // blocking operation still owns the request state.

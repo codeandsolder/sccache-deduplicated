@@ -62,9 +62,7 @@ impl LocalContent {
             .open
             .read()
             .map_err(|_| anyhow::anyhow!("local worker content admission poisoned"))?;
-        match open.as_ref() {
-            Some(open) => open(blob, recipient, &source.token),
-            None => Ok(None),
-        }
+        open.as_ref()
+            .map_or_else(|| Ok(None), |open| open(blob, recipient, &source.token))
     }
 }
