@@ -2295,6 +2295,24 @@ fn delegate_input(
     Ok(Publisher::Worker { peer, job })
 }
 
+fn await_shared_input_handoff(
+    service: &NativeSessions,
+    (a, sender_a): (Ticket, crate::PeerId),
+    (b, sender_b): (Ticket, crate::PeerId),
+    input: InputDemand,
+) -> Result<InputPoll> {
+    run(async {
+        let waiting = service.wait_input(b, sender_b);
+        tokio::pin!(waiting);
+        tokio::select! {
+            result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        service.input_unavailable(a, sender_a, input)?;
+        tokio::time::timeout(Duration::from_secs(2), waiting).await?
+    })
+}
+
 #[test]
 fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2365,16 +2383,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         )
         .is_err()
     );
-    let next = run(async {
-        let waiting = service.wait_input(b, sender_b);
-        tokio::pin!(waiting);
-        tokio::select! {
-            result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        service.input_unavailable(a, sender_a, input)?;
-        tokio::time::timeout(Duration::from_secs(2), waiting).await?
-    })?;
+    let next = await_shared_input_handoff(&service, (a, sender_a), (b, sender_b), input)?;
     let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };

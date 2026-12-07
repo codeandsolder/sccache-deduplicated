@@ -77,7 +77,24 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker heartbeats advertise native execution capacity. Coordinate protocol-
+Worker heartbeats advertise native execution capacity. Protocol 18 introduces
+an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
+The scheduler publishes revisioned endpoint advertisements, owned by live
+worker connections. Advertisements are hints, not reachability evidence.
+Serving members attempt direct connections across eligible address pairs;
+submission-only clients establish outbound links. Mutual TLS authenticates
+both members and the handshake binds both observed socket perspectives.
+Concurrent connections for the same peer/interface pair converge by a stable
+rank. Challenge/response heartbeats measure round-trip time and detect broken
+links; transport cancellation releases remote waiting calls. The client
+resubscribes to the current job phase, publication state or input demand after
+reconnection, without issuing recurring status requests. Worker job-state
+updates use this same multiplexed transport. Bulk CAS and large diagnostic
+payloads remain on the existing bounded HTTP data plane; persistent peer
+connectivity does not by itself prove bulk transfer throughput. Execution
+credits are independent of terminal receipt storage and scheduler completion
+reporting. Client-only credentials do not yet accept inbound mesh connections.
+Coordinate protocol-
 incompatible upgrades across the scheduler, workers and clients; the current
 release protocol, rollout epoch and independent persistent cache epoch are recorded in
 [release-protocol.env](../contrib/codeandsolder/release-protocol.env).
