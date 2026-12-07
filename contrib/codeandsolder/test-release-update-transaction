@@ -41,7 +41,11 @@ set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
     --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\npeer-log-filter-v1\ndirect-metrics\n' ;;
-    --show-stats) echo '{}' ;;
+    --show-stats)
+        if [[ -n "${TEST_EXPECT_CLIENT_PORT:-}" ]]; then
+            [[ ${SCCACHE_SERVER_PORT:-} == "$TEST_EXPECT_CLIENT_PORT" && ! -v SCCACHE_SERVER_UDS && ${SCCACHE_START_SERVER:-} == 0 ]]
+        fi
+        echo '{}' ;;
     --peer)
         case "$2" in
             --version) echo fixture ;;
@@ -104,6 +108,10 @@ cat > "$root/bin/curl" <<'MOCK'
 case "${*: -1}" in
     */releases/tags/*) echo '{"published_at":"2026-11-25T00:00:00Z"}' ;;
     */compare/*) echo '{"status":"ahead"}' ;;
+    */api/v1/query)
+        [[ "$*" == *'timestamp(sccache_info{'* && "$*" == *'instance="fixture-host"'* && "$*" == *'service="fixture-client"'* ]] || exit 1
+        printf '{"data":{"result":[{"value":[100,"%s"]}]}}\n' "${TEST_METRICS_TIMESTAMP:-99}"
+        ;;
     *) exit 1 ;;
 esac
 MOCK
@@ -159,7 +167,7 @@ case "$1" in
                 ;;
             *' User '*) echo root ;;
             *' Group '*) echo root ;;
-            *MainPID*) touch "$root/metrics-checked"; echo 0 ;;
+            *MainPID*) touch "$root/metrics-checked"; echo "${TEST_METRICS_PID:-0}" ;;
             *) exit 1 ;;
         esac
         ;;
@@ -302,5 +310,75 @@ rm "$root/services/sccache-dist-worker.service"
 [[ ! -e "$root/services/sccache-dist-worker.service" && ! -e "$root/worker-start-verified" ]]
 [[ -f "$root/scheduler-start-verified" ]]
 echo 'Stopped managed worker is migrated without being started'
+
+# Exercise the TCP client and a non-default OpenWrt service/port. The
+# readiness failure must restore the previous executable and service set.
+reset_generation
+touch "$root/services/sccache-dist-worker.service"
+openwrt_service=fixture-openwrt.service
+touch "$root/services/$openwrt_service"
+export SCCACHE_AUTOUPDATE_OPENWRT_ROOT_SERVICE="$openwrt_service"
+export SCCACHE_AUTOUPDATE_CLIENT_PORT=18273 SCCACHE_AUTOUPDATE_OPENWRT_ROOT_PORT=18274
+export TEST_EXPECT_CLIENT_PORT=18273
+socat TCP-LISTEN:18273,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/true &
+tcp_listener=$!
+stop_listeners() {
+    kill "$listener" "$tcp_listener" ${openwrt_listener:+"$openwrt_listener"} ${metrics_pid:+"$metrics_pid"} 2>/dev/null || true
+}
+trap stop_listeners EXIT
+wait_tcp() {
+    local port=$1
+    for ((i=0;i<100;i++)); do
+        if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then return; fi
+        sleep .05
+    done
+    (exec 3<>/dev/tcp/127.0.0.1/"$port")
+}
+wait_tcp 18273
+if "$updater" > "$root/openwrt-unready.log" 2>&1; then
+    echo 'Update accepted an unready OpenWrt endpoint' >&2; exit 1
+fi
+unchanged
+[[ -f "$root/services/$openwrt_service" && ! -e "$root/drain" ]]
+rg -Fxq "stop $openwrt_service" "$root/service-log"
+rg -Fxq "start $openwrt_service" "$root/service-log"
+rm "$root/service-log"
+socat TCP-LISTEN:18274,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/true &
+openwrt_listener=$!
+wait_tcp 18274
+# A surviving UDS does not qualify the separately configured TCP client.
+if SCCACHE_AUTOUPDATE_CLIENT_PORT=18275 TEST_EXPECT_CLIENT_PORT=18275 \
+    "$updater" > "$root/tcp-unready.log" 2>&1; then
+    echo 'Update accepted an unready TCP client endpoint' >&2; exit 1
+fi
+unchanged
+[[ -f "$root/services/$openwrt_service" && ! -e "$root/drain" ]]
+rm "$root/service-log"
+"$updater" > "$root/tcp-success.log" 2>&1
+[[ -f "$root/services/$openwrt_service" && ! -e "$root/drain" ]]
+rg -Fxq "stop $openwrt_service" "$root/service-log"
+rg -Fxq "start $openwrt_service" "$root/service-log"
+jq -e --arg sha "$sha" '.source_sha == $sha' "$root/state/release.json" >/dev/null
+echo 'Configured TCP and OpenWrt endpoints gate activation and rollback'
+
+# The diagnostic consults the running daemon environment and requires a
+# fresh sample, rather than a particular timeout calculation in the source.
+SCCACHE_METRICS_URL=http://fixture.invalid/api/v1/import/prometheus \
+    SCCACHE_METRICS_HEARTBEAT_MS=30000 SCCACHE_METRICS_INSTANCE=fixture-host \
+    SCCACHE_METRICS_SERVICE=fixture-client sleep 60 &
+metrics_pid=$!
+export TEST_METRICS_PID="$metrics_pid" SCCACHE_AUTOUPDATE_METRICS_VERIFY_SECONDS=1
+for ((i=0;i<100;i++)); do
+    if tr '\0' '\n' < "/proc/$metrics_pid/environ" | rg -Fx 'SCCACHE_METRICS_INSTANCE=fixture-host' >/dev/null; then break; fi
+    sleep .05
+done
+if TEST_METRICS_TIMESTAMP=99 "$updater" --verify-running-metrics 100 > "$root/stale-metrics.log" 2>&1; then
+    echo 'Stale heartbeat accepted' >&2; exit 1
+fi
+TEST_METRICS_TIMESTAMP=100 "$updater" --verify-running-metrics 100
+TEST_METRICS_TIMESTAMP=101 "$updater" --verify-running-metrics 100
+unset SCCACHE_AUTOUPDATE_METRICS_VERIFY_SECONDS
+TEST_METRICS_TIMESTAMP=101 "$updater" --verify-running-metrics 100
+echo 'Explicit telemetry diagnostic rejects stale samples and accepts fresh samples'
 
 INNER

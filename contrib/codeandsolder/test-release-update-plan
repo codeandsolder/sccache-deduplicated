@@ -69,8 +69,12 @@ export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
 export SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=""
 updater=$(dirname -- "$0")/sccache-release-update
+cp "$root/live" "$root/original-live"
+cp "$root/state/release.json" "$root/original-state"
 result=$("$updater" --plan-only)
 [[ "$result" == *"plan update_required=1 dist_was_active=1 current_dist_protocol=3 candidate_dist_protocol=3"* ]]
+cmp "$root/live" "$root/original-live"
+cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
 
 sed -i 's/^dist_protocol=3$/dist_protocol=4/' "$release/build.txt"
@@ -92,23 +96,11 @@ fi
 [[ "$result" == *"unified peer requires coordinated deployment migration"* ]]
 echo 'Old split deployment requires explicit migration'
 
-# The release updater and publisher share a deployment contract. Keep these
-# source-level guards next to the behavioral plan tests, not in workflow YAML.
+# Shell source must not contain embedded NULs (Bash can silently ignore them).
 cmp -s -- "$updater" <(tr -d '\000' <"$updater") || {
     echo "$updater contains embedded NUL bytes" >&2
     exit 1
 }
-rg -q '^CLIENT_SERVICES=.*"\$OPENWRT_ROOT_SERVICE"' "$updater"
-rg -q '^OPENWRT_ROOT_PORT=.*SCCACHE_AUTOUPDATE_OPENWRT_ROOT_PORT' "$updater"
-for literal in release.json binary_sha256 current_dist_protocol \
-    "trap 'rollback \$?' EXIT" --plan-only SCCACHE_AUTOUPDATE_CLIENT_PORT \
-    local_client_ready SCCACHE_METRICS_HEARTBEAT_MS '(heartbeat_ms + 999) / 1000 + 15'; do
-    rg -Fq -- "$literal" "$updater"
-done
-if rg -Fq 'trap rollback EXIT ERR' "$updater"; then
-    echo "Updater uses the obsolete rollback trap" >&2
-    exit 1
-fi
 publisher="$(dirname -- "$updater")/../../.github/workflows/publish-ci-client.yml"
 protocol="$(dirname -- "$updater")/release-protocol.env"
 # The release protocol is bumped deliberately for incompatible changes.
@@ -117,23 +109,18 @@ rg -xq 'dist_protocol=[1-9][0-9]*' "$protocol"
 rg -xq 'rollout_epoch=[1-9][0-9]*' "$protocol"
 rg -xq 'cache_epoch=[1-9][0-9]*' "$protocol"
 rg -Fxq 'glibc_abi_max=2.39' "$protocol"
-for literal in 'source contrib/codeandsolder/release-protocol.env' 'direct-metrics' \
-    'tls_backend=boringssl-static' 'Reject unsupported fleet native shared library ABIs' \
-    'verify-release-native-abi.sh' 'steps.protocol.outputs.dist_protocol' \
-    'steps.protocol.outputs.rollout_epoch' "sccache-ci-\${{ needs.required-gates.outputs.sha }}"; do
-    rg -Fq -- "$literal" "$publisher"
-done
 # Development pushes still run CI, but only an explicit operator action may
 # publish a new fleet release. A manual run must recheck all exact-main push gates.
 rg -q '^  workflow_dispatch:' "$publisher"
-if rg -q '^  workflow_run:' "$publisher"; then
+if rg -q '^  (workflow_run|push|pull_request|schedule|repository_dispatch):' "$publisher"; then
     echo 'Fleet publisher must not run automatically after CI' >&2
     exit 1
 fi
-# Test the checked-in implementation shared with the workflow.
-rg -Fq 'release-promotion gates' "$publisher"
-rg -Fq 'release-promotion publish' "$publisher"
-rg -Fq 'for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do' contrib/codeandsolder/release-promotion
+# Workflow entrypoints are an integration boundary. Their behavior is
+# exercised below and by the native ABI fixture, independently of YAML layout.
+rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+gates([[:space:]]|$)' "$publisher"
+rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+publish[[:space:]]' "$publisher"
+rg -q '^[[:space:]]*bash[[:space:]]+contrib/codeandsolder/verify-release-native-abi\.sh([[:space:]]|$)' "$publisher"
 cat > "$root/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -151,8 +138,24 @@ case "$*" in
     "api repos/test/repo/commits/"*" --jq .sha") echo "$TEST_RELEASE_SHA" ;;
     "api repos/test/repo/compare/"*" --jq .status") echo "$TEST_RELATION" ;;
     "api repos/test/repo/actions/workflows/"*)
-        jq -n --arg sha "$TEST_RELEASE_SHA" --arg branch "$TEST_GATE_BRANCH" --arg conclusion "$TEST_GATE_RESULT" \
-            '{workflow_runs:[{head_sha:$sha,head_branch:$branch,run_number:1,conclusion:$conclusion}]}'
+        workflow=${2#*/actions/workflows/}
+        workflow=${workflow%%/*}
+        case "$workflow" in ci.yml|rust-skills2-strict.yml|clone-regression.yml) ;; *) exit 1 ;; esac
+        [[ "$2" == *"head_sha=$TEST_RELEASE_SHA"* && "$2" == *'event=push'* && "$2" == *'branch=main'* ]] || exit 1
+        printf '%s\n' "$workflow" >> "$TEST_GATE_LOG"
+        branch=main sha=$TEST_RELEASE_SHA result=success
+        if [[ "$workflow" == "${TEST_BAD_GATE:-}" ]]; then
+            branch=${TEST_GATE_BRANCH:-main}
+            sha=${TEST_GATE_SHA:-$TEST_RELEASE_SHA}
+            result=${TEST_GATE_RESULT-success}
+        fi
+        # API order is not guaranteed. An older success must not hide a
+        # failed or unfinished newest run of the selected revision.
+        jq -n --arg sha "$sha" --arg branch "$branch" --arg conclusion "$result" \
+            --arg selected "$TEST_RELEASE_SHA" --arg bad "${TEST_BAD_GATE:-}" --arg workflow "$workflow" \
+            '{workflow_runs: ([{head_sha:$sha,head_branch:$branch,run_number:3,conclusion:$conclusion}] +
+              (if $bad == $workflow and ($branch != "main" or $sha != $selected) then [] else
+                [{head_sha:$selected,head_branch:"main",run_number:1,conclusion:"success"}] end))}'
         ;;
     "release view "*) exit 1 ;;
     "release create "*) printf '%s\n' "$@" > "$TEST_RELEASE_ARGS" ;;
@@ -163,9 +166,12 @@ chmod +x "$root/bin/gh"
 export PATH="$root/bin:$PATH" GITHUB_REPOSITORY=test/repo RELEASE_REF="$new_sha"
 export GITHUB_OUTPUT="$root/gate-output" TEST_RELEASE_ARGS="$root/release-args"
 export TEST_RELEASE_SHA="$new_sha" TEST_MAIN_SHA="$new_sha" TEST_RELATION=identical
-export TEST_GATE_BRANCH=main TEST_GATE_RESULT=success RELEASE_TAG="sccache-ci-$new_sha"
+export TEST_GATE_LOG="$root/gate-log" RELEASE_TAG="sccache-ci-$new_sha"
 export TEST_TAG_SHA='' TEST_SOURCE_TREE=workflow-tree TEST_MAIN_TREE=workflow-tree
 contrib/codeandsolder/release-promotion gates
+rg -Fxq "sha=$new_sha" "$GITHUB_OUTPUT"
+rg -Fxq 'ready=true' "$GITHUB_OUTPUT"
+diff -u <(printf '%s\n' ci.yml clone-regression.yml rust-skills2-strict.yml) <(sort -u "$TEST_GATE_LOG")
 contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--latest' "$TEST_RELEASE_ARGS"
 if rg -Fxq -- '--prerelease' "$TEST_RELEASE_ARGS"; then exit 1; fi
@@ -207,10 +213,25 @@ if TEST_TAG_SHA="$old_sha" contrib/codeandsolder/release-promotion publish "$new
     echo 'Mismatched existing release tag published' >&2; exit 1
 fi
 [[ ! -e "$TEST_RELEASE_ARGS" ]]
-if TEST_GATE_BRANCH=feature contrib/codeandsolder/release-promotion gates; then
-    echo 'Branch-only checks accepted as main push gates' >&2; exit 1
-fi
-if TEST_GATE_RESULT=failure contrib/codeandsolder/release-promotion gates; then
-    echo 'Failed main push gate accepted' >&2; exit 1
-fi
+# Each required workflow is independently necessary. Cover wrong branch,
+# wrong commit, failure, and incomplete latest runs without coupling the
+# test to the order or implementation of the gate loop.
+for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
+    for failure in branch commit failure pending; do
+        gate_branch=main gate_sha=$new_sha gate_result=success
+        case "$failure" in
+            branch) gate_branch=feature ;;
+            commit) gate_sha=$old_sha ;;
+            failure) gate_result=failure ;;
+            pending) gate_result='' ;;
+        esac
+        : > "$GITHUB_OUTPUT"
+        if TEST_BAD_GATE="$workflow" TEST_GATE_BRANCH="$gate_branch" TEST_GATE_SHA="$gate_sha" \
+            TEST_GATE_RESULT="$gate_result" contrib/codeandsolder/release-promotion gates; then
+            echo "$workflow accepted $failure evidence" >&2; exit 1
+        fi
+        rg -Fxq 'ready=false' "$GITHUB_OUTPUT"
+        if rg -Fxq 'ready=true' "$GITHUB_OUTPUT"; then exit 1; fi
+    done
+done
 echo 'Release updater and publisher contract checks passed'
