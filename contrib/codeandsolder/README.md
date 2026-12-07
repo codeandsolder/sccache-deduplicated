@@ -83,7 +83,11 @@ router at both managed entrypoints, the runtime launcher as
 `/usr/local/bin/sccache-runtime`, `fleet/update` as
 `/usr/local/libexec/sccache-fleet-update`, and the matching
 `sccache-release-update` and `host-native-metadata` beside it. Preserve
-host-specific endpoint settings; the wrapper configuration accepts
+host-specific endpoint settings. For combined-node conversion, also install
+`fleet/activate-node` and `fleet/node-storage-ownership` in
+`/usr/local/libexec/fleet/`, and `native-action-report.awk` in
+`/usr/local/libexec/`. These helpers must match the reviewed updater.
+The wrapper configuration accepts
 `rustup=/absolute/path/to/rustup` for the host toolchain selector.
 The immutable container bind-mounts the generation **directory**, not the
 state file or its old inode.
@@ -106,7 +110,11 @@ VERIFY_DIST_SMOKE=1
 This example is not a permanent epoch/toolchain prescription. Use the
 actual qualified release and the host's supported compiler. The file
 overrides existing service environment defaults and is read identically by
-the local and remote participant.
+the local and remote participant. On selected dual-role hosts,
+`NODE_TRACE_SOURCE=submission` or `NODE_TRACE_SOURCE=worker` requests
+same-release topology conversion on the next coordinated transaction after
+the qualified binary is installed everywhere. Omit it on submission-only
+hosts. See [combined node activation](../../docs/Releasing.md#combined-node-activation).
 
 On the designated controller only, install a root-owned inventory
 `/etc/sccache/fleet-update.conf` with exactly one scheduler and every build

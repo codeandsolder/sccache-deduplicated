@@ -6,7 +6,7 @@ set -Eeuo pipefail
 umask 077
 fail() { printf 'activate-node: %s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || fail 'run as root'
-usage() { fail 'usage: activate-node plan RELEASE_SHA [submission|worker] | prepare SNAPSHOT RELEASE_SHA [submission|worker] | retire|install|rollback|restore-watchdog SNAPSHOT TRANSACTION | verify SNAPSHOT TRANSACTION target|original'; }
+usage() { fail 'usage: activate-node plan RELEASE_SHA [submission|worker] | prepare SNAPSHOT RELEASE_SHA [submission|worker] | retire|install|rollback|restore-watchdog SNAPSHOT TRANSACTION | verify SNAPSHOT TRANSACTION target|original | smoke SNAPSHOT TRANSACTION USER'; }
 (( $# >= 2 )) || usage
 mode=$1
 shift
@@ -337,6 +337,48 @@ verify_topology() {
     fi
 }
 
+
+# A real non-root miss and identical replay are post-commit diagnostics.
+# Failure must never undo a durable fleet commit.
+smoke_topology() (
+    local smoke_user=$1 uid gid smoke_dir digest key source pid
+    uid=$(id -u "$smoke_user")
+    gid=$(id -g "$smoke_user")
+    (( uid != 0 )) || fail 'smoke requires a non-root submission user'
+    [[ $(cat "$stage/transaction") == "$transaction" &&
+       $(cat /etc/sccache/update-state/state) == "ready $transaction" ]] ||
+        fail 'fleet must commit and reopen this generation first'
+    verify_topology target
+    pid=$(show "$client" MainPID)
+    smoke_dir=$(mktemp -d /var/tmp/sccache-node-smoke.XXXXXX)
+    trap 'rm -rf -- "$smoke_dir"' EXIT
+    chmod 0755 "$smoke_dir"
+    install -d -o "$uid" -g "$gid" -m 0700 "$smoke_dir/build"
+    cd "$smoke_dir/build"
+    printf 'int sccache_node_%s(void) { return %s; }\n' "$(date +%s%N)" "$((RANDOM+1))" > smoke.c
+    chown "$uid:$gid" smoke.c
+    chmod 0644 smoke.c
+    compile() {
+        runuser -u "$smoke_user" -- env -u SCCACHE_SERVER_PORT -u SCCACHE_ERROR_LOG -u SCCACHE_RECACHE -u SCCACHE_CLIENT_SIDE \
+            SCCACHE_LOG=sccache::native_action=info SCCACHE_SERVER_UDS="$sock" SCCACHE_START_SERVER=0 SCCACHE_NO_AUTO_START_SERVER=1 \
+            bash -c 'umask 022; exec "$@"' _ "$live" /usr/bin/gcc -c smoke.c -o smoke.o
+    }
+    compile 2>"$stage/first.log"
+    [[ $(stat -c '%u:%g:%a' smoke.o) == "$uid:$gid:644" ]]
+    digest=$(sha256sum smoke.o | cut -d ' ' -f1)
+    read -r key source < <(awk -v mode=reuse -v exact_source=1 -f "$here/../native-action-report.awk" "$stage/first.log")
+    [[ "$source" == worker ]]
+    rm smoke.o
+    compile 2>"$stage/second.log"
+    [[ $(stat -c '%u:%g:%a' smoke.o) == "$uid:$gid:644" ]]
+    [[ $(sha256sum smoke.o | cut -d ' ' -f1) == "$digest" ]]
+    [[ $(awk -v mode=reuse -v exact_source=1 -f "$here/../native-action-report.awk" "$stage/second.log") == "$key hit" ]]
+    verify_topology target
+    [[ $(show "$client" MainPID) == "$pid" && $(cat /etc/sccache/update-state/state) == "ready $transaction" ]]
+    printf '%s\n' "$hash" | record "$stage/qualified-binary-sha256"
+    echo "Combined node qualified: distributed miss and byte-identical hit; evidence: $stage"
+)
+
 case "$mode" in
     plan)
         [[ $# == 1 || $# == 2 ]] || usage
@@ -353,6 +395,14 @@ case "$mode" in
         [[ $# == 2 || $# == 3 ]] || usage
         stage=$1
         prepare "${3:-}" "$2"
+        ;;
+    smoke)
+        [[ $# == 3 ]] || usage
+        stage=$1 transaction=$2
+        exec 9>/run/lock/sccache-autoupdate.lock
+        flock -n 9 || fail 'another release transaction owns the update lock'
+        load_stage
+        smoke_topology "$3"
         ;;
     retire|install|rollback|restore-watchdog|verify)
         [[ $# == 2 || ( "$mode" == verify && $# == 3 ) ]] || usage
