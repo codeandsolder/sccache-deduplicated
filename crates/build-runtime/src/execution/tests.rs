@@ -1410,12 +1410,53 @@ exec 3>&-
 /usr/bin/cat stderr >&2
 test "$kind" = exit
 test "$status" = 0
+test -f /out/nested/late.a
+test ! -e /src/late.a
 printf 'post-link\n' >> /out/nested/object
 "#,
     )?;
     let control = BuildPath::new(b"/other".to_vec())?;
     spec.scratch.insert(control.clone());
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
     let inputs = acquire_execution_inputs(&spec, &store)?;
+    let immutable = store.stage(&b"immutable\n"[..])?;
+    let writable = store.stage(&b"writable\n"[..])?;
+    let mut entries = BTreeMap::new();
+    for (name, blob) in [
+        (b"src/late.a".as_slice(), immutable.reference()),
+        (b"out/nested/late.a".as_slice(), writable.reference()),
+    ] {
+        add_parents(&mut entries, name)?;
+        entries.insert(
+            TreePath::new(name.to_vec())?,
+            TreeEntry::File {
+                blob,
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    let late = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries,
+        },
+        vec![immutable, writable],
+    )?;
+    let late_lease = Arc::new(store.lookup_tree(late)?.context("missing late tree")?);
+    let mut extended_inputs = inputs.clone();
+    extended_inputs.push(late_lease);
+    let recipe = TreeRecipe::union(metadata(0o755), [root, late]);
+    let extended_root = ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    };
     let mut count = 0;
     let mut resolve = |request: &LinkRequest,
                        execution: &LinkExecution<'_>,
@@ -1425,14 +1466,14 @@ printf 'post-link\n' >> /out/nested/object
             request.arguments,
             [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
         );
-        execution.run(&CommandSpec {
+        execution.run_extended(&CommandSpec {
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
-            arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
+            arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated /src/late.a /out/nested/late.a > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
             cwd: request.cwd.clone(),
             environment: request.environment.clone(),
             stdin: None,
             umask: 0o022,
-        }, check)
+        }, &extended_root, &extended_inputs, check)
     };
     let execution = execute_with_linker(
         &spec,
@@ -1457,7 +1498,14 @@ printf 'post-link\n' >> /out/nested/object
     execution
         .open_blob(result.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
-    assert_eq!(bytes, b"codegen\npost-link\n");
+    assert_eq!(bytes, b"codegen\nimmutable\nwritable\npost-link\n");
+    let Artifact::GeneratedFiles(generated) = &result.outputs["generated"] else {
+        anyhow::bail!("missing generated files");
+    };
+    assert!(
+        generated.entries.is_empty(),
+        "late input leaked into generated outputs"
+    );
     let (stdout, stderr) = execution.diagnostics();
     for (diagnostic, expected) in [
         (stdout, b"linked".as_slice()),

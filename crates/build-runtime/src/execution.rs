@@ -37,6 +37,7 @@ use crate::{
 };
 
 mod cgroup;
+mod late_inputs;
 mod link_relay;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
@@ -374,6 +375,8 @@ struct PreparedBuild {
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
     _views: BTreeMap<BuildPath, MountedTree>,
+    root: Arc<TreeLease>,
+    writable: BTreeSet<BuildPath>,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -567,9 +570,15 @@ fn mount_input_views(
 fn bind_file_overlays(
     plan: &mut SandboxPlan,
     views: &BTreeMap<BuildPath, MountedTree>,
+    extended: Option<&MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<()> {
     for (point, view) in views {
+        let view = if point.as_bytes() == b"/" {
+            extended.unwrap_or(view)
+        } else {
+            view
+        };
         if let Some(stats) = view.overlay_stats() {
             log::debug!(
                 "native CAS action mount {} reused base with {} block clones and {} bytes copied",
@@ -652,12 +661,23 @@ fn sandbox_plan(
     writable: &BTreeSet<BuildPath>,
     check: &mut Checkpoint<'_>,
 ) -> Result<SandboxPlan> {
+    ensure!(root_point.as_bytes() == b"/", "invalid root mount");
+    sandbox_plan_from_root(views, writable, None, check)
+}
+
+fn sandbox_plan_from_root(
+    views: &BTreeMap<BuildPath, MountedTree>,
+    writable: &BTreeSet<BuildPath>,
+    extended: Option<&MountedTree>,
+    check: &mut Checkpoint<'_>,
+) -> Result<SandboxPlan> {
+    let root_point = &BuildPath::new(b"/".to_vec())?;
     let root = views.get(root_point).context("native root view missing")?;
     let root_writable = writable.contains(root_point);
     let root_source = if root_writable {
         root.writable_path(Path::new(""))?.to_owned()
     } else {
-        root.root().to_owned()
+        extended.unwrap_or(root).root().to_owned()
     };
     let mut plan = SandboxPlan::new(
         &root_source,
@@ -701,7 +721,7 @@ fn sandbox_plan(
             MountAccess::Writable,
         )?;
     }
-    bind_file_overlays(&mut plan, views, check)?;
+    bind_file_overlays(&mut plan, views, extended, check)?;
     Ok(plan)
 }
 
@@ -734,13 +754,14 @@ impl PreparedBuild {
         check()?;
         let root = leases.get(&root_point).context("native root unavailable")?;
         spec.root.verify(root.id())?;
+        let root = Arc::clone(root);
         // Never mount through a symlink or a nonexistent parent in the root.
         for path in spec.mounts.keys().map(BuildPath::as_bytes).chain([
             b"/tmp".as_slice(),
             b"/proc",
             b"/dev",
         ]) {
-            require_directory(root, host_path(&path[1..]))?;
+            require_directory(&root, host_path(&path[1..]))?;
         }
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
@@ -765,6 +786,8 @@ impl PreparedBuild {
             stdin,
             outputs,
             _views: views,
+            root,
+            writable,
         })
     }
 }
@@ -991,7 +1014,9 @@ fn run_child(
 /// Execute the real linker with the compiler's live writable mounts.
 /// The worker, not the compiler or origin, controls the sandbox and deadline.
 pub struct LinkExecution<'a> {
-    plan: &'a SandboxPlan,
+    build: &'a PreparedBuild,
+    store: &'a NativeStore,
+    late: std::cell::RefCell<late_inputs::LateInputs>,
     policy: &'a ExecutionPolicy,
     deadline: Instant,
     diagnostic_limit: u64,
@@ -1001,7 +1026,7 @@ impl LinkExecution<'_> {
     /// The original execution plan, including live private writable mounts.
     #[must_use]
     pub const fn plan(&self) -> &SandboxPlan {
-        self.plan
+        &self.build.plan
     }
 
     /// Run a resolved linker in the original prepared namespace. The
@@ -1014,13 +1039,61 @@ impl LinkExecution<'_> {
         command: &crate::CommandSpec,
         check: &mut Checkpoint<'_>,
     ) -> Result<LinkReply> {
+        self.run_in_plan(&self.build.plan, command, check)
+    }
+
+    /// Run with an append-only extension of the original immutable CAS root.
+    /// All input leases must already be authorized and pinned by the caller.
+    /// # Errors
+    /// Invalid or conflicting input closure, sandbox or execution failure.
+    pub fn run_extended(
+        &self,
+        command: &crate::CommandSpec,
+        root: &crate::ExecutionRoot,
+        inputs: &[Arc<TreeLease>],
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        let inputs = inputs
+            .iter()
+            .map(|lease| (lease.id(), Arc::clone(lease)))
+            .collect();
+        let lease = self.store.resident_recipe(root, &inputs, check)?;
+        let protected = self
+            .build
+            .writable
+            .iter()
+            .chain(
+                self.build
+                    ._views
+                    .keys()
+                    .filter(|path| path.as_bytes() != b"/"),
+            )
+            .map(|path| host_path(&path.as_bytes()[1..]).to_owned())
+            .chain([PathBuf::from("proc"), PathBuf::from("dev")])
+            .collect::<Vec<_>>();
+        self.late
+            .borrow_mut()
+            .extend(self.build, Arc::clone(&lease), check)?;
+        let view =
+            self.store
+                .mount_tree_protected(lease, &self.policy.scratch, &protected, check)?;
+        let plan = self.build.extended_plan(&view, check)?;
+        self.run_in_plan(&plan, command, check)
+    }
+
+    fn run_in_plan(
+        &self,
+        plan: &SandboxPlan,
+        command: &crate::CommandSpec,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
         ensure!(
             command.stdin.is_none(),
             "linker continuation stdin is not supported"
         );
         let invocation = SandboxInvocation::from_spec(command)?;
         let mut result = run_child(
-            self.plan,
+            plan,
             Stdio::null(),
             &invocation,
             self.policy,
@@ -1067,8 +1140,13 @@ pub struct LiveLinker<'a> {
     pub resolve: &'a mut LinkResolver<'a>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live execution retains its verified CAS store"
+)]
 fn run_live_child(
     build: &PreparedBuild,
+    store: &NativeStore,
     stdin: Stdio,
     invocation: &SandboxInvocation,
     policy: &ExecutionPolicy,
@@ -1084,7 +1162,9 @@ fn run_live_child(
         link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
     let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
     let context = LinkExecution {
-        plan: &build.plan,
+        build,
+        store,
+        late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
         policy,
         deadline,
         diagnostic_limit: linker.metadata_limit,
@@ -1095,7 +1175,9 @@ fn run_live_child(
     let status = execution
         .child
         .wait_with(deadline, check, Some(&mut relay), &mut resolve)?;
-    execution.finish(status, check)
+    let result = execution.finish(status, check)?;
+    context.late.into_inner().finish(check)?;
+    Ok(result)
 }
 
 /// Execute one immutable declared build on a worker.
@@ -1224,6 +1306,7 @@ fn execute_inner(
     } = match linker {
         Some(linker) => run_live_child(
             &build,
+            store,
             stdin,
             &invocation,
             policy,
