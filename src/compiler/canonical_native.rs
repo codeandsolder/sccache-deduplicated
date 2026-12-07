@@ -26,7 +26,6 @@ pub(super) struct NativeSourcePaths {
     // GCC and Clang resolve overlapping maps in favor of the most specific
     // prefix when the longer maps are supplied last.
     maps: Vec<PrefixMap>,
-    preserve_preprocessed_identity: bool,
     debug_only: bool,
 }
 
@@ -74,21 +73,6 @@ impl NativeSourcePaths {
         let mut paths = Self {
             maps: Vec::new(),
             debug_only: false,
-            // Clang's integrated assembler can embed a checksum of the
-            // temporary preprocessed assembly file (including its original
-            // line markers) in DWARF 5. Remapping that filename alone does not
-            // normalize the checksum. Keep the real stream identity whenever
-            // debug output can observe it, without disabling caching.
-            preserve_preprocessed_identity: kind == CCompilerKind::Clang
-                && args.language == Language::AssemblerToPreprocess
-                && args.common_args.iter().chain(&args.arch_args).any(|arg| {
-                    let bytes = arg.as_encoded_bytes();
-                    bytes.split(|&b| b == b',').any(|part| {
-                        (part.starts_with(b"-g") && part != b"-gcc-toolchain")
-                            || part.starts_with(b"--gdwarf")
-                            || part.starts_with(b"-debug-info-kind=")
-                    })
-                }),
         };
         // Per-package OUT_DIR is the most specific stable identity, including
         // generated sources copied there by a build script. It deliberately
@@ -145,14 +129,13 @@ impl NativeSourcePaths {
         }
         if !cfg!(target_os = "linux")
             || !supports_file_prefix_map(kind, version)
-            || !ordinary_source_replay(args)
+            || !ordinary_source_coordinates(args)
             || args.profile_generate
         {
             return None;
         }
         let mut paths = Self {
             maps: Vec::new(),
-            preserve_preprocessed_identity: false,
             debug_only: true,
         };
         let mut roots = Vec::new();
@@ -180,9 +163,12 @@ impl NativeSourcePaths {
             paths.add(root, &format!("/__sccache/native/source/{index}"));
         }
         let input = cwd.join(&args.input);
-        // Prefer a workspace coordinate to a per-file directory: same
-        // basenames in distinct project subdirectories remain distinct.
-        if !paths.covers(&input)
+        // Relative operands already describe their source geometry in the
+        // caller's cwd. An enclosing Git repository (which might merely
+        // contain build leases) is not part of that identity. Absolute
+        // sources still benefit from a workspace-wide coordinate.
+        if args.input.is_absolute()
+            && !paths.covers(&input)
             && let Some(root) = input.parent().and_then(workspace_root)
         {
             paths.add(root, "/__sccache/native/workspace");
@@ -469,17 +455,10 @@ impl NativeSourcePaths {
         // compiler options can observe a physical prefix too. When one is
         // still present after normalizing genuine linemarkers, retain the
         // mapping's physical identity; never mistake a literal for a filename.
-        // Explicit assembler file directives may also encode a path with
-        // escapes, and command-line recording can record the map flags.
+        // Explicit assembler file directives may also encode escaped paths.
         digest.audit_field("sccache.key.physical_maps");
         let physical_options_observable =
-            assembly_observes_coordinates(args.language, preprocessed)
-                || args.common_args.iter().any(|arg| {
-                    let bytes = arg.as_encoded_bytes();
-                    bytes.starts_with(b"-frecord-gcc-switches")
-                        || bytes.starts_with(b"-grecord-command-line")
-                        || bytes.starts_with(b"-frecord-command-line")
-                });
+            assembly_observes_coordinates(args.language, preprocessed);
         for map in &self.maps {
             if physical_options_observable
                 || memchr::memmem::find(preprocessed, map.physical.as_bytes()).is_some()
@@ -546,15 +525,19 @@ fn workspace_root(directory: &Path) -> Option<&Path> {
     })
 }
 
-const fn ordinary_source_replay(args: &ParsedArguments) -> bool {
+const fn ordinary_source_coordinates(args: &ParsedArguments) -> bool {
     matches!(
         args.language,
-        Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+        Language::C
+            | Language::Cxx
+            | Language::ObjectiveC
+            | Language::ObjectiveCxx
+            | Language::AssemblerToPreprocess
     )
 }
 
-/// Preserve invocation recording, explicit coordinate policy, and arbitrary
-/// extension behavior; these can observe literal driver arguments.
+/// Arbitrary extensions and explicit path-resolution policy may consume raw
+/// driver arguments. Recording and diagnostic output do not prevent lowering.
 pub(super) fn observes_invocation(args: &ParsedArguments) -> bool {
     args.common_args
         .iter()
@@ -577,26 +560,18 @@ pub(super) fn observes_invocation(args: &ParsedArguments) -> bool {
                 })
                 || b.starts_with(b"@")
                 || [
-                    b"-frecord-gcc-switches".as_slice(),
-                    b"-frecord-command-line",
-                    b"-grecord-command-line",
-                    b"-fcanon-prefix-map",
-                    b"-fdiagnostics-absolute-paths",
+                    b"-fcanon-prefix-map".as_slice(),
                     b"-fplugin",
                     b"-fpass-plugin",
                     b"-load-pass-plugin",
                     b"-plugin-opt",
                     b"--plugin-opt",
-                    b"-fdebug-cpp",
-                    b"-grecord-gcc-switches",
                     b"-load",
                     b"-add-plugin",
                     b"-plugin",
                     b"-wrapper",
                     b"-specs",
                     b"--specs",
-                    b"-v",
-                    b"--verbose",
                 ]
                 .iter()
                 .any(|prefix| {
@@ -675,7 +650,8 @@ pub(super) fn assembly_observes_coordinates(language: Language, bytes: &[u8]) ->
 
 /// A regular, independent object may be produced at the sandbox's stable
 /// destination. Preserve physical names for linked outputs, output-derived
-/// profiling, recorded invocations and arbitrary compiler extensions.
+/// profiling and arbitrary compiler extensions. Recorded invocations use
+/// the same stable output destination as the actual worker command.
 pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
     args.outputs
         .get("obj")
@@ -691,10 +667,7 @@ pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
         && !args.common_args.iter().any(|arg| {
             let bytes = arg.as_encoded_bytes();
             [
-                b"-frecord-gcc-switches".as_slice(),
-                b"-grecord-command-line",
-                b"-frecord-command-line",
-                b"-fplugin",
+                b"-fplugin".as_slice(),
                 b"-fpass-plugin",
                 b"-load",
                 b"-add-plugin",
@@ -702,8 +675,12 @@ pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
                 b"-wrapper",
                 b"-specs",
                 b"--specs",
-                b"-fprofile",
-                b"-fauto-profile",
+                b"-fprofile-use",
+                b"-fprofile-generate",
+                b"-fprofile-arcs",
+                b"-fprofile-instr-generate",
+                b"-fprofile-note",
+                b"-fbranch-probabilities",
                 b"-aux-info",
             ]
             .iter()
@@ -843,7 +820,6 @@ pub(super) struct PreprocessedAnalysis<'a> {
 
 impl<'a> PreprocessedAnalysis<'a> {
     pub(super) fn new(bytes: &'a [u8], maps: Option<&NativeSourcePaths>, relative: bool) -> Self {
-        let maps = maps.filter(|paths| !paths.preserve_preprocessed_identity);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let mut relative_parents = 0;
         let key_bytes = if maps.is_some() || relative {
@@ -1053,7 +1029,6 @@ mod tests {
     #[test]
     fn markers_are_not_source_literals_or_comments() {
         let paths = NativeSourcePaths {
-            preserve_preprocessed_identity: false,
             debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/physical".into(),
@@ -1130,7 +1105,6 @@ char ch = 'a';
     #[test]
     fn combined_source_analysis_preserves_original_marker_coordinates() {
         let paths = NativeSourcePaths {
-            preserve_preprocessed_identity: false,
             debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
@@ -1169,14 +1143,6 @@ const char *raw = u8R"raw(
 # 4 "../../include/header.h" 1
 # 8 "/stable/last.h""#;
         assert_eq!(combined.key_bytes.as_ref(), expected);
-        let preserved = NativeSourcePaths {
-            preserve_preprocessed_identity: true,
-            ..paths
-        };
-        let analysis = PreprocessedAnalysis::new(input, Some(&preserved), true);
-        assert_eq!(analysis.relative_parents, 2);
-        assert!(matches!(analysis.key_bytes, Cow::Borrowed(_)));
-        assert_eq!(analysis.key_bytes.as_ref(), input);
     }
 
     #[cfg(feature = "dist-client")]
@@ -1186,7 +1152,6 @@ const char *raw = u8R"raw(
         use std::{hint::black_box, time::Instant};
 
         let paths = NativeSourcePaths {
-            preserve_preprocessed_identity: false,
             debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
@@ -1331,7 +1296,6 @@ const char *raw = u8R"raw(
     #[test]
     fn single_object_delivery_path_does_not_partition_result() {
         let paths = NativeSourcePaths {
-            preserve_preprocessed_identity: false,
             debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/lease".into(),

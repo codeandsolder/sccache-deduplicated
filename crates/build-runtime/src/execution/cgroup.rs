@@ -31,6 +31,27 @@ fn current_group() -> Result<PathBuf> {
     Ok(Path::new("/sys/fs/cgroup").join(relative))
 }
 
+// Linux exposes I/O cost-model and BFQ weights as separate controller
+// interfaces. Apply the requested relative weight to each available
+// policy; neither an absent interface nor kernel rejection may silently
+// turn a requested I/O policy into CPU-only operation.
+fn set_io_weights(directory: &Path, weight: u16) -> Result<()> {
+    let mut configured = false;
+    for name in ["io.weight", "io.bfq.weight"] {
+        let path = directory.join(name);
+        if path.try_exists()? {
+            fs::write(&path, format!("default {weight}"))
+                .with_context(|| format!("set compiler cgroup {name} to {weight}"))?;
+            configured = true;
+        }
+    }
+    ensure!(
+        configured,
+        "kernel has no I/O weight interface; configure CPU-only compiler cgroup"
+    );
+    Ok(())
+}
+
 /// An owned handle to the compiler leaf in the node's delegated cgroup.
 /// Its open directory pins the exact cgroup generation, not a mutable path.
 pub struct CompilerCgroup {
@@ -38,15 +59,16 @@ pub struct CompilerCgroup {
 }
 
 impl CompilerCgroup {
-    /// Prepare a CPU/I/O-weighted sibling of the daemon subgroup. The service
-    /// manager must delegate both controllers and launch the daemon in
-    /// `sccache-daemon` (systemd `DelegateSubgroup`).
+    /// Prepare a CPU-weighted sibling of the daemon subgroup, with optional
+    /// I/O weighting. The service manager must delegate the requested
+    /// controllers and launch the daemon in `sccache-daemon`.
     /// # Errors
     /// Invalid weights, missing delegation, occupied compiler group or kernel
     /// rejection of a controller or its configured weights.
-    pub fn prepare(cpu_weight: u16, io_weight: u16) -> Result<Self> {
+    pub fn prepare(cpu_weight: u16, io_weight: Option<u16>) -> Result<Self> {
         ensure!(
-            (1..=10_000).contains(&cpu_weight) && (1..=10_000).contains(&io_weight),
+            (1..=10_000).contains(&cpu_weight)
+                && io_weight.is_none_or(|weight| (1..=10_000).contains(&weight)),
             "compiler cgroup weights must be in 1..=10000"
         );
         let daemon = current_group()?;
@@ -70,13 +92,21 @@ impl CompilerCgroup {
             "delegated cgroup parent must not contain processes"
         );
         let controllers = fs::read_to_string(parent.join("cgroup.controllers"))?;
+        let delegated = |name| controllers.split_whitespace().any(|entry| entry == name);
         ensure!(
-            ["cpu", "io"]
-                .iter()
-                .all(|name| controllers.split_whitespace().any(|entry| entry == *name)),
-            "compiler cgroup requires delegated cpu and io controllers"
+            delegated("cpu"),
+            "compiler cgroup requires delegated CPU controller"
         );
-        fs::write(parent.join("cgroup.subtree_control"), "+cpu +io")
+        ensure!(
+            io_weight.is_none() || delegated("io"),
+            "compiler I/O weight requires delegated I/O controller"
+        );
+        let enable = if io_weight.is_some() {
+            "+cpu +io"
+        } else {
+            "+cpu"
+        };
+        fs::write(parent.join("cgroup.subtree_control"), enable)
             .context("enable delegated compiler controllers")?;
         let compiler = parent.join(COMPILER_GROUP);
         match fs::create_dir(&compiler) {
@@ -93,8 +123,9 @@ impl CompilerCgroup {
         );
         fs::write(compiler.join("cpu.weight"), cpu_weight.to_string())
             .context("set compiler cgroup CPU weight")?;
-        fs::write(compiler.join("io.weight"), format!("default {io_weight}"))
-            .context("set compiler cgroup I/O weight")?;
+        if let Some(weight) = io_weight {
+            set_io_weights(&compiler, weight)?;
+        }
         let directory = open(
             &compiler,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -140,14 +171,29 @@ mod tests {
 
     const TEST: &str =
         "execution::cgroup::tests::delegated_compiler_cgroup_preserves_daemon_membership";
+    const CPU_TEST: &str =
+        "execution::cgroup::tests::delegated_cpu_only_cgroup_preserves_daemon_membership";
 
     #[test]
     #[ignore = "requires systemd delegated cpu/io controllers; release qualification"]
     fn delegated_compiler_cgroup_preserves_daemon_membership() -> Result<()> {
+        verify_delegated_domain(TEST, Some(23))
+    }
+
+    #[test]
+    #[ignore = "requires systemd delegated CPU controller; release qualification"]
+    fn delegated_cpu_only_cgroup_preserves_daemon_membership() -> Result<()> {
+        verify_delegated_domain(CPU_TEST, None)
+    }
+
+    fn verify_delegated_domain(test: &str, io: Option<u16>) -> Result<()> {
         let daemon = current_group()?;
         if daemon.file_name().is_none_or(|name| name != DAEMON_GROUP) {
-            // Run this same archived test in a real, temporary service. No
-            // cgroup mocks or mutation of the ordinary test runner's group.
+            let delegate = if io.is_some() {
+                "--property=Delegate=cpu io"
+            } else {
+                "--property=Delegate=cpu"
+            };
             let output = Command::new("sudo")
                 .args([
                     "-n",
@@ -156,12 +202,12 @@ mod tests {
                     "--wait",
                     "--collect",
                     "--pipe",
-                    "--property=Delegate=cpu io",
+                    delegate,
                     "--property=DelegateSubgroup=sccache-daemon",
                     "--property=RuntimeMaxSec=30",
                 ])
                 .arg(std::env::current_exe()?)
-                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .args(["--exact", test, "--ignored", "--nocapture"])
                 .output()?;
             ensure!(
                 output.status.success()
@@ -177,16 +223,41 @@ mod tests {
             .parent()
             .context("missing parent")?
             .join(COMPILER_GROUP);
-        let cgroup = CompilerCgroup::prepare(37, 23)?;
+        let cgroup = match CompilerCgroup::prepare(37, io) {
+            Ok(group) => group,
+            Err(error)
+                if io.is_some()
+                    && compiler.is_dir()
+                    && !compiler.join("io.weight").exists()
+                    && !compiler.join("io.bfq.weight").exists() =>
+            {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("kernel has no I/O weight interface")
+                );
+                // Explicit unsupported I/O configuration must fail. A CPU-only
+                // request still admits a child in the same real domain.
+                CompilerCgroup::prepare(37, None)?
+            }
+            Err(error) => return Err(error),
+        };
         assert_eq!(
             fs::read_to_string(compiler.join("cpu.weight"))?.trim(),
             "37"
         );
-        assert!(
-            fs::read_to_string(compiler.join("io.weight"))?
-                .lines()
-                .any(|line| line == "default 23")
-        );
+        if let Some(weight) = io {
+            for name in ["io.weight", "io.bfq.weight"] {
+                let path = compiler.join(name);
+                if path.exists() {
+                    assert!(
+                        fs::read_to_string(path)?
+                            .lines()
+                            .any(|line| line == format!("default {weight}"))
+                    );
+                }
+            }
+        }
         let mut command = Command::new("/bin/cat");
         command.stdin(Stdio::piped()).stdout(Stdio::null());
         cgroup.attach(&mut command)?;
@@ -202,6 +273,26 @@ mod tests {
         );
         assert_eq!(current_group()?, daemon);
         println!("CGROUP_PLACEMENT_VERIFIED");
+        Ok(())
+    }
+
+    #[test]
+    fn requested_io_weight_updates_available_kernel_interfaces() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert!(set_io_weights(directory.path(), 23).is_err());
+        let bfq = directory.path().join("io.bfq.weight");
+        fs::write(&bfq, "default 100")?;
+        set_io_weights(directory.path(), 23)?;
+        assert_eq!(fs::read_to_string(&bfq)?, "default 23");
+        assert!(!directory.path().join("io.weight").exists());
+        let generic = directory.path().join("io.weight");
+        fs::write(&generic, "default 100")?;
+        set_io_weights(directory.path(), 41)?;
+        assert_eq!(fs::read_to_string(&bfq)?, "default 41");
+        assert_eq!(fs::read_to_string(&generic)?, "default 41");
+        fs::remove_file(bfq)?;
+        set_io_weights(directory.path(), 29)?;
+        assert_eq!(fs::read_to_string(generic)?, "default 29");
         Ok(())
     }
 }

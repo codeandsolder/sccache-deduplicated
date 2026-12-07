@@ -764,6 +764,30 @@ impl PreparedTree {
         })
     }
 
+    /// Rebind every inode's modification time to the same explicit value.
+    /// Preserve permissions, hardlinks, symlinks, and verified content sources.
+    /// The new manifest controls actual worker materialization, not just identity.
+    /// # Errors
+    /// Returns an error if the requested timestamp is invalid.
+    pub fn with_timestamp(mut self, modified: TreeTimestamp) -> Result<Self> {
+        let manifest = Arc::make_mut(&mut self.manifest);
+        manifest.root.modified = modified;
+        for entry in manifest.entries.values_mut() {
+            match entry {
+                TreeEntry::Directory(metadata) | TreeEntry::File { metadata, .. } => {
+                    metadata.modified = modified;
+                }
+                TreeEntry::Symlink {
+                    modified: timestamp,
+                    ..
+                } => *timestamp = modified,
+                TreeEntry::Hardlink(_) => {}
+            }
+        }
+        self.id = manifest.id()?;
+        Ok(self)
+    }
+
     /// Prepare an existing manifest using only an explicitly leased source.
     /// # Errors
     /// Returns an error for invalid topology or inconsistent content.

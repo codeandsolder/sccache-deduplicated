@@ -39,9 +39,6 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
-    /// Reject a semantic result containing path-dependent compiler messages
-    /// before transferring or installing any part of it.
-    pub exact_diagnostics: bool,
 }
 
 // Exact test reuse is deliberately separate from ordinary compiler cache
@@ -86,35 +83,6 @@ impl<'a> ActionSelection<'a> {
 
 use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
 use crate::{latency_trace::TraceContext, protocol::NativeBuildSource};
-
-/// A semantic cache receipt cannot authorize delivery of physical diagnostics.
-/// The compiler planner retries using the exact execution identity instead.
-#[derive(Debug)]
-pub struct PhysicalDiagnosticsRequired;
-
-impl std::fmt::Display for PhysicalDiagnosticsRequired {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("semantic cache hit requires physical diagnostic identity")
-    }
-}
-
-impl std::error::Error for PhysicalDiagnosticsRequired {}
-
-pub(super) fn requires_physical_diagnostics(
-    spec: &ExecutionSpec,
-    policy: &NativeBuildPolicy,
-    source: NativeBuildSource,
-    manifest: &ResultManifest,
-) -> bool {
-    policy.exact_diagnostics
-        && source == NativeBuildSource::Hit
-        && spec.compiler_result.is_some()
-        && manifest
-            .stdout
-            .into_iter()
-            .chain(manifest.stderr)
-            .any(|blob| blob.size != 0)
-}
 
 /// Native compiler response after all declared results have been delivered.
 pub struct NativeBuildResult {
@@ -173,13 +141,14 @@ impl Read for InputBlob {
     }
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) enum NativeProgress {
     Phase(Phase),
     WaitForProducer(Option<TraceContext>),
     Assigned {
         job: u64,
         worker: crate::build_runtime::PeerId,
+        worker_name: Option<String>,
     },
 }
 
@@ -188,8 +157,12 @@ impl NativeProgress {
         match self {
             Self::Phase(phase) => activity::phase(phase),
             Self::WaitForProducer(producer) => activity::wait_for_producer(producer),
-            Self::Assigned { job, worker } => {
-                activity::job(job, worker.to_string());
+            Self::Assigned {
+                job,
+                worker,
+                worker_name,
+            } => {
+                activity::job(job, worker, worker_name);
                 activity::phase(Phase::StageInputs);
             }
         }
@@ -829,9 +802,6 @@ impl NativeCacheClient {
                     source,
                     manifest,
                 } => {
-                    if requires_physical_diagnostics(spec, policy, source, &manifest) {
-                        return Err(PhysicalDiagnosticsRequired.into());
-                    }
                     inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
                     let renewal = delivery.renewal(policy.renewal_interval)?;
                     let (prepared, declared) = prepare_result(
@@ -1146,6 +1116,7 @@ impl NativeCacheClient {
         inputs.progress(NativeProgress::Assigned {
             job: allocation.job,
             worker: allocation.peer,
+            worker_name: allocation.worker_name.clone(),
         })?;
         let source = NativeBuildSource::Worker(allocation.peer);
         spec.validate()?;

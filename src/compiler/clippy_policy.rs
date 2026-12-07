@@ -84,12 +84,12 @@ impl ClippyPolicy {
         // regular files. Clippy canonicalizes the selected filename itself;
         // preserve the physical namespace for symlinked policies.
         if self.physical_names {
-            return paths.physical_workspace_input(&self.start)
+            return paths.literal_input_is_visible(&self.start)
                 && self
                     .files
                     .iter()
                     .chain(&self.directories)
-                    .all(|path| paths.physical_workspace_input(path));
+                    .all(|path| paths.literal_input_is_visible(path));
         }
         paths.root_is_known(&self.start)
             && self.selected_directory.as_ref().is_none_or(|directory| {

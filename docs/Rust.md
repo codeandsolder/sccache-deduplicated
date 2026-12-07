@@ -20,6 +20,15 @@ For path patches reached through immutable packages, preflight validates
 required and declared edges without guessing the immutable parents' feature
 requests; the active graph resolves those requests after source acquisition.
 
+## Compiler identity in telemetry
+
+Rust compile and key-component traces report the compiler version, release,
+commit, LLVM version, compiler host and effective target as readable
+attributes. Key-component spans additionally describe the selected compiler
+executable and library basenames with their exact content digests. These
+attributes do not enter the cache key; content-based fingerprints still
+distinguish different compiler implementations and dependencies.
+
 ## Inputs and result identity
 
 - The compiler's dependency information declares selected source and binary

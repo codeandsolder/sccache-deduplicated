@@ -58,8 +58,8 @@ impl Window {
 
 // Retry delivery preserves all of these fields byte-for-byte. Deduplicate
 // before limits, sorting or aggregates so transport retries cannot bias p99.
-const ROOT_FIELDS: &str = r#"trace_id,span_id,duration,start_time_unix_nano,"resource_attr:host.name","resource_attr:service.version","span_attr:sccache.compiler","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.action_key""#;
-const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.action_key""#;
+const ROOT_FIELDS: &str = r#"trace_id,span_id,duration,start_time_unix_nano,"resource_attr:host.name","resource_attr:service.version","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key""#;
+const SPAN_FIELDS: &str = r#"trace_id,span_id,parent_span_id,name,start_time_unix_nano,duration,status_code,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version","span_attr:sccache.producer_trace_id","span_attr:sccache.span_kind","span_attr:sccache.omitted_intervals","span_attr:sccache.compiler","span_attr:sccache.compiler.version","span_attr:sccache.compiler.host","span_attr:sccache.compiler.target","span_attr:sccache.output","span_attr:sccache.outcome","span_attr:sccache.worker","span_attr:sccache.worker_id","span_attr:sccache.action_key""#;
 const AGGREGATE_FIELDS: &str = r#"trace_id,span_id,name,duration,"resource_attr:service.name","resource_attr:host.name","resource_attr:service.version""#;
 
 #[derive(Clone)]
@@ -300,6 +300,12 @@ fn search_filter(search: &TraceSearch) -> Result<String> {
         ("resource_attr:host.name", &search.host),
         ("resource_attr:service.version", &search.revision),
         ("span_attr:sccache.compiler", &search.compiler),
+        (
+            "span_attr:sccache.compiler.version",
+            &search.compiler_version,
+        ),
+        ("span_attr:sccache.compiler.target", &search.compiler_target),
+        ("span_attr:sccache.worker", &search.worker),
         ("span_attr:sccache.output", &search.output),
         ("span_attr:sccache.outcome", &search.outcome),
     ] {
@@ -342,9 +348,13 @@ fn summary(mut row: Row) -> Result<TraceSummary> {
         host: take(&mut row, "resource_attr:host.name"),
         revision: take(&mut row, "resource_attr:service.version"),
         compiler: take(&mut row, "span_attr:sccache.compiler"),
+        compiler_version: take(&mut row, "span_attr:sccache.compiler.version"),
+        compiler_host: take(&mut row, "span_attr:sccache.compiler.host"),
+        compiler_target: take(&mut row, "span_attr:sccache.compiler.target"),
         output: take(&mut row, "span_attr:sccache.output"),
         outcome: take(&mut row, "span_attr:sccache.outcome"),
         worker: take(&mut row, "span_attr:sccache.worker"),
+        worker_id: take(&mut row, "span_attr:sccache.worker_id"),
         action: take(&mut row, "span_attr:sccache.action_key"),
     })
 }

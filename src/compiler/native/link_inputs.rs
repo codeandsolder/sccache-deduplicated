@@ -550,27 +550,92 @@ impl LinkInputs {
         &self,
         capture: &super::link_capture::CapturedInvocation,
         stdin: Option<&[u8]>,
-    ) -> Result<DirectDriverPlan> {
+    ) -> Result<(DirectDriverPlan, Vec<OsString>)> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
+        let preserve_search = self.preserve_direct_search(&driver, capture)?;
+        let relocate = stdin.is_none() && !preserve_search;
+        if relocate
+            && driver.native_elf_linker
+            && driver.compilation.tools.is_empty()
+            && driver.compilation.generated.is_empty()
+            && driver.compilation.inputs.is_empty()
+            && let Ok(arguments) =
+                relocation::relative_driver_arguments(&capture.arguments, &capture.cwd)
+            && arguments != capture.arguments
+        {
+            let candidate = super::link_capture::CapturedInvocation {
+                arguments,
+                ..capture.clone()
+            };
+            match self.try_relative_direct(&driver, capture, &candidate) {
+                Ok(Some(plan)) => return Ok((plan, candidate.arguments)),
+                Ok(None) => {}
+                Err(error) => debug!("relative link candidate rejected: {error:#}"),
+            }
+        }
+        let plan = self.prepare_mappings(
+            driver,
+            capture,
+            &BTreeSet::new(),
+            preserve_search,
+            relocate,
+            ProjectionRequest::default(),
+        )?;
+        Ok((plan, capture.arguments.clone()))
+    }
+
+    fn preserve_direct_search(
+        &self,
+        driver: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Result<bool> {
         let compiler = self.compiler.canonicalize()?;
-        // A non-compiling dry run normally executes only the driver. If
-        // another image is selected, the wrapper is arbitrary code and
-        // its original environment and namespace are part of the action.
-        let preserve_search =
+        Ok(
             super::super::c_driver_environment::opaque_driver_extension(&capture.arguments)
                 || driver
                     .discovery
                     .executed_files
                     .iter()
-                    .any(|path| path.canonicalize().map_or(true, |path| path != compiler));
-        self.prepare_mappings(
-            driver,
-            capture,
-            &BTreeSet::new(),
-            preserve_search,
-            stdin.is_none() && !preserve_search,
-            ProjectionRequest::default(),
+                    .any(|path| path.canonicalize().map_or(true, |path| path != compiler)),
         )
+    }
+
+    fn try_relative_direct(
+        &self,
+        original: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        candidate: &super::link_capture::CapturedInvocation,
+    ) -> Result<Option<DirectDriverPlan>> {
+        // Re-run the actual driver only for an invocation whose typed paths
+        // change. Require the exact same linker command and selected graph.
+        // If any literal dependency prevents relocation, keep the original
+        // command, not the rewritten spelling in a physical execution root.
+        let candidate_driver = driver::DriverPlan::discover_direct(self, candidate, None)?;
+        if self.preserve_direct_search(&candidate_driver, candidate)?
+            || !relocation::equivalent_driver_arguments(original, &candidate_driver, &capture.cwd)?
+        {
+            return Ok(None);
+        }
+        let original_closure =
+            self.discover_link_closure(original, capture, original.search.clone(), &|_| false)?;
+        let candidate_closure = self.discover_link_closure(
+            &candidate_driver,
+            candidate,
+            candidate_driver.search.clone(),
+            &|_| false,
+        )?;
+        if !original_closure.same_selection(&candidate_closure) {
+            return Ok(None);
+        }
+        let plan = self.prepare_mappings(
+            candidate_driver,
+            candidate,
+            &BTreeSet::new(),
+            false,
+            true,
+            ProjectionRequest::default(),
+        )?;
+        Ok(plan.relative_root.is_some().then_some(plan))
     }
 
     /// Identify native archive consumers by observed inode identity rather

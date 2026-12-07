@@ -623,6 +623,7 @@ pub struct TreeRead {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerAllocation {
     pub peer: crate::PeerId,
+    pub worker_name: Option<String>,
     pub routes: sccache_peer_identity::RouteSet,
     pub job: u64,
     pub auth: String,
@@ -632,6 +633,7 @@ impl std::fmt::Debug for WorkerAllocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkerAllocation")
             .field("peer", &self.peer)
+            .field("worker_name", &self.worker_name)
             .field("routes", &self.routes)
             .field("job", &self.job)
             .finish_non_exhaustive()

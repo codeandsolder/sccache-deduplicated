@@ -401,7 +401,7 @@ mod target {
                         None,
                     );
                     return super::super::preparation::blocking(pool, move || {
-                        memo.run_sync(invocation)
+                        memo.run_sync(&invocation)
                     })
                     .await?;
                 }
