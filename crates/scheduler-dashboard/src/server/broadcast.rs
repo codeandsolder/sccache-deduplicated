@@ -114,24 +114,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_is_shared_per_revision_and_invalidated_on_publish() -> Result<()> {
-        let feed = Feed::new(1_u64, 4);
+    fn subscribers_receive_current_reset_and_reuse_serialization_until_publish() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ObservedValue {
+            value: u64,
+            serializations: Arc<AtomicUsize>,
+        }
+        impl Serialize for ObservedValue {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                self.serializations.fetch_add(1, Ordering::Relaxed);
+                serializer.serialize_u64(self.value)
+            }
+        }
+        let serializations = Arc::new(AtomicUsize::new(0));
+        let feed = Feed::new(
+            ObservedValue {
+                value: 1,
+                serializations: Arc::clone(&serializations),
+            },
+            4,
+        );
         assert!(!feed.has_subscribers());
         let (first, receiver) = feed.subscribe()?;
+        assert_eq!(&*first, r#"{"Reset":1}"#);
         assert!(feed.has_subscribers());
         drop(receiver);
         assert!(!feed.has_subscribers());
-        let (second, _) = feed.subscribe()?;
-        assert!(Arc::ptr_eq(&first, &second));
+        let (second, mut receiver) = feed.subscribe()?;
+        assert_eq!(first, second);
         feed.publish(|_| Ok(None))?;
-        assert!(Arc::ptr_eq(&first, &feed.subscribe()?.0));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(first, feed.subscribe()?.0);
+        assert_eq!(serializations.load(Ordering::Relaxed), 1);
         feed.publish(|value| {
-            *value = 2;
+            value.value = 2;
             Ok(Some("patch".into()))
         })?;
+        assert_eq!(&*receiver.try_recv()?, "patch");
         let (third, _) = feed.subscribe()?;
         assert_eq!(&*third, r#"{"Reset":2}"#);
-        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(&*first, r#"{"Reset":1}"#);
+        assert_eq!(serializations.load(Ordering::Relaxed), 2);
         Ok(())
     }
 }

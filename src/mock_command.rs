@@ -685,7 +685,6 @@ mod test {
             .env("variable-sentinel", "value-sentinel");
         let diagnostic = format!("{command:?}");
         assert!(!diagnostic.contains("sentinel"));
-        assert!(diagnostic.contains("argument_count: 1"));
         let error = command
             .spawn()
             .await
@@ -762,25 +761,30 @@ mod test {
     }
 
     #[test]
-    fn test_mock_command_output() {
+    fn mock_command_returns_configured_output_and_calls_observer() {
         let client = Client::new_num(1);
         let mut creator = MockCommandCreator::new(&client);
         creator.next_command_spawns(Ok(MockChild::new(exit_status(0), "hello", "error")));
+        creator.next_command_calls(|args| {
+            assert_eq!(args, [OsString::from("marker")]);
+            Ok(MockChild::new(exit_status(1), "different", "failure"))
+        });
         let output = spawn_output_command(&mut creator, "foo").unwrap();
         assert_eq!(0, output.status.code().unwrap());
         assert_eq!(b"hello".to_vec(), output.stdout);
         assert_eq!(b"error".to_vec(), output.stderr);
-    }
-
-    #[test]
-    fn test_mock_command_calls() {
-        let client = Client::new_num(1);
-        let mut creator = MockCommandCreator::new(&client);
-        creator.next_command_calls(|_| Ok(MockChild::new(exit_status(0), "hello", "error")));
-        let output = spawn_output_command(&mut creator, "foo").unwrap();
-        assert_eq!(0, output.status.code().unwrap());
-        assert_eq!(b"hello".to_vec(), output.stdout);
-        assert_eq!(b"error".to_vec(), output.stderr);
+        let output = creator
+            .new_command("foo")
+            .arg("marker")
+            .spawn()
+            .wait()
+            .unwrap()
+            .wait_with_output()
+            .wait()
+            .unwrap();
+        assert_eq!(exit_status(1), output.status);
+        assert_eq!(b"different".to_vec(), output.stdout);
+        assert_eq!(b"failure".to_vec(), output.stderr);
     }
 
     #[test]

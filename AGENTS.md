@@ -24,6 +24,13 @@ A new compiler flag is not "just a one-liner": if it changes what ends up in the
 cache key, it needs a test that would catch getting it wrong. A wrong cache key
 silently hands users someone else's object file.
 
+Tests should assert externally meaningful behavior and contractual resource
+bounds, not incidental implementation details. Do not freeze private field
+layouts, pipeline stage counts, exact reference counts, or storage filenames
+unless they are themselves required contracts. Prefer artifact comparisons,
+semantic cache outcomes, and observable failure and recovery behavior.
+Consolidate redundant coverage while retaining distinct edge cases.
+
 No tests, no merge.
 
 ## 2. Keep the PR description short
