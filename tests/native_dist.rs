@@ -1309,6 +1309,47 @@ fn assembler_package_fixtures(
     Ok(packages)
 }
 
+// The full assembler contract also covers reconstruction, transport recipes,
+// refresh, selective delivery and failure. Final-link qualification needs
+// only an actual worker execution and verified replay through each binary.
+#[test]
+#[ignore = "final executable smoke; requires Linux Bubblewrap, GNU assembler and ldd"]
+fn native_final_binary_smoke() -> Result<()> {
+    unified_peer_cli_has_matching_identity_and_commands()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let (source, input, include) = native_test_assembler_inputs(root)?;
+    let reference = root.join("reference.o");
+    let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let inputs = [root_tree, source_tree];
+    let delivered = root.join("delivered.o");
+    let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let expected = fs::read(reference)?;
+    let first = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
+    assert!(first.output.status.success());
+    assert_eq!(fs::read(&delivered)?, expected);
+    let manifest = first.manifest.context("missing successful worker result")?;
+    fs::remove_file(&delivered)?;
+    let hit = client.run_action(&spec, &inputs, &destinations, &policy)?;
+    assert_eq!(hit.source, NativeBuildSource::Hit);
+    assert!(hit.output.status.success());
+    assert_eq!(hit.manifest.as_ref(), Some(&manifest));
+    assert_eq!(fs::read(&delivered)?, expected);
+    drop(client);
+    fleet.finish()?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()> {

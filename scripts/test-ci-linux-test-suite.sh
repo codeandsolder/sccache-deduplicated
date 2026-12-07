@@ -23,7 +23,14 @@ case "$1" in
   run)
     [[ ! -v CARGO_BUILD_WARNINGS ]]
     case "$2" in
-      --binaries-metadata) [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]] ;;
+      --binaries-metadata)
+        if [[ "$3" == "$TEST_SCRATCH/target/nextest-release/target/nextest/binaries-metadata.json" ]]; then
+          cat "$TEST_SCRATCH/target/nextest-release/target/debug/sccache" >> "$TEST_SCRATCH/smoke-subjects"
+          [[ "${*: -1}" == 'binary(=native_dist) & test(=native_final_binary_smoke)' ]]
+        else
+          [[ "$(cat "$3")" == '{"metadata":"fixture"}' ]]
+        fi
+        ;;
       --archive-file) [[ "$3" == "$TEST_SCRATCH/release.tar.zst" ]] ;;
       *) exit 1 ;;
     esac
@@ -49,4 +56,17 @@ rm "$scratch/compile"
 bash scripts/ci-linux-test-suite.sh release "$scratch/release.tar.zst"
 [[ ! -e "$scratch/compile" ]]
 rg -qx -- 'all' "$scratch/run"
+rg -Fq 'not test(=native_final_binary_smoke)' "$scratch/run"
+mkdir -p "$scratch/target/nextest-release/target/nextest" \
+  "$scratch/target/nextest-release/target/debug" "$scratch/target/scheduler-dashboard"
+printf '{"rust-build-meta":{"non-test-binaries":{"fixture":[{"name":"sccache","kind":"bin-exe","path":"debug/sccache"}]}}}\n' \
+  > "$scratch/target/nextest-release/target/nextest/binaries-metadata.json"
+printf 'archived\n' > "$scratch/target/nextest-release/target/debug/sccache"
+printf 'peer\n' > "$scratch/peer"
+printf 'dashboard\n' > "$scratch/target/scheduler-dashboard/sccache"
+bash scripts/ci-linux-test-suite.sh smoke "$scratch/peer"
+printf 'peer\ndashboard\n' > "$scratch/expected-subjects"
+cmp "$scratch/expected-subjects" "$scratch/smoke-subjects"
+[[ ! -e "$scratch/compile" ]]
 printf 'Routine and archived release tests isolate build warnings and reuse one test graph.\n'
+printf 'Both final executables receive the focused smoke, without rebuilding or rerunning the full contract.\n'
