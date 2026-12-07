@@ -151,6 +151,31 @@ fn prepare_stdin(
     Ok(stdin)
 }
 
+fn prepare_outputs(
+    base: &Path,
+    declared: BTreeMap<String, DeclaredOutput>,
+) -> Result<(BTreeMap<String, OutputSpec>, BTreeMap<String, PathBuf>)> {
+    let mut outputs = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    for (name, output) in declared {
+        ensure!(
+            matches!(output.kind, OutputKind::File | OutputKind::Tree),
+            "command actions require complete file or tree outputs"
+        );
+        let path = sandbox_path(output.path)?;
+        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
+        outputs.insert(
+            name,
+            OutputSpec {
+                path,
+                required: output.required,
+                kind: output.kind,
+            },
+        );
+    }
+    Ok((outputs, destinations))
+}
+
 fn prepare(
     declaration: Declaration,
     base: &Path,
@@ -196,24 +221,7 @@ fn prepare(
         mounts.insert(target, tree.id());
         inputs.push(tree);
     }
-    let mut outputs = BTreeMap::new();
-    let mut destinations = BTreeMap::new();
-    for (name, output) in declaration.outputs {
-        ensure!(
-            matches!(output.kind, OutputKind::File | OutputKind::Tree),
-            "command actions require complete file or tree outputs"
-        );
-        let path = sandbox_path(output.path)?;
-        destinations.insert(name.clone(), delivery_path(base, &output.destination)?);
-        outputs.insert(
-            name,
-            OutputSpec {
-                path,
-                required: output.required,
-                kind: output.kind,
-            },
-        );
-    }
+    let (outputs, destinations) = prepare_outputs(base, declaration.outputs)?;
     let stdin = prepare_stdin(
         base,
         declaration.stdin,

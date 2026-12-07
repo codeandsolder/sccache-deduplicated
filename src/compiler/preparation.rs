@@ -108,7 +108,7 @@ pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
 }
 
 /// Check the cancellation of the current blocking preparation, if any.
-pub(crate) fn checkpoint() -> anyhow::Result<()> {
+pub fn checkpoint() -> anyhow::Result<()> {
     anyhow::ensure!(
         !CANCELLATION
             .try_with(CancellationToken::is_cancelled)
