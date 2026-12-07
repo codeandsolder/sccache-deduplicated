@@ -103,6 +103,145 @@ pub(super) fn normalize_metadata_options(
     }
 }
 
+/// `CodeView`'s object name and frontend command line are independent of
+/// DWARF producer recording. Query the effective driver stage rather than
+/// assuming all Windows targets use `CodeView` (MinGW defaults to DWARF).
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) async fn normalize_codeview(
+    executable: &Path,
+    version: Option<&str>,
+    args: &mut ParsedArguments,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    pool: &tokio::runtime::Handle,
+) {
+    if !version.is_some_and(|version| {
+        version
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 14)
+    }) || args.compilation_flag != "-c"
+        || args.uses_external_assembler
+        || !super::canonical_native::relocatable_object(args)
+        || super::canonical_native::serialized_compiler_paths(args)
+        || super::canonical_native::observes_invocation(args)
+        || environment.iter().any(|(name, value)| {
+            matches!(
+                name.to_str(),
+                Some("CCC_OVERRIDE_OPTIONS" | "LD_PRELOAD" | "LD_AUDIT")
+            ) && !value.is_empty()
+        })
+    {
+        return;
+    }
+    let options = args.common_args.iter().chain(&args.arch_args);
+    if !options
+        .clone()
+        .any(|arg| super::c::enables_debug_information(arg.as_encoded_bytes()))
+    {
+        return;
+    }
+    let explicit_object = options.clone().any(|arg| {
+        let bytes = arg.as_encoded_bytes();
+        bytes == b"-object-file-name" || bytes.starts_with(b"-object-file-name=")
+    });
+    if !effective_codeview(executable, args, cwd, environment, pool).await {
+        return;
+    }
+    // Lower both the default and an explicit disabling request, including
+    // cc1 forwarding, without leaving an orphaned -Xclang operand.
+    let mut normalized = Vec::new();
+    let mut iter = std::mem::take(&mut args.common_args).into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "-Xclang"
+            && iter
+                .peek()
+                .is_some_and(|next| next == "-gno-codeview-command-line")
+        {
+            iter.next();
+        } else if arg != "-gno-codeview-command-line" {
+            normalized.push(arg);
+        }
+    }
+    normalized.push("-gno-codeview-command-line".into());
+    args.common_args = normalized;
+    if !explicit_object {
+        // This is the actual stable output of the relocatable native object.
+        // Forward to cc1 so preprocessing doesn't report an unused driver
+        // argument under -Werror.
+        args.common_args
+            .extend(["-Xclang".into(), "-object-file-name=/out/object.o".into()]);
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+async fn effective_codeview(
+    executable: &Path,
+    args: &ParsedArguments,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    pool: &tokio::runtime::Handle,
+) -> bool {
+    let mut query = args
+        .common_args
+        .iter()
+        .chain(&args.arch_args)
+        .cloned()
+        .collect::<Vec<_>>();
+    query.extend(
+        [
+            "-###",
+            "-x",
+            super::c::native_probe_language(args.language),
+            "/dev/null",
+            "-c",
+            "-o",
+            "/dev/null",
+        ]
+        .map(OsString::from),
+    );
+    let executable = executable.to_owned();
+    let cwd = cwd.to_owned();
+    let environment =
+        super::c_driver_environment::link_environment(&query, environment.to_vec(), false);
+    let result = super::preparation::blocking(pool, move || {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(memo) = super::preparation::probe_memo() {
+            return memo.run_sync(&super::probe_memo::Invocation::new(
+                &executable,
+                &cwd,
+                &environment,
+                query,
+                None,
+            ));
+        }
+        Ok(std::process::Command::new(executable)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(query)
+            .output()?)
+    })
+    .await;
+    let Ok(Ok(output)) = result else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok((None, stages)) = super::driver_plan::dry_commands(&output.stderr) else {
+        return false;
+    };
+    stages.iter().any(|(_, args)| {
+        args.iter().any(|arg| arg == "-emit-obj") && args.iter().any(|arg| arg == "-gcodeview")
+    })
+}
+
 /// Clang's AST reader only checks stored content hashes unconditionally
 /// when the serialized timestamp is zero. Write those hashes, omit the
 /// timestamp on PCH production, and request validation on every managed

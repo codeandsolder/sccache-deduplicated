@@ -47,6 +47,7 @@ impl RetentionState {
 enum RetainedObject {
     Result(ResultId),
     Package(PackageIdentity),
+    Tree(crate::TreeId),
     Projection(PeerId),
 }
 
@@ -56,6 +57,7 @@ struct Group {
     metadata_bytes: u64,
     results: BTreeMap<ResultId, Arc<RemoteResult>>,
     packages: BTreeMap<PackageIdentity, Arc<RemotePackage>>,
+    trees: BTreeMap<crate::TreeId, Arc<crate::RemoteTree>>,
     workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
     blobs: BTreeMap<ContentId, (u64, RetainedObject)>,
     projections: BTreeMap<ContentId, BlobRef>,
@@ -204,6 +206,12 @@ impl Group {
         self.packages.insert(id, lease);
     }
 
+    fn insert_tree(&mut self, lease: Arc<crate::RemoteTree>, next_bytes: u64) {
+        let id = lease.id();
+        self.register(&lease, RetainedObject::Tree(id), next_bytes);
+        self.trees.insert(id, lease);
+    }
+
     fn source(&self, blob: BlobRef) -> Result<PeerId> {
         let (size, object) = self
             .blobs
@@ -218,6 +226,11 @@ impl Group {
             }
             RetainedObject::Package(id) => {
                 let lease = self.packages.get(id).context("retained package missing")?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(lease.worker())
+            }
+            RetainedObject::Tree(id) => {
+                let lease = self.trees.get(id).context("retained tree missing")?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 Ok(lease.worker())
             }
@@ -260,6 +273,7 @@ impl NativeSessions {
                 metadata_bytes: 0,
                 results: BTreeMap::new(),
                 packages: BTreeMap::new(),
+                trees: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
                 projections: BTreeMap::new(),
@@ -304,6 +318,43 @@ impl NativeSessions {
             lease.id() == expected,
             "native retained result differs from observed result"
         );
+        self.retain_verified_lease(
+            group,
+            &lease,
+            owner,
+            |group, id| group.results.contains_key(&id),
+            Group::insert,
+        )
+        .await
+    }
+
+    // Transfer a producer's independent tree lease to the requesting build.
+    pub(super) async fn retain_early_tree(
+        &self,
+        group: Ticket,
+        lease: &crate::RemoteTree,
+        owner: PeerId,
+    ) -> Result<()> {
+        self.retain_verified_lease(
+            group,
+            lease,
+            owner,
+            |group, id| group.trees.contains_key(&id),
+            Group::insert_tree,
+        )
+        .await
+    }
+
+    // Shared acquisition for verified immutable action outputs and early trees.
+    // The original lease remains live throughout the remote owner acquisition.
+    async fn retain_verified_lease<M: crate::OwnerManifest + serde::Serialize>(
+        &self,
+        group: Ticket,
+        lease: &crate::RemoteLease<M>,
+        owner: PeerId,
+        contains: impl Fn(&Group, M::Id) -> bool,
+        insert: impl FnOnce(&mut Group, Arc<crate::RemoteLease<M>>, u64),
+    ) -> Result<()> {
         let gate = {
             let mut groups = self.retained.lock()?;
             let group = groups
@@ -315,8 +366,6 @@ impl NativeSessions {
             drop(groups);
             gate
         };
-        // One acquisition per group at a time; the registry lock is never
-        // held across worker RPCs. The action lease remains live throughout.
         let _add = gate.lock().await;
         let (worker_group, next_bytes) = {
             let mut groups = self.retained.lock()?;
@@ -325,29 +374,28 @@ impl NativeSessions {
                 .get_mut(&group)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            if group.results.contains_key(&expected) {
+            if contains(group, lease.id()) {
                 return Ok(());
             }
-            let next_bytes = group.admission_charge(
+            let charge = group.admission_charge(
                 lease.manifest(),
                 lease.blobs(),
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
-            let result = (group.workers.get(&lease.worker()).cloned(), next_bytes);
+            let result = (group.workers.get(&lease.worker()).cloned(), charge);
             drop(groups);
             result
         };
         let acquired = if let Some(worker_group) = worker_group {
             worker_group.acquire(lease.verified_manifest()).await?
         } else {
-            // Each build owns independent remote groups. Do not retain an
-            // action group shared by unrelated build consumers.
+            // Each build owns independent remote groups.
             self.results
                 .owners()
                 .acquire_on(lease.worker(), lease.verified_manifest())
                 .await?
         }
-        .context("retained result unavailable on its worker")?;
+        .context("retained content unavailable on its worker")?;
         ensure!(acquired.valid(), NativeLeaseRejected::Expired);
         let mut groups = self.retained.lock()?;
         let group = groups
@@ -355,7 +403,7 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        group.insert(Arc::new(acquired), next_bytes);
+        insert(group, Arc::new(acquired), next_bytes);
         drop(groups);
         Ok(())
     }

@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# One coordinator drives already-prepared same-protocol updates. The inventory
+# One coordinator drives prepared fleet updates and explicit wire transitions. The inventory
 # must contain every managed build origin and exactly one scheduler.
 set -Eeuo pipefail
 umask 077
-usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY] [--ssh-config FILE]" >&2; exit 64; }
+usage() { echo "usage: $0 INVENTORY [--tag RELEASE_TAG] [--state-dir DIRECTORY] [--ssh-config FILE] [--protocol-transition FROM:TO]" >&2; exit 64; }
 (( $# >= 1 )) || usage
 inventory=$1; shift
 state_dir=/var/lib/sccache-autoupdate/fleet
 tag=
 ssh_config=
+protocol_transition=
 while (( $# )); do
     (( $# >= 2 )) || usage
     case "$1" in
         --tag) tag=$2 ;;
         --state-dir) state_dir=$2 ;;
         --ssh-config) ssh_config=$2 ;;
+        --protocol-transition) protocol_transition=$2 ;;
         *) usage ;;
     esac
     shift 2
@@ -28,6 +30,9 @@ journal="$state_dir/active.json"
 recovering=0
 if [[ -f "$journal" ]]; then
     recovering=1
+    recorded_transition=$(jq -er '.protocol_transition // ""' "$journal")
+    [[ -z "$protocol_transition" || "$protocol_transition" == "$recorded_transition" ]] || usage
+    protocol_transition=$recorded_transition
     transaction=$(jq -er .transaction "$journal")
     [[ "$transaction" =~ ^[0-9a-f-]{36}$ ]] || exit 78
     inventory_text=$(jq -er '.inventory[] | [.role,.host] | join(" ")' "$journal")
@@ -48,6 +53,10 @@ else
     if [[ -z "$ssh_config" && -e /etc/sccache/fleet-ssh.conf ]]; then
         ssh_config=/etc/sccache/fleet-ssh.conf
     fi
+fi
+if [[ -n "$protocol_transition" ]]; then
+    [[ "$protocol_transition" =~ ^[1-9][0-9]*:[1-9][0-9]*$ && "${protocol_transition%:*}" != "${protocol_transition#*:}" ]] || usage
+    (( recovering )) || [[ "$tag" =~ ^sccache-ci-[a-f0-9]{40}$ ]] || usage
 fi
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=5 -T)
 if [[ -n "$ssh_config" ]]; then
@@ -138,21 +147,32 @@ invoke() {
         ssh "${ssh_options[@]}" -- "${hosts[i]}" "$updater $*"
     fi
 }
-recover_all() {
-    local action i child failed=0
+# Every recovery round is completed across the entire inventory before the
+# next. During a wire transition an abort first fences and stops the entire
+# candidate generation. Only then may any participant start its preimage.
+recover_round() {
+    local action=$1 first_scheduler=${2:-0} i child failed=0
     local -a recovery_children=()
-    if [[ "$decision" == pending ]]; then decide abort; fi
-    # Recovery and gate reopening are separate rounds: no origin may accept
-    # work until every peer has certified the same decision and readiness.
-    for action in --fleet-recover --fleet-open; do
-        recovery_children=()
-        for i in "${!hosts[@]}"; do
-            (exec 8>&-; invoke "$i" "$action" "$transaction" "$decision") >"$scratch/recover-$i.log" 2>&1 &
-            recovery_children+=("$!")
-        done
-        for child in "${recovery_children[@]}"; do wait "$child" || failed=1; done
-        (( failed == 0 )) || return 1
+    if (( first_scheduler )); then
+        (exec 8>&-; invoke "$scheduler" "$action" "$transaction" "$decision") >"$scratch/recover-$scheduler.log" 2>&1 || return 1
+    fi
+    for i in "${!hosts[@]}"; do
+        if (( first_scheduler && i == scheduler )); then continue; fi
+        (exec 8>&-; invoke "$i" "$action" "$transaction" "$decision") >"$scratch/recover-$i.log" 2>&1 &
+        recovery_children+=("$!")
     done
+    for child in "${recovery_children[@]}"; do wait "$child" || failed=1; done
+    (( failed == 0 ))
+}
+recover_all() {
+    if [[ "$decision" == pending ]]; then decide abort; fi
+    if [[ -n "$protocol_transition" ]]; then
+        if [[ "$decision" == abort ]]; then recover_round --fleet-quiesce || return 1; fi
+        recover_round --fleet-recover 1 || return 1
+    else
+        recover_round --fleet-recover || return 1
+    fi
+    recover_round --fleet-open || return 1
     complete
 }
 if (( recovering )); then
@@ -163,8 +183,8 @@ fi
 # Persist the ordered participant set and requested release before launching
 # SSH. The resolved immutable source SHA is recorded before CLOSE.
 for i in "${!hosts[@]}"; do printf '%s\t%s\n' "${roles[i]}" "${hosts[i]}"; done |
-    jq -Rn --arg transaction "$transaction" --arg tag "$tag" --arg ssh_config "$ssh_config" \
-    '{transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",ssh_config:$ssh_config,inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
+    jq -Rn --arg transaction "$transaction" --arg tag "$tag" --arg ssh_config "$ssh_config" --arg protocol_transition "$protocol_transition" \
+    '{protocol_transition:$protocol_transition,transaction:$transaction,tag:$tag,source_sha:null,decision:"pending",ssh_config:$ssh_config,inventory:[inputs|split("\t")|{role:.[0],host:.[1]}]}' | persist
 for i in "${!hosts[@]}"; do
     mkfifo "$scratch/$i.in" "$scratch/$i.out"
     # Start readers/writers concurrently. Do not retain earlier participants'
@@ -174,6 +194,7 @@ for i in "${!hosts[@]}"; do
         exec 8>&-
         args=(--fleet-participant "${roles[i]}" "$transaction")
         [[ -z "$tag" ]] || args+=("$tag")
+        [[ -z "$protocol_transition" ]] || args+=("$protocol_transition")
         invoke "$i" "${args[@]}"
     ) <"$scratch/$i.in" >"$scratch/$i.out" 2>"$scratch/$i.log" &
     children+=("$!")
@@ -208,6 +229,10 @@ for i in "${!hosts[@]}"; do
     record_ack "$i" prepared
 done
 jq --arg sha "$sha" '.source_sha=$sha' "$journal" | persist
+if [[ -n "$protocol_transition" && "$changed" != "${#hosts[@]}" ]]; then
+    echo 'fleet-update: every origin must change wire generation' >&2
+    exit 75
+fi
 if (( changed == 0 )); then
     decide abort
     for i in "${!hosts[@]}"; do send "$i" ABORT; done
@@ -229,11 +254,13 @@ for i in "${!hosts[@]}"; do
     fi
 done
 open_locked() {
-    local i
+    local i timeout=5
+    # Cross-wire OPEN removes persistent unit fences and reloads systemd.
+    if [[ -n "$protocol_transition" ]]; then timeout=300; fi
     # Every service has passed readiness and committed. Local generation
     # markers are independent, so reopen every origin in the same round.
     for i in "${locked[@]}"; do send "$i" OPEN; done
-    for i in "${locked[@]}"; do receive "$i" OPENED 5; done
+    for i in "${locked[@]}"; do receive "$i" OPENED "$timeout"; done
 }
 if (( refused )); then
     decide abort
@@ -243,15 +270,31 @@ if (( refused )); then
     exit 75
 fi
 
-for i in "${locked[@]}"; do send "$i" ACTIVATE; done
 failed=0
-for i in "${locked[@]}"; do
-    if receive "$i" ACTIVATED 300; then
-        record_ack "$i" activated
-    else
-        failed=1
+if [[ -n "$protocol_transition" ]]; then
+    for i in "${locked[@]}"; do send "$i" STOP; done
+    for i in "${locked[@]}"; do
+        if receive "$i" STOPPED 300; then record_ack "$i" stopped; else failed=1; fi
+    done
+    if (( failed == 0 )); then
+        send "$scheduler" ACTIVATE
+        if receive "$scheduler" ACTIVATED 300; then record_ack "$scheduler" activated; else failed=1; fi
     fi
-done
+fi
+if (( failed == 0 )); then
+    for i in "${locked[@]}"; do
+        if [[ -n "$protocol_transition" && "$i" == "$scheduler" ]]; then continue; fi
+        send "$i" ACTIVATE
+    done
+    for i in "${locked[@]}"; do
+        if [[ -n "$protocol_transition" && "$i" == "$scheduler" ]]; then continue; fi
+        if receive "$i" ACTIVATED 300; then
+            record_ack "$i" activated
+        else
+            failed=1
+        fi
+    done
+fi
 if (( failed )); then
     decide abort
     stop_transport

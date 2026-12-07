@@ -1,0 +1,205 @@
+//! A submission daemon observes the authenticated scheduler process, not its
+//! stable public-key identity. Old results remain durable, but live leases
+//! from another incarnation must never be treated as valid.
+
+use std::{
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+
+use super::{super::SchedulerIncarnation, NativeCacheClient};
+
+#[derive(Default)]
+struct Observation {
+    sequence: u64,
+    epoch: Option<u64>,
+    available: bool,
+}
+
+pub struct Recovery {
+    path: PathBuf,
+    local: u64,
+    next: AtomicU64,
+    observation: Mutex<Observation>,
+}
+
+impl Recovery {
+    pub(crate) fn new(path: PathBuf) -> Result<Self> {
+        ensure!(
+            path.is_absolute(),
+            "scheduler recovery state must be absolute"
+        );
+        let recovery = Self {
+            path,
+            local: rand::random(),
+            next: AtomicU64::new(1),
+            observation: Mutex::default(),
+        };
+        recovery.publish(&Observation::default())?;
+        Ok(recovery)
+    }
+
+    fn publish(&self, observation: &Observation) -> Result<()> {
+        let directory = self
+            .path
+            .parent()
+            .context("missing recovery state directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        let phase = if observation.available {
+            "ready"
+        } else {
+            "unavailable"
+        };
+        let epoch = observation
+            .epoch
+            .map_or_else(|| "unknown".to_owned(), |id| format!("{id:016x}"));
+        writeln!(file, "{phase} {:016x}-{epoch}", self.local)?;
+        // A runtime sees the directory, never a bind mount of the old inode.
+        file.persist(&self.path)?;
+        Ok(())
+    }
+
+    fn start(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn known(&self) -> Option<u64> {
+        let current = self
+            .observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.available {
+            current.epoch
+        } else {
+            None
+        }
+    }
+
+    fn record(&self, sequence: u64, epoch: Option<SchedulerIncarnation>) -> Result<()> {
+        let mut current = self
+            .observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sequence < current.sequence {
+            // A response from a watch opened before a newer direct probe
+            // cannot move the generation backward.
+            return Ok(());
+        }
+        let updated = Observation {
+            sequence,
+            epoch: epoch.map(|reply| reply.epoch).or(current.epoch),
+            available: epoch.is_some_and(|reply| reply.compute_registered),
+        };
+        if updated.epoch != current.epoch || updated.available != current.available {
+            self.publish(&updated)?;
+            if let (Some(old), Some(new)) = (current.epoch, updated.epoch)
+                && old != new
+            {
+                info!(
+                    "Scheduler incarnation changed from {old:016x} to {new:016x}; replay required"
+                );
+            }
+        }
+        *current = updated;
+        drop(current);
+        Ok(())
+    }
+
+    async fn observe(&self, client: &NativeCacheClient, known: Option<u64>) -> Result<bool> {
+        let sequence = self.start();
+        let result = client.scheduler_incarnation(known).await;
+        self.record(sequence, result.as_ref().ok().copied())?;
+        result.map(|reply| reply.compute_registered)
+    }
+
+    /// The failing request must publish definitive epoch loss before its
+    /// caller sees a stale-ticket rejection, even if the watch has not woken.
+    pub(super) async fn confirm(&self, client: &NativeCacheClient) {
+        if let Err(error) = self.observe(client, None).await {
+            debug!("Scheduler incarnation confirmation unavailable: {error:#}");
+        }
+    }
+
+    pub(crate) async fn watch(&self, client: &NativeCacheClient) {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let known = self.known();
+            match self.observe(client, known).await {
+                Ok(true) => delay = Duration::from_millis(100),
+                Ok(false) => {
+                    // Startup is authenticated but no compute worker has
+                    // registered yet. Busy workers do not hold this gate.
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                Err(error) => {
+                    debug!("Scheduler incarnation watch disconnected: {error:#}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_observation_cannot_restore_an_old_incarnation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("scheduler-state");
+        let state = Recovery::new(path.clone())?;
+        let initial = std::fs::read_to_string(&path)?;
+        assert!(initial.starts_with("unavailable "));
+        let registered = |epoch| {
+            Some(SchedulerIncarnation {
+                epoch,
+                compute_registered: true,
+            })
+        };
+        let old = state.start();
+        state.record(old, registered(41))?;
+        let first = std::fs::read_to_string(&path)?;
+        assert!(first.starts_with("ready "));
+        let pending = state.start();
+        let newer = state.start();
+        state.record(
+            newer,
+            Some(SchedulerIncarnation {
+                epoch: 42,
+                compute_registered: false,
+            }),
+        )?;
+        let recovering = std::fs::read_to_string(&path)?;
+        assert!(recovering.starts_with("unavailable "));
+        assert_ne!(
+            recovering.split_whitespace().last(),
+            first.split_whitespace().last()
+        );
+        state.record(state.start(), registered(42))?;
+        let second = std::fs::read_to_string(&path)?;
+        assert_ne!(first, second);
+        state.record(pending, registered(41))?;
+        assert_eq!(std::fs::read_to_string(&path)?, second);
+        state.record(state.start(), None)?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            second.replacen("ready", "unavailable", 1)
+        );
+        state.record(state.start(), registered(42))?;
+        assert_eq!(std::fs::read_to_string(&path)?, second);
+        Ok(())
+    }
+}

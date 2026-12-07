@@ -20,6 +20,7 @@ features=dist-client,dist-server,direct-metrics,scheduler-dashboard
 dashboard_generation=sccache-dashboard-generation-v1:0000000000000000000000000000000000000000000000000000000000000000
 dist_protocol=3
 rollout_epoch=4
+cache_epoch=2
 tls_backend=boringssl-static
 capabilities=peer,dashboard-embedded-v1,direct-metrics
 EOF
@@ -75,6 +76,10 @@ cp "$work/valid-build.txt" "$bundle/build.txt"
 sed -i 's/^source_sha=.*/source_sha=wrong-source/' "$bundle/build.txt"
 refresh_hashes
 reject "different source revision"
+cp "$work/valid-build.txt" "$bundle/build.txt"
+sed -i 's/^cache_epoch=.*/cache_epoch=3/' "$bundle/build.txt"
+refresh_hashes
+reject "different cache epoch"
 cp "$work/valid-build.txt" "$bundle/build.txt"
 printf 'source_sha=%s\n' "$source_sha" >> "$bundle/build.txt"
 refresh_hashes
@@ -139,16 +144,31 @@ export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=4
 export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
 export SCCACHE_AUTOUPDATE_LIVE="$work/no-client"
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT="$work/native"
-actual="$("$here/sccache-release-update" --check-only)"
+# The fixture must not consult the development host's root-owned release
+# settings, which override the test's explicitly supplied bundle paths.
+cp "$here"/{sccache-release-update,host-native-metadata} "$work/"
+mkdir -p "$work/etc/sccache" "$work/etc/sccache-dist"
+# Preserve the machine fingerprint and tool symlinks, not service settings.
+cp -L /etc/machine-id "$work/etc/machine-id"
+if [[ -d /etc/alternatives ]]; then
+    cp -a /etc/alternatives "$work/etc/"
+fi
+check_update() {
+    bwrap --unshare-user --uid 0 --gid 0 --unshare-net --die-with-parent \
+        --ro-bind / / --proc /proc --dev /dev --bind "$work" "$work" \
+        --ro-bind "$work/etc" /etc \
+        "$work/sccache-release-update" --check-only
+}
+actual="$(check_update)"
 hash="$(sha256sum "$bundle/sccache" | cut -d ' ' -f1)"
 [[ "$actual" == *"candidate_sha256=$hash "* ]]
 echo "selected native bundle"
 mv "$bundle" "$work/missing-bundle"
-actual="$("$here/sccache-release-update" --check-only)"
+actual="$(check_update)"
 [[ "$actual" == *"awaiting host-native bundle"* ]]
 echo "missing native bundle defers update"
 unset SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT
-actual="$("$here/sccache-release-update" --check-only)"
+actual="$(check_update)"
 hash="$(sha256sum "$published/sccache-linux-x86_64-v2" | cut -d ' ' -f1)"
 [[ "$actual" == *"candidate_sha256=$hash "* ]]
 echo "selected portable bundle only when explicitly not in native mode"

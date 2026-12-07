@@ -24,6 +24,7 @@ pub enum PlanFlag {
     DocOnly,
     NoDoc,
     NoDependencies,
+    NoMetadataPipelining,
 }
 
 #[derive(Debug, Clone)]

@@ -225,6 +225,7 @@ fn prepare(
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
     let spec = ExecutionSpec {
+        early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         scratch,

@@ -1658,6 +1658,75 @@ fn test_system_native_serialized_ir_contracts() -> anyhow::Result<()> {
     ])
 }
 
+#[test]
+#[serial]
+fn test_system_native_rust_parallelism() -> anyhow::Result<()> {
+    run_warm_regressions(&[("Rust frontend/backend parallelism", verify_rust_parallelism)])
+}
+
+fn verify_rust_parallelism(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let cwd = case.root.path();
+    let compiler = which("rustc")?;
+    let mut source = File::create(cwd.join("parallel.rs"))?;
+    writeln!(source, "pub struct A; impl A {{")?;
+    for index in 0..32 {
+        writeln!(
+            source,
+            "pub fn f{index}(&self) -> impl Iterator<Item=()> + '_ {{ core::iter::once(()) }}"
+        )?;
+    }
+    writeln!(source, "}}")?;
+    let compile = |options: &[&str], refresh| -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(cwd)
+            .args([
+                "-Zunstable-options",
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=parallel",
+                "--emit=metadata,link",
+                "--out-dir",
+                ".",
+                "-Cdebuginfo=2",
+                "-Ccodegen-units=4",
+                "parallel.rs",
+            ])
+            .args(options);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok((
+            fs::read(cwd.join("libparallel.rmeta"))?,
+            fs::read(cwd.join("libparallel.rlib"))?,
+        ))
+    };
+    zero_stats();
+    let baseline = compile(&["--jobs-frontend=1", "--jobs-backend=1"], false)?;
+    assert_eq!(
+        baseline,
+        compile(&["--jobs-frontend", "4", "--jobs-backend=2"], false)?
+    );
+    assert_eq!(baseline, compile(&["-j", "2"], false)?);
+    assert_eq!(baseline, compile(&["-Zthreads=2"], false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(3, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert_eq!(baseline, compile(&["--jobs=4", "--jobs-backend=1"], true)?);
+    assert_eq!(
+        baseline,
+        compile(&["--jobs-frontend=1", "--jobs-backend=4"], true)?
+    );
+    // Codegen partition count is a real artifact option, unlike job limits.
+    assert_ne!(baseline, compile(&["-Ccodegen-units=1"], false)?);
+    Ok(())
+}
+
 /// The assembler is what turns the compiler's output into the object file, so a
 /// different assembler reporting the same version still has to be a cache miss.
 /// Preprocessor cache mode is the interesting half of this: a hit there hands
@@ -2816,6 +2885,74 @@ fn verify_clang_coff_timestamps(fixture: &mut WarmDistFixture) -> anyhow::Result
         .assert()
         .success();
     assert!(cwd.join("coff.exe").is_file());
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_system_native_codeview_provenance() -> anyhow::Result<()> {
+    run_warm_regressions(&[("CodeView provenance", verify_native_codeview_provenance)])
+}
+
+fn verify_native_codeview_provenance(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which("clang")?;
+    let linker = which("lld-link")?;
+    let mut objects = Vec::new();
+    let mut executables = Vec::new();
+    let mut databases = Vec::new();
+    zero_stats();
+    for (index, root) in ["cv-a", "cv-b", "cv-b"].iter().enumerate() {
+        let cwd = case.root.path().join(root);
+        fs::create_dir_all(&cwd)?;
+        fs::write(cwd.join("unit.c"), "int f(void) { return 7; }\n")?;
+        let mut command = sccache_command();
+        command.arg(&compiler).current_dir(&cwd).args([
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-Werror",
+            "-c",
+            "unit.c",
+            "-o",
+            "unit.obj",
+        ]);
+        if index == 1 {
+            command.arg("-gno-codeview-command-line");
+        }
+        if index == 2 {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        objects.push(fs::read(cwd.join("unit.obj"))?);
+        if index == 1 {
+            get_stats(|info| {
+                assert_eq!(1, info.stats.cache_misses.all());
+                assert_eq!(1, info.stats.cache_hits.all());
+            });
+        }
+        Command::new(&linker)
+            .current_dir(&cwd)
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([
+                "/entry:f",
+                "/subsystem:console",
+                "/nodefaultlib",
+                "/debug",
+                "/pdbaltpath:%_PDB%",
+                "/pdbsourcepath:/canonical",
+                "/out:unit.exe",
+                "/pdb:unit.pdb",
+                "unit.obj",
+            ])
+            .assert()
+            .success();
+        executables.push(fs::read(cwd.join("unit.exe"))?);
+        databases.push(fs::read(cwd.join("unit.pdb"))?);
+    }
+    assert!(objects.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(executables.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(databases.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }
 
