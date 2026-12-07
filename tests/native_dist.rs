@@ -1998,51 +1998,65 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     Ok(())
 }
 
+fn trace_attribute(
+    span: &opentelemetry_proto::tonic::trace::v1::Span,
+    key: &str,
+) -> Option<String> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    span.attributes
+        .iter()
+        .find(|attr| attr.key == key)
+        .and_then(|attr| attr.value.as_ref())
+        .and_then(|value| match &value.value {
+            Some(Value::StringValue(value)) => Some(value.clone()),
+            _ => None,
+        })
+}
+
 fn verify_trace_pair(
     spans: &[opentelemetry_proto::tonic::trace::v1::Span],
     worker_name: &str,
     worker_id: sccache_peer_identity::PeerId,
 ) -> Result<()> {
-    use opentelemetry_proto::tonic::{common::v1::any_value::Value, trace::v1::Span};
-    let attr = |span: &Span, key: &str| -> Option<String> {
-        span.attributes
-            .iter()
-            .find(|attr| attr.key == key)
-            .and_then(|attr| attr.value.as_ref())
-            .and_then(|value| match &value.value {
-                Some(Value::StringValue(value)) => Some(value.clone()),
-                _ => None,
-            })
-    };
     let root_for = |outcome: &str| {
         spans.iter().find(|span| {
             span.name == "compile"
                 && span.parent_span_id.is_empty()
-                && attr(span, "sccache.outcome").as_deref() == Some(outcome)
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
         })
     };
     let miss = root_for("worker").context("missing worker trace root")?;
     let hit = root_for("hit").context("missing hit trace root")?;
     assert_ne!(miss.trace_id, hit.trace_id);
     for success in [miss, hit] {
-        assert!(attr(success, "sccache.diagnostic").is_none());
-        assert!(attr(success, "sccache.abort_reason").is_none());
+        assert!(trace_attribute(success, "sccache.diagnostic").is_none());
+        assert!(trace_attribute(success, "sccache.abort_reason").is_none());
     }
-    assert_eq!(attr(miss, "sccache.worker").as_deref(), Some(worker_name));
-    assert_eq!(attr(miss, "sccache.worker_id"), Some(worker_id.to_string()));
-    assert!(attr(miss, "sccache.compiler.version").is_some());
+    assert_eq!(
+        trace_attribute(miss, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(miss, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
+    assert!(trace_attribute(miss, "sccache.compiler.version").is_some());
     let stage = spans
         .iter()
         .find(|span| span.name == "native_stage" && span.trace_id == miss.trace_id)
         .context("missing native stage")?;
-    assert_eq!(attr(stage, "sccache.worker").as_deref(), Some(worker_name));
     assert_eq!(
-        attr(stage, "sccache.worker_id"),
+        trace_attribute(stage, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(stage, "sccache.worker_id"),
         Some(worker_id.to_string())
     );
-    let action = attr(miss, "sccache.action_key").context("missing native action identity")?;
+    let action =
+        trace_attribute(miss, "sccache.action_key").context("missing native action identity")?;
     assert_eq!(
-        attr(hit, "sccache.action_key").as_deref(),
+        trace_attribute(hit, "sccache.action_key").as_deref(),
         Some(action.as_str())
     );
     for name in [
@@ -10494,7 +10508,14 @@ fn native_action_result_contracts() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let start = Instant::now();
-    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        120,
+    )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
         std::sync::Arc::clone(&fleet.peer),
@@ -10502,8 +10523,19 @@ fn native_action_result_contracts() -> Result<()> {
         1024 * 1024,
     )?;
     eprintln!("native action fleet setup: {:.2?}", start.elapsed());
-    let stages: [Stage; 4] = [
-        ("declared command CLI", native_declared_command_cli),
+    let stage_root = tempfile::tempdir_in(root)?;
+    let start = Instant::now();
+    native_declared_command_cli(
+        stage_root.path(),
+        &fleet,
+        &collector,
+        &fixture_worker_name(root)?,
+    )?;
+    eprintln!(
+        "native action declared command CLI: {:.2?}",
+        start.elapsed()
+    );
+    let stages: [Stage; 3] = [
         (
             "test baseline and scope",
             native_test_execution_refreshes_and_reuses_verified_results,
@@ -10533,7 +10565,12 @@ fn declared_command_toolchain(root: &Path) -> Result<BTreeMap<String, serde_json
     // Each first-level directory is a separate immutable mount.
     let toolchain = root.join("toolchain");
     let mut files = std::collections::BTreeSet::new();
-    for executable in ["/usr/bin/sh", "/usr/bin/touch", "/usr/bin/stat"] {
+    for executable in [
+        "/usr/bin/sh",
+        "/usr/bin/touch",
+        "/usr/bin/stat",
+        "/usr/bin/sleep",
+    ] {
         files.insert(PathBuf::from(executable));
         let ldd = Command::new("ldd").arg(executable).output()?;
         ensure!(ldd.status.success(), "fixture toolchain discovery failed");
@@ -10562,14 +10599,14 @@ fn declared_command_toolchain(root: &Path) -> Result<BTreeMap<String, serde_json
     Ok(mounts)
 }
 
-fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient) -> Result<()> {
+fn declared_command_manifest(root: &Path) -> Result<(PathBuf, serde_json::Value)> {
     let mut mounts = declared_command_toolchain(root)?;
     let source = root.join("source");
     fs::create_dir(&source)?;
     fs::write(source.join("input"), b"fixture\n")?;
     fs::write(root.join("stdin"), b"declared stdin\n")?;
     mounts.insert("/src".into(), serde_json::json!({"source":source}));
-    let mut manifest = serde_json::json!({
+    let manifest = serde_json::json!({
         "reproducible": true,
         "platform_contract": PLATFORM,
         "executable": "/usr/bin/sh",
@@ -10584,7 +10621,28 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
         "outputs": {"tree": {"path":"/out", "destination":"first", "kind":"Tree", "required":true}},
         "receipt": "first.json"
     });
-    let mut service = LocalService::start(root, fleet)?;
+    Ok((source, manifest))
+}
+
+fn native_declared_command_cli(
+    root: &Path,
+    fleet: &Fleet,
+    collector: &TraceCollector,
+    worker_name: &str,
+) -> Result<()> {
+    let (source, mut manifest) = declared_command_manifest(root)?;
+    let mut service = LocalService::start_configured(
+        root,
+        fleet,
+        Some(trace_config(
+            root,
+            &collector.endpoint,
+            "declared-command-client",
+        )),
+        CompilerAliases::default(),
+        None,
+        ConnectionLimits::default(),
+    )?;
     let path = root.join("action.json");
     let run = |declaration: &serde_json::Value| -> Result<std::process::Output> {
         fs::write(&path, serde_json::to_vec(declaration)?)?;
@@ -10635,8 +10693,164 @@ fn native_declared_command_cli(root: &Path, fleet: &Fleet, _: &NativeCacheClient
         capture_exact_directory(&root.join("first"))?.id(),
         capture_exact_directory(&root.join("second"))?.id()
     );
+    verify_declared_command_traces(
+        collector,
+        first["action"].as_str().context("missing action receipt")?,
+        worker_name,
+        fleet.worker_id,
+    )?;
     verify_declared_command_input_changes(root, &relocated, &mut manifest, &first, &cold, run)?;
+    verify_failed_command_trace(collector)?;
+    verify_interrupted_declared_command(root, fleet, &service, &path, &mut manifest, run)?;
     service.stop()?;
+    Ok(())
+}
+
+fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
+    collector.collect(|spans| {
+        spans.iter().any(|span| {
+            span.name == "compile"
+                && span.parent_span_id.is_empty()
+                && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+                && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
+                && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
+                && trace_attribute(span, "sccache.abort_reason").is_none()
+        })
+    })?;
+    Ok(())
+}
+
+fn verify_declared_command_traces(
+    collector: &TraceCollector,
+    action: &str,
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
+    let spans = collector.collect(|spans| {
+        ["worker", "hit"].iter().all(|outcome| {
+            spans.iter().any(|span| {
+                span.name == "native_stage"
+                    && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                    && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
+                    && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
+                    && spans.iter().any(|root| {
+                        root.name == "compile"
+                            && root.parent_span_id.is_empty()
+                            && root.trace_id == span.trace_id
+                    })
+                    && (*outcome == "hit"
+                        || spans
+                            .iter()
+                            .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
+            })
+        })
+    })?;
+    let stage_for = |outcome| {
+        spans.iter().find(|span| {
+            span.name == "native_stage"
+                && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
+        })
+    };
+    let worker = stage_for("worker").context("missing declared command worker span")?;
+    let hit = stage_for("hit").context("missing declared command cache hit span")?;
+    assert_ne!(worker.trace_id, hit.trace_id);
+    assert_eq!(
+        trace_attribute(worker, "sccache.worker").as_deref(),
+        Some(worker_name)
+    );
+    assert_eq!(
+        trace_attribute(worker, "sccache.worker_id"),
+        Some(worker_id.to_string())
+    );
+    for (stage, outcome) in [(worker, "worker"), (hit, "hit")] {
+        let root = spans
+            .iter()
+            .find(|span| {
+                span.name == "compile"
+                    && span.trace_id == stage.trace_id
+                    && span.parent_span_id.is_empty()
+            })
+            .context("missing command request root")?;
+        assert_eq!(
+            trace_attribute(root, "sccache.action_key").as_deref(),
+            Some(action)
+        );
+        assert_eq!(
+            trace_attribute(root, "sccache.outcome").as_deref(),
+            Some(outcome)
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .any(|span| span.name == "worker_job" && span.trace_id == root.trace_id),
+            outcome == "worker"
+        );
+    }
+    Ok(())
+}
+
+fn verify_interrupted_declared_command(
+    root: &Path,
+    fleet: &Fleet,
+    service: &LocalService,
+    path: &Path,
+    manifest: &mut serde_json::Value,
+    run: impl Fn(&serde_json::Value) -> Result<std::process::Output>,
+) -> Result<()> {
+    manifest["arguments"] = serde_json::json!([
+        "-c",
+        "set -eu; printf partial > /out/generated; /usr/bin/sleep 5; printf complete > /out/generated; /usr/bin/touch -d @12345 /out/generated /out"
+    ]);
+    manifest["stdin"] = serde_json::Value::Null;
+    manifest["outputs"]["tree"]["destination"] = "interrupted".into();
+    manifest["receipt"] = "interrupted.json".into();
+    wait_for(|| Ok((fleet.status()?.in_progress == 0).then_some(())))?;
+    fs::write(path, serde_json::to_vec(manifest)?)?;
+    let mut child = service
+        .command(executable::sccache())
+        .env("SCCACHE_LOG", "error")
+        .arg("--native-action")
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Observe actual scheduler admission before disconnecting the CLI.
+    let admitted = wait_for(|| Ok((fleet.status()?.in_progress > 0).then_some(())));
+    let killed = child.kill();
+    let status = child.wait();
+    admitted?;
+    killed?;
+    assert!(!status?.success());
+    wait_for(|| Ok((fleet.status()?.in_progress == 0).then_some(())))?;
+    assert!(!root.join("interrupted").exists());
+    assert!(!root.join("interrupted.json").exists());
+    // Exactly the same action must execute, then become reusable only after
+    // its complete output has been verified and published.
+    let retry = run(manifest)?;
+    ensure!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("interrupted.json"))?)?;
+    assert_eq!(receipt["cache_hit"], false);
+    assert_eq!(fs::read(root.join("interrupted/generated"))?, b"complete");
+    manifest["outputs"]["tree"]["destination"] = "recovered".into();
+    manifest["receipt"] = "recovered.json".into();
+    let hit = run(manifest)?;
+    ensure!(
+        hit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("recovered.json"))?)?;
+    assert_eq!(recovered["cache_hit"], true);
+    assert_eq!(recovered["result"], receipt["result"]);
+    assert_eq!(fs::read(root.join("recovered/generated"))?, b"complete");
     Ok(())
 }
 
@@ -10722,6 +10936,7 @@ fn verify_declared_command_input_changes(
         b"executable",
         0,
     )?;
+    verify_declared_toolchain_changes(root, manifest, execute)?;
     fs::write(relocated.join("optional"), b"present")?;
     manifest["outputs"]["tree"]["destination"] = "failed".into();
     manifest["receipt"] = "failed.json".into();
@@ -10730,6 +10945,44 @@ fn verify_declared_command_input_changes(
     assert_eq!(failure.stderr, b"failed\n");
     assert!(!root.join("failed").exists());
     assert!(!root.join("failed.json").exists());
+    Ok(())
+}
+
+fn verify_declared_toolchain_changes(
+    root: &Path,
+    manifest: &mut serde_json::Value,
+    execute: impl Fn(&mut serde_json::Value, &str, &[u8], &[u8], i64) -> Result<()>,
+) -> Result<()> {
+    // Replace a tool at the same logical path, without changing its invocation.
+    let bin = root.join("toolchain/usr/bin");
+    let stat = bin.join("stat");
+    fs::write(&stat, b"#!/usr/bin/sh\nprintf '42\\n'\n")?;
+    execute(
+        manifest,
+        "tool-change",
+        b"changed:new data:new stdin",
+        b"executable",
+        42,
+    )?;
+    fs::copy("/usr/bin/stat", &stat)?;
+
+    // Replace the declared interpreter itself. Its new implementation changes
+    // the environment delivered to the same script, not just the input digest.
+    let shell = bin.join("sh");
+    let real_shell = bin.join("sh-real");
+    fs::copy(&shell, &real_shell)?;
+    fs::write(
+        &shell,
+        b"#!/usr/bin/sh-real\nexport PREFIX=interpreter\nexec /usr/bin/sh-real \"$@\"\n",
+    )?;
+    execute(
+        manifest,
+        "interpreter-change",
+        b"interpreter:new data:new stdin",
+        b"executable",
+        0,
+    )?;
+    fs::rename(&real_shell, &shell)?;
     Ok(())
 }
 
