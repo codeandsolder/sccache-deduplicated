@@ -643,6 +643,13 @@ impl ServerIncoming for NativeDispatcher {
     ) -> Result<NativeRunResult> {
         self.poll(job_id, request)
     }
+    async fn watch_native_job(
+        &self,
+        job_id: JobId,
+        after: Option<NativeJobPhase>,
+    ) -> Option<NativeJobPhase> {
+        self.watch(job_id, after).await
+    }
 }
 
 impl NativeDispatcher {
@@ -852,6 +859,40 @@ impl NativeDispatcher {
             .count();
         drop(reservations);
         removed
+    }
+
+    async fn watch(&self, id: JobId, after: Option<NativeJobPhase>) -> Option<NativeJobPhase> {
+        let mut changes = {
+            let reservations = self
+                .shared
+                .reservations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = reservations.active.get(&id) {
+                if Some(entry.phase) != after {
+                    return Some(entry.phase);
+                }
+                // Snapshot and subscription share the reservation lock. The
+                // terminal handoff publishes the final phase before sender drop.
+                entry.changes.subscribe()
+            } else {
+                return reservations
+                    .receipts
+                    .get(&id)
+                    .and_then(|receipt| receipt.result.as_ref())
+                    .map(|_| NativeJobPhase::Terminal);
+            }
+        };
+        loop {
+            let phase = *changes.borrow_and_update();
+            if Some(phase) != after {
+                return Some(phase);
+            }
+            if changes.changed().await.is_err() {
+                let phase = *changes.borrow();
+                return (Some(phase) != after).then_some(phase);
+            }
+        }
     }
 
     /// Polls only observe state; assignment already initiated execution.

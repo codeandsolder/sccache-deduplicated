@@ -703,57 +703,29 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        wait_for_commit(
-            super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline)),
-            |budget| async move {
-                self.control_with_timeout_async(
-                    "status",
-                    &super::StatusRequest {
-                        ticket,
-                        preview: false,
-                    },
-                    budget,
-                )
-                .await
-            },
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "dist-client")]
-async fn wait_for_commit<F, Fut>(
-    deadline: super::transport::RequestDeadline,
-    mut status: F,
-) -> Result<crate::build_runtime::ResultManifest>
-where
-    F: FnMut(Duration) -> Fut + Send,
-    Fut: Future<Output = Result<crate::build_runtime::wire::NativeStatus>> + Send,
-{
-    use super::observation::POLL_RPC_LIMIT;
-    use crate::build_runtime::wire::NativeStatus;
-    let mut delay = Duration::from_millis(10);
-    loop {
-        let request = deadline.capped(POLL_RPC_LIMIT);
-        let budget = request
-            .remaining()
-            .context("native publication deadline exceeded")?;
-        match request.run(status(budget)).await {
-            Ok(NativeStatus::Ready(manifest)) => return Ok(manifest),
-            Ok(NativeStatus::Failed) => anyhow::bail!("native result publication failed"),
-            Ok(NativeStatus::Compiling | NativeStatus::Negotiated(_)) => {}
-            Err(error) if super::retryable_transport_error(&error) => {}
-            Err(error) => return Err(error),
+        use crate::build_runtime::wire::{NativeStatus, PublicationState};
+        let deadline =
+            super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline));
+        ensure!(
+            self.watch_publication(ticket, false, deadline).await? == PublicationState::Ready,
+            "native result publication failed"
+        );
+        // Manifests may be large: retrieve once over the existing bounded
+        // metadata transport after the small control notification.
+        let status = self
+            .control_with_timeout_async(
+                "status",
+                &super::StatusRequest {
+                    ticket,
+                    preview: false,
+                },
+                deadline.remaining()?,
+            )
+            .await?;
+        match status {
+            NativeStatus::Ready(manifest) => Ok(manifest),
+            _ => anyhow::bail!("committed result is no longer available"),
         }
-        tokio::time::sleep(
-            delay.min(
-                deadline
-                    .remaining()
-                    .context("native publication deadline exceeded")?,
-            ),
-        )
-        .await;
-        delay = (delay * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -1460,35 +1432,6 @@ mod tests {
             .len(),
             MAX_SOURCE_BATCH
         );
-        Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "dist-client"))]
-mod publication_tests {
-    use super::super::transport::RequestDeadline;
-    use super::*;
-    use crate::build_runtime::{ResultManifest, wire::NativeStatus};
-
-    #[tokio::test(start_paused = true)]
-    async fn publication_wait_retries_transport_failure_and_requires_commit() -> Result<()> {
-        let manifest = ResultManifest {
-            outputs: BTreeMap::new(),
-            stdout: None,
-            stderr: None,
-        };
-        let mut calls = 0;
-        let result = wait_for_commit(RequestDeadline::new(Duration::from_secs(1))?, |_| {
-            calls += 1;
-            std::future::ready(match calls {
-                1 => Ok(NativeStatus::Negotiated(manifest.clone())),
-                2 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
-                _ => Ok(NativeStatus::Ready(manifest.clone())),
-            })
-        })
-        .await?;
-        assert_eq!(calls, 3);
-        assert_eq!(result, manifest);
         Ok(())
     }
 }

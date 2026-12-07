@@ -22,54 +22,76 @@ pub(super) type Observation = ControlFlow<ResultManifest, NativeRunResult>;
 pub(super) const POLL_RPC_LIMIT: Duration = Duration::from_secs(5);
 const ACK_RPC_LIMIT: Duration = Duration::from_millis(250);
 
-async fn observe_until_terminal<R, RF, P, PF>(
+async fn observe_until_terminal<W, WF, R, RF, P>(
     deadline: Instant,
+    mut watch: W,
     mut rpc: R,
-    mut preview: P,
+    preview: P,
 ) -> Result<Observation>
 where
+    W: FnMut(Option<NativeJobPhase>, RequestDeadline) -> WF + Send,
+    WF: Future<Output = Result<Option<NativeJobPhase>>> + Send,
     R: FnMut(NativeRunRequest, Duration) -> RF + Send,
     RF: Future<Output = Result<NativeRunResult>> + Send,
-    P: FnMut(Duration) -> PF + Send,
-    PF: Future<Output = Result<Option<ResultManifest>>> + Send,
+    P: Future<Output = Result<Option<ResultManifest>>> + Send,
 {
     let deadline = RequestDeadline::at(deadline);
-    let mut idle = Duration::from_millis(5);
-    loop {
-        let request = deadline.capped(POLL_RPC_LIMIT);
-        let budget = request.remaining()?;
-        match request.run(rpc(NativeRunRequest::Poll, budget)).await {
-            Ok(NativeRunResult::Pending(phase)) => {
-                if phase == NativeJobPhase::Publishing {
-                    let request = deadline.capped(POLL_RPC_LIMIT);
-                    let budget = request.remaining()?;
-                    if let Ok(Some(manifest)) = request.run(preview(budget)).await {
-                        return Ok(ControlFlow::Break(manifest));
-                    }
+    let worker = async {
+        let mut observed = None;
+        loop {
+            let phase = deadline.run(watch(observed, deadline)).await?;
+            match phase {
+                None => return Ok(ControlFlow::Continue(NativeRunResult::JobNotFound)),
+                Some(NativeJobPhase::Terminal) => break,
+                Some(phase) => {
+                    ensure!(
+                        Some(phase) != observed,
+                        "worker returned an unchanged phase"
+                    );
+                    observed = Some(phase);
                 }
             }
-            Ok(NativeRunResult::Acknowledged) => {
-                anyhow::bail!("unexpected native worker acknowledgement")
-            }
-            Ok(result) => {
-                // A failed/lost acknowledgement cannot invalidate a known terminal result.
-                let acknowledgement = deadline.capped(ACK_RPC_LIMIT);
-                if !matches!(result, NativeRunResult::JobNotFound)
-                    && let Ok(budget) = acknowledgement.remaining()
-                {
-                    let _ = acknowledgement
-                        .run(rpc(NativeRunRequest::Acknowledge, budget))
-                        .await;
-                }
-                return Ok(ControlFlow::Continue(result));
-            }
-            Err(error) if retryable_transport_error(&error) => {
-                debug!("retrying native worker status: {error:#}");
-            }
-            Err(error) => return Err(error),
         }
-        tokio::time::sleep(idle.min(deadline.remaining()?)).await;
-        idle = (idle * 2).min(Duration::from_millis(100));
+        let mut backoff = Duration::from_millis(100);
+        let result = loop {
+            let request = deadline.capped(POLL_RPC_LIMIT);
+            match request
+                .run(rpc(NativeRunRequest::Poll, request.remaining()?))
+                .await
+            {
+                Ok(result) => break result,
+                Err(error) if retryable_transport_error(&error) => {
+                    tokio::time::sleep(backoff.min(deadline.remaining()?)).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        ensure!(
+            !matches!(
+                result,
+                NativeRunResult::Pending(_) | NativeRunResult::Acknowledged
+            ),
+            "worker did not return terminal receipt"
+        );
+        let acknowledgement = deadline.capped(ACK_RPC_LIMIT);
+        if !matches!(result, NativeRunResult::JobNotFound)
+            && let Ok(budget) = acknowledgement.remaining()
+        {
+            let _ = acknowledgement
+                .run(rpc(NativeRunRequest::Acknowledge, budget))
+                .await;
+        }
+        Ok(ControlFlow::Continue(result))
+    };
+    tokio::pin!(worker);
+    tokio::select! {
+        biased;
+        result = &mut worker => result,
+        result = deadline.run(preview) => match result {
+            Ok(Some(manifest)) => Ok(ControlFlow::Break(manifest)),
+            _ => worker.await,
+        },
     }
 }
 
@@ -128,11 +150,33 @@ impl NativeCacheClient {
         );
         observe_until_terminal(
             deadline,
+            |after, deadline| async move {
+                use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
+                self.mesh_watch(
+                    allocation.peer,
+                    sccache_cluster_identity::Role::Worker,
+                    &allocation.routes,
+                    MESH_WATCH_JOB,
+                    &JobWatch {
+                        job: allocation.job,
+                        auth: allocation.auth.clone(),
+                        after,
+                    },
+                    deadline,
+                )
+                .await
+            },
             |operation, budget| self.worker_rpc(allocation, operation, limit, budget),
-            |budget| async move {
+            async move {
                 let Some(ticket) = preview_ticket else {
-                    return Ok(None);
+                    return std::future::pending().await;
                 };
+                use crate::build_runtime::wire::PublicationState;
+                let deadline = RequestDeadline::at(deadline);
+                if self.watch_publication(ticket, true, deadline).await? == PublicationState::Failed
+                {
+                    return Ok(None);
+                }
                 let status = self
                     .control_with_timeout_async(
                         "status",
@@ -140,14 +184,15 @@ impl NativeCacheClient {
                             ticket,
                             preview: true,
                         },
-                        budget,
+                        deadline.remaining()?,
                     )
                     .await?;
-                if let NativeStatus::Negotiated(manifest) = status {
-                    Ok(Some(manifest))
-                } else {
-                    Ok(None)
-                }
+                Ok(match status {
+                    NativeStatus::Negotiated(manifest) | NativeStatus::Ready(manifest) => {
+                        Some(manifest)
+                    }
+                    _ => None,
+                })
             },
         )
         .await
@@ -195,29 +240,13 @@ impl NativeCacheClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        future::{pending, ready},
-        io,
-    };
+    use std::future::{pending, ready};
 
     #[tokio::test(start_paused = true)]
-    async fn hanging_poll_respects_absolute_deadline() {
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(12);
-        let result = observe_until_terminal(deadline, |_, _| pending(), |_| ready(Ok(None))).await;
-        assert!(result.is_err());
-        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn hanging_preview_respects_absolute_deadline() {
+    async fn pending_subscription_obeys_action_deadline() {
         let deadline = Instant::now() + Duration::from_millis(12);
-        let result = observe_until_terminal(
-            deadline,
-            |_, _| ready(Ok(NativeRunResult::Pending(NativeJobPhase::Publishing))),
-            |_| pending(),
-        )
-        .await;
+        let result =
+            observe_until_terminal(deadline, |_, _| pending(), |_, _| pending(), pending()).await;
         assert!(result.is_err());
         assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
     }
@@ -227,13 +256,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(12);
         let result = observe_until_terminal(
             deadline,
+            |_, _| ready(Ok(Some(NativeJobPhase::Terminal))),
             |operation, _| async move {
                 match operation {
                     NativeRunRequest::Poll => Ok(NativeRunResult::Stored),
                     NativeRunRequest::Acknowledge => pending().await,
                 }
             },
-            |_| ready(Ok(None)),
+            pending(),
         )
         .await?;
         assert_eq!(result, ControlFlow::Continue(NativeRunResult::Stored));
@@ -241,46 +271,49 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn negotiated_publication_does_not_acknowledge_active_job() -> Result<()> {
         let manifest = ResultManifest {
             outputs: std::collections::BTreeMap::new(),
             stdout: None,
             stderr: None,
         };
-        let mut requests = Vec::new();
         let result = observe_until_terminal(
             Instant::now() + Duration::from_secs(1),
-            |operation, _| {
-                requests.push(operation);
-                ready(Ok(NativeRunResult::Pending(NativeJobPhase::Publishing)))
+            |after, _| async move {
+                if after.is_none() {
+                    Ok(Some(NativeJobPhase::Publishing))
+                } else {
+                    pending().await
+                }
             },
-            |_| ready(Ok(Some(manifest.clone()))),
+            |_, _| async { anyhow::bail!("active job has no terminal receipt") },
+            ready(Ok(Some(manifest.clone()))),
         )
         .await?;
         assert_eq!(result, ControlFlow::Break(manifest));
-        assert_eq!(requests, [NativeRunRequest::Poll]);
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn transient_poll_failure_recovers_without_replaying_execution() -> Result<()> {
-        let mut requests = Vec::new();
+    async fn lost_receipt_response_can_be_retrieved_without_restarting_job() -> Result<()> {
+        let mut first = true;
         let result = observe_until_terminal(
             Instant::now() + Duration::from_secs(1),
+            |_, _| ready(Ok(Some(NativeJobPhase::Terminal))),
             |operation, _| {
-                requests.push(operation);
-                ready(if requests.len() == 1 {
-                    Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
-                } else {
-                    Ok(NativeRunResult::JobNotFound)
+                ready(match operation {
+                    NativeRunRequest::Poll if std::mem::take(&mut first) => {
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
+                    }
+                    NativeRunRequest::Poll => Ok(NativeRunResult::Stored),
+                    NativeRunRequest::Acknowledge => Ok(NativeRunResult::Acknowledged),
                 })
             },
-            |_| ready(Ok(None)),
+            pending(),
         )
         .await?;
-        assert_eq!(result, ControlFlow::Continue(NativeRunResult::JobNotFound));
-        assert_eq!(requests, [NativeRunRequest::Poll, NativeRunRequest::Poll]);
+        assert_eq!(result, ControlFlow::Continue(NativeRunResult::Stored));
         Ok(())
     }
 }

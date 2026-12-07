@@ -6,9 +6,9 @@ use bytes::Bytes;
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub(crate) const PROTOCOL: &str = "sccache-mesh-v1";
-pub(crate) const PATH: &str = "/api/v1/cluster/mesh";
-pub(crate) const MAX_FRAME: usize = 256 * 1024;
+pub const PROTOCOL: &str = "sccache-mesh-v1";
+pub const PATH: &str = "/api/v1/cluster/mesh";
+pub const MAX_FRAME: usize = 256 * 1024;
 pub(super) const MAX_BODY: usize = MAX_FRAME - 4096;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 
-pub(super) trait WireMessage {
+pub trait WireMessage {
     fn binary(bytes: Bytes) -> Self;
     fn into_binary(self) -> Result<Option<Bytes>>;
 }

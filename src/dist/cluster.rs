@@ -384,6 +384,35 @@ impl ClusterRoutes {
         Ok(path)
     }
 
+    /// Reuse an established bidirectional link, or race a bounded set of
+    /// source-specific connection candidates. No application request is sent
+    /// until a single authenticated link has been selected.
+    /// # Errors
+    /// All available paths failed or the local credential is invalid.
+    pub async fn mesh_link(
+        &self,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+    ) -> Result<Arc<sccache_cluster_identity::mesh::Link>> {
+        use futures::{StreamExt as _, stream};
+        let mesh = (self.current)()?.mesh()?;
+        if let Some(link) = mesh.best_link(peer, role) {
+            return Ok(link);
+        }
+        let mut attempts = stream::iter(self.ordered(peer, role, routes))
+            .map(|route| async move { self.endpoint(peer, role, route)?.mesh_link().await })
+            .buffer_unordered(8);
+        let mut last = None;
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(link) => return Ok(link),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.context("no authenticated mesh route available")?)
+    }
+
     /// Open or reuse a client pinned to the enrolled peer and chosen endpoint.
     ///
     /// # Errors

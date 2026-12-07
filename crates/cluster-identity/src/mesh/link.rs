@@ -68,7 +68,7 @@ impl Link {
     }
 
     /// This path's current socket evidence and measured round-trip time.
-    #[must_use]
+    #[must_use = "link state determines whether the authenticated path is usable"]
     pub fn info(&self) -> LinkInfo {
         let ns = self.rtt_ns.load(Ordering::Relaxed);
         LinkInfo {
@@ -79,7 +79,7 @@ impl Link {
     }
 
     /// Whether this path has been disconnected or superseded.
-    #[must_use]
+    #[must_use = "link state determines whether the authenticated path is usable"]
     pub fn closed(&self) -> bool {
         self.stop.is_cancelled()
     }
@@ -98,12 +98,12 @@ impl Link {
     }
 
     pub(super) fn reply(&self, id: u64, reply: Reply) {
-        if let Some(sender) = self
+        let sender = self
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id)
-        {
+            .remove(&id);
+        if let Some(sender) = sender {
             let _ = sender.send(reply);
         }
     }
@@ -117,7 +117,7 @@ impl Link {
         let _slot = tokio::select! { () = self.stop.cancelled() => return Err(disconnected().into()), permit = self.slots.acquire() => permit? };
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("mesh RPC identifier exhausted"))?;
         let (sender, receiver) = oneshot::channel();
         self.pending

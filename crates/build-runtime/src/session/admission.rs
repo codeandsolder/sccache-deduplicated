@@ -53,6 +53,7 @@ impl Claim {
         state.recompute_identity = recompute_identity;
         state.expires = Instant::now() + self.idle_timeout;
         state.phase = phase;
+        state.changes.send_replace(());
         drop(state);
         Ok(())
     }

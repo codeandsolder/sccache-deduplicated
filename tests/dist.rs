@@ -775,6 +775,13 @@ impl ServerIncoming for FailingServer {
     ) -> Result<sccache::build_runtime::wire::NativeRunResult> {
         anyhow::bail!("mock does not execute native assignments")
     }
+    async fn watch_native_job(
+        &self,
+        _job_id: JobId,
+        _after: Option<sccache::build_runtime::wire::NativeJobPhase>,
+    ) -> Option<sccache::build_runtime::wire::NativeJobPhase> {
+        None
+    }
     fn handle_reconcile_assignments(
         &self,
         _assigned_job_ids: &[JobId],

@@ -9,7 +9,7 @@ use std::{
 use crate::remote_ingress::RemoteInputOffer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     ActionKey, BlobRef, ContentId, NativeStore, OwnerCompilePermit, OwnerMissEvidence,
@@ -418,6 +418,7 @@ struct Session {
     publisher: Publisher,
     kind: Kind,
     phase: Phase,
+    changes: watch::Sender<()>,
 }
 
 impl Session {
@@ -794,6 +795,7 @@ impl NativeSessions {
                 publisher,
                 kind,
                 phase,
+                changes: watch::channel(()).0,
             })),
         );
         drop(sessions);
@@ -853,6 +855,7 @@ impl NativeSessions {
                     {
                         state.capacity.take();
                         expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                        state.changes.send_replace(());
                         false
                     } else {
                         true
@@ -863,6 +866,7 @@ impl NativeSessions {
                     let mut state = error.into_inner();
                     state.capacity.take();
                     expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                    state.changes.send_replace(());
                     false
                 }
             });
@@ -1323,6 +1327,7 @@ impl NativeSessions {
                     );
                 } else {
                     action.result = Some(manifest);
+                    state.changes.send_replace(());
                 }
             }
             Phase::Publishing(Some(previous)) => ensure!(
@@ -1645,6 +1650,7 @@ impl NativeSessions {
                 Err(error)
             }
         };
+        state.changes.send_replace(());
         drop(state);
         reply
     }
@@ -1743,6 +1749,52 @@ impl NativeSessions {
             Phase::Admitting(_) => bail!("native admission is not complete"),
             Phase::Failed => NativeStatus::Failed,
         })
+    }
+
+    /// Wait for negotiated metadata or durable publication without polling.
+    /// The watch is read-only and does not renew or retain the ticket. Normal
+    /// lease renewal remains the responsibility of the action owner.
+    /// # Errors
+    /// The ticket is invalid, expired or cannot refer to an action result.
+    pub async fn watch_publication(
+        &self,
+        ticket: Ticket,
+        preview: bool,
+    ) -> Result<crate::wire::PublicationState> {
+        use crate::wire::PublicationState;
+        loop {
+            let mut changes = {
+                let session = self.get(ticket)?;
+                let state = Self::lock(&session)?;
+                ensure!(state.kind == Kind::Action, "native ticket is not an action");
+                ensure!(
+                    state.allocating.is_some()
+                        || matches!(state.phase, Phase::Publishing(_))
+                        || state.expires > Instant::now(),
+                    NativeLeaseRejected::Expired
+                );
+                match &state.phase {
+                    Phase::Ready(Ready::Result(lease)) => {
+                        ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                        return Ok(PublicationState::Ready);
+                    }
+                    Phase::Failed => return Ok(PublicationState::Failed),
+                    Phase::Pending(_) | Phase::Publishing(_)
+                        if preview && state.negotiated_result().is_some() =>
+                    {
+                        return Ok(PublicationState::Negotiated);
+                    }
+                    Phase::Pending(_) | Phase::Publishing(_) => state.changes.subscribe(),
+                    _ => bail!("native ticket has no action result"),
+                }
+            };
+            // Release both the mutex and the session Arc before waiting, so
+            // this observer cannot keep an expired session or its pins alive.
+            changes
+                .changed()
+                .await
+                .map_err(|_| NativeLeaseRejected::Expired)?;
+        }
     }
 
     /// Authorize exact content delivery under a live result or input-tree
@@ -2329,7 +2381,9 @@ impl NativeSessions {
             state.expires = Instant::now();
             state.allocating = None;
             state.capacity.take();
-            std::mem::replace(&mut state.phase, Phase::Failed)
+            let previous = std::mem::replace(&mut state.phase, Phase::Failed);
+            state.changes.send_replace(());
+            previous
         };
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
@@ -2350,6 +2404,7 @@ impl NativeSessions {
             "native action already publishing or committed"
         );
         let previous = std::mem::replace(&mut state.phase, Phase::Failed);
+        state.changes.send_replace(());
         drop(state);
         drop(previous);
         Ok(())

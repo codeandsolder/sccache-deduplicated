@@ -389,6 +389,7 @@ mod tests {
         let transport = ClusterHttpClient {
             client: wreq::Client::builder().no_proxy().build()?,
             authority: "cluster.invalid:4226".parse()?,
+            mesh: None,
         };
         for path in [
             "//foreign.invalid/",

@@ -1329,6 +1329,36 @@ mod server {
             )
     }
 
+    fn register_job_watch<S: dist::ServerIncoming + 'static>(
+        credentials: &sccache_cluster_identity::TlsCredentials,
+        handler: &Arc<S>,
+        authorizer: &Arc<JWTJobAuthorizer>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
+        let handler = Arc::downgrade(handler);
+        let authorizer = Arc::clone(authorizer);
+        credentials
+            .mesh()?
+            .register(MESH_WATCH_JOB, move |peer, body| {
+                let handler = handler.clone();
+                let authorizer = Arc::clone(&authorizer);
+                async move {
+                    ensure!(
+                        peer.role == Role::Client,
+                        "job observation requires client identity"
+                    );
+                    let request: JobWatch = crate::dist::native::codec()
+                        .with_limit(8192)
+                        .deserialize(&body)?;
+                    let id = JobId(request.job);
+                    authorizer.verify_token(id, &request.auth)?;
+                    let handler = handler.upgrade().context("worker is shutting down")?;
+                    let phase = handler.watch_native_job(id, request.after).await;
+                    Ok(crate::dist::native::codec().serialize(&phase)?)
+                }
+            })
+    }
+
     fn worker_execution_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
         Router::new().route(
             "/api/v6/distserver/run_native_job/{job_id}",
@@ -2285,6 +2315,7 @@ mod server {
             let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
+            let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
                 routes: ClusterRoutes::for_peer(Arc::clone(&peer)),
@@ -2454,6 +2485,7 @@ mod server {
             )?;
             let blocking_threads = server.blocking_threads();
             let runner = Box::pin(async move {
+                let _job_watch = job_watch;
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = heartbeat => Err(anyhow!("worker heartbeat terminated")),

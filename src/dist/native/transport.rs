@@ -419,6 +419,66 @@ impl NativeCacheClient {
             .block_on(self.control_with_timeout_async(operation, value, timeout))
     }
 
+    /// Read-only waits survive a broken connection by resubscribing to the
+    /// current state, not by resending an execution or allocation request.
+    /// Healthy long-running waits have no per-RPC polling deadline.
+    pub(super) async fn mesh_watch<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        peer: sccache_cluster_identity::PeerId,
+        role: sccache_cluster_identity::Role,
+        routes: &RouteSet,
+        method: u16,
+        value: &T,
+        deadline: RequestDeadline,
+    ) -> Result<R> {
+        let body = codec().with_limit(8192).serialize(value)?;
+        self.action_wait(deadline.run(async {
+            let mut backoff = Duration::from_millis(100);
+            loop {
+                match self.routes.mesh_link(peer, role, routes).await {
+                    Ok(link) => match link.call(method, body.clone()).await {
+                        Ok(reply) => {
+                            return Ok(codec()
+                                .with_limit(reply.len() as u64)
+                                .deserialize(&reply)?);
+                        }
+                        Err(error)
+                            if retryable_transport_error(&error)
+                                || error.downcast_ref::<io::Error>().is_some_and(|error| {
+                                    error.kind() == io::ErrorKind::WouldBlock
+                                }) =>
+                        {
+                            debug!("mesh observation interrupted: {error:#}");
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    Err(error) => debug!("mesh observation awaiting reachable path: {error:#}"),
+                }
+                tokio::time::sleep(backoff.min(deadline.remaining()?)).await;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        }))
+        .await
+    }
+
+    pub(super) async fn watch_publication(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        preview: bool,
+        deadline: RequestDeadline,
+    ) -> Result<crate::build_runtime::wire::PublicationState> {
+        use crate::build_runtime::wire::{MESH_WATCH_PUBLICATION, PublicationWatch};
+        self.mesh_watch(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            MESH_WATCH_PUBLICATION,
+            &PublicationWatch { ticket, preview },
+            deadline,
+        )
+        .await
+    }
+
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         operation: &str,

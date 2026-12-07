@@ -1012,6 +1012,31 @@ pub enum NativeRunRequest {
     Acknowledge,
 }
 
+/// Read-only, resumable worker phase subscription. The job grant is exactly
+/// the same capability used to retrieve the terminal diagnostic receipt.
+pub const MESH_WATCH_JOB: u16 = 1;
+pub const MESH_WATCH_PUBLICATION: u16 = 2;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobWatch {
+    pub job: u64,
+    pub auth: String,
+    pub after: Option<NativeJobPhase>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct PublicationWatch {
+    pub ticket: Ticket,
+    pub preview: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationState {
+    Negotiated,
+    Ready,
+    Failed,
+}
+
 /// Successful output bytes are available under the result lease. Failed
 /// compilations retain replayable diagnostics until acknowledgement or expiry,
 /// without creating a cache hit.

@@ -107,6 +107,7 @@ impl Mesh {
         }
         let mesh = Arc::new(Self::new(key.0, key.1, Policy::default()));
         meshes.insert(key, Arc::downgrade(&mesh));
+        drop(meshes);
         Ok(mesh)
     }
 
@@ -159,13 +160,13 @@ impl Mesh {
 
     /// Subscribe to connection additions and removals. Read the current
     /// snapshot after subscribing, then await revisions without a lost wakeup.
-    #[must_use]
+    #[must_use = "link observations identify usable authenticated paths"]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
     /// Current authenticated interface-pair connections.
-    #[must_use]
+    #[must_use = "link observations identify usable authenticated paths"]
     pub fn links(&self) -> Vec<LinkInfo> {
         self.links
             .lock()
@@ -176,8 +177,21 @@ impl Mesh {
             .collect()
     }
 
+    /// Select a verified path to this principal, independently of discovery
+    /// hints. An established inbound link is just as useful as an outbound one.
+    #[must_use = "link observations identify usable authenticated paths"]
+    pub fn best_link(&self, peer: PeerId, role: Role) -> Option<Arc<Link>> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| !link.closed() && link.remote.id == peer && link.remote.role == role)
+            .min_by_key(|link| link.info().round_trip.unwrap_or(Duration::MAX))
+            .cloned()
+    }
+
     /// Find a live link by authenticated peer and actual source/destination.
-    #[must_use]
+    #[must_use = "link observations identify usable authenticated paths"]
     pub fn find(
         &self,
         peer: PeerId,

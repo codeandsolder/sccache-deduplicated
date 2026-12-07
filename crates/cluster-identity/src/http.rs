@@ -248,6 +248,12 @@ impl ClusterListener {
         })
     }
 
+    /// The listener and outbound connections share the same control plane.
+    #[must_use = "the mesh owns registered control methods"]
+    pub const fn mesh(&self) -> &Arc<crate::mesh::Mesh> {
+        &self.mesh
+    }
+
     /// Reload a same-identity leaf for subsequent TLS handshakes.
     ///
     /// # Errors

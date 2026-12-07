@@ -442,6 +442,7 @@ where
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
+    let publication_watch = register_publication_watch(&tls, &sessions)?;
     let marker = scheduler
         .maintenance_drain_file()
         .map(std::path::Path::to_path_buf);
@@ -520,11 +521,38 @@ where
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
+            let _publication_watch = publication_watch;
             if let Err(error) = server.run(ListenerKind::SchedulerNative) {
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;
     Ok((bound, retained_sessions, gate))
+}
+
+fn register_publication_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{MESH_WATCH_PUBLICATION, PublicationWatch};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_PUBLICATION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Client,
+                    "publication observation requires client identity"
+                );
+                let request: PublicationWatch = codec().with_limit(128).deserialize(&body)?;
+                let sessions = sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?;
+                let result = sessions
+                    .watch_publication(request.ticket, request.preview)
+                    .await?;
+                Ok(codec().serialize(&result)?)
+            }
+        })
 }
 
 fn spawn_maintenance(

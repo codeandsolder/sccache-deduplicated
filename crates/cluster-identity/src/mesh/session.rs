@@ -14,7 +14,7 @@ use std::{
 use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type Authorization = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type Authorization = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Mesh {
     pub(crate) async fn accept<S, M, E>(
@@ -109,11 +109,19 @@ impl Mesh {
         })
         .await??;
         ensure!(
-            answer.peer == remote.id
-                && answer.role == remote.role
-                && answer.path == remote.remote_path
-                && answer.peer_path == remote.local_path
-                && answer.nonce == nonce,
+            (
+                answer.peer,
+                answer.role,
+                answer.path,
+                answer.peer_path,
+                answer.nonce
+            ) == (
+                remote.id,
+                remote.role,
+                remote.remote_path,
+                remote.local_path,
+                nonce
+            ),
             "mesh hello response does not match TLS path"
         );
         let (candidate, queues) = Link::new(self.local, remote, self.local, nonce);

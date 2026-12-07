@@ -1158,6 +1158,13 @@ pub trait ServerIncoming: Send + Sync {
         job_id: JobId,
         request: crate::build_runtime::wire::NativeRunRequest,
     ) -> ExtResult<crate::build_runtime::wire::NativeRunResult, Error>;
+    /// Wait for a job phase different from the last observed phase, or its
+    /// absence. Cancellation only drops the observer, never the assignment.
+    fn watch_native_job(
+        &self,
+        job_id: JobId,
+        after: Option<crate::build_runtime::wire::NativeJobPhase>,
+    ) -> impl std::future::Future<Output = Option<crate::build_runtime::wire::NativeJobPhase>> + Send;
     // Reconcile scheduler-side reservations against local unclaimed jobs.
     // The cutoff predates the heartbeat request; later assignments must survive.
     /// # Errors
