@@ -1055,7 +1055,7 @@ impl NativeSessions {
             };
             let mut blobs = BTreeMap::new();
             for tree in inputs.values() {
-                for (&id, &size) in tree.blobs().iter() {
+                for (&id, &size) in tree.blobs() {
                     ensure!(
                         blobs
                             .insert(id, size)
@@ -1171,7 +1171,7 @@ impl NativeSessions {
         };
         let mut blobs = BTreeMap::new();
         for tree in inputs.values() {
-            for (&id, &size) in tree.blobs().iter() {
+            for (&id, &size) in tree.blobs() {
                 ensure!(
                     blobs
                         .insert(id, size)
