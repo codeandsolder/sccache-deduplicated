@@ -222,7 +222,7 @@ lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "1df6f0
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "253bc74c96d8820149d5de1ec529962c1192c83c", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "041b02ba8134c4ef0d9b453e880025374703e465", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]
