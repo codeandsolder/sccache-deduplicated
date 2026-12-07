@@ -55,30 +55,6 @@ pub struct CommandSpec {
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-/// Common exact operand contract for in-process plans and native worker commands.
-pub fn validate_command_operands(
-    executable: &BuildPath,
-    cwd: &BuildPath,
-    arguments: &[Vec<u8>],
-    environment: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Result<()> {
-    executable.validate()?;
-    cwd.validate()?;
-    ensure!(executable.0 != b"/", "root is not an executable");
-    ensure!(
-        arguments.iter().all(|argument| !argument.contains(&0)),
-        "argument contains NUL"
-    );
-    for (name, value) in environment {
-        ensure!(
-            !name.is_empty() && !name.contains(&0) && !name.contains(&b'='),
-            "invalid environment name"
-        );
-        ensure!(!value.contains(&0), "environment value contains NUL");
-    }
-    Ok(())
-}
-
 impl CommandSpec {
     /// Validate all command bytes, even after wire deserialization.
     ///
@@ -86,12 +62,21 @@ impl CommandSpec {
     /// Returns an error if paths, arguments or environment are invalid.
     pub fn validate(&self) -> Result<()> {
         ensure!(self.umask <= 0o777, "invalid command umask");
-        validate_command_operands(
-            &self.executable,
-            &self.cwd,
-            &self.arguments,
-            &self.environment,
-        )
+        self.executable.validate()?;
+        self.cwd.validate()?;
+        ensure!(self.executable.0 != b"/", "root is not an executable");
+        ensure!(
+            self.arguments.iter().all(|argument| !argument.contains(&0)),
+            "argument contains NUL"
+        );
+        for (name, value) in &self.environment {
+            ensure!(
+                !name.is_empty() && !name.contains(&0) && !name.contains(&b'='),
+                "invalid environment name"
+            );
+            ensure!(!value.contains(&0), "environment value contains NUL");
+        }
+        Ok(())
     }
 
     /// Auditable semantic command components.

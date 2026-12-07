@@ -3,14 +3,11 @@
 
 #[cfg(unix)]
 use std::path::Path;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-};
+use std::{collections::BTreeSet, fs::File};
 
 use anyhow::{Result, ensure};
 
-use crate::BuildPath;
+use crate::{BuildPath, CommandSpec};
 
 #[derive(Debug, Clone)]
 pub struct PlanNode {
@@ -30,17 +27,17 @@ pub enum PlanAction {
     /// build script whose outputs are already supplied by configuration).
     Noop,
     /// Use the normal sccache compiler frontend and admission path.
-    Compile { command: PlanCommand },
+    Compile { command: CommandSpec },
     /// A build script owns a fresh generated tree and two captured streams.
     /// This declaration describes outputs, not permission to reuse a result.
     BuildScript {
-        command: PlanCommand,
+        command: CommandSpec,
         outputs: ScriptOutputs,
     },
     /// A process with effects not covered by a compiler cache key. Execute
     /// locally with inherited output streams.
     Process {
-        command: PlanCommand,
+        command: CommandSpec,
         inherit_stdin: bool,
     },
     /// Materialize the final outputs of one completed predecessor.
@@ -73,7 +70,7 @@ pub struct ScriptOutputs {
 }
 
 impl ScriptOutputs {
-    fn validate(&self, command: &PlanCommand, node: &PlanNode) -> Result<()> {
+    fn validate(&self, command: &CommandSpec, node: &PlanNode) -> Result<()> {
         let paths = [&self.tree, &self.stdout, &self.stderr];
         for (index, output) in paths.iter().enumerate() {
             for other in &paths[index + 1..] {
@@ -124,24 +121,19 @@ pub struct ArtifactPublication {
 /// supplied by the frontend's declared command environment.
 pub const PLAN_JOBSERVER_ENV: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
-#[derive(Debug, Clone)]
-pub struct PlanCommand {
-    pub executable: BuildPath,
-    pub cwd: BuildPath,
-    pub arguments: Vec<Vec<u8>>,
-    /// Fully resolved byte-exact environment. No ambient inheritance or
-    /// deferred overlay can change the command after frontend preparation.
-    pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl PlanCommand {
-    fn validate(&self) -> Result<()> {
-        crate::spec::validate_command_operands(
-            &self.executable,
-            &self.cwd,
-            &self.arguments,
-            &self.environment,
-        )?;
+impl CommandSpec {
+    /// Validate an in-process frontend command before it enters the managed
+    /// execution session. Stdin inheritance is an explicit Process action
+    /// policy; a CAS-backed stdin belongs to the isolated worker contract.
+    ///
+    /// # Errors
+    /// Invalid operands, declared jobserver resources, or CAS-backed stdin.
+    pub fn validate_plan(&self) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            self.stdin.is_none(),
+            "in-process plan cannot declare CAS-backed stdin"
+        );
         ensure!(
             PLAN_JOBSERVER_ENV
                 .iter()
@@ -184,10 +176,10 @@ impl PlanNode {
         match &self.action {
             PlanAction::Noop => {}
             PlanAction::Compile { command } | PlanAction::Process { command, .. } => {
-                command.validate()?;
+                command.validate_plan()?;
             }
             PlanAction::BuildScript { command, outputs } => {
-                command.validate()?;
+                command.validate_plan()?;
                 outputs.validate(command, self)?;
             }
             PlanAction::Publish { artifacts } => {
@@ -217,6 +209,7 @@ impl PlanNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn path(bytes: &[u8]) -> Result<BuildPath> {
         BuildPath::new(bytes.to_vec())
@@ -267,7 +260,9 @@ mod tests {
             stdout: path(b"/lease/script/stdout")?,
             stderr: path(b"/lease/script/stderr")?,
         };
-        let command = PlanCommand {
+        let command = CommandSpec {
+            umask: 0o027,
+            stdin: None,
             executable: path(b"/lease/build-script")?,
             cwd: path(b"/source")?,
             arguments: Vec::new(),
@@ -337,7 +332,9 @@ mod tests {
             directories: vec![],
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
-                command: PlanCommand {
+                command: CommandSpec {
+                    umask: 0o022,
+                    stdin: None,
                     executable: path(b"/tool/rustc")?,
                     cwd: path(b"/source")?,
                     arguments: vec![vec![0xff]],
@@ -346,6 +343,24 @@ mod tests {
             },
         };
         node.validate()?;
+        let mut invalid_mask = node.clone();
+        let PlanAction::Compile { command } = &mut invalid_mask.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.umask = 0o1000;
+        assert!(invalid_mask.validate().is_err());
+        let mut stdin = node.clone();
+        let PlanAction::Compile { command } = &mut stdin.action else {
+            anyhow::bail!("invalid fixture");
+        };
+        command.stdin = Some(crate::CommandInput {
+            tree: crate::TreeId([1; 32]),
+            blob: crate::BlobRef {
+                id: crate::ContentId([2; 32]),
+                size: 1,
+            },
+        });
+        assert!(stdin.validate().is_err());
         let mut malformed = node.clone();
         let PlanAction::Compile { command } = &mut malformed.action else {
             anyhow::bail!("invalid fixture");

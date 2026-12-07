@@ -19,12 +19,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use sccache_build::{
-    BuildGraph, PlanAction, PlanCommand, PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
+    BuildGraph, CommandSpec, PlanAction, PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
 };
 
 use crate::commands::{CompileInvocation, CompileSession};
 
-fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
+fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
     CompileInvocation {
         exe: command.executable.as_path(),
         cwd: command.cwd.as_path(),
@@ -88,32 +88,33 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn local_command(command: &PlanCommand, inherit_stdin: bool) -> Command {
-    let invocation = invocation(command);
-    let mut process = Command::new(invocation.exe);
+pub fn local_command(command: &CommandSpec, inherit_stdin: bool) -> Command {
+    use std::os::unix::process::CommandExt as _;
+    let mut process = Command::new(command.executable.as_path());
     process
-        .args(invocation.cmdline)
-        .current_dir(invocation.cwd)
+        .args(command.arguments.iter().map(|arg| OsStr::from_bytes(arg)))
+        .current_dir(command.cwd.as_path())
         .env_clear()
-        .envs(invocation.env_vars)
+        .envs(
+            command
+                .environment
+                .iter()
+                .map(|(name, value)| (OsStr::from_bytes(name), OsStr::from_bytes(value))),
+        )
         .stdin(if inherit_stdin {
             Stdio::inherit()
         } else {
             Stdio::null()
         });
+    let mask = command.umask;
+    // SAFETY: this changes only the newly forked child's process mask.
+    unsafe {
+        process.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
+    }
     process
-}
-
-fn script_command(command: &PlanCommand, timeout_secs: u64) -> Result<Command> {
-    let spec = sccache_build::CommandSpec {
-        umask: crate::util::current_umask().context("read local script umask")?,
-        executable: command.executable.clone(),
-        stdin: None,
-        arguments: command.arguments.clone(),
-        cwd: command.cwd.clone(),
-        environment: command.environment.clone(),
-    };
-    crate::script_supervisor::command(&spec, timeout_secs)
 }
 
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
@@ -197,6 +198,10 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
     match &node.action {
         PlanAction::Noop => {}
         PlanAction::Compile { command } => {
+            ensure!(
+                crate::util::current_umask() == Some(command.umask),
+                "native compiler process mask differs from plan"
+            );
             let invocation = invocation(command);
             let cargo = command
                 .environment
@@ -220,7 +225,8 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
             ensure!(status.success(), "process exited with {status}");
         }
         PlanAction::BuildScript { command, outputs } => {
-            let command = script_command(command, session.script_timeout_secs())?;
+            let command =
+                crate::script_supervisor::command(command, session.script_timeout_secs())?;
             return execute_script(command, outputs, |process| session.execute_process(process))
                 .map(PlanCompletion::BuildScript);
         }
@@ -296,12 +302,13 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{
         Barrier, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
-    fn script_fixture(root: &Path, body: &str) -> Result<(PlanCommand, ScriptOutputs)> {
+    fn script_fixture(root: &Path, body: &str) -> Result<(CommandSpec, ScriptOutputs)> {
         let path = |name| {
             sccache_build::BuildPath::new(root.join(name).into_os_string().into_encoded_bytes())
         };
@@ -310,7 +317,9 @@ mod tests {
             stdout: path("stdout")?,
             stderr: path("stderr")?,
         };
-        let command = PlanCommand {
+        let command = CommandSpec {
+            umask: 0o022,
+            stdin: None,
             executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,
             cwd: sccache_build::BuildPath::new(root.as_os_str().as_encoded_bytes().to_vec())?,
             arguments: vec![b"-c".to_vec(), body.as_bytes().to_vec()],
@@ -320,6 +329,28 @@ mod tests {
             )]),
         };
         Ok((command, outputs))
+    }
+
+    #[test]
+    fn local_process_uses_the_declared_command_mask_and_raw_environment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut command, _) =
+            script_fixture(root.path(), "printf %s \"$VALUE\"; printf data > generated")?;
+        command.umask = 0o077;
+        command
+            .environment
+            .insert(b"VALUE".to_vec(), vec![b'x', 0xff]);
+        let output = local_command(&command, false).output()?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, [b'x', 0xff]);
+        assert_eq!(
+            fs::metadata(root.path().join("generated"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        Ok(())
     }
 
     #[test]
