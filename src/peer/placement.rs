@@ -101,7 +101,7 @@ struct PlacementPathRate {
 }
 
 #[derive(Clone, Copy)]
-struct PlacementPathRates {
+pub(super) struct PlacementPathRates {
     download: Option<PlacementPathRate>,
     upload: Option<PlacementPathRate>,
 }
@@ -415,11 +415,17 @@ pub struct PeerRecoveryPlan {
 }
 
 impl PeerRecoveryPlan {
-    pub(super) fn new(
+    pub(super) fn rates(
         network: &NetworkSnapshot,
         servers: &HashMap<ServerId, ServerDetails>,
+    ) -> BTreeMap<Peer, PlacementPathRates> {
+        path_rates(servers, &worker_interfaces(servers), &network.interfaces)
+    }
+
+    pub(super) fn new(
+        network: &NetworkSnapshot,
+        rates: BTreeMap<Peer, PlacementPathRates>,
     ) -> Self {
-        let rates = path_rates(servers, &worker_interfaces(servers), &network.interfaces);
         let mut receive = network.receive.clone();
         scheduler_constraints(
             &mut receive,
