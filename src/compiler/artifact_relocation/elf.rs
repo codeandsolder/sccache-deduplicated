@@ -268,8 +268,19 @@ impl<'a> Editor<'a> {
 
     pub(super) fn append_string(&mut self, index: usize, value: &[u8]) -> Result<usize> {
         ensure!(!value.contains(&0), "NUL in companion filename");
+        let align = usize::try_from(
+            self.file
+                .section_by_index(SectionIndex(index))?
+                .align()
+                .max(1),
+        )?;
+        ensure!(align.is_power_of_two(), "invalid string section alignment");
         let table = self.change(index)?;
-        let offset = table.len();
+        let offset = table
+            .len()
+            .checked_next_multiple_of(align)
+            .context("string table overflow")?;
+        table.resize(offset, 0);
         table.extend_from_slice(value);
         table.push(0);
         Ok(offset)

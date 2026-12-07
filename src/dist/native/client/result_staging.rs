@@ -511,13 +511,19 @@ pub(in crate::dist::native) fn prepare_result<'a>(
         let object = destinations
             .get("obj")
             .context("missing gcov object destination")?;
-        let runtime = Path::new(std::ffi::OsStr::from_bytes(
-            spec.outputs["obj"].path.as_bytes(),
-        ))
-        .with_extension("gcda")
-        .as_os_str()
-        .as_encoded_bytes()
-        .to_vec();
+        // GCC's runtime filename follows the actual lexical output operand,
+        // not the normalized destination in the output manifest.
+        let mut arguments = spec.command.arguments.iter();
+        let operand = arguments
+            .find(|arg| arg.as_slice() == b"-o")
+            .and_then(|_| arguments.next())
+            .context("missing gcov output operand")?;
+        let runtime = Path::new(std::ffi::OsStr::from_bytes(spec.command.cwd.as_bytes()))
+            .join(std::ffi::OsStr::from_bytes(operand))
+            .with_extension("gcda")
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
         plan.gcov = Some(GcovStaging {
             delivery: delivery.clone(),
             object: object.clone(),

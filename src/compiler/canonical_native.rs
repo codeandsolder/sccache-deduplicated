@@ -708,8 +708,8 @@ pub(super) fn assembly_observes_coordinates(language: Language, bytes: &[u8]) ->
 /// the same stable output destination as the actual worker command.
 /// GCC's gcov function IDs can depend on exact input names and on the
 /// auxiliary output operand. Relocate a relative output geometry without
-/// altering those spellings. Explicit PGO and profile routing options have
-/// separate producer/consumer contracts and retain their actual namespace.
+/// altering those spellings. Explicit profile routing and name overrides
+/// have separate producer/consumer contracts and retain their namespace.
 pub(super) fn relocatable_gcov(
     kind: CCompilerKind,
     version: Option<&str>,
@@ -735,10 +735,12 @@ pub(super) fn relocatable_gcov(
         || !args.outputs.get("obj").is_some_and(|object| {
             !object.optional
                 && object.path.is_relative()
-                && object
-                    .path
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && object.path.components().all(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
                 && object.path.extension().is_some()
         })
     {
@@ -752,7 +754,7 @@ pub(super) fn relocatable_gcov(
     options.clone().any(|arg| {
         matches!(
             arg.as_encoded_bytes(),
-            b"--coverage" | b"-ftest-coverage" | b"-fprofile-arcs"
+            b"--coverage" | b"-ftest-coverage" | b"-fprofile-arcs" | b"-fprofile-generate"
         )
     }) && !options.into_iter().any(|arg| {
         let bytes = arg.as_encoded_bytes();
@@ -761,7 +763,7 @@ pub(super) fn relocatable_gcov(
             b"-fprofile-note",
             b"-fprofile-prefix-map",
             b"-fprofile-prefix-path",
-            b"-fprofile-generate",
+            b"-fprofile-generate=",
             b"-fprofile-use",
             b"-fauto-profile",
             b"-fbranch-probabilities",

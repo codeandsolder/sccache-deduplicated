@@ -2239,6 +2239,9 @@ fn test_system_native_gcov_relocation() -> anyhow::Result<()> {
         ("GCC coverage arcs only", |fixture| {
             verify_gcov_relocation(fixture, &["-fprofile-arcs", "-O0"])
         }),
+        ("GCC default PGO generation", |fixture| {
+            verify_gcov_relocation(fixture, &["-fprofile-generate", "-O2"])
+        }),
     ])
 }
 
@@ -2247,7 +2250,8 @@ fn verify_gcov_relocation(fixture: &mut WarmDistFixture, flags: &[&str]) -> anyh
     let compiler = which("gcc")?;
     let root = case.root.path();
     let notes = flags.contains(&"--coverage") || flags.contains(&"-ftest-coverage");
-    let arcs = flags.contains(&"--coverage") || flags.contains(&"-fprofile-arcs");
+    let pgo = flags.contains(&"-fprofile-generate");
+    let arcs = flags.contains(&"--coverage") || flags.contains(&"-fprofile-arcs") || pgo;
     zero_stats();
     for (index, name) in ["short", "a-much-longer-checkout", "a-much-longer-checkout"]
         .iter()
@@ -2307,7 +2311,7 @@ fn verify_gcov_relocation(fixture: &mut WarmDistFixture, flags: &[&str]) -> anyh
                 assert_eq!(0, info.stats.dist_errors);
             });
         }
-        verify_gcov_runtime(&compiler, root, &cwd, notes, arcs)?;
+        verify_gcov_runtime(&compiler, root, &cwd, notes, arcs, pgo)?;
     }
     Ok(())
 }
@@ -2318,10 +2322,20 @@ fn verify_gcov_runtime(
     cwd: &Path,
     notes: bool,
     arcs: bool,
+    pgo: bool,
 ) -> anyhow::Result<()> {
     Command::new(compiler)
         .current_dir(cwd)
-        .args(["--coverage", "build/unit.o", "-o", "program"])
+        .args([
+            if pgo {
+                "-fprofile-generate"
+            } else {
+                "--coverage"
+            },
+            "build/unit.o",
+            "-o",
+            "program",
+        ])
         .assert()
         .success();
     let runtime = cwd.join("build/unit.gcda");
@@ -2350,6 +2364,35 @@ fn verify_gcov_runtime(
                 .any(|line| line.trim_start().starts_with("2:") && line.contains("return x + 1")),
             "{listing}"
         );
+    }
+    if pgo {
+        // A stock compiler consuming the generated profile must accept the
+        // original IDs: no PGO mismatch or missing data after relocation.
+        Command::new(compiler)
+            .current_dir(cwd)
+            .args([
+                "-g",
+                "-O2",
+                "-frandom-seed=42",
+                "-fprofile-use",
+                "-Werror=coverage-mismatch",
+                "-Werror=missing-profile",
+                "-c",
+                "unit.c",
+                "-o",
+                "build/unit.o",
+            ])
+            .assert()
+            .success();
+        Command::new(compiler)
+            .current_dir(cwd)
+            .args(["build/unit.o", "-o", "optimized"])
+            .assert()
+            .success();
+        Command::new(cwd.join("optimized"))
+            .current_dir(root)
+            .assert()
+            .success();
     }
     Ok(())
 }
