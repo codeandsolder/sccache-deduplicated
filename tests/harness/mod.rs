@@ -206,7 +206,7 @@ pub fn stop_local_daemon() -> bool {
         .status()
         .is_ok_and(|status| status.success());
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-    if let Some(mut origin) = FIXTURE_ORIGIN.with(|origin| origin.take()) {
+    if let Some(mut origin) = FIXTURE_ORIGIN.with(std::cell::RefCell::take) {
         return stopped && origin.wait();
     }
     stopped

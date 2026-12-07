@@ -346,7 +346,6 @@ max_result_bytes = 1073741824
             assert_eq!(
                 loaded
                     .worker
-                    .context("missing worker")?
                     .native_worker
                     .execution
                     .context("missing execution")?

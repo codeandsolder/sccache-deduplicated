@@ -286,13 +286,13 @@ pub fn zero_core_node(
             execution_cores: Some(0),
             execution: None,
             package_import: None,
-            package_upstreams: Default::default(),
-            package_transfer: Default::default(),
-            replication: Default::default(),
+            package_upstreams: std::collections::BTreeMap::new(),
+            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         },
     };
     config.dist.cluster = None;
-    config.dist.auth = Default::default();
+    config.dist.auth = sccache::config::DistAuth::default();
     NodeConfig::compose(Submission { socket, config }, worker, None)
 }
 
