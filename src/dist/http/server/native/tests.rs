@@ -3191,11 +3191,16 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
     use crate::dist::native::{PackageTransportTracker, ReplicaReceiver};
     use std::num::NonZeroU64;
 
-    with_native_service(|endpoint, _, _, _| {
+    with_native_service(|endpoint, _, network, _| {
+        let disk_before = endpoint.catalog_file_bytes()?;
+        let traffic_before = scheduler_body_bytes(network);
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("replica");
         let store = NativeStore::open(&path)?;
-        let payloads = [b"already resident".as_slice(), b"remote compiler output"].map(|bytes| {
+        // Incompressible data exposes accidental scheduler relay or storage.
+        let mut output = vec![0; 2 * 1024 * 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut output);
+        let payloads = [b"already resident".as_slice(), output.as_slice()].map(|bytes| {
             (
                 BlobRef {
                     id: ContentId::of(bytes),
@@ -3219,7 +3224,7 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
             store.clone(),
             client,
             PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?,
-            NonZeroU64::new(1024).context("replica limit")?,
+            NonZeroU64::new(4 * 1024 * 1024).context("replica limit")?,
         );
         let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
         let offer = |target| -> Result<ReplicaPull> {
@@ -3291,6 +3296,21 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         let reopened = NativeStore::open(&path)?;
         assert!(reopened.lookup_tree(root)?.is_some());
         assert_eq!(reopened.stats()?.blobs, 2);
-        endpoint.assert_metadata_only()
+        for (reference, expected) in payloads {
+            let mut actual = Vec::new();
+            reopened
+                .open_available_blob(reference)?
+                .context("replica content missing after reopen")?
+                .read_to_end(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(reopened.stats()?.actions, 0);
+        assert!(
+            endpoint.catalog_file_bytes()?.saturating_sub(disk_before) < payloads[1].0.size / 4
+        );
+        assert!(
+            scheduler_body_bytes(network).saturating_sub(traffic_before) < payloads[1].0.size / 4
+        );
+        Ok(())
     })
 }
