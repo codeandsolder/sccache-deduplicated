@@ -56,6 +56,7 @@ impl TreeLease {
         self: Arc<Self>,
         plan: &OverlayPlan,
         parent: &Path,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<OverlayFiles> {
         let directory = tempfile::Builder::new()
             .prefix("build-file-overlays-")
@@ -70,6 +71,7 @@ impl TreeLease {
             stats: MaterializationStats::default(),
         };
         for (index, path) in plan.files.iter().enumerate() {
+            check()?;
             let Some(TreeEntry::File { blob, metadata }) =
                 overlays.lease.manifest.entries.get(path)
             else {
@@ -78,7 +80,7 @@ impl TreeLease {
             let physical = overlays.directory.path().join(format!("file-{index}"));
             overlays
                 .lease
-                .materialize_file(*blob, &physical, &mut overlays.stats)?;
+                .materialize_file(*blob, &physical, &mut overlays.stats, check)?;
             apply_metadata(&physical, *metadata)?;
             ensure!(
                 overlays
@@ -89,6 +91,7 @@ impl TreeLease {
             );
         }
         for (index, anchor) in plan.directories.iter().enumerate() {
+            check()?;
             let physical = overlays.directory.path().join(format!("dir-{index}"));
             ensure!(
                 overlays
@@ -97,9 +100,12 @@ impl TreeLease {
                     .is_none(),
                 "duplicate overlay directory"
             );
-            overlays
-                .lease
-                .materialize_overlay_subtree(anchor, &physical, &mut overlays.stats)?;
+            overlays.lease.materialize_overlay_subtree(
+                anchor,
+                &physical,
+                &mut overlays.stats,
+                check,
+            )?;
         }
         Ok(overlays)
     }
@@ -111,6 +117,7 @@ impl TreeLease {
         anchor: &TreePath,
         destination: &Path,
         stats: &mut MaterializationStats,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<()> {
         let Some(TreeEntry::Directory(root_metadata)) = self.manifest.entries.get(anchor) else {
             anyhow::bail!("overlay anchor must be a directory");
@@ -120,6 +127,7 @@ impl TreeLease {
         let mut links = Vec::new();
         let mut dirs = Vec::new();
         for (path, entry) in &self.manifest.entries {
+            check()?;
             let Some(remainder) = path.as_bytes().strip_prefix(prefix.as_slice()) else {
                 continue;
             };
@@ -130,7 +138,7 @@ impl TreeLease {
                     dirs.push((physical, entry));
                 }
                 TreeEntry::File { blob, metadata } => {
-                    self.materialize_file(*blob, &physical, stats)?;
+                    self.materialize_file(*blob, &physical, stats, check)?;
                     apply_metadata(&physical, *metadata)?;
                 }
                 TreeEntry::Symlink { target, modified } => {
@@ -149,10 +157,12 @@ impl TreeLease {
         // Hardlink target may sort after its aliases; create all regular files
         // first, preserving one inode and st_nlink across the entire group.
         for (target, alias) in links {
+            check()?;
             fs::hard_link(target, alias)?;
         }
         // Parent metadata is applied last so creation does not disturb mtime.
         for (path, entry) in dirs.into_iter().rev() {
+            check()?;
             if let TreeEntry::Directory(metadata) = entry {
                 apply_metadata(&path, *metadata)?;
             }
@@ -168,10 +178,14 @@ impl TreeLease {
     ///
     /// # Errors
     /// Returns an error for invalid data or failed filesystem operations.
-    pub fn materialize(&self, parent: &Path) -> Result<MaterializedTree> {
+    pub fn materialize(
+        &self,
+        parent: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<MaterializedTree> {
         let mut stats = MaterializationStats::default();
-        let mut tree = materialize_tree(&self.manifest, parent, |blob, path| {
-            self.materialize_file(blob, path, &mut stats)
+        let mut tree = materialize_tree(&self.manifest, parent, check, |blob, path, check| {
+            self.materialize_file(blob, path, &mut stats, check)
         })?;
         tree.stats = stats;
         Ok(tree)
@@ -182,9 +196,11 @@ impl TreeLease {
         blob: BlobRef,
         path: &Path,
         stats: &mut MaterializationStats,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<()> {
+        check()?;
         let source = File::open(self.inner.blob_path(blob.id))?;
-        let mut decoded =
+        let decoded =
             crate::BlobReader::open(source.try_clone()?, self.inner.blob_encoding(blob.id)?)?;
         let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
         let cloned = !decoded.is_encoded()
@@ -199,7 +215,10 @@ impl TreeLease {
             // The destination belongs exclusively to us, including if
             // an unsupported clone attempt modified part of its size.
             destination.set_len(0)?;
-            let copied = io::copy(&mut decoded, &mut destination)?;
+            let copied = io::copy(
+                &mut crate::checkpoint::CheckedReader::new(decoded, check),
+                &mut destination,
+            )?;
             ensure!(copied == blob.size, "incomplete tree file copy");
             stats.copied_files = stats
                 .copied_files
@@ -222,6 +241,37 @@ impl TreeLease {
 mod cleanup_tests {
     use super::*;
     use crate::{NativeStore, TreeEntry, TreePath};
+
+    #[test]
+    fn cancelled_materialization_removes_partially_copied_tree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir(&input)?;
+        let size = 4 * 1024 * 1024;
+        File::create(input.join("data"))?.set_len(size)?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let scratch = temp.path().join("scratch");
+        fs::create_dir(&scratch)?;
+        let mut partial = false;
+        let result = lease.materialize(&scratch, &mut || {
+            for entry in fs::read_dir(&scratch)? {
+                let path = entry?.path().join("root/data");
+                if let Ok(metadata) = path.metadata()
+                    && metadata.len() > 0
+                    && metadata.len() < size
+                {
+                    partial = true;
+                    anyhow::bail!("cancelled during materialization");
+                }
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(partial);
+        assert_eq!(fs::read_dir(&scratch)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn failed_directory_overlay_cleans_partially_constructed_scratch() -> Result<()> {
@@ -248,7 +298,7 @@ mod cleanup_tests {
         };
         assert!(
             Arc::new(lease)
-                .materialize_overlays(&plan, &scratch)
+                .materialize_overlays(&plan, &scratch, &mut || Ok(()))
                 .is_err()
         );
         assert_eq!(fs::read_dir(&scratch)?.count(), 0);

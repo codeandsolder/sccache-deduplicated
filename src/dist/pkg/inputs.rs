@@ -365,7 +365,9 @@ mod tests {
             assert!(entries.contains_key(path.as_bytes()), "missing {path}");
         }
         let store = NativeStore::open(&root.join("store"))?;
-        let view = prepared.import(&store)?.materialize(&root)?;
+        let view = prepared
+            .import(&store)?
+            .materialize(&root, &mut || Ok(()))?;
         assert_eq!(
             fs::read(view.root().join("other/nested/deep/../../source"))?,
             b"source"
@@ -427,7 +429,7 @@ mod tests {
         inputs.file(&workspace.join("alias/../source"), None)?;
         let tree = inputs.into_native_mapping()?.prepare()?;
         let store = NativeStore::open(&root.join("store"))?;
-        let view = tree.import(&store)?.materialize(&root)?;
+        let view = tree.import(&store)?.materialize(&root, &mut || Ok(()))?;
         assert_eq!(
             fs::read(view.root().join("build/alias/../source"))?,
             b"through symlink"
@@ -460,7 +462,9 @@ mod tests {
         )?;
         let prepared = inputs.into_native_mapping()?.prepare()?;
         let store = crate::build_runtime::NativeStore::open(&root.join("store"))?;
-        let view = prepared.import(&store)?.materialize(&root)?;
+        let view = prepared
+            .import(&store)?
+            .materialize(&root, &mut || Ok(()))?;
         assert_eq!(fs::read(view.root().join("build/alias"))?, b"normalized");
         Ok(())
     }

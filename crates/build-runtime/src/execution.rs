@@ -28,9 +28,10 @@ use rustix::{
 };
 
 use crate::{
-    Artifact, BlobEncoding, BlobRef, BuildPath, ContentId, ExecutionSpec, MountedTree, NativeStore,
-    OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
+    Artifact, BlobEncoding, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec, MountedTree,
+    NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
     TreeManifest, TreePath,
+    checkpoint::CheckedReader,
     sandbox::{MountAccess, SandboxInvocation, SandboxPath, SandboxPlan},
     store::CapturedStage,
 };
@@ -240,9 +241,10 @@ impl GeneratedBaseline {
         relative: &Path,
         input: &TreeManifest,
         immutable: &TreeManifest,
+        check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
         let mut files = BTreeMap::new();
-        let mut tree = crate::source::capture_tree(directory, |path, _, stat| {
+        let mut tree = crate::source::capture_tree(directory, check, |path, _, stat, _| {
             let logical = relative.join(host_path(path.as_bytes()));
             let key = TreePath::new(logical.as_os_str().as_bytes().to_vec())?;
             let entry = input
@@ -281,6 +283,7 @@ impl GeneratedBaseline {
             })
             .collect::<Vec<_>>();
         for path in owned {
+            check()?;
             tree.entries.remove(&path);
         }
         tree.validate()?;
@@ -304,12 +307,17 @@ impl GeneratedBaseline {
         }
     }
 
-    fn additions(&self, mut actual: TreeManifest) -> Result<TreeManifest> {
+    fn additions(
+        &self,
+        mut actual: TreeManifest,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<TreeManifest> {
         ensure!(
             actual.root.mode == self.tree.root.mode,
             "generated output changed input root permissions"
         );
         for (path, before) in &self.tree.entries {
+            check()?;
             let after = actual
                 .entries
                 .get(path)
@@ -336,6 +344,7 @@ impl GeneratedBaseline {
             .keys()
             .filter(|path| !self.tree.entries.contains_key(*path))
         {
+            check()?;
             for (index, _) in path
                 .as_bytes()
                 .iter()
@@ -462,9 +471,11 @@ fn capture_locations(
     views: &BTreeMap<BuildPath, MountedTree>,
     writable: &BTreeSet<BuildPath>,
     immutable_root: Option<&TreeManifest>,
+    check: &mut Checkpoint<'_>,
 ) -> Result<BTreeMap<String, OutputLocation>> {
     let mut outputs = BTreeMap::new();
     for (name, output) in &spec.outputs {
+        check()?;
         // Capture from the *writable bind's* backing directory, not the
         // underlying immutable FUSE tree hidden by that bind.
         let parent = writable
@@ -492,6 +503,7 @@ fn capture_locations(
                 } else {
                     view.manifest()
                 },
+                check,
             )?);
         }
         outputs.insert(name.clone(), location);
@@ -507,6 +519,7 @@ fn mount_input_views(
     scratch: &Path,
     leases: BTreeMap<BuildPath, Arc<TreeLease>>,
     writable: &BTreeSet<BuildPath>,
+    check: &mut Checkpoint<'_>,
 ) -> Result<BTreeMap<BuildPath, MountedTree>> {
     let protected_system = [
         BuildPath::new(b"/proc".to_vec())?,
@@ -515,6 +528,7 @@ fn mount_input_views(
     let views: BTreeMap<BuildPath, MountedTree> = leases
         .into_iter()
         .map(|(point, lease)| {
+            check()?;
             // A private output mount or nested explicit input mount
             // shadows its backing root. Do not insert file overlays
             // within those regions or split an inode group there.
@@ -535,7 +549,7 @@ fn mount_input_views(
                 .collect::<Result<Vec<_>>>()?;
             Ok((
                 point,
-                store.mount_tree_protected(lease, scratch, &protected)?,
+                store.mount_tree_protected(lease, scratch, &protected, check)?,
             ))
         })
         .collect::<Result<_>>()?;
@@ -547,6 +561,7 @@ fn mount_input_views(
 fn bind_file_overlays(
     plan: &mut SandboxPlan,
     views: &BTreeMap<BuildPath, MountedTree>,
+    check: &mut Checkpoint<'_>,
 ) -> Result<()> {
     for (point, view) in views {
         if let Some(stats) = view.overlay_stats() {
@@ -558,6 +573,7 @@ fn bind_file_overlays(
             );
         }
         for (path, physical) in view.overlay_bindings() {
+            check()?;
             let destination = host_path(point.as_bytes()).join(OsStr::from_bytes(path.as_bytes()));
             plan.bind(
                 physical,
@@ -594,7 +610,9 @@ fn prepare_stdin(
     input: Option<crate::CommandInput>,
     inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
     scratch: &Path,
+    check: &mut Checkpoint<'_>,
 ) -> Result<Stdio> {
+    check()?;
     Ok(match input {
         Some(input) => {
             let tree = inputs
@@ -608,7 +626,10 @@ fn prepare_stdin(
                 tree.open_file(input.blob.id)?
             } else {
                 let mut file = tempfile::tempfile_in(scratch)?;
-                let copied = std::io::copy(&mut tree.open_decoded(input.blob.id)?, &mut file)?;
+                let copied = std::io::copy(
+                    &mut CheckedReader::new(tree.open_decoded(input.blob.id)?, check),
+                    &mut file,
+                )?;
                 ensure!(copied == input.blob.size, "stdin content length mismatch");
                 file.rewind()?;
                 file
@@ -619,15 +640,76 @@ fn prepare_stdin(
     })
 }
 
+fn sandbox_plan(
+    views: &BTreeMap<BuildPath, MountedTree>,
+    root_point: &BuildPath,
+    writable: &BTreeSet<BuildPath>,
+    check: &mut Checkpoint<'_>,
+) -> Result<SandboxPlan> {
+    let root = views.get(root_point).context("native root view missing")?;
+    let root_writable = writable.contains(root_point);
+    let root_source = if root_writable {
+        root.writable_path(Path::new(""))?.to_owned()
+    } else {
+        root.root().to_owned()
+    };
+    let mut plan = SandboxPlan::new(
+        &root_source,
+        if root_writable {
+            MountAccess::Writable
+        } else {
+            MountAccess::ReadOnly
+        },
+    )?;
+    for (path, view) in views {
+        check()?;
+        if path != root_point {
+            let is_writable = writable.contains(path);
+            let source = if is_writable {
+                view.writable_path(Path::new(""))?.to_owned()
+            } else {
+                view.root().to_owned()
+            };
+            plan.bind(
+                &source,
+                SandboxPath::new(host_path(path.as_bytes()))?,
+                if is_writable {
+                    MountAccess::Writable
+                } else {
+                    MountAccess::ReadOnly
+                },
+            )?;
+        }
+    }
+    for path in writable {
+        check()?;
+        // A writable view root is bound above; nested paths override the
+        // immutable source with a private writable directory.
+        if views.contains_key(path) {
+            continue;
+        }
+        let (point, view) = backing(views, path)?;
+        plan.bind(
+            view.writable_path(relative(path, point)?)?,
+            SandboxPath::new(host_path(path.as_bytes()))?,
+            MountAccess::Writable,
+        )?;
+    }
+    bind_file_overlays(&mut plan, views, check)?;
+    Ok(plan)
+}
+
 impl PreparedBuild {
     fn prepare(
         spec: &ExecutionSpec,
         store: &NativeStore,
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
+        check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
+        check()?;
         let inputs = admitted_inputs(spec, store, inputs)?;
-        let stdin = prepare_stdin(spec.command.stdin, &inputs, scratch)?;
+        let stdin = prepare_stdin(spec.command.stdin, &inputs, scratch, check)?;
         let root_point = BuildPath::new(b"/".to_vec())?;
         let mut leases: BTreeMap<BuildPath, Arc<TreeLease>> = spec
             .mounts
@@ -641,8 +723,9 @@ impl PreparedBuild {
             .collect::<Result<_>>()?;
         leases.insert(
             root_point.clone(),
-            store.resident_recipe(&spec.root, &inputs)?,
+            store.resident_recipe(&spec.root, &inputs, check)?,
         );
+        check()?;
         let root = leases.get(&root_point).context("native root unavailable")?;
         spec.root.verify(root.id())?;
         // Never mount through a symlink or a nonexistent parent in the root.
@@ -656,66 +739,21 @@ impl PreparedBuild {
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
-        let mut views = mount_input_views(spec, store, scratch, leases, &writable)?;
+        let mut views = mount_input_views(spec, store, scratch, leases, &writable, check)?;
         for path in &writable {
+            check()?;
             let (point, _) = backing(&views, path)?;
             let point = point.clone();
             let relative = relative(path, &point)?.to_owned();
             views
                 .get_mut(&point)
                 .context("native input view missing")?
-                .mark_writable(&relative)?;
+                .mark_writable(&relative, check)?;
         }
-        let root = views.get(&root_point).context("native root view missing")?;
-        let root_writable = writable.contains(&root_point);
-        let root_source = if root_writable {
-            root.writable_path(Path::new(""))?.to_owned()
-        } else {
-            root.root().to_owned()
-        };
-        let mut plan = SandboxPlan::new(
-            &root_source,
-            if root_writable {
-                MountAccess::Writable
-            } else {
-                MountAccess::ReadOnly
-            },
-        )?;
-        for (path, view) in &views {
-            if path != &root_point {
-                let is_writable = writable.contains(path);
-                let source = if is_writable {
-                    view.writable_path(Path::new(""))?.to_owned()
-                } else {
-                    view.root().to_owned()
-                };
-                plan.bind(
-                    &source,
-                    SandboxPath::new(host_path(path.as_bytes()))?,
-                    if is_writable {
-                        MountAccess::Writable
-                    } else {
-                        MountAccess::ReadOnly
-                    },
-                )?;
-            }
-        }
-        for path in &writable {
-            // A writable view root is bound above; nested paths override the
-            // immutable source with a private writable directory.
-            if views.contains_key(path) {
-                continue;
-            }
-            let (point, view) = backing(&views, path)?;
-            plan.bind(
-                view.writable_path(relative(path, point)?)?,
-                SandboxPath::new(host_path(path.as_bytes()))?,
-                MountAccess::Writable,
-            )?;
-        }
-        bind_file_overlays(&mut plan, &views)?;
+        let plan = sandbox_plan(&views, &root_point, &writable, check)?;
         let immutable_root = immutable_input_root(spec, &inputs)?;
-        let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref())?;
+        let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref(), check)?;
+        check()?;
         Ok(Self {
             plan,
             stdin,
@@ -740,10 +778,9 @@ impl Drop for RunningChild {
 impl RunningChild {
     fn wait(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
         mut progress: impl FnMut() -> Result<()>,
     ) -> Result<ExitStatus> {
-        let start = Instant::now();
         // The unreaped child PID cannot be recycled. pidfd readiness wakes
         // immediately on exit instead of occupying a compiler slot for the
         // remainder of a 50 ms polling interval.
@@ -752,9 +789,9 @@ impl RunningChild {
             if let Some(status) = self.0.try_wait()? {
                 return Ok(status);
             }
-            ensure!(start.elapsed() < timeout, "native execution timed out");
+            ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
-            let remaining = timeout.saturating_sub(start.elapsed());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
             let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
@@ -812,10 +849,81 @@ pub fn acquire_execution_inputs(
         .collect()
 }
 
+/// One execution deadline and periodic filesystem headroom observation.
+struct ExecutionControl<'a> {
+    store: &'a NativeStore,
+    deadline: Instant,
+    last_space: Option<Instant>,
+    progress: &'a mut Checkpoint<'a>,
+}
+
+impl ExecutionControl<'_> {
+    fn check(&mut self) -> Result<()> {
+        ensure!(Instant::now() < self.deadline, "native execution timed out");
+        (self.progress)()?;
+        // Directory entries and bounded reads can be very small. Check the
+        // lease every time but avoid a statvfs syscall for every entry.
+        if self
+            .last_space
+            .is_none_or(|last| last.elapsed() >= Duration::from_millis(20))
+        {
+            self.store.check_execution_space()?;
+            self.last_space = Some(Instant::now());
+        }
+        ensure!(Instant::now() < self.deadline, "native execution timed out");
+        Ok(())
+    }
+}
+
+struct ProcessResult {
+    status: ExitStatus,
+    stdout: File,
+    stderr: File,
+}
+
+fn run_child(
+    plan: &SandboxPlan,
+    stdin: Stdio,
+    invocation: &SandboxInvocation,
+    policy: &ExecutionPolicy,
+    deadline: Instant,
+    check: &mut Checkpoint<'_>,
+) -> Result<ProcessResult> {
+    let stdout = tempfile::tempfile_in(&policy.scratch)?;
+    let mut stderr = tempfile::tempfile_in(&policy.scratch)?;
+    let mut sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
+    check()?;
+    let mut child = RunningChild(
+        plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?
+            .stdin(stdin)
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?,
+    );
+    let status = child.wait(deadline, &mut *check)?;
+    sandbox_status.rewind()?;
+    if let Err(error) = crate::sandbox::verify_status(sandbox_status, status) {
+        stderr.rewind()?;
+        let mut diagnostic = Vec::new();
+        (&mut stderr).take(16 * 1024).read_to_end(&mut diagnostic)?;
+        return Err(error.context(format!(
+            "Bubblewrap did not complete compiler execution ({status}): {}",
+            String::from_utf8_lossy(&diagnostic)
+        )));
+    }
+    check()?;
+    Ok(ProcessResult {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Execute one immutable declared build on a worker.
 ///
-/// The progress callback is invoked while the process runs and may renew its
-/// scheduler lease or cancel execution. It must return promptly. Output
+/// The progress callback runs throughout preparation, process execution and
+/// capture under one absolute deadline. It may cancel execution or verify
+/// scheduler lease health and must return promptly. Output
 /// capture uses opened regular files under the private backing views, not
 /// paths supplied by the child. The caller controls the lifetime and quota
 /// of the scratch filesystem.
@@ -832,6 +940,7 @@ pub fn execute(
     mut progress: impl FnMut() -> Result<()>,
     mut phase: impl FnMut(ExecutionPhase),
 ) -> Result<CapturedExecution> {
+    let started = Instant::now();
     phase(ExecutionPhase::Preparation);
     spec.validate()?;
     ensure!(
@@ -848,51 +957,38 @@ pub fn execute(
         !policy.timeout.is_zero() && policy.max_result_bytes > 0,
         "invalid execution limits"
     );
-    let started = Instant::now();
-    let mut progress = || {
-        progress()?;
-        store.check_execution_space()
+    let deadline = started
+        .checked_add(policy.timeout)
+        .context("native execution deadline overflow")?;
+    let mut control = ExecutionControl {
+        store,
+        deadline,
+        last_space: None,
+        progress: &mut progress,
     };
-    progress()?;
-    let build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs)?;
+    let mut check = || control.check();
+    check()?;
+    let build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
     let invocation = SandboxInvocation::from_spec(&spec.command)?;
-    let stdout = tempfile::tempfile_in(&policy.scratch)?;
-    let mut stderr = tempfile::tempfile_in(&policy.scratch)?;
-    let mut sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
-    progress()?;
+    check()?;
     let preparation = started.elapsed();
-    ensure!(
-        preparation < policy.timeout,
-        "native execution preparation timed out"
-    );
     let running = Instant::now();
     phase(ExecutionPhase::Process);
-    let mut child = RunningChild(
-        build
-            .plan
-            .command(&policy.bubblewrap, &invocation, sandbox_status.try_clone()?)?
-            .stdin(build.stdin)
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?,
-    );
-    let status = child.wait(
-        policy.timeout.saturating_sub(started.elapsed()),
-        &mut progress,
+    let ProcessResult {
+        status,
+        stdout,
+        stderr,
+    } = run_child(
+        &build.plan,
+        build.stdin,
+        &invocation,
+        policy,
+        deadline,
+        &mut check,
     )?;
-    sandbox_status.rewind()?;
-    if let Err(error) = crate::sandbox::verify_status(sandbox_status, status) {
-        stderr.rewind()?;
-        let mut diagnostic = Vec::new();
-        (&mut stderr).take(16 * 1024).read_to_end(&mut diagnostic)?;
-        return Err(error.context(format!(
-            "Bubblewrap did not complete compiler execution ({status}): {}",
-            String::from_utf8_lossy(&diagnostic)
-        )));
-    }
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
-    progress()?;
+    check()?;
     let mut capture = Capture {
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
@@ -900,13 +996,15 @@ pub fn execute(
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
-    let stdout = capture.diagnostic(stdout)?;
-    let stderr = capture.diagnostic(stderr)?;
+    let stdout = capture.diagnostic(stdout, &mut check)?;
+    let stderr = capture.diagnostic(stderr, &mut check)?;
     let outputs = if status.success() {
-        capture.outputs(&build.outputs, spec)?
+        capture.outputs(&build.outputs, spec, &mut check)?
     } else {
         BTreeMap::new()
     };
+    store.check_execution_space()?;
+    check()?;
     let timings = ExecutionTimings {
         preparation,
         process,
@@ -941,15 +1039,17 @@ struct Capture {
 }
 
 impl Capture {
-    fn diagnostic(&mut self, file: File) -> Result<Option<BlobRef>> {
+    fn diagnostic(&mut self, file: File, check: &mut Checkpoint<'_>) -> Result<Option<BlobRef>> {
+        check()?;
         if file.metadata()?.len() == 0 {
             Ok(None)
         } else {
-            self.file(file).map(Some)
+            self.file(file, check).map(Some)
         }
     }
 
-    fn file(&mut self, mut file: File) -> Result<BlobRef> {
+    fn file(&mut self, mut file: File, check: &mut Checkpoint<'_>) -> Result<BlobRef> {
+        check()?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "native output is not a regular file");
         let size = metadata.len();
@@ -958,7 +1058,7 @@ impl Capture {
         let stage = self
             .budget
             .as_mut()
-            .map(|budget| budget.try_stage_capture(size, &mut file))
+            .map(|budget| budget.try_stage_capture(size, CheckedReader::new(&mut file, check)))
             .transpose()?
             .flatten();
         let (reference, physical) = if let Some(stage) = stage {
@@ -972,7 +1072,11 @@ impl Capture {
             // from resident content or verified CAS-backed captures.
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
-            let reference = crate::encode_native_blob(&mut file, &mut physical, Some(size))?;
+            let reference = crate::encode_native_blob(
+                CheckedReader::new(&mut file, check),
+                &mut physical,
+                Some(size),
+            )?;
             physical.rewind()?;
             (reference, Arc::new(physical))
         };
@@ -982,6 +1086,7 @@ impl Capture {
                 && file.metadata()?.len() == size,
             "native output changed during compression and hashing"
         );
+        check()?;
         self.remaining -= size;
         self.files.entry(reference.id).or_insert(physical);
         Ok(reference)
@@ -994,8 +1099,9 @@ impl Capture {
         location: &OutputLocation,
         named: &BTreeMap<&[u8], &String>,
         captured: &BTreeMap<String, Artifact>,
+        check: &mut Checkpoint<'_>,
     ) -> Result<Artifact> {
-        let tree = crate::source::capture_tree(directory, |path, file, stat| {
+        let tree = crate::source::capture_tree(directory, check, |path, file, stat, check| {
             if let Some(baseline) = &location.baseline
                 && let Some(blob) = baseline.existing_file(path, stat)?
             {
@@ -1013,7 +1119,7 @@ impl Capture {
                 );
                 *blob
             } else {
-                self.file(file.try_clone()?)?
+                self.file(file.try_clone()?, check)?
             };
             crate::source::unchanged(stat, &rustix::fs::fstat(&file)?)?;
             Ok(reference)
@@ -1022,7 +1128,7 @@ impl Capture {
             return Ok(Artifact::Tree(tree));
         }
         let mut generated = if let Some(baseline) = &location.baseline {
-            baseline.additions(tree)?
+            baseline.additions(tree, check)?
         } else {
             tree
         };
@@ -1056,6 +1162,7 @@ impl Capture {
         &mut self,
         locations: &BTreeMap<String, OutputLocation>,
         spec: &ExecutionSpec,
+        check: &mut Checkpoint<'_>,
     ) -> Result<BTreeMap<String, Artifact>> {
         let mut outputs = BTreeMap::new();
         // Capture independently declared files before directory additions so
@@ -1070,6 +1177,7 @@ impl Capture {
                     .filter(|(_, output)| output.kind.is_tree()),
             );
         for (name, output) in ordered {
+            check()?;
             let location = locations
                 .get(name)
                 .context("declared output location missing")?;
@@ -1082,7 +1190,7 @@ impl Capture {
             let artifact = match output.kind {
                 OutputKind::File | OutputKind::AppendFile => {
                     let mode = Some(file.metadata()?.mode() & 0o777);
-                    let blob = self.file(file)?;
+                    let blob = self.file(file, check)?;
                     if output.kind == OutputKind::AppendFile {
                         Artifact::AppendFile { blob, mode }
                     } else {
@@ -1097,7 +1205,7 @@ impl Capture {
                             output.generated_file_child(child).map(|path| (path, name))
                         })
                         .collect::<BTreeMap<_, _>>();
-                    self.output_tree(output.kind, &file, location, &named, &outputs)?
+                    self.output_tree(output.kind, &file, location, &named, &outputs, check)?
                 }
             };
             outputs.insert(name.clone(), artifact);

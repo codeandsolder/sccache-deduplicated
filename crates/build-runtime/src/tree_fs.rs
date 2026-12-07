@@ -144,12 +144,22 @@ impl<'a> TreeStaging<'a> {
     /// Prepare directories and symlinks before scheduling independent files.
     /// # Errors
     /// Returns an error on invalid topology or an I/O failure.
-    pub fn new(manifest: std::borrow::Cow<'a, TreeManifest>, parent: &Path) -> Result<Self> {
+    pub fn new(
+        manifest: std::borrow::Cow<'a, TreeManifest>,
+        parent: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<Self> {
+        check()?;
         manifest.validate()?;
-        Self::from_validated(manifest, parent)
+        Self::from_validated(manifest, parent, check)
     }
 
-    fn from_validated(manifest: std::borrow::Cow<'a, TreeManifest>, parent: &Path) -> Result<Self> {
+    fn from_validated(
+        manifest: std::borrow::Cow<'a, TreeManifest>,
+        parent: &Path,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<Self> {
+        check()?;
         let directory = tempfile::Builder::new()
             .prefix("build-tree-")
             .tempdir_in(parent)?;
@@ -164,6 +174,7 @@ impl<'a> TreeStaging<'a> {
             published: false,
         };
         for (relative, entry) in &manifest.entries {
+            check()?;
             let path = tree.root.join(OsStr::from_bytes(relative.as_bytes()));
             match entry {
                 TreeEntry::Directory(_) => {
@@ -199,9 +210,10 @@ impl<'a> TreeStaging<'a> {
     /// Complete file, hardlink and directory metadata after all writes.
     /// # Errors
     /// Returns an error on incomplete content or an I/O failure.
-    pub fn finish(self) -> Result<MaterializedTree> {
+    pub fn finish(self, check: &mut crate::Checkpoint<'_>) -> Result<MaterializedTree> {
         let Self { tree, manifest } = self;
         for (relative, entry) in &manifest.entries {
+            check()?;
             if let TreeEntry::File { blob, metadata } = entry {
                 let path = tree.root.join(OsStr::from_bytes(relative.as_bytes()));
                 let actual = fs::symlink_metadata(&path)?;
@@ -213,6 +225,7 @@ impl<'a> TreeStaging<'a> {
             }
         }
         for (relative, entry) in &manifest.entries {
+            check()?;
             if let TreeEntry::Hardlink(target) = entry {
                 fs::hard_link(
                     tree.root.join(OsStr::from_bytes(target.as_bytes())),
@@ -223,6 +236,7 @@ impl<'a> TreeStaging<'a> {
         // Directory creation and linking change parent mtimes. Restrictive
         // directory permissions must not obstruct child writes or metadata.
         for (relative, entry) in manifest.entries.iter().rev() {
+            check()?;
             if let TreeEntry::Directory(metadata) = entry {
                 apply_metadata(
                     &tree.root.join(OsStr::from_bytes(relative.as_bytes())),
@@ -242,10 +256,12 @@ impl<'a> TreeStaging<'a> {
 pub fn materialize_tree(
     manifest: &TreeManifest,
     parent: &Path,
-    write_file: impl FnMut(BlobRef, &Path) -> Result<()>,
+    check: &mut crate::Checkpoint<'_>,
+    write_file: impl FnMut(BlobRef, &Path, &mut crate::Checkpoint<'_>) -> Result<()>,
 ) -> Result<MaterializedTree> {
     finish_staging(
-        TreeStaging::new(std::borrow::Cow::Borrowed(manifest), parent)?,
+        TreeStaging::new(std::borrow::Cow::Borrowed(manifest), parent, check)?,
+        check,
         write_file,
     )
 }
@@ -256,22 +272,30 @@ pub fn materialize_tree(
 pub fn materialize_registry_tree(
     package: &crate::VerifiedRegistryPackage<'_>,
     parent: &Path,
-    write_file: impl FnMut(BlobRef, &Path) -> Result<()>,
+    check: &mut crate::Checkpoint<'_>,
+    write_file: impl FnMut(BlobRef, &Path, &mut crate::Checkpoint<'_>) -> Result<()>,
 ) -> Result<MaterializedTree> {
     finish_staging(
-        TreeStaging::from_validated(std::borrow::Cow::Borrowed(package.manifest()), parent)?,
+        TreeStaging::from_validated(
+            std::borrow::Cow::Borrowed(package.manifest()),
+            parent,
+            check,
+        )?,
+        check,
         write_file,
     )
 }
 
 fn finish_staging(
     staging: TreeStaging<'_>,
-    mut write_file: impl FnMut(BlobRef, &Path) -> Result<()>,
+    check: &mut crate::Checkpoint<'_>,
+    mut write_file: impl FnMut(BlobRef, &Path, &mut crate::Checkpoint<'_>) -> Result<()>,
 ) -> Result<MaterializedTree> {
     for (blob, path) in staging.files() {
-        write_file(blob, &path)?;
+        check()?;
+        write_file(blob, &path, check)?;
     }
-    staging.finish()
+    staging.finish(check)
 }
 
 pub fn apply_metadata(path: &Path, metadata: TreeMetadata) -> Result<()> {
@@ -386,13 +410,14 @@ mod publication_tests {
         };
         let verified = package.verify_registry(identity, "crate-1.0.0")?;
         assert_eq!(verified.blobs(), &BTreeMap::from([(blob.id, blob.size)]));
-        let write = |reference: BlobRef, path: &Path| -> Result<()> {
-            assert_eq!(reference, blob);
-            fs::write(path, b"manifest")?;
-            Ok(())
-        };
-        let checked = materialize_registry_tree(&verified, parent.path(), write)?;
-        let generic = materialize_tree(verified.manifest(), parent.path(), write)?;
+        let write =
+            |reference: BlobRef, path: &Path, _: &mut crate::Checkpoint<'_>| -> Result<()> {
+                assert_eq!(reference, blob);
+                fs::write(path, b"manifest")?;
+                Ok(())
+            };
+        let checked = materialize_registry_tree(&verified, parent.path(), &mut || Ok(()), write)?;
+        let generic = materialize_tree(verified.manifest(), parent.path(), &mut || Ok(()), write)?;
         for path in ["crate-1.0.0/Cargo.toml", "crate-1.0.0/copy"] {
             let left = checked.root().join(path);
             let right = generic.root().join(path);
@@ -446,11 +471,16 @@ mod publication_tests {
             ]),
         };
         let prepare = || {
-            materialize_tree(&manifest, parent.path(), |reference, path| {
-                assert_eq!(reference, blob);
-                fs::write(path, b"object")?;
-                Ok(())
-            })
+            materialize_tree(
+                &manifest,
+                parent.path(),
+                &mut || Ok(()),
+                |reference, path, _| {
+                    assert_eq!(reference, blob);
+                    fs::write(path, b"object")?;
+                    Ok(())
+                },
+            )
         };
         let destination = parent.path().join("result");
         fs::create_dir(&destination)?;

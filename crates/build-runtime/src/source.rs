@@ -68,21 +68,24 @@ pub fn unchanged(before: &Stat, after: &Stat) -> Result<()> {
 #[cfg(feature = "store")]
 pub fn capture_tree(
     fd: &impl AsFd,
-    file_sink: impl FnMut(&TreePath, File, &Stat) -> Result<BlobRef>,
+    check: &mut crate::Checkpoint<'_>,
+    file_sink: impl FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<BlobRef>,
 ) -> Result<TreeManifest> {
+    check()?;
     let stat = fstat(fd)?;
     let mut capture = Capture {
         file_sink,
         entries: BTreeMap::new(),
         links: BTreeMap::new(),
     };
-    capture.directory(fd, b"")?;
+    capture.directory(fd, b"", check)?;
     unchanged(&stat, &fstat(fd)?)?;
     let manifest = TreeManifest {
         root: metadata(&stat)?,
         entries: capture.entries,
     };
     manifest.validate()?;
+    check()?;
     Ok(manifest)
 }
 
@@ -94,10 +97,17 @@ struct Capture<F> {
 }
 
 #[cfg(feature = "store")]
-impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
-    fn directory(&mut self, dir: &impl AsFd, prefix: &[u8]) -> Result<()> {
+impl<F: FnMut(&TreePath, File, &Stat, &mut crate::Checkpoint<'_>) -> Result<BlobRef>> Capture<F> {
+    fn directory(
+        &mut self,
+        dir: &impl AsFd,
+        prefix: &[u8],
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<()> {
+        check()?;
         let mut names = Vec::new();
         for entry in Dir::read_from(dir)? {
+            check()?;
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
@@ -106,6 +116,7 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
         }
         names.sort_unstable();
         for name in names {
+            check()?;
             let mut path = prefix.to_vec();
             if !path.is_empty() {
                 path.push(b'/');
@@ -123,11 +134,11 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
                         Mode::empty(),
                     )?;
                     unchanged(&stat, &fstat(&child)?)?;
-                    self.directory(&child, relative.as_bytes())?;
+                    self.directory(&child, relative.as_bytes(), check)?;
                     unchanged(&stat, &fstat(&child)?)?;
                     TreeEntry::Directory(metadata(&stat)?)
                 }
-                FileType::RegularFile => self.regular(dir, name, &relative, &stat)?,
+                FileType::RegularFile => self.regular(dir, name, &relative, &stat, check)?,
                 FileType::Symlink => TreeEntry::Symlink {
                     target: readlinkat(dir, name, Vec::new())?.into_bytes(),
                     modified: timestamp(&stat)?,
@@ -146,6 +157,7 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
         name: &OsStr,
         path: &TreePath,
         stat: &Stat,
+        check: &mut crate::Checkpoint<'_>,
     ) -> Result<TreeEntry> {
         let identity = (stat.st_dev, stat.st_ino);
         if let Some((target, first_version)) = self.links.get(&identity) {
@@ -162,7 +174,7 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
             Mode::empty(),
         )?);
         unchanged(stat, &fstat(&file)?)?;
-        let reference = (self.file_sink)(path, file, stat)?;
+        let reference = (self.file_sink)(path, file, stat, check)?;
         if stat.st_nlink > 1 {
             self.links
                 .insert(identity, (path.clone(), FileVersion::from(stat)));
@@ -181,6 +193,33 @@ mod tests {
 
     #[cfg(feature = "store")]
     #[test]
+    fn metadata_only_tree_walk_observes_cancellation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for index in 0..32 {
+            std::os::unix::fs::symlink("target", directory.path().join(index.to_string()))?;
+        }
+        let root = File::open(directory.path())?;
+        let mut calls = 0;
+        let error = capture_tree(
+            &root,
+            &mut || {
+                calls += 1;
+                ensure!(calls < 12, "cancelled during directory traversal");
+                Ok(())
+            },
+            |_, _, _, _| anyhow::bail!("no file callback expected"),
+        )
+        .expect_err("cancelled tree");
+        assert!(
+            error
+                .to_string()
+                .contains("cancelled during directory traversal")
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
     fn hardlink_aliases_must_match_first_captured_inode_version() -> Result<()> {
         use std::{fs, io::Read as _};
 
@@ -191,7 +230,10 @@ mod tests {
         let a = TreePath::new(b"a".to_vec())?;
         let b = TreePath::new(b"b".to_vec())?;
         let mut capture = Capture {
-            file_sink: |_: &TreePath, mut file: File, stat: &Stat| {
+            file_sink: |_: &TreePath,
+                        mut file: File,
+                        stat: &Stat,
+                        _: &mut crate::Checkpoint<'_>| {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
                 Ok(BlobRef {
@@ -204,12 +246,12 @@ mod tests {
         };
         let first = statat(&dir, "a", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(matches!(
-            capture.regular(&dir, OsStr::new("a"), &a, &first)?,
+            capture.regular(&dir, OsStr::new("a"), &a, &first, &mut || Ok(()))?,
             TreeEntry::File { .. }
         ));
         let alias = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert_eq!(
-            capture.regular(&dir, OsStr::new("b"), &b, &alias)?,
+            capture.regular(&dir, OsStr::new("b"), &b, &alias, &mut || Ok(()))?,
             TreeEntry::Hardlink(a)
         );
         // Change the shared inode between observations. Different size
@@ -218,7 +260,7 @@ mod tests {
         let changed = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
         assert!(
             capture
-                .regular(&dir, OsStr::new("b"), &b, &changed)
+                .regular(&dir, OsStr::new("b"), &b, &changed, &mut || Ok(()))
                 .is_err()
         );
         Ok(())

@@ -97,7 +97,7 @@ impl PendingOutput<'_> {
                 StagedOutput::File(file)
             }
             Self::Append(file, mode) => StagedOutput::Append(file, mode),
-            Self::Tree(tree) => StagedOutput::Tree(tree.finish()?),
+            Self::Tree(tree) => StagedOutput::Tree(tree.finish(&mut || Ok(()))?),
         })
     }
 }
@@ -169,8 +169,11 @@ impl<'a> ResultPlan<'a> {
                     }
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
-                    let staging =
-                        crate::build_runtime::TreeStaging::new(delivery_tree(tree, umask), parent)?;
+                    let staging = crate::build_runtime::TreeStaging::new(
+                        delivery_tree(tree, umask),
+                        parent,
+                        &mut || Ok(()),
+                    )?;
                     plan.pending
                         .extend(staging.files().map(|(blob, path)| PendingBlob {
                             blob,

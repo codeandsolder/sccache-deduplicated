@@ -319,7 +319,8 @@ fn verify_directory_execution(parent: &Path) -> Result<()> {
     };
     assert_eq!(run(&spec)?, b"gamma:new");
     let target = store.lookup_tree(second)?.context("target root missing")?;
-    let view = store.mount_tree_protected(target, parent, &[PathBuf::from("out")])?;
+    let view =
+        store.mount_tree_protected(target, parent, &[PathBuf::from("out")], &mut || Ok(()))?;
     let bindings = view.overlay_bindings().collect::<Vec<_>>();
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].0, &TreePath::new(b"src/work".to_vec())?);
@@ -386,7 +387,12 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
     };
     assert_eq!(output(&spec)?, b"second");
     let target = store.lookup_tree(second)?.context("second input missing")?;
-    let view = store.mount_tree_protected(target, temporary.path(), &[PathBuf::from("out")])?;
+    let view = store.mount_tree_protected(
+        target,
+        temporary.path(),
+        &[PathBuf::from("out")],
+        &mut || Ok(()),
+    )?;
     assert_eq!(view.overlay_bindings().count(), 1);
     assert_eq!(
         view.overlay_stats()
@@ -678,7 +684,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
             baseline: None,
         },
     )]);
-    assert!(capture.outputs(&locations, &spec).is_err());
+    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
     fs::remove_file(&output)?;
     rustix::fs::mknodat(
         rustix::fs::CWD,
@@ -687,7 +693,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         Mode::RUSR | Mode::WUSR,
         0,
     )?;
-    assert!(capture.outputs(&locations, &spec).is_err());
+    assert!(capture.outputs(&locations, &spec, &mut || Ok(())).is_err());
     Ok(())
 }
 
@@ -763,7 +769,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             },
         )]);
         Ok(ResultManifest {
-            outputs: capture.outputs(&locations, spec)?,
+            outputs: capture.outputs(&locations, spec, &mut || Ok(()))?,
             stdout: None,
             stderr: None,
         })
@@ -847,8 +853,8 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     let bytes = b"one physical compiler output, used twice";
     let mut input = tempfile::tempfile_in(dir.path())?;
     input.write_all(bytes)?;
-    let blob = capture.file(input.try_clone()?)?;
-    assert_eq!(capture.file(input)?, blob);
+    let blob = capture.file(input.try_clone()?, &mut || Ok(()))?;
+    assert_eq!(capture.file(input, &mut || Ok(()))?, blob);
     assert_eq!(capture.staged.len(), 1);
     let mut result = CapturedExecution {
         status: ExitStatus::from_raw(0),
@@ -942,16 +948,20 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
 fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
     let mut child = RunningChild(Command::new("/bin/sh").args(["-c", "exit 17"]).spawn()?);
     assert_eq!(
-        child.wait(Duration::from_secs(5), || Ok(()))?.code(),
+        child
+            .wait(Instant::now() + Duration::from_secs(5), || Ok(()))?
+            .code(),
         Some(17)
     );
     for timeout in [true, false] {
         let mut child = RunningChild(Command::new("/bin/sleep").arg("30").spawn()?);
         let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
         let result = if timeout {
-            child.wait(Duration::from_millis(10), || Ok(()))
+            child.wait(Instant::now() + Duration::from_millis(10), || Ok(()))
         } else {
-            child.wait(Duration::from_secs(5), || anyhow::bail!("cancelled"))
+            child.wait(Instant::now() + Duration::from_secs(5), || {
+                anyhow::bail!("cancelled")
+            })
         };
         assert!(result.is_err());
         drop(child);
@@ -991,7 +1001,7 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     let bytes = b"valid compiler result larger than local resident headroom";
     let mut file = tempfile::tempfile_in(dir.path())?;
     file.write_all(bytes)?;
-    let blob = capture.file(file)?;
+    let blob = capture.file(file, &mut || Ok(()))?;
     assert_eq!(blob.id, ContentId::of(bytes));
     assert_eq!(blob.size, bytes.len() as u64);
     // Only the measured allocation after fsync decides whether retention fits.
@@ -1085,7 +1095,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         outputs.insert(
             name.into(),
             Artifact::File {
-                blob: capture.file(file)?,
+                blob: capture.file(file, &mut || Ok(()))?,
                 mode: None,
             },
         );
@@ -1266,5 +1276,82 @@ fn generated_files_capture_only_additions_and_preserve_required_files() -> Resul
     );
     spec.command.arguments[1] = b"printf object > /out/nested/object; printf sidecar > /out/aux.txt; printf changed > /out/source".to_vec();
     assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_capture_discards_partial_cas_and_scratch_frames() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store_dir = directory.path().join("store");
+    let store = NativeStore::open_managed(
+        1,
+        &store_dir,
+        &store_dir,
+        crate::SpacePolicy {
+            min_available_bytes: 1,
+            target_available_bytes: 1,
+            max_resident_bytes: None,
+            target_resident_bytes: None,
+            max_evictions_per_pass: 4,
+            gc_batch: 16,
+        },
+    )?;
+    let size = 4 * 1024 * 1024;
+    for managed in [true, false] {
+        let mut capture = Capture {
+            files: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            budget: managed.then(|| store.reserve_staging(0)).transpose()?,
+            remaining: size,
+            scratch: directory.path().to_owned(),
+        };
+        let input = tempfile::tempfile_in(directory.path())?;
+        input.set_len(size)?;
+        let mut observer = input.try_clone()?;
+        let mut calls = 0;
+        let error = capture
+            .file(input, &mut || {
+                calls += 1;
+                ensure!(calls < 5, "cancelled during output compression");
+                Ok(())
+            })
+            .expect_err("capture must not return a partial result");
+        assert!(format!("{error:#}").contains("cancelled during output compression"));
+        let consumed = observer.stream_position()?;
+        assert!(consumed > 0 && consumed < size);
+        assert!(capture.files.is_empty() && capture.staged.is_empty());
+        drop(capture);
+        assert_eq!(fs::read_dir(store_dir.join("staging"))?.count(), 0);
+        let space = store.space_status()?;
+        assert_eq!(space.reserved_bytes, Some(0));
+        assert_eq!(space.forecast_bytes, Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = NativeStore::open(&directory.path().join("store"))?;
+    let mut control = ExecutionControl {
+        store: &store,
+        deadline: Instant::now(),
+        last_space: None,
+        progress: &mut || Ok(()),
+    };
+    let mut capture = Capture {
+        files: BTreeMap::new(),
+        staged: BTreeMap::new(),
+        budget: None,
+        remaining: 100,
+        scratch: directory.path().to_owned(),
+    };
+    let file = tempfile::tempfile_in(directory.path())?;
+    file.set_len(10)?;
+    let error = capture
+        .file(file, &mut || control.check())
+        .expect_err("expired capture");
+    assert!(error.to_string().contains("native execution timed out"));
+    assert!(capture.files.is_empty());
     Ok(())
 }

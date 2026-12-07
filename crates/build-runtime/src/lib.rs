@@ -163,6 +163,10 @@ pub use store::{
     UploadReservation, VerifiedPackage, decode_package_process,
 };
 
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+mod checkpoint;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use checkpoint::Checkpoint;
 #[cfg(all(target_os = "linux", feature = "store"))]
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
