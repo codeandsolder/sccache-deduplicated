@@ -1001,38 +1001,41 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_multi_search() {
-        static ARGS: [ArgInfo<ArgData>; 1] = [take_arg!("-include", OsString, Concatenated, Foo)];
-        static ARGS2: [ArgInfo<ArgData>; 1] =
-            [take_arg!("-include-pch", OsString, Concatenated, Foo)];
-        static ARGS3: [ArgInfo<ArgData>; 1] =
-            [take_arg!("-include", PathBuf, Concatenated, FooPath)];
-
-        assert!(
-            (&ARGS[..], &ARGS2[..])
-                .search(OsStr::new("-include"))
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS[0]))
+    fn combined_tables_parse_longest_match_and_later_overrides() -> ArgParseResult<()> {
+        static ARGS: &[ArgInfo<ArgData>] = &[take_arg!("-include", OsString, Concatenated, Foo)];
+        static PCH: &[ArgInfo<ArgData>] = &[take_arg!("-include-pch", OsString, Concatenated, Foo)];
+        static OVERRIDE: &[ArgInfo<ArgData>] =
+            &[take_arg!("-include", PathBuf, Concatenated, FooPath)];
+        for tables in [(ARGS, PCH), (PCH, ARGS)] {
+            let parsed = ArgsIter::new(
+                ["-includeheader.h", "-include-pchheader.pch"]
+                    .into_iter()
+                    .map(OsString::from),
+                tables,
+            )
+            .collect::<ArgParseResult<Vec<_>>>()?;
+            assert_eq!(
+                parsed,
+                [
+                    arg!(WithValue("-include", Foo("header.h"), Concatenated)),
+                    arg!(WithValue("-include-pch", Foo("header.pch"), Concatenated)),
+                ]
+            );
+        }
+        let parsed = ArgsIter::new(
+            std::iter::once(OsString::from("-includeheader.h")),
+            (ARGS, OVERRIDE),
+        )
+        .collect::<ArgParseResult<Vec<_>>>()?;
+        assert_eq!(
+            parsed,
+            [arg!(WithValue(
+                "-include",
+                FooPath("header.h"),
+                Concatenated
+            ))]
         );
-        assert!(
-            (&ARGS[..], &ARGS2[..])
-                .search(OsStr::new("-include-pch"))
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS2[0]))
-        );
-        assert!(
-            (&ARGS2[..], &ARGS[..])
-                .search(OsStr::new("-include"))
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS[0]))
-        );
-        assert!(
-            (&ARGS2[..], &ARGS[..])
-                .search(OsStr::new("-include-pch"))
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS2[0]))
-        );
-        assert!(
-            (&ARGS[..], &ARGS3[..])
-                .search(OsStr::new("-include"))
-                .is_some_and(|actual| std::ptr::eq(actual, &raw const ARGS3[0]))
-        );
+        Ok(())
     }
 
     #[test]

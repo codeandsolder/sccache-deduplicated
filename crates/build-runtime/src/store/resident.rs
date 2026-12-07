@@ -368,7 +368,7 @@ mod tests {
     fn unrelated_identities_do_not_share_a_preparation_lock() -> Result<()> {
         let memo = WeakMemo::<u64, u64>::default();
         let first = memo.slot(1)?;
-        let _held = first.lock().expect("lock first identity");
+        let held = first.lock().expect("lock first identity");
         std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::channel();
             let memo = &memo;
@@ -377,10 +377,10 @@ mod tests {
                 let _guard = second.lock().expect("lock second identity");
                 send.send(()).expect("receiver");
             });
-            receive
-                .recv_timeout(Duration::from_secs(5))
-                .expect("independent preparation");
-        });
+            let result = receive.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result
+        })?;
         Ok(())
     }
 
@@ -393,16 +393,18 @@ mod tests {
         for id in 2..MEMO_SWEEP_THRESHOLD * 4 {
             drop(memo.slot(id)?);
         }
-        assert!(Arc::ptr_eq(&held, &memo.slot(0)?));
-        assert!(Arc::ptr_eq(
-            &value,
-            &memo
+        let active = held.lock().expect("active flight");
+        assert!(memo.slot(0)?.try_lock().is_err(), "duplicate active flight");
+        drop(active);
+        assert_eq!(
+            *memo
                 .slot(1)?
                 .lock()
                 .expect("value slot")
                 .upgrade()
-                .context("live value")?
-        ));
+                .context("live value")?,
+            *value,
+        );
         assert!(memo.slots.lock().expect("memo index").slots.len() <= MEMO_SWEEP_THRESHOLD);
         Ok(())
     }

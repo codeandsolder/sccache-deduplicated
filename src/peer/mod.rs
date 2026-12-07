@@ -3616,18 +3616,27 @@ mod scheduler_tests {
 
     #[cfg(feature = "scheduler-dashboard")]
     #[test]
-    fn scheduler_status_does_not_wait_for_busy_scheduling_locks() {
+    fn scheduler_status_does_not_wait_for_busy_scheduling_locks() -> Result<()> {
+        fn assert_busy(scheduler: &Scheduler, release: impl FnOnce()) -> Result<()> {
+            let (done, received) = std::sync::mpsc::channel();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = done.send(scheduler.handle_dashboard_snapshot());
+                });
+                let result = received.recv_timeout(Duration::from_secs(5));
+                release();
+                result
+            })?;
+            assert!(result.is_err());
+            Ok(())
+        }
         let scheduler = Scheduler::new();
-        {
-            let _servers = scheduler.servers.lock().unwrap();
-            assert!(scheduler.handle_dashboard_snapshot().is_err());
-            assert!(scheduler.jobs.try_lock().is_ok());
-        }
-        {
-            let _jobs = scheduler.jobs.lock().unwrap();
-            assert!(scheduler.handle_dashboard_snapshot().is_err());
-        }
+        let servers = scheduler.servers.lock().unwrap();
+        assert_busy(&scheduler, || drop(servers))?;
+        let jobs = scheduler.jobs.lock().unwrap();
+        assert_busy(&scheduler, || drop(jobs))?;
         assert!(scheduler.handle_dashboard_snapshot().is_ok());
+        Ok(())
     }
 
     #[tokio::test]
