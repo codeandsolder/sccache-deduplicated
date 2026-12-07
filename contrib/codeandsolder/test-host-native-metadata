@@ -148,6 +148,11 @@ export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT="$work/native"
 # settings, which override the test's explicitly supplied bundle paths.
 cp "$here"/{sccache-release-update,host-native-metadata} "$work/"
 mkdir -p "$work/etc/sccache" "$work/etc/sccache-dist"
+# Preserve the machine fingerprint and tool symlinks, not service settings.
+cp -L /etc/machine-id "$work/etc/machine-id"
+if [[ -d /etc/alternatives ]]; then
+    cp -a /etc/alternatives "$work/etc/"
+fi
 check_update() {
     bwrap --unshare-user --uid 0 --gid 0 --unshare-net --die-with-parent \
         --ro-bind / / --proc /proc --dev /dev --bind "$work" "$work" \
