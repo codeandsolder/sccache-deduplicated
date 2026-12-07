@@ -4748,9 +4748,11 @@ fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     // A real Kbuild config has tens of thousands of arguments. Keep
     // the selected flag at the end so dropping/truncating the file cannot
     // accidentally satisfy the compiler contract.
-    let mut config = (0..19_093)
-        .map(|index| format!("--cfg=CONFIG_UNUSED_{index}\n"))
-        .collect::<String>();
+    use std::fmt::Write as _;
+    let mut config = String::new();
+    for index in 0..19_093 {
+        writeln!(&mut config, "--cfg=CONFIG_UNUSED_{index}")?;
+    }
     config.push_str("--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n");
     fs::write(cwd.join("rustc_cfg"), config)?;
     fs::write(
