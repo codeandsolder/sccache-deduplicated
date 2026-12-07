@@ -103,62 +103,73 @@ fn test_dist_basic() {
     system.wait_node_exit(&node);
 }
 
-/// GCC and Clang embed the effective compilation directory in DWARF even
-/// when their preprocessed C inputs are otherwise identical. The worker must
-/// compile both distinct debug contexts, then restore each from its own key.
+/// Managed C builds canonicalize ordinary DWARF checkout coordinates.
+/// Prove cross-directory reuse against independent remote executions and
+/// retain distinct explicitly requested debug coordinates.
 #[cfg(target_os = "linux")]
-fn dist_c_debug_compilation_directory_is_cache_identity(
-    fixture: &mut WarmDistFixture,
-) -> Result<()> {
+fn dist_c_debug_compilation_directory_reuse(fixture: &mut WarmDistFixture) -> Result<()> {
     let case = fixture.case()?;
     let root = case.root.path();
-    let config_path = &case.config;
-    let cached_config = &case.cached_config;
 
     for compiler in ["gcc", "clang"] {
         let compiler_path = which::which(compiler)?;
-        let mut objects = Vec::new();
-        for directory in ["a", "b"] {
-            let cwd = root.join(compiler).join(directory);
-            std::fs::create_dir_all(&cwd)?;
-            write_source(&cwd, "probe.c", "int multiply(int x) { return x * 7; }\n");
-            let output = cwd.join("probe.o");
-            let compile = || -> Result<Vec<u8>> {
-                let result = sccache_command()
-                    .arg(&compiler_path)
-                    .args(["-g", "-O2", "-c", "probe.c", "-o", "probe.o"])
-                    .current_dir(&cwd)
-                    .env("SCCACHE_CONF", config_path)
-                    .env("SCCACHE_CACHED_CONF", cached_config)
-                    .output()?;
-                assert!(
-                    result.status.success(),
-                    "{compiler} {directory}: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                Ok(std::fs::read(&output)?)
-            };
-            let cold = compile()?;
-            std::fs::remove_file(&output)?;
-            assert_eq!(
-                cold,
-                compile()?,
-                "cached object differs for {compiler}/{directory}"
-            );
-            objects.push(cold);
+        let first = root.join(compiler).join("a");
+        let second = root.join(compiler).join("b");
+        for cwd in [&first, &second] {
+            std::fs::create_dir_all(cwd)?;
+            write_source(cwd, "probe.c", "int multiply(int x) { return x * 7; }\n");
         }
-        assert_ne!(
-            objects[0], objects[1],
-            "{compiler} debug objects aliased across different working directories"
-        );
+        let compile = |cwd: &Path, refresh: bool, explicit: Option<&str>| -> Result<Vec<u8>> {
+            let output = cwd.join("probe.o");
+            if output.exists() {
+                std::fs::remove_file(&output)?;
+            }
+            let mut command = sccache_command();
+            command
+                .arg(&compiler_path)
+                .args(["-g", "-O2", "-c", "probe.c", "-o", "probe.o"])
+                .current_dir(cwd)
+                .env("SCCACHE_CONF", &case.config)
+                .env("SCCACHE_CACHED_CONF", &case.cached_config);
+            if let Some(explicit) = explicit {
+                command.arg(format!("-fdebug-prefix-map={}={explicit}", cwd.display()));
+            }
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+            let result = command.output()?;
+            assert!(
+                result.status.success(),
+                "{compiler}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(std::fs::read(output)?)
+        };
+        let cold = compile(&first, false, None)?;
+        assert_eq!(cold, compile(&second, false, None)?);
+        get_stats(|info| {
+            assert_eq!(1, info.stats.cache_misses.all());
+            assert_eq!(1, info.stats.cache_hits.all());
+        });
+        assert_eq!(cold, compile(&second, true, None)?);
+        for (cwd, explicit) in [(&first, "/explicit/a"), (&second, "/explicit/b")] {
+            let object = compile(cwd, false, Some(explicit))?;
+            assert!(
+                object
+                    .windows(explicit.len())
+                    .any(|bytes| bytes == explicit.as_bytes())
+            );
+            assert_ne!(cold, object);
+            assert_eq!(object, compile(cwd, false, Some(explicit))?);
+        }
+        get_stats(|info| {
+            assert_eq!(0, info.stats.dist_errors);
+            assert_eq!(3, info.stats.cache_hits.all());
+            assert_eq!(4, info.stats.cache_misses.all());
+            assert_eq!(4, info.stats.dist_compiles.values().sum::<usize>());
+        });
+        crate::harness::zero_stats();
     }
-    get_stats(|info| {
-        assert_eq!(4, info.stats.dist_compiles.values().sum::<usize>());
-        assert_eq!(0, info.stats.dist_errors);
-        assert_eq!(8, info.stats.compile_requests);
-        assert_eq!(4, info.stats.cache_hits.all());
-        assert_eq!(4, info.stats.cache_misses.all());
-    });
     Ok(())
 }
 
@@ -1650,8 +1661,8 @@ fn test_dist_c_driver_contracts() -> Result<()> {
 fn test_dist_c_warm_output_contracts() -> Result<()> {
     run_warm_regressions(&[
         (
-            "debug compilation directory identity",
-            dist_c_debug_compilation_directory_is_cache_identity,
+            "debug compilation directory reuse",
+            dist_c_debug_compilation_directory_reuse,
         ),
         (
             "successful diagnostic without object",
