@@ -52,6 +52,8 @@ pub enum Command {
     },
     Scheduler(Box<config::scheduler::Config>, Vec<i32>),
     Server(Box<config::server::Config>, Vec<i32>),
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    Node(NodeCommand),
     NativeAudit {
         index: std::path::PathBuf,
         schema: Option<String>,
@@ -120,4 +122,21 @@ pub enum AuthSubcommand {
         secret_key: String,
         server_id: ServerId,
     },
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+#[derive(Debug)]
+pub enum NodeCommand {
+    Start(Box<config::node::NodeConfig>, Vec<i32>),
+    Compose {
+        submission: std::path::PathBuf,
+        socket: std::path::PathBuf,
+        worker: std::path::PathBuf,
+        trace_source: Option<config::node::TraceSource>,
+    },
+    Validate {
+        submission: bool,
+        worker: bool,
+    },
+    Status(Box<config::DistConfig>),
 }

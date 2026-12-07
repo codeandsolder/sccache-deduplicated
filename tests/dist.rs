@@ -117,27 +117,34 @@ fn test_dist_basic() {
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
-    system.add_server(&[]);
 
     let sccache_cfg = dist_test_sccache_client_cfg(&system);
     let sccache_cfg_path = tmpdir.join("sccache-cfg.json");
     write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
     let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
 
-    let _ = stop_local_daemon();
-    start_local_daemon(&sccache_cfg_path, &sccache_cached_cfg_path);
+    let node = system.add_node(sccache_cfg);
     basic_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
         .assert()
         .success();
 
+    let object = std::fs::read(tmpdir.join("x.o")).unwrap();
+    std::fs::remove_file(tmpdir.join("x.o")).unwrap();
+    basic_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
+        .assert()
+        .success();
+    assert_eq!(object, std::fs::read(tmpdir.join("x.o")).unwrap());
+
     get_stats(|info| {
         assert_eq!(1, info.stats.dist_compiles.values().sum::<usize>());
         assert_eq!(0, info.stats.dist_errors);
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(1, info.stats.requests_executed);
-        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.compile_requests);
+
+        assert_eq!(1, info.stats.cache_hits.all());
         assert_eq!(1, info.stats.cache_misses.all());
     });
+    assert!(stop_local_daemon());
+    system.wait_node_exit(&node);
 }
 
 /// GCC and Clang embed the effective compilation directory in DWARF even
