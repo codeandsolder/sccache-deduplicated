@@ -289,22 +289,7 @@ fn run(path: &Path) -> Result<i32> {
             )
         })
         .await??;
-        let fingerprint = submission.spec.action_request()?.action_fingerprint()?;
-        let key = fingerprint.key()?;
-        crate::server::activity::key_evidence(
-            &fingerprint.schema,
-            blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
-            fingerprint
-                .components
-                .iter()
-                .map(|(name, digest)| {
-                    (
-                        name.as_str(),
-                        blake3::Hash::from_bytes(digest.0).to_hex().to_string(),
-                    )
-                })
-                .collect(),
-        );
+        let (_, key) = crate::server::activity::record_action_fingerprint(&submission.spec)?;
         let started = std::time::Instant::now();
         let result = session.run_declared_action(submission).await?;
         let report = crate::server::activity::native_stage(NativeCompileReport {
