@@ -1653,12 +1653,16 @@ impl CompilerPlan {
             let replacements = link_projection::derive(
                 &self.inputs[1],
                 &paths,
-                |session, originals| match native {
-                    Some(native) => native.client.project_archive_batch(session, originals),
-                    None => Ok(vec![
-                        crate::build_runtime::OwnerProjection::Unavailable;
-                        originals.len()
-                    ]),
+                |session, originals| {
+                    native.map_or_else(
+                        || {
+                            Ok(vec![
+                                crate::build_runtime::OwnerProjection::Unavailable;
+                                originals.len()
+                            ])
+                        },
+                        |native| native.client.project_archive_batch(session, originals),
+                    )
                 },
                 |reference| {
                     native
