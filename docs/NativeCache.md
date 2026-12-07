@@ -488,7 +488,15 @@ reclaims pending garbage and evicts unpinned action/tree roots using
 persistent reuse statistics and uniquely reclaimable-content estimates in
 bounded passes, rechecking actual free space rather than assuming deleted
 logical lengths were reclaimed. Active writers reserve a
-conservative uncompressed upper bound until staged bytes are synced.
+per-file canonical physical extent forecast (32-byte header, 8 bytes per
+256 KiB frame, raw payload upper bound, rounded to the filesystem-reported
+allocation quantum) until staged bytes are synced. Original archives use
+raw extent forecasts. Empty files have a nonzero prospective allocation.
+Ingress rejects expanding compressed frames; this matches the canonical
+writer's raw bypass contract. Actual resident allocation is measured from
+st_blocks after sealing, not from the prospective extent forecast. The
+forecast may overestimate small files on ZFS; filesystem metadata, COW,
+replication and unrelated writers remain outside this extent estimate.
 Recency is in-memory and unknown roots after restart rank oldest.
 The external dataset quota remains the hard limit; snapshots, open files,
 clone extents, delayed accounting and other writers can prevent reclaim.
