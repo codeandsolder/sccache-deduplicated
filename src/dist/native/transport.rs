@@ -532,8 +532,10 @@ mod tests {
         assert!(state.usable_routes(start).is_none());
         assert!(state.claim(start));
         state.finish(start, start, Some(routes.clone()));
-        let failed_at = start + sccache_timing::timeouts().native_route_lifetime()
-            - sccache_timing::timeouts().native_route_refresh() / 2;
+        let failed_at = start
+            + sccache_timing::timeouts()
+                .native_route_lifetime()
+                .saturating_sub(sccache_timing::timeouts().native_route_refresh() / 2);
         assert!(state.refresh_due(failed_at));
         assert!(state.claim(failed_at));
         state.finish(failed_at, failed_at, None);

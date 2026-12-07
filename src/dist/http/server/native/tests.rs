@@ -553,6 +553,24 @@ fn with_native_service(
     with_native_service_timeout(sccache_timing::timeouts().scheduler_allocation(), operation)
 }
 
+fn fixture_enrollment(
+    authority: EnrollmentAuthority,
+    worker: ServerId,
+    replica_id: ServerId,
+) -> Arc<SchedulerEnrollment> {
+    Arc::new(SchedulerEnrollment::new(
+        authority,
+        move |role, id, _, token| match role {
+            Role::Client => token == "client-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
+            Role::Scheduler => false,
+        },
+    ))
+}
+
 fn with_native_service_timeout(
     allocation_timeout: Duration,
     operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
@@ -574,17 +592,7 @@ fn with_native_service_timeout(
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
-    let enrollment = Arc::new(SchedulerEnrollment::new(
-        authority,
-        move |role, id, _, token| match role {
-            Role::Client => token == "client-token",
-            Role::Worker => {
-                (id == worker && token == "worker-token")
-                    || (id == replica_id && token == "replica-token")
-            }
-            Role::Scheduler => false,
-        },
-    ));
+    let enrollment = fixture_enrollment(authority, worker, replica_id);
     let network = Arc::new(NetworkMeter::default());
     let observations = Arc::new(Observations::default());
     let sources = Arc::new(Mutex::new(BTreeMap::<ContentId, Vec<BlobSource>>::new()));

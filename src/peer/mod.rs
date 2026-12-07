@@ -2246,7 +2246,8 @@ impl SchedulerIncoming for Scheduler {
                 }
                 let details = servers.get(&id)?;
                 let placement = &details.capabilities.native_placement;
-                if details.last_seen.elapsed() >= dist::http::HEARTBEAT_TIMEOUT
+                if details.last_seen.elapsed()
+                    >= sccache_timing::timeouts().cluster_assignment_freshness()
                     || details.last_error.is_some()
                     || placement
                         .replication
