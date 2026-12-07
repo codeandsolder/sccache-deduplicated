@@ -113,7 +113,9 @@ overrides existing service environment defaults and is read identically by
 the local and remote participant. On selected dual-role hosts,
 `NODE_TRACE_SOURCE=submission` or `NODE_TRACE_SOURCE=worker` requests
 same-release topology conversion on the next coordinated transaction after
-the qualified binary is installed everywhere. Omit it on submission-only
+the qualified binary is installed everywhere. `NODE_COMPILER_CGROUP=cpu-io`
+(default) uses both delegated controllers; set `cpu` for hosts without an
+effective I/O weight policy. Omit NODE_TRACE_SOURCE on submission-only
 hosts. See [combined node activation](../../docs/Releasing.md#combined-node-activation).
 
 On the designated controller only, install a root-owned inventory

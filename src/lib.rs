@@ -81,7 +81,7 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-config-v1",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-    "node-compiler-cgroup-v1",
+    "node-compiler-cgroup-v2",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     "node-ready-notify-v1",
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
