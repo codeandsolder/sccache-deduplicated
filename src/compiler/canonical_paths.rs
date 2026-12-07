@@ -61,6 +61,7 @@ impl RootMapping {
 struct RootMappings {
     declared: Vec<RootMapping>,
     text_order: Vec<(usize, usize)>,
+    literal_roots: Vec<PathBuf>,
 }
 
 impl RootMappings {
@@ -68,6 +69,7 @@ impl RootMappings {
         let mut result = Self {
             declared,
             text_order: Vec::new(),
+            literal_roots: Vec::new(),
         };
         result.reindex();
         result
@@ -126,35 +128,94 @@ impl RootMappings {
                 value.to_owned()
             };
         };
-        let mut rewritten = None::<String>;
+        // Match only the original bytes. A logical destination is not
+        // another physical input, and literal placements must shadow their
+        // relocated ancestors without rewriting embedded path prefixes.
+        let mut matches = std::collections::BTreeMap::new();
+        for literal in &self.literal_roots {
+            if let Some(physical) = literal.to_str() {
+                for (start, _) in text.match_indices(physical) {
+                    let end = start + physical.len();
+                    if embedded_path_match_is_token(text, start, end) {
+                        matches
+                            .entry(start)
+                            .and_modify(|entry: &mut (usize, &str)| {
+                                if end > entry.0 {
+                                    *entry = (end, physical);
+                                }
+                            })
+                            .or_insert((end, physical));
+                    }
+                }
+            }
+        }
         for &(root, alias) in &self.text_order {
             let mapping = &self.declared[root];
-            // All indices reference UTF-8 aliases and ASCII logical roots.
             let (Some(physical), Some(canonical)) =
                 (mapping.aliases[alias].to_str(), mapping.canonical.to_str())
             else {
                 continue;
             };
-            if let Some(next) =
-                replace_embedded_path(rewritten.as_deref().unwrap_or(text), physical, canonical)
-            {
-                rewritten = Some(next);
+            for (start, _) in text.match_indices(physical) {
+                let end = start + physical.len();
+                if embedded_path_match_is_token(text, start, end) {
+                    matches
+                        .entry(start)
+                        .and_modify(|entry| {
+                            if end > entry.0 {
+                                *entry = (end, canonical);
+                            }
+                        })
+                        .or_insert((end, canonical));
+                }
             }
         }
-        rewritten.map_or_else(|| value.to_owned(), OsString::from)
+        if matches.is_empty() {
+            return value.to_owned();
+        }
+        let mut output = String::with_capacity(text.len());
+        let mut copied_until = 0;
+        for (start, (end, destination)) in matches {
+            if start >= copied_until {
+                output.push_str(&text[copied_until..start]);
+                output.push_str(destination);
+                copied_until = end;
+            }
+        }
+        output.push_str(&text[copied_until..]);
+        OsString::from(output)
     }
 
-    fn to_canonical(&self, path: &Path) -> PathBuf {
-        self.iter()
+    fn mapped_root<'a, 'b>(&'a self, path: &'b Path) -> Option<(usize, &'a RootMapping, &'b Path)> {
+        let mapped = self
+            .iter()
             .filter_map(|root| {
                 let (specificity, suffix) = root.best_match(path)?;
                 Some((specificity, root, suffix))
             })
-            .min_by_key(|(specificity, _, _)| std::cmp::Reverse(*specificity))
-            .map_or_else(
-                || path.to_owned(),
-                |(_, root, suffix)| root.destination(suffix),
-            )
+            .min_by_key(|(specificity, _, _)| std::cmp::Reverse(*specificity));
+        if dist::literal_placement_wins(
+            path,
+            mapped.as_ref().map(|(depth, _, _)| *depth),
+            self.literal_roots.iter().map(PathBuf::as_path),
+        ) {
+            return None;
+        }
+        mapped
+    }
+
+    fn to_canonical(&self, path: &Path) -> PathBuf {
+        self.mapped_root(path).map_or_else(
+            || path.to_owned(),
+            |(_, root, suffix)| root.destination(suffix),
+        )
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn preserve_literal(&mut self, path: &Path) {
+        if !self.literal_roots.iter().any(|root| root == path) {
+            self.literal_roots.push(path.to_owned());
+        }
     }
 }
 
@@ -352,30 +413,6 @@ fn embedded_path_match_is_token(text: &str, start: usize, end: usize) -> bool {
         });
 
     before_ok && after_ok
-}
-
-fn replace_embedded_path(text: &str, physical: &str, canonical: &str) -> Option<String> {
-    if physical == canonical {
-        return None;
-    }
-    let mut output = None::<String>;
-    let mut copied_until = 0;
-    for (start, _) in text.match_indices(physical) {
-        if start < copied_until {
-            continue;
-        }
-        let end = start + physical.len();
-        if embedded_path_match_is_token(text, start, end) {
-            let output = output.get_or_insert_with(|| String::with_capacity(text.len()));
-            output.push_str(&text[copied_until..start]);
-            output.push_str(canonical);
-            copied_until = end;
-        }
-    }
-    output.map(|mut output| {
-        output.push_str(&text[copied_until..]);
-        output
-    })
 }
 
 /// Normalize an absolute path in the constructed logical namespace.
@@ -584,18 +621,35 @@ impl CanonicalRustPaths {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn preserve_observed_namespace(&mut self, metadata_paths: &[(&Path, PathBuf)]) -> bool {
-        // Keep every independent mapping. A policy checkout or registry
-        // directory not observed by Cargo need not become path-sensitive.
-        // Compiler/toolchain output roots cannot be removed individually:
-        // their virtual locations are part of the execution contract.
-        self.roots.retain(|root| {
-            matches!(
-                root.canonical.to_str(),
-                Some("/target" | "/intermediate" | "/generated" | "/rust")
-            ) || !metadata_paths.iter().any(|(path, resolved)| {
-                root.best_match(path).is_some() || root.best_match(resolved).is_some()
-            })
-        });
+        // Only the effective (longest-prefix) root owns an observation.
+        // Removing every ancestor also discards unrelated workspace reuse.
+        let physical: Vec<_> = metadata_paths
+            .iter()
+            .flat_map(|(path, resolved)| [*path, resolved.as_path()])
+            .collect();
+        let mut remove = HashSet::new();
+        for path in &physical {
+            if let Some((_, root, _)) = self.roots.mapped_root(path)
+                && !matches!(
+                    root.canonical.to_str(),
+                    Some("/target" | "/intermediate" | "/generated" | "/rust")
+                )
+            {
+                remove.insert(root.canonical.clone());
+            }
+        }
+        self.roots.retain(|root| !remove.contains(&root.canonical));
+        // A literal input inside a compiler-output root can be placed at
+        // its original location without relocating the whole output lease.
+        // Toolchain packaging has its own verified installation mapping.
+        for path in physical {
+            if let Some((_, root, _)) = self.roots.mapped_root(path) {
+                if root.canonical == Path::new("/rust") {
+                    return false;
+                }
+                self.roots.preserve_literal(path);
+            }
+        }
         self.physical_workspace = true;
         metadata_paths
             .iter()
@@ -963,6 +1017,10 @@ impl CanonicalRustPaths {
             for alias in &root.aliases {
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        for root in &self.roots.literal_roots {
+            transformer.preserve_literal_root(root.clone());
         }
     }
 }
@@ -1590,16 +1648,15 @@ mod tests {
         ]);
         let original = roots.clone();
         let value = OsStr::new("x=/work/project/target/a;y=/work/project/src;z=/toolchain/bin");
-        // Preserve the historical sequential replacement, including a later
-        // physical root that matches an earlier logical replacement.
+        // A mapped destination is not a second physical input.
         assert_eq!(
             roots.normalize(value),
-            "x=/target/a;y=/other/src;z=/rust/bin"
+            "x=/target/a;y=/build/src;z=/rust/bin"
         );
         roots.prepend(mapping("/work/project/target", "/generated"));
         assert_eq!(
             roots.normalize(value),
-            "x=/generated/a;y=/other/src;z=/rust/bin"
+            "x=/generated/a;y=/build/src;z=/rust/bin"
         );
         roots.retain(|root| {
             root.canonical != Path::new("/generated") && root.canonical != Path::new("/other")
@@ -1614,91 +1671,8 @@ mod tests {
         );
         assert_eq!(
             original.normalize(value),
-            "x=/target/a;y=/other/src;z=/rust/bin"
+            "x=/target/a;y=/build/src;z=/rust/bin"
         );
-        assert!(replace_embedded_path("ordinary", "/work", "/build").is_none());
-        assert!(replace_embedded_path("/workshop", "/work", "/build").is_none());
-        assert!(replace_embedded_path("/work/a", "/work", "/work").is_none());
-    }
-
-    #[test]
-    fn indexed_rewrite_matches_sequential_reference() {
-        let mappings = RootMappings::new(vec![
-            RootMapping {
-                aliases: vec!["/work/project".into(), "/alias/project".into()],
-                canonical: "/build".into(),
-            },
-            RootMapping {
-                aliases: vec!["/work/project/target".into()],
-                canonical: "/target".into(),
-            },
-            RootMapping {
-                aliases: vec!["/build".into()],
-                canonical: "/other".into(),
-            },
-            RootMapping {
-                aliases: vec!["/work/project".into()],
-                canonical: "/losing-tie".into(),
-            },
-            RootMapping {
-                aliases: vec!["/target".into()],
-                canonical: "/target".into(),
-            },
-        ]);
-        let mut ordered: Vec<_> = mappings
-            .iter()
-            .flat_map(|root| {
-                root.aliases
-                    .iter()
-                    .map(|alias| (alias.to_string_lossy(), root.canonical.to_string_lossy()))
-            })
-            .collect();
-        ordered.sort_by_key(|(physical, _)| std::cmp::Reverse(physical.len()));
-        // Reference implementation of the original unconditional-copy rewrite.
-        let reference = |value: &str| {
-            let mut text = value.to_owned();
-            for (physical, canonical) in &ordered {
-                let mut output = String::new();
-                let mut copied_until = 0;
-                for (start, _) in text.match_indices(physical.as_ref()) {
-                    let end = start + physical.len();
-                    if start >= copied_until && embedded_path_match_is_token(&text, start, end) {
-                        output.push_str(&text[copied_until..start]);
-                        output.push_str(canonical);
-                        copied_until = end;
-                    }
-                }
-                output.push_str(&text[copied_until..]);
-                text = output;
-            }
-            text
-        };
-        let operands = [
-            "/work/project",
-            "/work/project/target/a",
-            "/alias/project",
-            "/build",
-            "/target",
-            "/work/project-other",
-            "/prefix/work/project",
-            "unrelated",
-            "/work/project/λ",
-        ];
-        for left in operands {
-            for right in operands {
-                for pattern in [
-                    format!("-I{left}"),
-                    format!("x={left};y={right}"),
-                    format!("{left} {right}"),
-                    format!("-Wl,-rpath,{left},{right}"),
-                ] {
-                    assert_eq!(
-                        mappings.normalize(OsStr::new(&pattern)),
-                        OsString::from(reference(&pattern))
-                    );
-                }
-            }
-        }
     }
 
     #[cfg(unix)]
@@ -1855,7 +1829,12 @@ mod tests {
 
         let overlapping = lease.join("Cargo.toml");
         std::fs::write(&overlapping, b"fixture")?;
-        assert!(!roots.preserve_workspace_namespace([overlapping.as_path()]));
+        assert!(roots.preserve_workspace_namespace([overlapping.as_path()]));
+        assert_eq!(roots.to_canonical(&overlapping), overlapping);
+        assert_eq!(
+            roots.to_canonical(&lease.join("debug/deps")),
+            Path::new("/target/debug/deps")
+        );
         Ok(())
     }
 

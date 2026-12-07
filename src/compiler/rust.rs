@@ -4702,6 +4702,17 @@ where
             canonical_paths = None;
         }
 
+        // Literal input placements may overlap the output lease, but
+        // the compiler's actual writable output directory must remain in
+        // the independently relocated namespace.
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            let mapped = paths.to_canonical(canonical_output_dir.as_deref().unwrap_or(&output_dir));
+            !mapped.starts_with("/target")
+                && !(paths.intermediate_root.is_some() && mapped.starts_with("/intermediate"))
+        }) {
+            canonical_paths = None;
+        }
+
         if let Some(canonical) = canonical_paths.as_ref() {
             let mut relocated = effective_arguments.clone();
             if operands::prepare(&mut relocated, canonical, &cwd).is_some() {
@@ -4797,6 +4808,7 @@ where
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
+        m.delimiter(b"rust-literal-input-layout-v1");
         if let Some(stdin) = &self.stdin {
             m.audit_field("sccache.key.stdin");
             m.delimiter(stdin);

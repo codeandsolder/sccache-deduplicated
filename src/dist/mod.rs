@@ -49,6 +49,19 @@ pub use self::path_transform::PathTransformer;
 #[cfg(feature = "dist-client")]
 pub mod pkg;
 
+/// A literal placement shadows a relocated ancestor, including an equal
+/// prefix. More-specific independent mappings retain their own coordinates.
+pub(crate) fn literal_placement_wins<'a>(
+    path: &std::path::Path,
+    mapped_depth: Option<usize>,
+    literal_roots: impl IntoIterator<Item = &'a std::path::Path>,
+) -> bool {
+    literal_roots.into_iter().any(|root| {
+        path.starts_with(root)
+            && mapped_depth.is_none_or(|depth| root.components().count() >= depth)
+    })
+}
+
 mod path_transform {
     #[cfg(windows)]
     use std::path::{Component, Components, Prefix, PrefixComponent};
@@ -92,6 +105,7 @@ mod path_transform {
     #[derive(Clone, Debug, Default)]
     pub struct PathLayout {
         roots: Arc<Vec<(PathBuf, String)>>,
+        literal_roots: Arc<Vec<PathBuf>>,
     }
 
     #[derive(Debug)]
@@ -117,6 +131,16 @@ mod path_transform {
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, dist_root: &str) {
             self.layout.add(local_root, dist_root);
+        }
+
+        /// Preserve a subtree's physical spelling and topology, even
+        /// when an ancestor has a relocation mapping.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn preserve_literal_root(&mut self, local: PathBuf) {
+            let roots = Arc::make_mut(&mut self.layout.literal_roots);
+            if !roots.contains(&local) {
+                roots.push(local);
+            }
         }
 
         /// Share declared coordinates without copying invocation-specific
@@ -250,7 +274,7 @@ mod path_transform {
 
         #[cfg(all(feature = "dist-client", unix))]
         pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
-            self.roots.iter().any(|(root, _)| path.starts_with(root))
+            self.relocated_prefix(path).is_some()
         }
 
         #[cfg(feature = "dist-client")]
@@ -262,11 +286,20 @@ mod path_transform {
             }
         }
 
+        fn relocated_prefix<'a>(&'a self, path: &'a Path) -> Option<(&'a String, &'a Path)> {
+            let (local, logical) = self.roots.iter().find(|(root, _)| path.starts_with(root))?;
+            if super::literal_placement_wins(
+                path,
+                Some(local.components().count()),
+                self.literal_roots.iter().map(PathBuf::as_path),
+            ) {
+                return None;
+            }
+            Some((logical, path.strip_prefix(local).ok()?))
+        }
+
         fn logical_path(&self, p: &Path) -> Option<String> {
-            let mapping = self
-                .roots
-                .iter()
-                .find_map(|(local, dist)| p.strip_prefix(local).ok().map(|suffix| (dist, suffix)));
+            let mapping = self.relocated_prefix(p);
             if let Some((root, suffix)) = mapping {
                 let suffix = suffix.to_str()?;
                 #[cfg(windows)]
