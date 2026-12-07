@@ -417,7 +417,6 @@ where
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
     };
-    let maintenance = Arc::downgrade(&sessions);
     let metadata_limit = config.max_metadata_bytes;
     network::start(
         network,
@@ -474,7 +473,7 @@ where
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
-    spawn_maintenance(maintenance, &gate)?;
+    spawn_maintenance(Arc::downgrade(&retained_sessions), &gate)?;
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
