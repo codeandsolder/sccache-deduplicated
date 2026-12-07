@@ -221,6 +221,7 @@ pub enum Publisher {
 /// The output contract is a mandatory component of either result identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
+    pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
     pub(crate) root: ExecutionRoot,
@@ -235,6 +236,12 @@ impl ActionRequest {
     /// # Errors
     /// Returns an error for invalid names or an ambiguous output declaration.
     pub fn action_fingerprint(&self) -> Result<ActionFingerprint> {
+        ensure!(
+            self.early_outputs
+                .iter()
+                .all(|name| self.required_outputs.get(name) == Some(&OutputKind::File)),
+            "invalid early output declaration"
+        );
         ensure!(!self.fingerprint.schema.is_empty(), "empty action schema");
         ensure!(
             self.required_outputs

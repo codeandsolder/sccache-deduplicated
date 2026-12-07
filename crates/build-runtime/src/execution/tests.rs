@@ -199,6 +199,7 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -436,6 +437,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -663,6 +665,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
         scratch: std::collections::BTreeSet::new(),
@@ -721,6 +724,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
         }),

@@ -314,6 +314,7 @@ pub(super) enum AdmissionClass {
     Control,
     Metadata,
     Dispatch,
+    Watch,
     Bulk,
 }
 
@@ -321,7 +322,7 @@ impl AdmissionClass {
     const fn metadata_body_timeout(self) -> Duration {
         match self {
             Self::Control => CONTROL_BODY_TIMEOUT,
-            Self::Metadata | Self::Dispatch | Self::Bulk => METADATA_BODY_TIMEOUT,
+            Self::Metadata | Self::Dispatch | Self::Watch | Self::Bulk => METADATA_BODY_TIMEOUT,
         }
     }
 }
@@ -330,6 +331,7 @@ struct AdmissionPools {
     control: Arc<Semaphore>,
     metadata: Arc<Semaphore>,
     dispatch: Arc<Semaphore>,
+    watch: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
 }
 
@@ -347,6 +349,7 @@ impl AdmissionPools {
                 ("control", &self.control),
                 ("metadata", &self.metadata),
                 ("dispatch", &self.dispatch),
+                ("watch", &self.watch),
                 ("bulk", &self.bulk),
             ]
             .map(|(class, permits)| AdmissionLane {
@@ -362,12 +365,13 @@ impl AdmissionPools {
             control: Arc::new(Semaphore::new(bulk)),
             metadata: Arc::new(Semaphore::new(bulk)),
             dispatch: Arc::new(Semaphore::new(bulk)),
+            watch: Arc::new(Semaphore::new(bulk)),
             bulk: Arc::new(Semaphore::new(bulk)),
         }
     }
 
     const fn total_capacity(bulk: usize) -> usize {
-        bulk.saturating_mul(4)
+        bulk.saturating_mul(5)
     }
 
     // Called after the listener and every connection have been stopped.
@@ -375,7 +379,13 @@ impl AdmissionPools {
     // Wait for their completion before dropping the service's final owner.
     async fn drain(&self, width: usize) -> Result<()> {
         let width = u32::try_from(width).context("HTTP admission capacity exceeds u32")?;
-        for pool in [&self.control, &self.metadata, &self.dispatch, &self.bulk] {
+        for pool in [
+            &self.control,
+            &self.metadata,
+            &self.dispatch,
+            &self.watch,
+            &self.bulk,
+        ] {
             drop(pool.acquire_many(width).await?);
         }
         Ok(())
@@ -386,6 +396,7 @@ impl AdmissionPools {
             AdmissionClass::Control => &self.control,
             AdmissionClass::Metadata => &self.metadata,
             AdmissionClass::Dispatch => &self.dispatch,
+            AdmissionClass::Watch => &self.watch,
             AdmissionClass::Bulk => &self.bulk,
         };
         Arc::clone(pool).try_acquire_owned().ok().map(Arc::new)
@@ -451,6 +462,12 @@ where
                     return busy_response();
                 };
                 let request = Request::new(peer, request, Arc::clone(&permit), class);
+                // Observation has no mandatory completion transition. A
+                // disconnected watcher must release its lane immediately.
+                if class == AdmissionClass::Watch {
+                    let response = handler(state, request).await;
+                    return track_response(peer, permit, response);
+                }
                 let task_permit = Arc::clone(&permit);
                 let operation = tokio::spawn(async move {
                     let _permit = task_permit;
@@ -1231,6 +1248,7 @@ mod streaming_tests {
         for (class, count) in [
             (AdmissionClass::Bulk, 4),
             (AdmissionClass::Dispatch, 4),
+            (AdmissionClass::Watch, 4),
             (AdmissionClass::Metadata, 4),
             (AdmissionClass::Control, 4),
         ] {
@@ -1241,6 +1259,7 @@ mod streaming_tests {
             for other in [
                 AdmissionClass::Bulk,
                 AdmissionClass::Dispatch,
+                AdmissionClass::Watch,
                 AdmissionClass::Metadata,
                 AdmissionClass::Control,
             ] {

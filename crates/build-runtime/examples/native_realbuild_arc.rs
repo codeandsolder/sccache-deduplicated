@@ -184,6 +184,7 @@ mod linux {
         platform: ContentId,
     ) -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: BTreeSet::new(),
             scratch: BTreeSet::new(),

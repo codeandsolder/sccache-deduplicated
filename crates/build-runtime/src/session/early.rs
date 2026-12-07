@@ -3,7 +3,7 @@
 //! to the requesting build before issuing a readiness notification.
 use super::{Kind, NativeSessions, PendingAction, Phase, SessionLimits};
 use crate::{
-    NativeStore, OutputKind, PeerId, RemoteTree, ResultManifest, VerifiedOwnerManifest,
+    NativeStore, PeerId, RemoteTree, ResultManifest, VerifiedOwnerManifest,
     wire::{EarlyArtifactReceipt, Publisher, Ticket},
 };
 use anyhow::{Context, Result, ensure};
@@ -51,8 +51,7 @@ fn accept(
     limits: SessionLimits,
 ) -> Result<bool> {
     ensure!(
-        action.request.required_outputs.get(&receipt.name) == Some(&OutputKind::File)
-            && receipt.mode <= 0o777,
+        action.request.early_outputs.contains(&receipt.name) && receipt.mode <= 0o777,
         "early artifact is not a declared required file"
     );
     if let Some((previous, lease)) = action.early.receipts.get(&receipt.name) {
@@ -172,8 +171,7 @@ impl NativeSessions {
                 ensure!(
                     requested
                         .iter()
-                        .all(|name| pending.request.required_outputs.get(name)
-                            == Some(&OutputKind::File)),
+                        .all(|name| pending.request.early_outputs.contains(name)),
                     "unknown early artifact selection"
                 );
                 if let Some(found) = requested

@@ -382,6 +382,7 @@ fn request() -> Result<ActionRequest> {
     let root = empty_root();
     let id = root.id()?;
     Ok(ActionRequest {
+        early_outputs: BTreeSet::new(),
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
             schema: "test-native-v1".into(),
@@ -3206,7 +3207,8 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
     let other = test_peer(2);
     let group = service.open_retention(owner)?;
     let other_group = service.open_retention(other)?;
-    let request = request()?;
+    let mut request = request()?;
+    request.early_outputs.insert("obj".into());
     let output = manifest(b"metadata");
     let blob = output.outputs["obj"].test_file_blob();
     let receipt = EarlyArtifactReceipt {
@@ -3311,7 +3313,8 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
     let service = service(temp.path())?;
     let owner = test_peer(3);
     let group = service.open_retention(owner)?;
-    let request = request()?;
+    let mut request = request()?;
+    request.early_outputs.insert("obj".into());
     for failure in [true, false] {
         let NativeAdmission::Compile { ticket } = service.admit(
             None,

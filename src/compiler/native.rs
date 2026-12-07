@@ -1862,6 +1862,7 @@ impl CompilerPlan {
         let compiler_result =
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
+            early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
             scratch,
