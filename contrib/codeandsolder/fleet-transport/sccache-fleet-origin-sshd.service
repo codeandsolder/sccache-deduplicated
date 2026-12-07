@@ -1,0 +1,14 @@
+[Unit]
+Description=Restricted SCCache fleet update origin endpoint
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 /run/sshd
+ExecStartPre=/usr/sbin/sshd -t -f /etc/sccache/fleet-transport/sshd.conf
+ExecStart=/usr/sbin/sshd -D -e -f /etc/sccache/fleet-transport/sshd.conf
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
