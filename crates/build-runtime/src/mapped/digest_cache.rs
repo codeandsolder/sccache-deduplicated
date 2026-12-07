@@ -863,17 +863,15 @@ mod tests {
         let path = dir.join("source.rs");
         fs::write(&path, b"before")?;
         let memo = InvocationDigests::default();
-        let scope = InvocationDigests::SCOPE;
         let identity = PinnedInput::open(&path, true)?;
         let before = memo.digest_input(&identity)?;
         assert_eq!(before.id, ContentId::of(b"before"));
-        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+        assert_eq!(memo.reuse(), (0, 0));
         Ok(move || {
             // A digest observed in the racy window cannot age into a valid hit.
-            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
             let identity = PinnedInput::open(&path, true)?;
             assert_eq!(memo.digest_input(&identity)?, before);
-            assert_eq!(memo.memo.probe(scope, identity.file())?.1, Some(before));
+            assert_eq!(memo.reuse(), (0, 0));
 
             let map = || -> Result<MappedTree> {
                 let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
@@ -888,13 +886,11 @@ mod tests {
             assert_eq!(observed.id(), map()?.prepare()?.id());
             assert_eq!(memo.reuse(), (1, before.size));
             let next = InvocationDigests::default();
-            assert_eq!(next.memo.probe(scope, identity.file())?.1, None);
             let installed = SourceDigestCache::default();
             assert_eq!(
                 installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
                 [before]
             );
-            assert_eq!(next.memo.probe(scope, identity.file())?.1, Some(before));
             assert_eq!(next.reuse(), (0, 0));
             assert_eq!(
                 map()?
@@ -904,14 +900,14 @@ mod tests {
             );
             assert_eq!(next.reuse(), (1, before.size));
             fs::write(&path, b"after!")?;
-            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
             assert!(memo.digest_input(&identity).is_err());
             let identity = PinnedInput::open(&path, true)?;
             let after = memo.digest_input(&identity)?;
             assert_eq!(after.id, ContentId::of(b"after!"));
+            assert_eq!(memo.digest_input(&identity)?, after);
+            assert_eq!(memo.reuse(), (1, before.size));
             let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
             assert_eq!(observed.id(), map()?.prepare()?.id());
-            assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
             assert_eq!(memo.reuse(), (1, before.size));
             Ok(())
         })
