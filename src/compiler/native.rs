@@ -1532,7 +1532,17 @@ impl CompilerPlan {
     // Keep early eligibility outside the semantic result key, and do not
     // change user-visible diagnostics or exact-output compiler actions.
     fn enable_early_metadata(&mut self) -> Result<()> {
-        if self.rust_argument_offset.is_none() {
+        if self.rust_argument_offset.is_none()
+            || !self.spec.outputs.values().any(|output| {
+                output.required
+                    && output.kind == OutputKind::File
+                    && output
+                        .path
+                        .as_path()
+                        .extension()
+                        .is_some_and(|ext| ext == "rlib")
+            })
+        {
             return Ok(());
         }
         let mut names = BTreeSet::new();

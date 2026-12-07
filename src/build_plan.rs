@@ -25,6 +25,8 @@ use sccache_build::{
 
 use crate::commands::{CompileInvocation, CompileSession};
 
+mod early;
+
 fn invocation(command: &CommandSpec) -> CompileInvocation<'_> {
     CompileInvocation {
         exe: command.executable.as_path(),
@@ -191,7 +193,11 @@ fn execute_script(
     })
 }
 
-pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<PlanCompletion> {
+pub fn execute_node(
+    session: &CompileSession<'_>,
+    node: &PlanNode,
+    artifact_ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
+) -> Result<PlanCompletion> {
     node.validate()?;
     for directory in &node.directories {
         fs::create_dir_all(directory.as_path())?;
@@ -216,7 +222,9 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
                 .contains_key(b"CARGO_MANIFEST_DIR".as_slice());
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = session.execute(invocation, &mut stdout, &mut stderr)?;
+            let code = early::with_artifact_watch(&node.early_outputs, artifact_ready, || {
+                session.execute(invocation, &mut stdout, &mut stderr)
+            })?;
             io::stdout().lock().write_all(&stdout)?;
             if cargo {
                 render_diagnostics(&stderr)?;
@@ -260,7 +268,7 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
 pub fn dispatch(
     mut graph: BuildGraph,
     max_in_flight: NonZeroUsize,
-    execute: impl Fn(usize, &dyn Fn(&BuildPath) -> Result<()>) -> Result<()> + Sync,
+    execute: impl Fn(usize, &(dyn Fn(&BuildPath) -> Result<()> + Sync)) -> Result<()> + Sync,
 ) -> Result<()> {
     enum Event {
         Artifact { producer: usize, path: BuildPath },

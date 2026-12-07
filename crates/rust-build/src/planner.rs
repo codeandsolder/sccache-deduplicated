@@ -189,6 +189,7 @@ pub struct Planner<'a> {
     profiles: ProfileResolver,
     effective_profiles: BTreeMap<(usize, bool), Profile>,
     compiler_tags: BTreeMap<usize, String>,
+    early_producers: BTreeSet<usize>,
     script_states: BTreeMap<usize, ScriptState>,
     script_inputs: ScriptInputs,
     intermediate: PathBuf,
@@ -227,9 +228,11 @@ impl<'a> SelectedPlan<'a> {
     pub fn lower(mut self) -> Result<(Planner<'a>, BuildGraph)> {
         self.planner.prepare_link_inputs(&self.readiness)?;
         self.planner.resolve_companions(&self.readiness)?;
+        self.planner.select_early_producers(&self.readiness);
         self.planner.lower_outputs(&self.readiness)?;
         self.planner.resolve_lto(&self.readiness)?;
-        Ok((self.planner, self.readiness))
+        let readiness = self.planner.build_graph()?;
+        Ok((self.planner, readiness))
     }
 }
 
@@ -320,6 +323,7 @@ impl<'a> Planner<'a> {
             profiles: ProfileResolver::new(&workspace.document, settings, options.profile_name())?,
             effective_profiles: BTreeMap::new(),
             compiler_tags: BTreeMap::new(),
+            early_producers: BTreeSet::new(),
             script_states: BTreeMap::new(),
             script_inputs: ScriptInputs::default(),
             intermediate,
@@ -561,6 +565,58 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn pure_rlib(&self, index: usize) -> bool {
+        let Action::Compile {
+            unit,
+            target,
+            test: false,
+            script: false,
+            ..
+        } = self.nodes[index].action
+        else {
+            return false;
+        };
+        let types = &self.target(unit, target).crate_types;
+        !types.is_empty()
+            && types
+                .iter()
+                .all(|kind| matches!(kind.as_str(), "lib" | "rlib"))
+    }
+
+    fn metadata_consumer(&self, index: usize) -> bool {
+        matches!(
+            self.nodes[index].action,
+            Action::Compile { metadata: true, .. }
+        ) || self.pure_rlib(index)
+    }
+
+    fn select_early_producers(&mut self, readiness: &BuildGraph) {
+        self.early_producers = readiness
+            .reverse_topological()
+            .filter(|&consumer| self.metadata_consumer(consumer))
+            .flat_map(|consumer| self.nodes[consumer].deps.iter().copied())
+            .filter(|&producer| {
+                self.pure_rlib(producer)
+                    && matches!(
+                        self.nodes[producer].action,
+                        Action::Compile {
+                            metadata: false,
+                            ..
+                        }
+                    )
+            })
+            .collect();
+    }
+
+    fn early_path(&self, producer: usize) -> Option<&Path> {
+        self.early_producers
+            .contains(&producer)
+            .then_some(self.nodes[producer].outputs.last())
+            .flatten()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
+            .map(PathBuf::as_path)
+    }
+
     fn compiler_outputs(&mut self, index: usize, tag: &str) -> Result<Vec<PathBuf>> {
         let Action::Compile {
             unit,
@@ -595,10 +651,14 @@ impl<'a> Planner<'a> {
                 entry.insert(patterns)
             }
         };
-        Ok(patterns
+        let mut outputs = patterns
             .iter()
             .map(|pattern| directory.join(pattern.render(&name, Some(tag))))
-            .collect())
+            .collect::<Vec<_>>();
+        if self.early_producers.contains(&index) {
+            outputs.push(directory.join(format!("lib{name}-{tag}.rmeta")));
+        }
+        Ok(outputs)
     }
 
     fn allocate(&mut self) -> Result<()> {
@@ -1182,7 +1242,8 @@ impl<'a> Planner<'a> {
             let outputs = match self.nodes[index].action {
                 Action::Compile { .. } => self.lower_compiler(index)?,
                 Action::Script { .. } => self.lower_script(index)?,
-                Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len())
+                Action::Publish { compiler } => (0..self.nodes[compiler].outputs.len()
+                    - usize::from(self.early_producers.contains(&compiler)))
                     .map(|ordinal| self.publication_destination(compiler, ordinal))
                     .collect::<Result<_>>()?,
                 _ => continue,
@@ -1246,14 +1307,24 @@ impl<'a> Planner<'a> {
         let deps = self
             .nodes
             .iter()
-            .map(|node| {
+            .enumerate()
+            .map(|(index, node)| {
                 node.deps
                     .iter()
-                    .copied()
-                    .map(sccache_build::BuildDependency::Complete)
-                    .collect()
+                    .map(|&producer| {
+                        if self.metadata_consumer(index)
+                            && let Some(metadata) = self.early_path(producer)
+                        {
+                            return Ok(sccache_build::BuildDependency::Artifact {
+                                producer,
+                                path: path(metadata)?,
+                            });
+                        }
+                        Ok(sccache_build::BuildDependency::Complete(producer))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let costs = self
             .nodes
             .iter()
@@ -1442,7 +1513,10 @@ impl<'a> Planner<'a> {
         env
     }
 
-    fn extern_path(&self, index: usize) -> Result<&Path> {
+    fn extern_path(&self, index: usize, prefer_metadata: bool) -> Result<&Path> {
+        if prefer_metadata && let Some(path) = self.early_path(index) {
+            return Ok(path);
+        }
         self.nodes[index]
             .outputs
             .iter()
@@ -1460,9 +1534,15 @@ impl<'a> Planner<'a> {
             .context("dependency has no Rust-linkable artifact")
     }
 
-    fn extern_arg(&self, args: &mut Vec<OsString>, alias: &str, index: usize) -> Result<()> {
+    fn extern_arg(
+        &self,
+        args: &mut Vec<OsString>,
+        alias: &str,
+        index: usize,
+        prefer_metadata: bool,
+    ) -> Result<()> {
         let mut extern_arg = OsString::from(format!("{}=", crate_name(alias)));
-        extern_arg.push(self.extern_path(index)?);
+        extern_arg.push(self.extern_path(index, prefer_metadata)?);
         args.extend(["--extern".into(), extern_arg]);
         Ok(())
     }
@@ -1538,6 +1618,8 @@ impl<'a> Planner<'a> {
             "--emit".into(),
             if metadata {
                 "dep-info,metadata".into()
+            } else if self.early_producers.contains(&index) {
+                "dep-info,metadata,link".into()
             } else {
                 "dep-info,link".into()
             },
@@ -1562,7 +1644,13 @@ impl<'a> Planner<'a> {
             arg.push(linker);
             args.extend(["-C".into(), arg]);
         }
-        self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
+        self.dependency_arguments(
+            unit,
+            target,
+            (script, test, self.metadata_consumer(index)),
+            &mut args,
+            &mut env,
+        )?;
         args.extend_from_slice(self.toolchain.rustflags(host));
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
         if self.uses_clippy(unit, script) {
@@ -1601,8 +1689,7 @@ impl<'a> Planner<'a> {
         &self,
         unit: usize,
         target: &Target,
-        script: bool,
-        test: bool,
+        (script, test, prefer_metadata): (bool, bool, bool),
         args: &mut Vec<OsString>,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
@@ -1649,13 +1736,13 @@ impl<'a> Planner<'a> {
             }
         }
         for (alias, library) in aliases {
-            self.extern_arg(args, &alias, library)?;
+            self.extern_arg(args, &alias, library, prefer_metadata)?;
         }
         if !script
             && target.kind != TargetKind::Library
             && let Some(lib) = self.libraries[unit]
         {
-            self.extern_arg(args, &self.graph.library(unit)?.name, lib)?;
+            self.extern_arg(args, &self.graph.library(unit)?.name, lib, prefer_metadata)?;
         }
         if !script {
             self.apply_script_output(unit, target, test, args, env)?;
@@ -1711,7 +1798,7 @@ impl<'a> Planner<'a> {
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
-        self.dependency_arguments(unit, target, false, test, &mut args, &mut env)?;
+        self.dependency_arguments(unit, target, (false, test, false), &mut args, &mut env)?;
         let platform = if host {
             &self.toolchain.host
         } else {
@@ -1736,7 +1823,7 @@ impl<'a> Planner<'a> {
                 manifest.root.clone().into_os_string(),
             ]);
             if let Some(lib) = self.libraries[unit] {
-                self.extern_arg(&mut args, &target.name, lib)?;
+                self.extern_arg(&mut args, &target.name, lib, false)?;
             }
             for argument in &self.options.trailing {
                 args.extend(["--test-args".into(), argument.clone()]);
@@ -2039,6 +2126,12 @@ impl<'a> Planner<'a> {
             dependencies: node.deps.iter().copied().collect(),
             estimated_cost: 1,
             directories,
+            early_outputs: self
+                .early_path(index)
+                .map(path)
+                .transpose()?
+                .into_iter()
+                .collect(),
             required_outputs: node
                 .outputs
                 .iter()
@@ -2685,6 +2778,120 @@ default-run = "shared"
                 .collect::<BTreeSet<_>>(),
             profiles
         );
+        Ok(())
+    }
+
+    #[test]
+    fn library_pipeline_releases_metadata_consumers_but_not_final_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for (dir, manifest, source, body) in [
+            (
+                "",
+                "[workspace]\nmembers=['leaf','middle']\nresolver='3'\n[package]\nname='pipeline-bin'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmiddle={path='middle'}\n",
+                "main.rs",
+                "fn main() { assert_eq!(middle::value(), 42); }",
+            ),
+            (
+                "leaf",
+                "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n",
+                "lib.rs",
+                "pub fn value() -> u32 { 42 }",
+            ),
+            (
+                "middle",
+                "[package]\nname='middle'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nleaf={path='../leaf'}\n",
+                "lib.rs",
+                "pub fn value() -> u32 { leaf::value() }",
+            ),
+        ] {
+            let directory = root.join(dir);
+            fs::create_dir_all(directory.join("src"))?;
+            fs::write(directory.join("Cargo.toml"), manifest)?;
+            fs::write(directory.join("src").join(source), body)?;
+        }
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain = crate::CompilerIdentity::discover(Path::new("."), None, None)?
+            .platforms(None, &settings)?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        let options = PlanOptions::default();
+        let (planner, mut ready) = Planner::select(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target"),
+        )?
+        .lower()?;
+        let leaf = ready.take_ready().context("missing leaf")?;
+        let leaf = (leaf, planner.prepare(leaf)?);
+        assert!(leaf.1.label.starts_with("leaf "));
+        let [metadata] = leaf.1.early_outputs.as_slice() else {
+            bail!("leaf has no early metadata");
+        };
+        let PlanAction::Compile { command } = &leaf.1.action else {
+            bail!("expected leaf compile");
+        };
+        assert!(
+            command
+                .arguments
+                .iter()
+                .any(|arg| arg == b"dep-info,metadata,link")
+        );
+        assert!(ready.take_ready().is_none());
+        ready.artifact_ready(leaf.0, metadata)?;
+        let middle = ready
+            .take_ready()
+            .context("metadata did not release consumer")?;
+        let node = planner.prepare(middle)?;
+        assert!(node.label.starts_with("middle "));
+        let PlanAction::Compile { command } = &node.action else {
+            bail!("expected middle compile");
+        };
+        let mut extern_arg = b"leaf=".to_vec();
+        extern_arg.extend_from_slice(metadata.as_bytes());
+        assert!(command.arguments.iter().any(|arg| arg == &extern_arg));
+        ready.complete(middle)?;
+        assert!(
+            ready.take_ready().is_none(),
+            "linked consumer released before transitive success"
+        );
+        ready.complete(leaf.0)?;
+        let bin = ready.take_ready().context("missing final link")?;
+        let node = planner.prepare(bin)?;
+        let PlanAction::Compile { command } = &node.action else {
+            bail!("expected final link");
+        };
+        assert!(
+            command
+                .arguments
+                .iter()
+                .any(|arg| arg.starts_with(b"middle=") && arg.ends_with(b".rlib"))
+        );
+        ready.complete(bin)?;
+        let publication = ready.take_ready().context("missing final publication")?;
+        assert!(matches!(
+            planner.prepare(publication)?.action,
+            PlanAction::Publish { .. }
+        ));
+        ready.complete(publication)?;
+        assert!(ready.is_complete());
         Ok(())
     }
 

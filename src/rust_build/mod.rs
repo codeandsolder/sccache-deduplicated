@@ -930,15 +930,15 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index, _artifact_ready| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index, artifact_ready| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        let completion =
-            build_plan::execute_node(&session, &node).with_context(|| node.label.clone())?;
+        let completion = build_plan::execute_node(&session, &node, artifact_ready)
+            .with_context(|| node.label.clone())?;
         planner.complete(index, completion)
     })?;
     Ok(0)

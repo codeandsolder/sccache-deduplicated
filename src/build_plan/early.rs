@@ -1,0 +1,223 @@
+//! Observe atomic publication on the private build mount. A pathname event
+//! alone is not readiness: the inode must contain an authorized immutable
+//! intermediate reference belonging to that mount's build lease.
+use anyhow::{Context, Result};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fd::OwnedFd,
+    fs::inotify,
+    io::Errno,
+};
+use sccache_build::{
+    BuildPath, PinnedInput,
+    intermediate_fs::{intermediate_reference, intermediate_session},
+    wire::Ticket,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::MaybeUninit,
+    os::unix::net::UnixStream,
+    path::Path,
+    thread,
+};
+
+struct Watch {
+    fd: OwnedFd,
+    pending: BTreeMap<BuildPath, Ticket>,
+}
+
+impl Watch {
+    fn new(paths: &[BuildPath]) -> Result<Self> {
+        let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+        let mut pending = BTreeMap::new();
+        let mut parents = BTreeSet::new();
+        for path in paths {
+            let parent = path
+                .as_path()
+                .parent()
+                .context("early output has no parent")?;
+            let Some(session) = intermediate_session(parent)? else {
+                continue;
+            };
+            // Only observe a fresh output in this build's private mount.
+            if path.as_path().try_exists()? {
+                continue;
+            }
+            if parents.insert(parent) {
+                inotify::add_watch(
+                    &fd,
+                    parent,
+                    inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CREATE,
+                )?;
+            }
+            pending.insert(path.clone(), session);
+        }
+        Ok(Self { fd, pending })
+    }
+
+    fn wait(
+        mut self,
+        done: &UnixStream,
+        ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
+    ) -> Result<()> {
+        let mut buffer = [MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
+        while !self.pending.is_empty() {
+            let mut fds = [
+                PollFd::new(&self.fd, PollFlags::IN),
+                PollFd::new(done, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Err(Errno::INTR) => continue,
+                result => {
+                    result?;
+                }
+            }
+            if !fds[1].revents().is_empty() {
+                // Terminal completion releases all remaining artifact edges.
+                break;
+            }
+            loop {
+                match reader.next() {
+                    Err(Errno::WOULDBLOCK) => break,
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            // Scope the reader's borrow to the descriptor. Queue overflow is
+            // harmless: recheck the complete set of requested output paths.
+            let mut delivered = Vec::new();
+            for (path, session) in &self.pending {
+                if verified_reference(path.as_path(), *session) {
+                    ready(path)?;
+                    delivered.push(path.clone());
+                }
+            }
+            for path in delivered {
+                self.pending.remove(&path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verified_reference(path: &Path, session: Ticket) -> bool {
+    PinnedInput::open(path, false)
+        .and_then(|input| intermediate_reference(&input))
+        .is_ok_and(|reference| reference.is_some_and(|reference| reference.session == session))
+}
+
+// Compiler dispatch already has an outstanding synchronous request. The
+// observer is scoped to it and wakes on publication or terminal completion;
+// it never performs speculative reads of artifact bytes.
+pub(super) fn with_artifact_watch<T>(
+    paths: &[BuildPath],
+    ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
+    compile: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if paths.is_empty() {
+        return compile();
+    }
+    let watch = match Watch::new(paths) {
+        Ok(watch) if !watch.pending.is_empty() => watch,
+        Ok(_) => return compile(),
+        Err(error) => {
+            debug!("early artifact watch unavailable: {error:#}");
+            return compile();
+        }
+    };
+    thread::scope(|scope| {
+        let (done, completion) = UnixStream::pair()?;
+        let watcher =
+            thread::Builder::new().spawn_scoped(scope, move || watch.wait(&done, ready))?;
+        let result = compile();
+        drop(completion);
+        let observation = watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("early artifact observer panicked"))?;
+        if let Err(error) = observation {
+            debug!("early artifact observation unavailable: {error:#}");
+        }
+        result
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sccache_build::{
+        BlobRef, ContentId,
+        intermediate_fs::{
+            IntermediateContent, IntermediateReference, create_intermediate, mount_intermediates,
+        },
+    };
+    use std::{
+        fs,
+        io::Write,
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    struct Content(IntermediateReference);
+
+    impl IntermediateContent for Content {
+        fn authorize(&self, reference: IntermediateReference) -> Result<()> {
+            anyhow::ensure!(reference == self.0, "unexpected artifact reference");
+            Ok(())
+        }
+
+        fn fetch(&self, _: IntermediateReference, _: &mut dyn Write) -> Result<()> {
+            anyhow::bail!("readiness must not fetch metadata bytes")
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real /dev/fuse mount and fusermount3"]
+    fn leased_artifact_rename_releases_consumer_before_compile_returns() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mount = root.path().join("mount");
+        let backing = root.path().join("backing");
+        let spool = root.path().join("spool");
+        for path in [&mount, &backing, &spool] {
+            fs::create_dir(path)?;
+        }
+        let reference = IntermediateReference {
+            session: Ticket([3; 32]),
+            blob: BlobRef {
+                id: ContentId::of(b"metadata"),
+                size: 8,
+            },
+        };
+        let _mount = mount_intermediates(
+            &mount,
+            &backing,
+            &spool,
+            reference.session,
+            Arc::new(Content(reference)),
+        )?;
+        let destination = BuildPath::new(
+            mount
+                .join("lib.rmeta")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )?;
+        let (send, receive) = mpsc::channel();
+        with_artifact_watch(
+            std::slice::from_ref(&destination),
+            &|path| {
+                assert!(verified_reference(path.as_path(), reference.session));
+                send.send(path.clone())?;
+                Ok(())
+            },
+            || {
+                // Real installation is an atomic rename of an authorized
+                // reference, not a notification that a file might exist.
+                let staged = mount.join("staged");
+                create_intermediate(&staged, reference)?;
+                fs::rename(staged, destination.as_path())?;
+                assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, destination);
+                Ok(())
+            },
+        )
+    }
+}
