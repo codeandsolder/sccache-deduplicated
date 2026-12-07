@@ -1953,6 +1953,46 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         service.stats()?.dist_compiles,
         std::collections::HashMap::from([(worker_name, 1)])
     );
+    for (source, marker) in [
+        (
+            "#error trace_preprocessing_failed",
+            "trace_preprocessing_failed",
+        ),
+        (
+            "int broken(void) { return trace_missing_identifier; }",
+            "trace_missing_identifier",
+        ),
+    ] {
+        fs::write(root.join("bad.c"), source)?;
+        let output = service
+            .command(executable::sccache())
+            .args(["/usr/bin/gcc", "-c", "bad.c", "-o", "bad.o"])
+            .current_dir(root)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(marker));
+        let code = output
+            .status
+            .code()
+            .context("missing GCC exit status")?
+            .to_string();
+        let matches_failure = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+            let has = |key: &str, check: &dyn Fn(&str) -> bool| {
+                span.attributes.iter().any(|attr| {
+                    attr.key == key
+                        && matches!(attr.value.as_ref().and_then(|v| v.value.as_ref()),
+                            Some(Value::StringValue(value)) if check(value))
+                })
+            };
+            span.name == "compile"
+                && span.parent_span_id.is_empty()
+                && has("sccache.outcome", &|value| value == "failed")
+                && has("sccache.exit_code", &|value| value == code)
+                && has("sccache.diagnostic", &|value| value.contains(marker))
+        };
+        collector.collect(|spans| spans.iter().any(matches_failure))?;
+    }
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -1984,6 +2024,10 @@ fn verify_trace_pair(
     let miss = root_for("worker").context("missing worker trace root")?;
     let hit = root_for("hit").context("missing hit trace root")?;
     assert_ne!(miss.trace_id, hit.trace_id);
+    for success in [miss, hit] {
+        assert!(attr(success, "sccache.diagnostic").is_none());
+        assert!(attr(success, "sccache.abort_reason").is_none());
+    }
     assert_eq!(attr(miss, "sccache.worker").as_deref(), Some(worker_name));
     assert_eq!(attr(miss, "sccache.worker_id"), Some(worker_id.to_string()));
     assert!(attr(miss, "sccache.compiler.version").is_some());
