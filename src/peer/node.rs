@@ -34,7 +34,7 @@ pub(super) fn start(config: NodeConfig, mut activation: ListenerActivation) -> R
         .enable_all()
         .worker_threads(std::cmp::max(20, 2 * sccache::util::num_cpus()));
     if let Some(worker) = &worker {
-        runtime.max_blocking_threads(worker.blocking_threads().max(512));
+        runtime.max_blocking_threads(worker.blocking_threads().saturating_add(512));
     }
     let runtime = runtime.build()?;
     let submission = submission
@@ -43,6 +43,7 @@ pub(super) fn start(config: NodeConfig, mut activation: ListenerActivation) -> R
                 &config,
                 &SocketAddr::Unix(socket),
                 &runtime,
+                worker.as_ref().map(WorkerService::local_content),
             )
         })
         .transpose()?;

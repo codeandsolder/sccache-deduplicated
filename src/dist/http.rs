@@ -902,7 +902,7 @@ mod server {
         network: Option<crate::build_runtime::NetworkMeter>,
         handler: Arc<S>,
         requester: Arc<ServerRequester>,
-        job_authorizer: Box<JWTJobAuthorizer>,
+        job_authorizer: Arc<JWTJobAuthorizer>,
         request_count: atomic::AtomicUsize,
     }
 
@@ -1958,10 +1958,20 @@ mod server {
         _handler: Arc<S>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
         blocking_threads: usize,
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        local_content: crate::dist::native::LocalContent,
     }
 
-    impl<S> WorkerService<S> {
+    impl<S: dist::ServerIncoming + 'static> WorkerService<S> {
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        /// An authorized in-process endpoint for the co-resident submission service.
+        #[must_use = "the returned capability authorizes local content delivery"]
+        pub fn local_content(&self) -> crate::dist::native::LocalContent {
+            self.local_content.clone()
+        }
+
         /// Blocking capacity required by the worker admission lanes.
+        #[must_use = "the node runtime must reserve this blocking capacity"]
         pub const fn blocking_threads(&self) -> usize {
             self.blocking_threads
         }
@@ -2069,7 +2079,7 @@ mod server {
             let handler = Arc::new(handler);
             let heartbeat_handler = Arc::clone(&handler);
             let heartbeat_jwt_key = jwt_key.clone();
-            let job_authorizer = JWTJobAuthorizer::boxed(&jwt_key)?;
+            let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
             let scheduler_id = peer.scheduler_id();
@@ -2081,6 +2091,33 @@ mod server {
             let heartbeat_tls = Arc::clone(&tls);
             let revocations = Arc::new(cluster_http::Revocations::default());
             let heartbeat_revocations = Arc::clone(&revocations);
+            #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+            let local_content = {
+                let worker = Arc::downgrade(&handler);
+                let authorizer = Arc::clone(&job_authorizer);
+                let revocations = Arc::clone(&revocations);
+                let worker_identity = Arc::clone(&peer);
+                crate::dist::native::LocalContent::new(
+                    credentials.id()?,
+                    move |blob, recipient, token| {
+                        use crate::build_runtime::wire::BlobRecipient;
+                        let BlobRecipient::Client(client) = recipient else {
+                            return Ok(None);
+                        };
+                        if worker_identity.current()?.renewal_due(Duration::ZERO)
+                            || !revocations.permits(client)
+                            || authorizer
+                                .verify_blob_token(blob, recipient, token)
+                                .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        worker
+                            .upgrade()
+                            .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+                    },
+                )
+            };
             let heartbeat = async move {
                 let mut last_renewal = Instant::now();
                 let mut active = credentials;
@@ -2214,6 +2251,8 @@ mod server {
                 _handler: handler,
                 runner: Some(runner),
                 blocking_threads,
+                #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+                local_content,
             })
         }
     }

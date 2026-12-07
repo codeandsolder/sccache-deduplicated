@@ -70,9 +70,8 @@ mod stats_ingest;
 use stats_ingest::{StatsAccumulator, StatsDelta};
 
 type StartupRunner = Box<
-    dyn FnOnce(
-        tokio_util::sync::CancellationToken,
-    ) -> future::LocalBoxFuture<'static, io::Result<()>>,
+    dyn FnOnce(tokio_util::sync::CancellationToken) -> future::BoxFuture<'static, io::Result<()>>
+        + Send,
 >;
 type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
 type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
@@ -238,21 +237,27 @@ pub struct NativeClient {
 impl NativeClient {
     fn from_config(config: &Config) -> Self {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if let Some(native) = &config.dist.native {
-            return Self::from_native(
-                crate::compiler::NativeCompilerClient::new(
-                    native.clone(),
-                    config.dist.scheduler_url.clone(),
-                    config.dist.cluster.clone(),
-                    config.dist.auth.clone(),
-                    &config.dist.native_installation_catalogs,
-                    config.compiler_aliases.clone(),
-                )
-                .with_provenance_directory(config.dist.native_provenance_directory.clone()),
-            );
+        if let Some(client) = Self::configured_compiler(config) {
+            return Self::from_native(client);
         }
         let _ = config;
         Self::default()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn configured_compiler(config: &Config) -> Option<crate::compiler::NativeCompilerClient> {
+        let native = config.dist.native.as_ref()?;
+        Some(
+            crate::compiler::NativeCompilerClient::new(
+                native.clone(),
+                config.dist.scheduler_url.clone(),
+                config.dist.cluster.clone(),
+                config.dist.auth.clone(),
+                &config.dist.native_installation_catalogs,
+                config.compiler_aliases.clone(),
+            )
+            .with_provenance_directory(config.dist.native_provenance_directory.clone()),
+        )
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -316,6 +321,19 @@ fn initialize_server_session(
     }
 }
 
+fn startup_runner<A: crate::net::Acceptor + Send + Sync + 'static>(
+    server: SccacheServer<A>,
+    bound_addr: SocketAddr,
+) -> (SocketAddr, StartupRunner)
+where
+    A::Socket: 'static,
+{
+    (
+        bound_addr,
+        Box::new(move |stop| Box::pin(server.run(stop.cancelled_owned()))),
+    )
+}
+
 fn bind_server(
     addr: &crate::net::SocketAddr,
     runtime: &Runtime,
@@ -351,10 +369,7 @@ fn bind_server(
                     "TCP listener has no local address",
                 )
             })?;
-            Ok((
-                bound_addr,
-                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
-            ))
+            Ok(startup_runner(server, bound_addr))
         }
         #[cfg(unix)]
         crate::net::SocketAddr::Unix(path) => {
@@ -399,10 +414,7 @@ fn bind_server(
                     "Unix listener has no local address",
                 )
             })?;
-            Ok((
-                bound_addr,
-                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
-            ))
+            Ok(startup_runner(server, bound_addr))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         crate::net::SocketAddr::UnixAbstract(path) => {
@@ -428,10 +440,7 @@ fn bind_server(
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
-            Ok((
-                bound_addr,
-                Box::new(move |shutdown| Box::pin(server.run(shutdown.cancelled_owned()))),
-            ))
+            Ok(startup_runner(server, bound_addr))
         }
     }
 }
@@ -470,6 +479,7 @@ pub struct SubmissionService {
 
 impl SubmissionService {
     /// Address at which the prepared listener is bound.
+    #[must_use = "the bound address identifies the submission endpoint"]
     pub const fn bound_addr(&self) -> &SocketAddr {
         &self.bound_addr
     }
@@ -489,10 +499,10 @@ fn prepare_submission(
     runtime: &Runtime,
     idle_timeout: Duration,
     notify: Option<&OsString>,
+    native_client: NativeClient,
 ) -> Result<SubmissionService> {
     install_panic_location_hook();
     let client = Client::new();
-    let native_client = NativeClient::from_config(config);
     let session = initialize_server_session(config, notify)?;
     match bind_server(
         addr,
@@ -516,13 +526,18 @@ fn prepare_submission(
 /// The node must initialize process-wide codec and tracing first.
 /// # Errors
 /// Missing start authority, invalid configuration or listener setup failure.
+#[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
 pub fn prepare_managed_submission(
     config: &Config,
     addr: &SocketAddr,
     runtime: &Runtime,
+    local_content: Option<crate::dist::native::LocalContent>,
 ) -> Result<SubmissionService> {
     crate::commands::require_server_start_authority()?;
-    prepare_submission(config, addr, runtime, Duration::ZERO, None)
+    let client = NativeClient::configured_compiler(config)
+        .context("node requires native compiler client")?;
+    let native = NativeClient::from_native(client.with_local_content(local_content));
+    prepare_submission(config, addr, runtime, Duration::ZERO, None, native)
 }
 
 /// Start an sccache server, listening on `addr`.
@@ -550,6 +565,7 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
         &runtime,
         Duration::from_secs(get_idle_timeout()),
         notify.as_ref(),
+        NativeClient::from_config(config),
     )?;
     info!("server started, listening on {}", service.bound_addr());
     notify_server_startup(
@@ -652,7 +668,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         self
     }
 
-    fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+    const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.set_idle_timeout(timeout);
         self
     }
@@ -697,8 +713,9 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     /// Returns an I/O error if the server listener or runtime loop fails.
     pub async fn run<F>(self, shutdown: F) -> io::Result<()>
     where
-        F: Future,
+        F: Future + Send,
         C: Send,
+        A: Send + Sync,
         A::Socket: 'static,
     {
         let Self {

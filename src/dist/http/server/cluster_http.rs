@@ -719,7 +719,7 @@ impl Revocations {
         }
     }
 
-    fn permits(&self, peer: PeerId) -> bool {
+    pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
             current.as_ref().is_some_and(|(updated, revoked)| {
                 updated.elapsed() < super::HEARTBEAT_TIMEOUT && !revoked.contains(&peer)
