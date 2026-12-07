@@ -116,7 +116,7 @@ impl Transfer {
             && unsettled
             && admission
                 .as_ref()
-                .is_err_and(|error| error.is::<crate::StageSpaceTooLarge>())
+                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
         {
             return Err(NativeServiceBusy.into());
         }

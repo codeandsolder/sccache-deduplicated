@@ -514,6 +514,7 @@ impl PhysicalStager {
 impl StagedBlob {
     /// Resident allocation charge for this verified staging inode.
     /// A filesystem with deferred accounting uses a provisional extent estimate.
+    #[must_use = "resident admission and publication use this allocation charge"]
     pub const fn allocated_bytes(&self) -> u64 {
         self.allocation.bytes()
     }
@@ -2047,7 +2048,7 @@ impl NativeStore {
             && unsettled
             && admission
                 .as_ref()
-                .is_err_and(|error| error.is::<crate::StageSpaceTooLarge>())
+                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
         {
             return Err(crate::NativeServiceBusy.into());
         }
