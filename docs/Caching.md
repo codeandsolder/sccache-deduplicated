@@ -24,12 +24,9 @@ See https://github.com/mozilla/sccache/blob/8567bbe2ba493153e76177c1f9a6f98cc7ba
 ### C/C++ compiler
 
 For C/C++, the hash is generated with a blake3 digest of the preprocessed
-file (-E with gcc/clang). For compilations that specify multiple `-arch` flags,
-these flags are rewritten to their corresponding preprocessor defines to allow
-pre-processing the file (e.g `-arch x86_64` is rewritten to `-D__X86_64__=1`),
-this can be enabled by setting the environment variable
-`SCCACHE_CACHE_MULTIARCH` but is disabled by default as it may not work in all
-cases.
+file (-E with gcc/clang). Multiple distinct `-arch` operands instead select
+the native exact-driver path, which discovers dependencies separately for
+each architecture and executes the original universal build on the worker.
 
 We also take into account in the hash:
 * Hash of the compiler binary
