@@ -318,6 +318,43 @@ impl NativeSessions {
             lease.id() == expected,
             "native retained result differs from observed result"
         );
+        self.retain_verified_lease(
+            group,
+            &lease,
+            owner,
+            |group, id| group.results.contains_key(&id),
+            Group::insert,
+        )
+        .await
+    }
+
+    // Transfer a producer's independent tree lease to the requesting build.
+    pub(super) async fn retain_early_tree(
+        &self,
+        group: Ticket,
+        lease: &crate::RemoteTree,
+        owner: PeerId,
+    ) -> Result<()> {
+        self.retain_verified_lease(
+            group,
+            lease,
+            owner,
+            |group, id| group.trees.contains_key(&id),
+            Group::insert_tree,
+        )
+        .await
+    }
+
+    // Shared acquisition for verified immutable action outputs and early trees.
+    // The original lease remains live throughout the remote owner acquisition.
+    async fn retain_verified_lease<M: crate::OwnerManifest + serde::Serialize>(
+        &self,
+        group: Ticket,
+        lease: &crate::RemoteLease<M>,
+        owner: PeerId,
+        contains: impl Fn(&Group, M::Id) -> bool,
+        insert: impl FnOnce(&mut Group, Arc<crate::RemoteLease<M>>, u64),
+    ) -> Result<()> {
         let gate = {
             let mut groups = self.retained.lock()?;
             let group = groups
@@ -329,8 +366,6 @@ impl NativeSessions {
             drop(groups);
             gate
         };
-        // One acquisition per group at a time; the registry lock is never
-        // held across worker RPCs. The action lease remains live throughout.
         let _add = gate.lock().await;
         let (worker_group, next_bytes) = {
             let mut groups = self.retained.lock()?;
@@ -339,67 +374,7 @@ impl NativeSessions {
                 .get_mut(&group)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            if group.results.contains_key(&expected) {
-                return Ok(());
-            }
-            let next_bytes = group.admission_charge(
-                lease.manifest(),
-                lease.blobs(),
-                u64::try_from(self.limits.max_manifest_cache_bytes)?,
-            )?;
-            let result = (group.workers.get(&lease.worker()).cloned(), next_bytes);
-            drop(groups);
-            result
-        };
-        let acquired = if let Some(worker_group) = worker_group {
-            worker_group.acquire(lease.verified_manifest()).await?
-        } else {
-            // Each build owns independent remote groups. Do not retain an
-            // action group shared by unrelated build consumers.
-            self.results
-                .owners()
-                .acquire_on(lease.worker(), lease.verified_manifest())
-                .await?
-        }
-        .context("retained result unavailable on its worker")?;
-        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
-        let mut groups = self.retained.lock()?;
-        let group = groups
-            .groups
-            .get_mut(&group)
-            .context("unknown or expired native retention group")?;
-        group.touch(owner, self.deadline())?;
-        group.insert(Arc::new(acquired), next_bytes);
-        drop(groups);
-        Ok(())
-    }
-
-    // Transfer a producer's independent tree lease to the requesting build.
-    // The provisional lease stays alive throughout the owner acquisition.
-    pub(super) async fn retain_early_tree(
-        &self,
-        group: Ticket,
-        lease: Arc<crate::RemoteTree>,
-        owner: PeerId,
-    ) -> Result<()> {
-        let gate = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            Arc::clone(&group.add_gate)
-        };
-        let _add = gate.lock().await;
-        let (worker_group, next_bytes) = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            if group.trees.contains_key(&lease.id()) {
+            if contains(group, lease.id()) {
                 return Ok(());
             }
             let charge = group.admission_charge(
@@ -407,17 +382,20 @@ impl NativeSessions {
                 lease.blobs(),
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
-            (group.workers.get(&lease.worker()).cloned(), charge)
+            let result = (group.workers.get(&lease.worker()).cloned(), charge);
+            drop(groups);
+            result
         };
         let acquired = if let Some(worker_group) = worker_group {
             worker_group.acquire(lease.verified_manifest()).await?
         } else {
+            // Each build owns independent remote groups.
             self.results
                 .owners()
                 .acquire_on(lease.worker(), lease.verified_manifest())
                 .await?
         }
-        .context("early artifact unavailable on its worker")?;
+        .context("retained content unavailable on its worker")?;
         ensure!(acquired.valid(), NativeLeaseRejected::Expired);
         let mut groups = self.retained.lock()?;
         let group = groups
@@ -425,7 +403,7 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        group.insert_tree(Arc::new(acquired), next_bytes);
+        insert(group, Arc::new(acquired), next_bytes);
         drop(groups);
         Ok(())
     }

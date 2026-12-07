@@ -114,6 +114,7 @@ impl NativeSessions {
             if !accept(action, &receipt, self.limits)? {
                 return Ok(action.early.receipts.contains_key(&receipt.name));
             }
+            drop(state);
         }
         let manifest =
             VerifiedOwnerManifest::new(NativeStore::blob_retention_manifest(receipt.blob)?)?;
@@ -184,7 +185,9 @@ impl NativeSessions {
                 if pending.result.is_some() {
                     return Ok(None);
                 }
-                (pending.early.subscribe(), deadline)
+                let subscription = pending.early.subscribe();
+                drop(state);
+                (subscription, deadline)
             };
             // PendingAction owns the sender: fail, close and expiry drop it.
             // Negotiated completion explicitly wakes the observer as well.
@@ -195,7 +198,7 @@ impl NativeSessions {
                 return Ok(None);
             }
         };
-        self.retain_early_tree(group, lease, owner).await?;
+        self.retain_early_tree(group, &lease, owner).await?;
         Ok(Some(receipt))
     }
 }

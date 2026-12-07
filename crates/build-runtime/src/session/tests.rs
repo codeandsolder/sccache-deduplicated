@@ -3165,6 +3165,38 @@ fn retained_input_sources_require_exact_tree_and_live_origin_group() -> Result<(
     Ok(())
 }
 
+async fn publish_test_early_artifact(
+    service: &TestService,
+    ticket: Ticket,
+    publisher: Publisher,
+    receipt: &crate::wire::EarlyArtifactReceipt,
+) -> Result<crate::TreeLease> {
+    let tree = NativeStore::blob_retention_manifest(receipt.blob)?;
+    let stage = service
+        .worker
+        .stage_expected(receipt.blob, &b"metadata"[..])?;
+    let lease = service.worker.publish_tree_pinned(&tree, vec![stage])?;
+    let mut undeclared = receipt.clone();
+    undeclared.name = "not-declared".into();
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, undeclared)
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, receipt.clone())
+            .await?
+    );
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, receipt.clone())
+            .await?
+    );
+    Ok(lease)
+}
+
 #[tokio::test]
 async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() -> Result<()> {
     use crate::wire::EarlyArtifactReceipt;
@@ -3226,27 +3258,7 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
                     .is_err()
             );
         }
-        let tree = NativeStore::blob_retention_manifest(blob)?;
-        let stage = service.worker.stage_expected(blob, &b"metadata"[..])?;
-        let lease = service.worker.publish_tree_pinned(&tree, vec![stage])?;
-        let mut undeclared = receipt.clone();
-        undeclared.name = "not-declared".into();
-        assert!(
-            service
-                .publish_early_artifact(ticket, publisher, undeclared)
-                .await
-                .is_err()
-        );
-        assert!(
-            service
-                .publish_early_artifact(ticket, publisher, receipt.clone())
-                .await?
-        );
-        assert!(
-            service
-                .publish_early_artifact(ticket, publisher, receipt.clone())
-                .await?
-        );
+        let lease = publish_test_early_artifact(&service, ticket, publisher, &receipt).await?;
         let seen = tokio::time::timeout(Duration::from_secs(5), waiting).await???;
         assert_eq!(seen, Some(receipt.clone()));
         assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
@@ -3289,6 +3301,7 @@ async fn early_artifact_is_retained_before_terminal_success_and_cannot_change() 
     }
     service.close_retention(group, owner)?;
     service.close_retention(other_group, other)?;
+    drop(service);
     Ok(())
 }
 
@@ -3337,5 +3350,6 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
         service.close(ticket, Publisher::Client)?;
     }
     service.close_retention(group, owner)?;
+    drop(service);
     Ok(())
 }

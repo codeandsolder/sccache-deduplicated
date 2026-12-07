@@ -412,6 +412,17 @@ mod tests {
         }
     }
 
+    fn assert_original(artifact: &EarlyArtifact) -> Result<()> {
+        let Artifact::File { blob, .. } = artifact.artifact else {
+            anyhow::bail!("expected file");
+        };
+        let mut bytes = Vec::new();
+        artifact.lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"original");
+        assert_eq!(blob.id, ContentId::of(b"original"));
+        Ok(())
+    }
+
     // Child cannot terminate until the consumer has opened the leased bytes.
     // This exercises actual notification wakeup, not merely a post-exit parse.
     #[test]
@@ -452,13 +463,7 @@ mod tests {
             let mut ready = |artifact: EarlyArtifact| -> Result<()> {
                 ensure!(observed.is_none(), "duplicate early event");
                 assert_eq!(artifact.path, spec.outputs["metadata"].path);
-                let Artifact::File { blob, .. } = artifact.artifact else {
-                    anyhow::bail!("expected file");
-                };
-                let mut bytes = Vec::new();
-                artifact.lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-                assert_eq!(bytes, b"original");
-                assert_eq!(blob.id, ContentId::of(b"original"));
+                assert_original(&artifact)?;
                 observed = Some(artifact);
                 release.write_all(b"release\n")?;
                 release.flush()?;
@@ -510,12 +515,7 @@ mod tests {
             // The producer can fail or mutate its own output without changing
             // the independent lease received by the consumer.
             let observed = observed.context("no early event")?;
-            let Artifact::File { blob, .. } = observed.artifact else {
-                anyhow::bail!("expected file");
-            };
-            let mut bytes = Vec::new();
-            observed.lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-            assert_eq!(bytes, b"original");
+            assert_original(&observed)?;
             assert!(stderr.metadata()?.len() > 0);
         }
         Ok(())
