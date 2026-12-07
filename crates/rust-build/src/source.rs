@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    Dependency, Manifest, Registries, Registry, Workspace, WorkspaceInputs,
+    Dependency, Manifest, Registries, RegistryArchive, RegistryRequest, Workspace, WorkspaceInputs,
     manifest::WorkspaceLocation, workspace_io::Reader,
 };
 
@@ -142,8 +142,7 @@ impl<K: Ord, V: Clone> Memo<K, V> {
 }
 
 type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
-type PackageProjection<'a> =
-    dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
+type PackageProjection<'a> = dyn Fn(&RegistryRequest) -> Result<PathBuf> + Sync + 'a;
 
 struct CachedWorkspace {
     workspace: Workspace,
@@ -217,8 +216,9 @@ pub struct Sources<'a> {
     /// Registry package acquisition is delegated to the managed source
     /// provider, which must expose a verified, privately leased CAS tree.
     pub package_tree: Option<&'a PackageProjection<'a>>,
-    pub registries: Registries,
-    materialized: Memo<String, PathBuf>,
+    registries: Registries,
+    registry_requests: Memo<usize, Arc<RegistryRequest>>,
+    registry_trees: Memo<RegistryArchive, PathBuf>,
     manifests: Memo<PathBuf, Arc<LocatedManifest>>,
     source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
     local_observations: Mutex<LocalObservations>,
@@ -257,7 +257,8 @@ impl<'a> Sources<'a> {
             download: None,
             package_tree: None,
             registries: Registries::default(),
-            materialized: Memo::default(),
+            registry_requests: Memo::default(),
+            registry_trees: Memo::default(),
             manifests: Memo::default(),
             source_workspaces: Memo::default(),
             local_observations: Mutex::default(),
@@ -274,8 +275,21 @@ impl<'a> Sources<'a> {
         &self.lock
     }
 
+    /// Replace registry configuration before resolution. Route requests are
+    /// invalidated; already verified immutable archive projections remain reusable.
+    pub fn set_registries(&mut self, registries: Registries) {
+        self.registries = registries;
+        self.registry_requests = Memo::default();
+    }
+
+    #[must_use = "use the active registry configuration"]
+    pub const fn registries(&self) -> &Registries {
+        &self.registries
+    }
+
     pub fn replace_lock(&mut self, lock: Lockfile) {
         self.git_pins = OnceLock::new();
+        self.registry_requests = Memo::default();
         self.lock_index = LockIndex::new(&lock);
         self.lock = lock;
     }
@@ -647,57 +661,62 @@ impl<'a> Sources<'a> {
         found.pop_first().context("missing path patch")
     }
 
-    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let checksum = package
-            .checksum
-            .as_deref()
-            .context("registry lock has no checksum")?;
-        let key = format!("{} {checksum}", identity(package));
-        self.materialized
-            .get(key.clone(), || self.registry_uncached(package, &key))
+    pub(crate) fn registry_request(&self, package: &LockedPackage) -> Result<Arc<RegistryRequest>> {
+        let index = self
+            .lock_index
+            .lookup(
+                &self.lock,
+                &package.name,
+                &package.version,
+                package.source.as_deref(),
+            )?
+            .context("registry package absent from lockfile")?;
+        ensure!(
+            self.lock.packages[index].checksum == package.checksum,
+            "registry package checksum differs from lockfile"
+        );
+        self.registry_requests.get(index, || {
+            let source = package
+                .source
+                .as_deref()
+                .context("missing registry source")?;
+            let registry = self.registries.get(Some(source))?;
+            Ok(Arc::new(RegistryRequest::new(package, registry)?))
+        })
     }
 
-    fn registry_uncached(&self, package: &LockedPackage, key: &str) -> Result<PathBuf> {
-        let source = package
-            .source
-            .as_deref()
-            .context("missing registry source")?;
-        let registry = self.registries.get(Some(source))?.clone();
-        let name = &package.name;
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "invalid registry package name"
-        );
-        let stem = format!("{name}-{}", package.version);
-        let tree = self
-            .package_tree
-            .context("registry resolution requires a verified package-tree provider")?;
-        let root = tree(package, &registry, key, &stem)?;
-        ensure!(
-            root.join("Cargo.toml").is_file(),
-            "verified package tree lacks Cargo.toml"
-        );
-        Ok(root)
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+        let request = self.registry_request(package)?;
+        self.registry_trees.get(request.archive().clone(), || {
+            let tree = self
+                .package_tree
+                .context("registry resolution requires a verified package-tree provider")?;
+            let root = tree(&request)?;
+            ensure!(
+                root.file_name()
+                    .is_some_and(|name| name == request.archive().stem())
+                    && root.join("Cargo.toml").is_file(),
+                "verified package tree lacks its exact manifest root"
+            );
+            Ok(root)
+        })
     }
 
     fn git(&self, package: &LockedPackage) -> Result<PathBuf> {
-        let key = identity(package);
-        self.materialized.get(key.clone(), || {
-            let source = package.source.as_deref().context("missing git source")?;
-            let mut found = self
-                .git_manifests(source, &package.name)?
-                .into_iter()
-                .filter(|manifest| manifest.package.version == package.version)
-                .collect::<Vec<_>>();
-            ensure!(
-                found.len() == 1,
-                "cannot locate unique locked git package {key}"
-            );
-            Ok(found.remove(0).root.clone())
-        })
+        let source = package.source.as_deref().context("missing git source")?;
+        let mut found = self
+            .git_manifests(source, &package.name)?
+            .into_iter()
+            .filter(|manifest| manifest.package.version == package.version);
+        let first = found
+            .next()
+            .with_context(|| format!("cannot locate locked git package {}", identity(package)))?;
+        ensure!(
+            found.next().is_none(),
+            "cannot locate unique locked git package {}",
+            identity(package)
+        );
+        Ok(first.root.clone())
     }
 
     /// # Errors
@@ -865,6 +884,74 @@ mod lockfile_tests {
             root.join("Cargo.toml"),
             format!("[package]\nname='{name}'\n{extra}\n"),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn registry_requests_revalidate_routes_and_lock_replacements() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = root.join("app");
+        write_package(&app, "app", "version='1.0.0'\nedition='2024'")?;
+        let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+        let package = |name: &str, checksum: &str, source: &str| LockedPackage {
+            name: name.into(),
+            version: Version::new(1, 0, 0),
+            source: Some(source.into()),
+            checksum: Some(checksum.into()),
+            dependencies: Vec::new(),
+        };
+        let original = package("reg", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let same_bytes_other_root = package("other", &"ab".repeat(32), crate::registry::CRATES_IO);
+        let mut lock = Lockfile {
+            version: Some(4),
+            packages: vec![original.clone(), same_bytes_other_root.clone()],
+        };
+        let count = AtomicUsize::new(0);
+        let project = |request: &RegistryRequest| -> Result<PathBuf> {
+            count.fetch_add(1, Ordering::Relaxed);
+            let archive = request.archive();
+            let path = archive
+                .destination(&root.join("trees"))
+                .join(archive.stem());
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("Cargo.toml"), "fixture")?;
+            Ok(path)
+        };
+        let mut sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
+        sources.package_tree = Some(&project);
+        let first = sources.registry_request(&original)?;
+        assert!(Arc::ptr_eq(&first, &sources.registry_request(&original)?));
+        let first_root = sources.registry(&original)?;
+        assert_ne!(first_root, sources.registry(&same_bytes_other_root)?);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let mut changed = original.clone();
+        changed.checksum = Some("cd".repeat(32));
+        assert!(sources.registry(&changed).is_err());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert_ne!(first_root, sources.registry(&changed)?);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        changed.checksum = Some("invalid".into());
+        lock.packages[0] = changed.clone();
+        sources.replace_lock(lock.clone());
+        assert!(sources.registry(&changed).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        lock.packages[0] = original.clone();
+        sources.replace_lock(lock);
+        let invalid = Registries::from_settings(&toml::from_str(
+            "[registries.crates-io]\nindex='sparse+https://index.crates.io/'\nsccache-upstream='invalid/name'\n",
+        )?)?;
+        sources.set_registries(invalid);
+        assert!(
+            sources.registry(&original).is_err(),
+            "cached tree bypassed route validation"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        sources.set_registries(Registries::default());
+        assert_eq!(sources.registry(&original)?, first_root);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
         Ok(())
     }
 

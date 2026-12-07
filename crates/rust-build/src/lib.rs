@@ -24,7 +24,7 @@ mod script;
 mod solve;
 mod source;
 pub use profile::Profile;
-pub use registry::{IndexNotFound, Registries, Registry};
+pub use registry::{IndexNotFound, Registries, Registry, RegistryArchive, RegistryRequest};
 pub use script::{LinkDirective, LinkScope, ScriptOutput};
 
 pub use manifest::{

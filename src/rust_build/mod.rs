@@ -634,7 +634,7 @@ fn generate_lockfile(
         previous.clone()
     };
     let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
-    sources.registries = registries;
+    sources.set_registries(registries);
     if !args.offline {
         sources.download = Some(&download);
     }
@@ -709,24 +709,13 @@ impl BuildRequest<'_> {
         let lock_path = workspace.root.join("Cargo.lock");
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
-        let package_tree = |package: &sccache_rust_build::LockedPackage,
-                            registry: &sccache_rust_build::Registry,
-                            key: &str,
-                            stem: &str| {
-            project_package(
-                content,
-                intermediate,
-                args.offline,
-                package,
-                registry,
-                key,
-                stem,
-            )
+        let package_tree = |request: &sccache_rust_build::RegistryRequest| {
+            project_package(content, intermediate, args.offline, request)
         };
         let mut handoff = ResolutionHandoff::prepare(purpose, handoff)?;
         let mut sources = Sources::new(workspace, lock, import, sources_root);
         sources.git_handoff = handoff.git_objects();
-        sources.registries = registries;
+        sources.set_registries(registries);
         sources.package_tree = Some(&package_tree);
         if !args.offline {
             sources.download = Some(&download);
@@ -745,7 +734,7 @@ impl BuildRequest<'_> {
             return metadata::write(&sccache_rust_build::workspace_metadata(
                 workspace,
                 target_root,
-                &sources.registries,
+                sources.registries(),
                 Some((&graph, &sources)),
             )?);
         }
@@ -905,29 +894,18 @@ fn project_package(
     content: &crate::dist::native::intermediate::Content,
     intermediate: &Path,
     offline: bool,
-    package: &sccache_rust_build::LockedPackage,
-    registry: &sccache_rust_build::Registry,
-    key: &str,
-    stem: &str,
+    request: &sccache_rust_build::RegistryRequest,
 ) -> Result<PathBuf> {
-    let checksum = package
-        .checksum
-        .as_deref()
-        .context("missing package checksum")?;
-    let identity = crate::build_runtime::PackageIdentity::from_sha256_hex(
-        checksum,
-        crate::build_runtime::PackageCompression::Gzip,
-    )?;
-    let path = registry.archive_path(&package.name, &package.version.to_string(), checksum)?;
-    let destination = intermediate
-        .join("package-sources")
-        .join(blake3::hash(key.as_bytes()).to_hex().as_str());
+    let archive = request.archive();
+    let destination = archive.destination(&intermediate.join("package-sources"));
+    let origin = request.origin();
     let locator = crate::dist::native::PackageLocator {
-        identity,
+        identity: archive.identity(),
         expected_size: None,
-        upstream: registry.upstream.clone(),
-        path,
+        upstream: origin.upstream.clone(),
+        path: origin.path.clone(),
     };
+    let stem = archive.stem();
     ensure!(
         content.project_package(&locator, offline, &destination, stem)?,
         "registry package {stem} not present in the worker CAS"

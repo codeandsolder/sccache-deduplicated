@@ -741,7 +741,7 @@ impl Search<'_, '_> {
         } else {
             let registry = self
                 .sources
-                .registries
+                .registries()
                 .get(dep.registry.as_deref())?
                 .clone();
             self.index(&registry, &dep.name)?
@@ -754,7 +754,7 @@ impl Search<'_, '_> {
             } else {
                 let registry = self
                     .sources
-                    .registries
+                    .registries()
                     .get(patch.registry.as_deref())?
                     .clone();
                 self.index(&registry, &patch.name)?
@@ -1166,7 +1166,7 @@ mod tests {
         let scratch = temp.path().join("scratch");
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
-        sources.registries = crate::Registries::from_settings(&settings)?;
+        sources.set_registries(crate::Registries::from_settings(&settings)?);
         let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         let identities = lock
             .packages
