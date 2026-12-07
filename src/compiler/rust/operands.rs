@@ -1,0 +1,241 @@
+//! Typed Rust filesystem operands. Values not interpreted as paths by rustc
+//! must survive relocation byte-for-byte, including remap destinations.
+use super::{ArgData, ArgTarget, Argument, CanonicalRustPaths, option_is};
+use std::{
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Source,
+    File,
+    Prefix,
+}
+
+/// rustc splits from=to at the last equals sign, not the first.
+pub(super) fn remap_prefix(value: &OsStr) -> Option<(&OsStr, &OsStr)> {
+    let split = value.as_encoded_bytes().iter().rposition(|&b| b == b'=')?;
+    Some((
+        value.slice_encoded_bytes(..split),
+        value.slice_encoded_bytes(split + 1..),
+    ))
+}
+
+fn explicit_tool(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute() || path.components().count() > 1
+}
+
+/// Arbitrary compiler extension/linker argument languages aren't rustc path
+/// operands. Keep their exact namespace instead of guessing at their grammar.
+pub(super) fn requires_physical_layout(arguments: &[Argument<ArgData>]) -> bool {
+    arguments.iter().any(|arg| match arg.get_data() {
+        Some(ArgData::CodeGen(option)) => ["link-arg", "link-args", "llvm-args"]
+            .iter()
+            .any(|name| option_is(&option.opt, name)),
+        Some(ArgData::Unstable(option)) => [
+            "pre-link-arg",
+            "pre-link-args",
+            "llvm-plugins",
+            "codegen-backend",
+            "sanitizer-ignorelist",
+            "sanitizer-dataflow-abilist",
+            "dump-mir-dir",
+            "metrics-dir",
+            "nll-facts-dir",
+            "remark-dir",
+            "self-profile",
+            "split-dwarf-out-dir",
+            "temps-dir",
+        ]
+        .iter()
+        .any(|name| option_is(&option.opt, name)),
+        _ => false,
+    })
+}
+
+fn codegen_file(opt: &str, value: &str) -> bool {
+    option_is(opt, "profile-use")
+        || option_is(opt, "profile-sample-use")
+        || ((option_is(opt, "linker") || option_is(opt, "dlltool")) && explicit_tool(value))
+        || (option_is(opt, "linker-plugin-lto")
+            && !matches!(
+                value,
+                "y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false"
+            ))
+}
+
+/// Apply one path mapping to the parsed operand, never to a serialized flag
+/// or arbitrary literal. This is shared by physical preparation, hashing
+/// and worker argv lowering.
+pub(super) fn map_paths(
+    argument: &mut Argument<ArgData>,
+    mut map: impl FnMut(Role, &Path) -> Option<PathBuf>,
+) -> Option<()> {
+    match argument {
+        Argument::Raw(input) => {
+            *input = map(Role::Source, Path::new(input))?.into_os_string();
+        }
+        Argument::WithValue(
+            _,
+            ArgData::OutDir(path)
+            | ArgData::OutputFile(path)
+            | ArgData::Sysroot(path)
+            | ArgData::Target(ArgTarget::Path(path))
+            | ArgData::ClippyMetadata(path),
+            _,
+        ) => {
+            *path = map(Role::File, path)?;
+        }
+        Argument::WithValue(_, ArgData::Extern(extern_arg), _) => {
+            if let Some(path) = &mut extern_arg.path {
+                *path = map(Role::File, path)?;
+            }
+        }
+        Argument::WithValue(_, ArgData::LinkPath(link_path), _) => {
+            link_path.path = map(Role::File, &link_path.path)?;
+        }
+        Argument::WithValue(_, ArgData::CodeGen(option), _) => {
+            if let Some(value) = &mut option.value
+                && codegen_file(&option.opt, value)
+            {
+                *value = map(Role::File, Path::new(value))?
+                    .into_os_string()
+                    .into_string()
+                    .ok()?;
+            }
+        }
+        Argument::WithValue("--remap-path-prefix", ArgData::PassThrough(value), _) => {
+            let (from, to) = remap_prefix(value)?;
+            // Relative prefixes are lexical source spellings, not cwd-relative
+            // input files. Keep them exactly as provided.
+            if Path::new(from).is_absolute() {
+                let mut mapped = map(Role::Prefix, Path::new(from))?.into_os_string();
+                mapped.push("=");
+                mapped.push(to);
+                *value = mapped;
+            }
+        }
+        Argument::WithValue(_, ArgData::Unstable(option), _)
+            if option_is(&option.opt, "ignore-directory-in-diagnostics-source-blocks") =>
+        {
+            if let Some(value) = &mut option.value {
+                *value = map(Role::File, Path::new(value))?
+                    .into_os_string()
+                    .into_string()
+                    .ok()?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Resolve relative physical inputs before independent output/input roots
+/// are installed. Preserve source spelling if the relocated cwd still
+/// reaches exactly the same mapped file.
+pub(super) fn prepare(
+    arguments: &mut [Argument<ArgData>],
+    canonical: &CanonicalRustPaths,
+    cwd: &Path,
+) -> Option<()> {
+    use super::super::canonical_paths::physical_operand;
+    for argument in arguments {
+        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.opt, "remap-cwd-prefix") && option.value.is_some())
+            && !canonical.remap_prefix_is_relocatable(cwd)
+        {
+            return None;
+        }
+        map_paths(argument, |role, path| {
+            if role == Role::Prefix {
+                return canonical
+                    .remap_prefix_is_relocatable(path)
+                    .then(|| path.to_owned());
+            }
+            if path.is_absolute() && !path.components().any(|c| c == Component::ParentDir) {
+                return Some(path.to_owned());
+            }
+            let physical = physical_operand(cwd, path)?;
+            if role == Role::Source {
+                if path.is_absolute() {
+                    return None;
+                }
+                let mapped = canonical.to_canonical(&physical);
+                let mut normalized = PathBuf::new();
+                for component in canonical.canonical_cwd(cwd).join(path).components() {
+                    match component {
+                        Component::ParentDir => {
+                            normalized.pop();
+                        }
+                        Component::CurDir => {}
+                        other => normalized.push(other),
+                    }
+                }
+                return (normalized == mapped).then(|| path.to_owned());
+            }
+            canonical.root_is_known(&physical).then_some(physical)
+        })?;
+    }
+    Some(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::compiler::args::ArgDisposition;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[test]
+    fn only_typed_paths_relocate_and_non_unicode_bytes_survive() -> anyhow::Result<()> {
+        let original = PathBuf::from(OsString::from_vec(b"/work/nonunicode-\xff.rs".to_vec()));
+        let mut source = Argument::Raw(original.clone().into_os_string());
+        map_paths(&mut source, |_, path| {
+            Some(Path::new("/build").join(path.strip_prefix("/work").ok()?))
+        })
+        .ok_or_else(|| anyhow::anyhow!("source mapping failed"))?;
+        assert_eq!(
+            source.flag_or_raw().as_encoded_bytes(),
+            b"/build/nonunicode-\xff.rs"
+        );
+        let literal = OsString::from_vec(b"feature=\"/work/nonunicode-\xff.rs\"".to_vec());
+        let mut cfg = Argument::WithValue(
+            "--cfg",
+            ArgData::PassThrough(literal.clone()),
+            ArgDisposition::Separated,
+        );
+        map_paths(&mut cfg, |_, _| None)
+            .ok_or_else(|| anyhow::anyhow!("literal was interpreted as a path"))?;
+        assert_eq!(cfg.iter_os_strings().last(), Some(literal));
+        let mut remap = Argument::WithValue(
+            "--remap-path-prefix",
+            ArgData::PassThrough("/work/a=b=/work/literal".into()),
+            ArgDisposition::Separated,
+        );
+        map_paths(&mut remap, |_, path| {
+            Some(Path::new("/build").join(path.strip_prefix("/work").ok()?))
+        })
+        .ok_or_else(|| anyhow::anyhow!("remap mapping failed"))?;
+        assert_eq!(
+            remap.iter_os_strings().last().as_deref(),
+            Some(OsStr::new("/build/a=b=/work/literal"))
+        );
+        let mut profile = Argument::WithValue(
+            "-C",
+            ArgData::CodeGen(super::super::ArgCodegen {
+                opt: "profile_use".into(),
+                value: Some("/work/profile".into()),
+            }),
+            ArgDisposition::Separated,
+        );
+        map_paths(&mut profile, |_, path| {
+            Some(Path::new("/build").join(path.strip_prefix("/work").ok()?))
+        })
+        .ok_or_else(|| anyhow::anyhow!("profile mapping failed"))?;
+        assert_eq!(
+            profile.iter_os_strings().last().as_deref(),
+            Some(OsStr::new("profile_use=/build/profile"))
+        );
+        Ok(())
+    }
+}
