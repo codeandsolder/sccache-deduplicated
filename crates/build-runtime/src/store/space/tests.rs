@@ -197,7 +197,7 @@ fn managed_staging_reservations_are_released_and_oversize_rejected() -> Result<(
 
 fn remote_access(
     owners: &crate::OwnerLeases,
-    object: crate::wire::OwnerObject,
+    object: &crate::wire::OwnerObject,
     count: usize,
 ) -> Result<()> {
     use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest, Ticket};
@@ -237,7 +237,7 @@ fn distributed_reuse_survives_alias_eviction_and_restart() -> Result<()> {
         let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
         remote_access(
             &owners,
-            OwnerObject::Result {
+            &OwnerObject::Result {
                 id: result,
                 manifest: Arc::new(manifest),
             },
@@ -317,7 +317,7 @@ fn exact_remote_tree_reuse_keeps_hot_tree_under_pressure() -> Result<()> {
     let owners = crate::OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
     remote_access(
         &owners,
-        OwnerObject::Tree {
+        &OwnerObject::Tree {
             id: hot,
             manifest: Arc::new(manifest),
         },
@@ -392,7 +392,7 @@ fn remote_usage_counts_distinct_admissions_without_ghost_roots() -> Result<()> {
     // pins its bytes. Another authorized group can acquire those bytes
     // without recreating a retired usage root.
     crate::owner_test_support::publish(&store, "original", b"new")?;
-    remote_access(&owners, object, 2)?;
+    remote_access(&owners, &object, 2)?;
     store.checkpoint_usage()?;
     let current = store
         .lookup(action.key()?)?
