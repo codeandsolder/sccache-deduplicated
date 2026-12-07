@@ -373,18 +373,22 @@ participant_join() {
     if ! acquire_client_drain; then phase_send REFUSED; return 75; fi
     participant_locked=1
     participant_phase closed
+    # Once the generation closes, only coordinator recovery may restart
+    # either wire generation. Set uncertainty before acknowledging CLOSED.
+    if [[ -n "$protocol_transition" ]]; then participant_uncertain=1; fi
     phase_send CLOSED
     if [[ -n "$protocol_transition" ]]; then
-        # Once the generation closes, only coordinator recovery may restart
-        # either wire generation. No independent local rollback is permitted.
-        participant_uncertain=1
         phase_expect STOP || return 75
         participant_phase stopping
         protocol_stop_generation
         participant_phase stopped
         phase_send STOPPED
+        # Other hosts may still be stopping; the scheduler also has to
+        # activate before non-scheduler origins receive ACTIVATE.
+        phase_expect ACTIVATE 900 || return 75
+    else
+        phase_expect ACTIVATE || return 75
     fi
-    phase_expect ACTIVATE || return 75
     participant_phase activating
 }
 

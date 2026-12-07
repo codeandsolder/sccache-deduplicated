@@ -254,11 +254,13 @@ for i in "${!hosts[@]}"; do
     fi
 done
 open_locked() {
-    local i
+    local i timeout=5
+    # Cross-wire OPEN removes persistent unit fences and reloads systemd.
+    if [[ -n "$protocol_transition" ]]; then timeout=300; fi
     # Every service has passed readiness and committed. Local generation
     # markers are independent, so reopen every origin in the same round.
     for i in "${locked[@]}"; do send "$i" OPEN; done
-    for i in "${locked[@]}"; do receive "$i" OPENED 5; done
+    for i in "${locked[@]}"; do receive "$i" OPENED "$timeout"; done
 }
 if (( refused )); then
     decide abort
