@@ -183,7 +183,7 @@ fn resolve_loader(
             matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
         })
     {
-        return memo.run_sync(super::probe_memo::Invocation::from_environment(
+        return memo.run_sync(&super::probe_memo::Invocation::from_environment(
             interpreter,
             cwd,
             environment,

@@ -4006,7 +4006,7 @@ impl CToolchainPackager {
             // Execute the same reduced lookup with or without a memo. The
             // witness still validates selected and absent search candidates.
             if let Some(memo) = super::preparation::probe_memo() {
-                return memo.run_sync(super::probe_memo::Invocation::new(
+                return memo.run_sync(&super::probe_memo::Invocation::new(
                     &self.executable,
                     &self.cwd,
                     &environment,

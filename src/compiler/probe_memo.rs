@@ -241,12 +241,12 @@ impl ProbeMemo {
         pool: &tokio::runtime::Handle,
     ) -> Result<Output> {
         let memo = Arc::clone(self);
-        super::preparation::blocking(pool, move || memo.run_sync(invocation)).await?
+        super::preparation::blocking(pool, move || memo.run_sync(&invocation)).await?
     }
 
     /// Synchronous queries already running under an admitted blocking
     /// preparation use exactly the same verified transaction as detection.
-    pub(super) fn run_sync(&self, invocation: Invocation) -> Result<Output> {
+    pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
         // An initial PATH search occurs before the tracer attaches.
         // Opaque scripts may also reenter the managed daemon. Neither
         // can hold a reusable query slot while executing.
@@ -266,14 +266,13 @@ impl ProbeMemo {
             {
                 return Ok((None, Update::Keep));
             }
-            Self::query_record(&invocation, candidate)
-                .map(|(output, update)| (Some(output), update))
+            Self::query_record(invocation, candidate).map(|(output, update)| (Some(output), update))
         })?;
         if let Some(output) = result {
             return Ok(output);
         }
         self.transact(invocation.key(), |candidate| {
-            Self::query(&invocation, candidate)
+            Self::query(invocation, candidate)
         })
     }
 
@@ -700,16 +699,16 @@ int main(int argc, char **argv) {
             )
         };
         let memo = ProbeMemo::default();
-        let original = memo.run_sync(query(first.path()))?;
+        let original = memo.run_sync(&query(first.path()))?;
         assert!(original.status.success());
         // The loader prints ASLR-dependent addresses. Byte equality across
         // launches in different directories demonstrates result reuse.
         first.close()?;
-        let hit = memo.run_sync(query(second.path()))?;
+        let hit = memo.run_sync(&query(second.path()))?;
         assert_eq!(hit.stdout, original.stdout);
         assert_eq!(hit.stderr, original.stderr);
         assert!(
-            memo.run_sync(query(&second.path().join("missing")))
+            memo.run_sync(&query(&second.path().join("missing")))
                 .is_err()
         );
 
@@ -724,15 +723,15 @@ int main(int argc, char **argv) {
         };
         let a = selection.join("a");
         let b = selection.join("b");
-        let first = memo.run_sync(preprocess(&a))?;
-        let second = memo.run_sync(preprocess(&b))?;
+        let first = memo.run_sync(&preprocess(&a))?;
+        let second = memo.run_sync(&preprocess(&b))?;
         assert!(first.status.success() && second.status.success());
         assert!(String::from_utf8_lossy(&first.stdout).contains("FIRST_DIRECTORY"));
         assert!(String::from_utf8_lossy(&second.stdout).contains("SECOND_DIRECTORY"));
         // The private source filename in preprocessor output varies per
         // execution, so both directory-specific results must be retained.
-        assert_eq!(memo.run_sync(preprocess(&a))?.stdout, first.stdout);
-        assert_eq!(memo.run_sync(preprocess(&b))?.stdout, second.stdout);
+        assert_eq!(memo.run_sync(&preprocess(&a))?.stdout, first.stdout);
+        assert_eq!(memo.run_sync(&preprocess(&b))?.stdout, second.stdout);
         Ok(())
     }
 

@@ -702,6 +702,17 @@ does not change that contract. Actual changes in selected helpers or shared
 libraries remain inputs. Opaque compiler extensions retain exact execution
 identity; arbitrary loader injection is not automatically distributed.
 
+Compiler probe results are shared across caller directories when the
+observed operations do not depend on the launch directory. The witness
+still validates the selected and absent filesystem candidates, executable
+images and consumer directory accessibility. Relative lookups, directory
+queries and unmodeled kernel interfaces retain directory-specific scope;
+these probes use separate memo slots rather than evicting each other.
+A relative C source retains its actual build-relative geometry, independent
+of an incidental enclosing Git repository. Native Rust preparation may
+capture external literal dependencies without abandoning independent
+canonical workspace, output and toolchain coordinates.
+
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including
 ordinary and thin archives or IR generated in a compound compiler action.
