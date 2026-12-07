@@ -117,14 +117,15 @@ impl Roster {
             .ok_or_else(|| anyhow::anyhow!("mesh advertisement generation exhausted"))?;
         let changed = state
             .members
-            .insert(
-                peer,
-                Member {
-                    advertisement: advertisement.clone(),
-                    generation,
-                },
-            )
+            .get(&peer)
             .is_none_or(|old| old.advertisement != advertisement);
+        state.members.insert(
+            peer,
+            Member {
+                advertisement,
+                generation,
+            },
+        );
         if changed {
             self.announce(&mut state);
         }
@@ -190,6 +191,7 @@ impl Drop for Lease {
             state.members.remove(&self.peer);
             self.roster.announce(&mut state);
         }
+        drop(state);
     }
 }
 
@@ -227,7 +229,7 @@ mod tests {
         tokio::pin!(changed);
         tokio::select! {
             _ = &mut changed => anyhow::bail!("unchanged roster woke watcher"),
-            _ = tokio::task::yield_now() => {}
+            () = tokio::task::yield_now() => {}
         }
         drop(second);
         let next = changed.await?;

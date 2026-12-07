@@ -13,7 +13,8 @@ use super::{
 use crate::build_runtime::{
     ResultManifest,
     wire::{
-        NativeJobPhase, NativeRunRequest, NativeRunResult, NativeStatus, Ticket, WorkerAllocation,
+        NativeJobPhase, NativeRunRequest, NativeRunResult, NativeStatus, PublicationState, Ticket,
+        WorkerAllocation,
     },
 };
 use crate::dist::JobId;
@@ -148,7 +149,7 @@ impl NativeCacheClient {
             sccache_cluster_identity::Role::Worker,
             &allocation.routes,
         );
-        observe_until_terminal(
+        Box::pin(observe_until_terminal(
             deadline,
             |after, deadline| async move {
                 use crate::build_runtime::wire::{JobWatch, MESH_WATCH_JOB};
@@ -171,7 +172,6 @@ impl NativeCacheClient {
                 let Some(ticket) = preview_ticket else {
                     return std::future::pending().await;
                 };
-                use crate::build_runtime::wire::PublicationState;
                 let deadline = RequestDeadline::at(deadline);
                 if self.watch_publication(ticket, true, deadline).await? == PublicationState::Failed
                 {
@@ -194,7 +194,7 @@ impl NativeCacheClient {
                     _ => None,
                 })
             },
-        )
+        ))
         .await
     }
 

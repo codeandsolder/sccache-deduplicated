@@ -442,8 +442,7 @@ where
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
-    let publication_watch = register_publication_watch(&tls, &sessions)?;
-    let input_watch = register_input_watch(&tls, &sessions)?;
+    let watch_registrations = register_native_watches(&tls, &sessions)?;
     let marker = scheduler
         .maintenance_drain_file()
         .map(std::path::Path::to_path_buf);
@@ -468,11 +467,12 @@ where
         state_directory.join("network-path-timing.json"),
         config.public_addr,
     )?;
-    let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(network);
     let quote_sessions = Arc::clone(&sessions);
     let quote_network = Arc::clone(network);
+    let request_sessions = Arc::clone(&sessions);
+    let retained_sessions = sessions;
     let quote: Arc<QuotePlanner> = Arc::new(quote);
     let allocate = Arc::new(allocate);
     let server = Listener::from_socket(
@@ -487,7 +487,7 @@ where
                     role,
                     operation,
                     NativeServices {
-                        sessions: &sessions,
+                        sessions: &request_sessions,
                         source_plan: source_plan.as_ref(),
                         observe_result: observe_result.as_ref(),
                     },
@@ -522,12 +522,22 @@ where
     thread::Builder::new()
         .name("native-cache-http".into())
         .spawn(move || {
-            let _watch_registrations = (publication_watch, input_watch);
+            let _watch_registrations = watch_registrations;
             if let Err(error) = server.run(ListenerKind::SchedulerNative) {
                 error!("native cache HTTPS listener terminated: {error:#}");
             }
         })?;
     Ok((bound, retained_sessions, gate))
+}
+
+fn register_native_watches(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+    Ok([
+        register_publication_watch(tls, sessions)?,
+        register_input_watch(tls, sessions)?,
+    ])
 }
 
 fn register_publication_watch(
@@ -551,6 +561,7 @@ fn register_publication_watch(
                 let result = sessions
                     .watch_publication(request.ticket, request.preview)
                     .await?;
+                drop(sessions);
                 Ok(codec().serialize(&result)?)
             }
         })
@@ -586,6 +597,7 @@ fn register_input_watch(
                             error
                         }
                     })?;
+                drop(sessions);
                 Ok(codec().serialize(&result)?)
             }
         },

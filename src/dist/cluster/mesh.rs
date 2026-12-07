@@ -162,7 +162,7 @@ async fn maintain_path(routes: Arc<ClusterRoutes>, candidate: Candidate) {
             }
             Err(error) => trace!("mesh path {candidate:?} unavailable: {error:#}"),
         }
-        let jitter = delay.mul_f64(0.5 + rand::random::<f64>() * 0.5);
+        let jitter = delay.mul_f64(rand::random::<f64>().mul_add(0.5, 0.5));
         tokio::time::sleep(jitter).await;
         delay = (delay * 2).min(Duration::from_secs(30));
     }
