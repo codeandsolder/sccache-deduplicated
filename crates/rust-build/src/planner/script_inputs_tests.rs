@@ -229,17 +229,7 @@ fn complete_script(
         assert_eq!(name, "plain");
         b""
     };
-    fs::create_dir_all(outputs.tree.as_path())?;
-    fs::write(outputs.stdout.as_path(), directives)?;
-    fs::write(outputs.stderr.as_path(), b"")?;
-    planner.complete(
-        index,
-        PlanCompletion::BuildScript(sccache_build::ScriptCompletion {
-            tree: fs::File::open(outputs.tree.as_path())?,
-            stdout: fs::File::open(outputs.stdout.as_path())?,
-            stderr: fs::File::open(outputs.stderr.as_path())?,
-        }),
-    )
+    super::test_support::complete_script_fixture(planner, index, outputs, directives)
 }
 
 fn assert_execution(planner: &Planner<'_>, mut ready: BuildGraph, cross: bool) -> Result<()> {

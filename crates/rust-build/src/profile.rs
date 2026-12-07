@@ -360,6 +360,12 @@ impl Profile {
         if self.release { "release" } else { "debug" }
     }
 
+    pub(crate) fn script_debug_assertions(&self) -> bool {
+        self.options
+            .get("debug-assertions")
+            .is_some_and(|value| value == "true")
+    }
+
     /// Translate effective code generation options into compiler arguments.
     #[must_use = "use the resolved compiler flags"]
     pub fn arguments(&self, test: bool) -> Vec<String> {
