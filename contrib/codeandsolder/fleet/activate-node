@@ -58,7 +58,7 @@ for unit in "$client" "$worker"; do
     service_user=$(show "$unit" User)
     [[ -z "$service_user" || "$service_user" == root ]] || fail "$unit runs as $service_user; qualify a root-owned split service and its dedicated storage before composition"
 done
-[[ $(show "$client" ExecStart) == *"path=$live ;"* ]] || fail 'unexpected client executable'
+[[ $(show "$client" ExecStart) == *"argv[]=$live ;"* ]] || fail 'unexpected client executable'
 [[ $(show "$worker" ExecStart) == *"argv[]=$live --peer server --config $worker_config "* ]] || fail 'unexpected worker configuration'
 for path in "$node_config" "$client_override" "$worker_override"; do
     [[ ! -e "$path" && ! -L "$path" ]] || fail "destination already exists: $path"
@@ -77,7 +77,7 @@ if [[ "$watchdog_loaded" == loaded ]]; then
     if systemctl is-active --quiet "$watchdog"; then watchdog_active=1; fi
 fi
 stage_root=/var/lib/sccache-managed-rollout
-install -d -m 0700 "$stage_root"
+[[ -d "$stage_root" ]] || install -d -m 0700 "$stage_root"
 stage=$(mktemp -d "$stage_root/node-daemon.XXXXXX")
 owned_guard=0 changed=0 client_touched=0 worker_touched=0 watchdog_touched=0 committed=0
 smoke_dir=
@@ -95,7 +95,7 @@ restore() {
         if (( !failed )); then
             rm -f -- "$client_override" "$worker_override" "$node_config" || failed=1
             if [[ -f "$stage/old-updater" ]]; then
-                install_atomic "$stage/old-updater" "$updater" 0755 || failed=1
+                restore_updater || failed=1
             fi
             systemctl daemon-reload || failed=1
         fi
@@ -114,10 +114,10 @@ restore() {
             echo "Rollback incomplete; admission remains closed; snapshot: $stage" >&2
             exit "$rc"
         fi
-        echo 'Split services restored' >&2
+        echo "Split services restored; failed transaction evidence: $stage" >&2
     fi
     if (( owned_guard )); then rm -f -- "$guard"; fi
-    if (( !committed )); then rm -rf -- "$stage"; fi
+    if (( !changed )); then rm -rf -- "$stage"; fi
     exit "$rc"
 }
 trap 'restore "$?"' EXIT
@@ -125,9 +125,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 install_atomic() {
     local from=$1 to=$2 permissions=$3 temp
-    install -d -m 0755 "$(dirname -- "$to")"
+    [[ -d "$(dirname -- "$to")" ]] || install -d -m 0755 "$(dirname -- "$to")"
     temp=$(mktemp "$(dirname -- "$to")/.node.XXXXXX") || return
     if ! install -o root -g root -m "$permissions" "$from" "$temp" || ! mv -Tf -- "$temp" "$to"; then
+        rm -f -- "$temp"
+        return 1
+    fi
+}
+restore_updater() {
+    local temp
+    temp=$(mktemp "$(dirname -- "$updater")/.node.XXXXXX") || return
+    if ! cp -aT -- "$stage/old-updater" "$temp" || ! mv -Tf -- "$temp" "$updater"; then
         rm -f -- "$temp"
         return 1
     fi

@@ -37,6 +37,7 @@ esac
 MOCK
 chmod 755 "$tmp/usr-local/libexec/sccache-bin/sccache"
 printf 'old updater\n' > "$tmp/usr-local/libexec/sccache-release-update"
+chmod 0750 "$tmp/etc/sccache"
 printf 'original submission\n' > "$tmp/etc/sccache/client-shared.toml"
 printf 'original worker\n' > "$tmp/etc/sccache-dist/server.conf"
 hash=$(sha256sum "$tmp/usr-local/libexec/sccache-bin/sccache" | cut -d ' ' -f1)
@@ -72,6 +73,7 @@ case "$1" in
         case "$1" in
             stop)
                 if [[ "$2" == "$worker" && -f "$state/fail-worker-stop" ]]; then exit 1; fi
+                if [[ "$2" == "$client" && -f /etc/sccache/node.toml && -f "$state/fail-node-stop" ]]; then exit 1; fi
                 rm -f "$state/active-$2" ;;
             start)
                 if [[ "$2" == "$client" && -f /etc/sccache/node.toml ]]; then
@@ -149,13 +151,14 @@ updater=/usr/local/libexec/sccache-release-update
 reset_fixture() {
     rm -f "$state/"* "$node" "$local_override" "$worker_override" "$guard"
     printf 'old updater\n' > "$updater"
+    chmod 0700 "$updater"
     for unit in "$client" "$worker" "$watchdog"; do
         touch "$state/active-$unit" "$state/enabled-$unit"
     done
 }
 assert_split() {
     [[ ! -e "$node" && ! -e "$local_override" && ! -e "$worker_override" && ! -e "$guard" ]]
-    [[ $(cat "$updater") == 'old updater' ]]
+    [[ $(cat "$updater") == 'old updater' && $(stat -c %a "$updater") == 700 ]]
     for unit in "$client" "$worker" "$watchdog"; do
         [[ -f "$state/active-$unit" && -f "$state/enabled-$unit" ]]
     done
@@ -182,9 +185,17 @@ touch "$state/bad-hit"
 if "$script" apply "$sha" fixture-user; then exit 1; fi
 assert_split
 reset_fixture
+touch "$state/bad-hit" "$state/fail-node-stop"
+if "$script" apply "$sha" fixture-user; then exit 1; fi
+# If the new process cannot be stopped, never start a second worker or
+# reopen admission. Keep the configuration and recovery evidence intact.
+[[ -f "$guard" && -f "$node" && -f "$state/active-$client" ]]
+[[ ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
+if rg -Fxq "start $worker" "$state/changes"; then exit 1; fi
+reset_fixture
 "$script" apply "$sha" fixture-user
 [[ -f "$node" && -f "$local_override" && -f "$worker_override" && ! -e "$guard" ]]
-[[ $(stat -c %a "$node") == 600 ]]
+[[ $(stat -c %a "$node") == 600 && $(stat -c %a /etc/sccache) == 750 ]]
 [[ -f "$state/active-$client" && ! -f "$state/active-$worker" && ! -f "$state/enabled-$worker" ]]
 [[ ! -f "$state/active-$watchdog" && ! -f "$state/enabled-$watchdog" ]]
 cmp "$updater" "$repo/contrib/codeandsolder/sccache-release-update"
