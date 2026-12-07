@@ -237,7 +237,12 @@ fn path(value: &Path) -> Result<BuildPath> {
 fn crate_name(name: &str) -> String {
     name.replace('-', "_")
 }
-fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsString> {
+fn target_arguments(
+    manifest: &Manifest,
+    target: &Target,
+    source: &Path,
+    test: bool,
+) -> Vec<OsString> {
     vec![
         "--crate-name".into(),
         crate_name(&target.name).into(),
@@ -248,7 +253,7 @@ fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsS
             .unwrap_or(&manifest.package.edition)
             .clone()
             .into(),
-        target.source.clone().into_os_string(),
+        source.as_os_str().to_owned(),
         "--crate-type".into(),
         if test {
             "bin".into()
@@ -1500,6 +1505,36 @@ impl<'a> Planner<'a> {
         Ok(result)
     }
 
+    // Cargo compiles path sources inside the invoking workspace with a
+    // workspace-relative source and working directory. Sources outside
+    // that workspace (and immutable registry/Git sources) retain their
+    // package directory. The working directory is part of the command
+    // semantics, including relative search paths and linker arguments.
+    fn compiler_source<'b>(&'b self, unit: usize, target: &'b Target) -> (&'b Path, &'b Path) {
+        if self.graph.sources[self.graph.units[unit].package].is_none()
+            && let Ok(source) = target.source.strip_prefix(&self.workspace.root)
+        {
+            return (source, &self.workspace.root);
+        }
+        (&target.source, &self.unit_manifest(unit).root)
+    }
+
+    fn set_compiler_root(&self, unit: usize, cwd: &Path, env: &mut BTreeMap<OsString, OsString>) {
+        let source_root = &self.graph.source_roots[self.graph.units[unit].package];
+        // Preserve the full verified source root when it already contains
+        // the compiler directory. A nested local package compiled from
+        // the invoking workspace needs the enclosing root instead.
+        let root = if cwd.starts_with(source_root) {
+            source_root.as_path()
+        } else {
+            cwd
+        };
+        env.insert(
+            "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+            root.as_os_str().to_owned(),
+        );
+    }
+
     fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
@@ -1524,7 +1559,8 @@ impl<'a> Planner<'a> {
             &self.toolchain.target
         };
         let mut env = self.env(unit, target);
-        let mut args = target_arguments(manifest, target, test);
+        let (source, cwd) = self.compiler_source(unit, target);
+        let mut args = target_arguments(manifest, target, source, test);
         if test && target.tests.harness {
             args.push("--test".into());
         }
@@ -1593,8 +1629,9 @@ impl<'a> Planner<'a> {
         };
         // Canonical path policy is frontend-owned, even after script directives.
         env.insert("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into());
+        self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
-            command: self.command(exe, &manifest.root, args, env)?,
+            command: self.command(exe, cwd, args, env)?,
         })
     }
 
@@ -1708,7 +1745,8 @@ impl<'a> Planner<'a> {
         let target = self.target(unit, target_index);
         let host = self.host(unit, false);
         let mut env = self.env(unit, target);
-        let mut args = target_arguments(manifest, target, false);
+        let (source, cwd) = self.compiler_source(unit, target);
+        let mut args = target_arguments(manifest, target, source, false);
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
@@ -1758,10 +1796,11 @@ impl<'a> Planner<'a> {
             host,
             self.toolchain.explicit_target.is_some(),
         )?);
+        self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Process {
             command: self.command(
                 self.rustdoc.as_deref().context("missing rustdoc")?,
-                &manifest.root,
+                cwd,
                 args,
                 env,
             )?,

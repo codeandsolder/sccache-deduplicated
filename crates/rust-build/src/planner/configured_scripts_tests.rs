@@ -118,11 +118,27 @@ fn assert_override_command(
                 .as_encoded_bytes()
         )
     );
+    assert_eq!(command.cwd.as_path(), planner.workspace.root);
+    assert!(
+        command
+            .arguments
+            .iter()
+            .any(|arg| arg == b"native/src/lib.rs")
+    );
+    assert_eq!(
+        command
+            .environment
+            .get(b"SCCACHE_CANONICAL_BUILD_ROOT".as_slice())
+            .map(Vec::as_slice),
+        Some(planner.workspace.root.as_os_str().as_encoded_bytes())
+    );
     let search = command
         .arguments
         .windows(2)
         .filter_map(|pair| {
-            (pair[0] == b"-L" && pair[1].starts_with(b"/unused/")).then_some(pair[1].as_slice())
+            (pair[0] == b"-L"
+                && (pair[1].starts_with(b"/unused/") || pair[1] == b"native=relative"))
+                .then_some(pair[1].as_slice())
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -130,6 +146,7 @@ fn assert_override_command(
         [
             b"/unused/flags".as_slice(),
             b"/unused/first".as_slice(),
+            b"native=relative".as_slice(),
             b"/unused/second".as_slice()
         ]
     );
@@ -232,7 +249,8 @@ fn configured_scripts_prune_build_only_closure_and_supply_metadata() -> Result<(
 [target.{host}.fixture]
 rustc-env = {{ OVERRIDE = "configured" }}
 token = "configured"
-rustc-link-search = ["/unused/first", "/unused/second"]
+rustc-link-search = ["/unused/first", "native=relative", "/unused/second"]
+rustc-link-lib = ["static=fixture"]
 rustc-flags = "-L /unused/flags"
 rustc-cfg = ['custom="value"']
 "#
@@ -244,25 +262,7 @@ rustc-cfg = ['custom="value"']
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     let toolchain =
         crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
-    let sources = Sources::new(
-        &workspace,
-        Lockfile::load(&root.join("Cargo.lock"))?,
-        None,
-        root.join("sources"),
-    );
-    let graph = Graph::resolve(
-        &sources,
-        ResolveOptions {
-            selected: workspace.defaults.clone(),
-            features: BTreeSet::new(),
-            default_features: true,
-            all_features: false,
-            dev_dependencies: false,
-            host: toolchain.host.clone(),
-            target: toolchain.target.clone(),
-            source_jobs: std::num::NonZeroUsize::MIN,
-        },
-    )?;
+    let graph = fixture_graph(&root, &workspace, &toolchain)?;
     let options = PlanOptions::default();
     let selected = Planner::select(
         &graph,
@@ -323,25 +323,7 @@ token = "not-a-triple-override"
         };
         let toolchain =
             crate::CompilerIdentity::discover(&root, None, None)?.platforms(explicit, &settings)?;
-        let sources = Sources::new(
-            &workspace,
-            Lockfile::load(&root.join("Cargo.lock"))?,
-            None,
-            root.join("sources"),
-        );
-        let graph = Graph::resolve(
-            &sources,
-            ResolveOptions {
-                selected: workspace.defaults.clone(),
-                features: BTreeSet::new(),
-                default_features: true,
-                all_features: false,
-                dev_dependencies: false,
-                host: toolchain.host.clone(),
-                target: toolchain.target.clone(),
-                source_jobs: std::num::NonZeroUsize::MIN,
-            },
-        )?;
+        let graph = fixture_graph(&root, &workspace, &toolchain)?;
         let options = PlanOptions::default();
         let selected = Planner::select(
             &graph,
@@ -445,4 +427,26 @@ fn assert_selected_domains(selected: &SelectedPlan<'_>, cross_target: bool) -> R
         );
     }
     Ok(())
+}
+
+fn fixture_graph(root: &Path, workspace: &Workspace, toolchain: &Toolchain) -> Result<Graph> {
+    let sources = Sources::new(
+        workspace,
+        Lockfile::load(&root.join("Cargo.lock"))?,
+        None,
+        root.join("sources"),
+    );
+    Graph::resolve(
+        &sources,
+        ResolveOptions {
+            selected: workspace.defaults.clone(),
+            features: BTreeSet::new(),
+            default_features: true,
+            all_features: false,
+            dev_dependencies: false,
+            host: toolchain.host.clone(),
+            target: toolchain.target.clone(),
+            source_jobs: std::num::NonZeroUsize::MIN,
+        },
+    )
 }

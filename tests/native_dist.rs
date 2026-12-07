@@ -3545,12 +3545,17 @@ fn verify_native_links_override(service: &LocalService, root: &Path) -> Result<(
 [target.{host}.fixture]
 rustc-env = {{ OVERRIDE = "configured" }}
 token = "configured"
-rustc-link-search = ["/unused/first", "/unused/second"]
+rustc-link-search = ["/unused/first", "native=relative", "/unused/second"]
+rustc-link-lib = ["static=fixture"]
 rustc-flags = "-L /unused/flags"
 rustc-cfg = ['custom="value"']
 "#
         ),
     )?;
+    // A valid empty archive exists only relative to the workspace root,
+    // not to the native dependency's package directory.
+    fs::create_dir(workspace.join("relative"))?;
+    fs::write(workspace.join("relative/libfixture.a"), b"!<arch>\n")?;
     run_native_plan_fixture(service, &workspace, root, &["build", "--offline"])?;
     let output = Command::new(workspace.join("target/debug/override-app")).output()?;
     ensure!(
