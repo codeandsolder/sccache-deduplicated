@@ -33,6 +33,21 @@ impl TransferSession {
         self.chunk_bytes
     }
 
+    /// The opening connection is the lifetime handle for an entire build,
+    /// not an idle RPC client. Other connections use its retained objects.
+    pub(super) fn owns_intermediate(&self) -> bool {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        {
+            self.native
+                .as_ref()
+                .is_some_and(|native| native.intermediate.is_some())
+        }
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// The public daemon may serve authenticated intermediate requests without
     /// a namespace handshake; only native action streams require this opt-in.
     pub(super) fn handshake(&mut self) -> Option<crate::protocol::NativeNamespacePolicy> {

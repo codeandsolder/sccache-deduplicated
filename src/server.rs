@@ -990,12 +990,22 @@ impl ConnectionRole {
         requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
         limits: ConnectionLimits,
         shutdown: &tokio_util::sync::CancellationToken,
+        owns_intermediate: bool,
     ) -> Result<Option<SccacheRequest>> {
         // Private connections are already admitted and owned by their parent
         // compile. They may legitimately be silent during long worker jobs.
         #[cfg(target_os = "linux")]
         if matches!(self, Self::PrivateExecutor { .. }) {
             return Ok(requests.recv().await);
+        }
+        if owns_intermediate {
+            // The mount may spend the entire build using separate IPC
+            // connections. Silence on the lease handle is not inactivity.
+            return Ok(tokio::select! {
+                biased;
+                () = shutdown.cancelled() => None,
+                request = requests.recv() => request,
+            });
         }
         connection::receive_idle(requests, limits.idle_timeout(), shutdown).await
     }
@@ -1200,7 +1210,12 @@ where
         // and all of its pending compiler futures.
         let mut handler = util::spawn(async move {
             let mut next = match role
-                .receive_request(&mut reqs_rx, me.connection_limits, &me.connection_shutdown)
+                .receive_request(
+                    &mut reqs_rx,
+                    me.connection_limits,
+                    &me.connection_shutdown,
+                    false,
+                )
                 .await?
             {
                 Some(Message::WithoutBody(Request::ObserveCompile(identity)))
@@ -1211,6 +1226,9 @@ where
                 }
                 first => first,
             };
+            // Keep the daemon-wide idle clock stopped for as long as the
+            // connection owns a live build lease, including between RPCs.
+            let mut retained_activity = None;
             let mut transfers = TransferSession::new(chunk_bytes, &me.native_client, &role);
             while let Some(mut req) = next {
                 let active = me.request_activity.begin();
@@ -1246,9 +1264,18 @@ where
                     };
                     send_ipc_frame(&mut sink, Frame::Message { message }).await?;
                 }
-                drop(active);
+                if transfers.owns_intermediate() && retained_activity.is_none() {
+                    retained_activity = Some(active);
+                } else {
+                    drop(active);
+                }
                 next = role
-                    .receive_request(&mut reqs_rx, me.connection_limits, &me.connection_shutdown)
+                    .receive_request(
+                        &mut reqs_rx,
+                        me.connection_limits,
+                        &me.connection_shutdown,
+                        retained_activity.is_some(),
+                    )
                     .await?;
             }
 
@@ -2742,7 +2769,7 @@ mod tests {
             idle_request_timeout_secs: std::num::NonZeroU64::MIN,
             ..ConnectionLimits::default()
         };
-        let request = role.receive_request(&mut rx, limits, &shutdown);
+        let request = role.receive_request(&mut rx, limits, &shutdown, false);
         let parent = async {
             time::advance(Duration::from_secs(120)).await;
             shutdown.cancel();
