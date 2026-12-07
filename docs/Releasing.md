@@ -13,13 +13,15 @@ gh workflow run publish-ci-client.yml \
 ```
 
 The workflow verifies the required routine push gates for the selected
-immutable main revision, runs its full Linux integration inventory, then
-builds the native Linux peer and scheduler-dashboard bundles using the pinned
-nightly, verifies the
-embedded source revision, ABI, capabilities and asset generation, and
-publishes an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
+immutable main revision, then runs its full Linux integration inventory in
+parallel with building the native Linux peer and scheduler-dashboard bundles
+using the pinned nightly. It verifies the embedded source revision, ABI,
+capabilities and asset generation, and after both jobs pass publishes an immutable `sccache-ci-<full source SHA>` GitHub Release. Only the
 current main revision is promoted automatically; historical candidates are
-explicit-tag prereleases. The workspace is not published to crates.io.
+explicit-tag prereleases. Multiple candidates can qualify and build concurrently;
+only immutable publication is queued. A verified build bundle is retained for
+two days so publication can be retried without rebuilding. The workspace is
+not published to crates.io.
 
 Use the [fleet release promotion and host-native deployment instructions](../contrib/codeandsolder/README.md#fleet-release-promotion)
 for the update transaction, compatible configuration migration, protocol and
