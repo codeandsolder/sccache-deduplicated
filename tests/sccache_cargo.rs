@@ -200,7 +200,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     cargo_clean(test_info)?;
 
     // Now build the crate with cargo.
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args([cmd, "--color=never"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
@@ -216,7 +216,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     assert_eq!(first.dist_errors, 0);
     // Clean it so we can build it again.
     cargo_clean(test_info)?;
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
@@ -236,7 +236,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
 fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
     cargo_clean(&test_info)?;
     // Now build the crate with cargo.
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args(["run", "--color=never"])
         .envs(test_info.env.iter().cloned())
         .current_dir(CRATE_DIR.as_os_str())
@@ -249,7 +249,7 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
     // Clean it so we can build it again.
     cargo_clean(&test_info)?;
 
-    helpers::test_cargo_command()
+    harness::cargo_command()
         .args(["run", "--color=always"])
         .envs(test_info.env.iter().cloned())
         .env("TEST_ENV_VAR", "OTHER_VALUE")
@@ -285,7 +285,7 @@ fn build_checkout(test_info: &SccacheTest, name: &str) -> Result<PathBuf> {
     }
 
     let target_dir = checkout.join("target");
-    helpers::test_cargo_command()
+    harness::cargo_command()
         // `--target-dir` rather than `CARGO_TARGET_DIR`,
         // since cargo forwards `CARGO_*` to rustc and sccache hashes them.
         .args(["build", "--color=never", "--target-dir"])
@@ -374,7 +374,7 @@ fn rust_cargo_generated_out_dir_reuses_cache_across_build_dirs(
         let target = test_info.path().join(name).join("target");
         let intermediate = test_info.path().join(name).join("intermediate");
         let build_dir_config = format!("build.build-dir='{}'", intermediate.display());
-        helpers::test_cargo_command()
+        harness::cargo_command()
             .args(["build", "--offline", "--color=never", "--config"])
             .arg(&build_dir_config)
             .arg("--target-dir")
