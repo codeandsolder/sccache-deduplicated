@@ -10,6 +10,7 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 use toml::{Table, Value};
 
@@ -736,6 +737,42 @@ impl Settings {
             build_flags,
             self.invocation_environment.get(OsStr::new(&variable)),
         )
+    }
+
+    /// Parse each explicit target/links result once, independently of cfg
+    /// selectors or environment overlays. The caller shares the immutable
+    /// result between units using the same platform.
+    pub(crate) fn script_overrides(
+        &self,
+        platform: &Platform,
+    ) -> Result<BTreeMap<String, Arc<crate::ScriptOutput>>> {
+        let Some(target) = self
+            .document
+            .get("target")
+            .map(|value| value.as_table().context("expected target table"))
+            .transpose()?
+            .and_then(|targets| targets.get(&platform.triple))
+        else {
+            return Ok(BTreeMap::new());
+        };
+        target
+            .as_table()
+            .context("expected target platform table")?
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "ar" | "linker" | "runner" | "rustflags" | "rustdocflags"
+                )
+            })
+            .map(|(links, value)| {
+                let output = crate::ScriptOutput::from_override(
+                    value.as_table().context("expected links override table")?,
+                )
+                .with_context(|| format!("target.{}.{links}", platform.triple))?;
+                Ok((links.clone(), Arc::new(output)))
+            })
+            .collect()
     }
 
     fn target_setting(&self, platform: &Platform, name: &str) -> Result<Option<Value>> {

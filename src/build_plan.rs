@@ -196,7 +196,14 @@ pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<Pla
         fs::create_dir_all(directory.as_path())?;
     }
     match &node.action {
-        PlanAction::Noop => {}
+        PlanAction::CreateDirectory { path } => {
+            fs::create_dir(path.as_path()).with_context(|| {
+                format!(
+                    "create fresh configured output {}",
+                    path.as_path().display()
+                )
+            })?;
+        }
         PlanAction::Compile { command } => {
             ensure!(
                 crate::util::current_umask() == Some(command.umask),
