@@ -1,4 +1,4 @@
-//! Path identity for native Cargo build-script compilations.
+//! Compiler-realized source and build coordinates for native C/C++.
 //!
 //! A Cargo intermediate tree is temporary, but the compiler can expose its
 //! absolute paths through macros and debug information. Normalize the actual
@@ -18,18 +18,19 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrefixMap {
     physical: String,
-    canonical: &'static str,
+    canonical: String,
 }
 
 #[derive(Debug)]
-pub(super) struct NativeCargoPaths {
+pub(super) struct NativeSourcePaths {
     // GCC and Clang resolve overlapping maps in favor of the most specific
     // prefix when the longer maps are supplied last.
     maps: Vec<PrefixMap>,
     preserve_preprocessed_identity: bool,
+    debug_only: bool,
 }
 
-impl NativeCargoPaths {
+impl NativeSourcePaths {
     pub(super) fn discover(
         env: &[(OsString, OsString)],
         kind: CCompilerKind,
@@ -72,6 +73,7 @@ impl NativeCargoPaths {
         }
         let mut paths = Self {
             maps: Vec::new(),
+            debug_only: false,
             // Clang's integrated assembler can embed a checksum of the
             // temporary preprocessed assembly file (including its original
             // line markers) in DWARF 5. Remapping that filename alone does not
@@ -119,7 +121,118 @@ impl NativeCargoPaths {
         Some(paths)
     }
 
-    fn add(&mut self, path: &Path, canonical: &'static str) {
+    /// Normalize source replay without altering the caller's macro policy.
+    /// A caller-declared macro-only map identifies a relocatable source root;
+    /// its destination may be empty or shared by multiple independent roots.
+    /// Give each root a distinct logical identity instead of merging those
+    /// namespaces. The cwd is an independent build coordinate.
+    pub(super) fn discover_native(
+        env: &[(OsString, OsString)],
+        kind: CCompilerKind,
+        version: Option<&str>,
+        args: &ParsedArguments,
+        cwd: &Path,
+    ) -> Option<Self> {
+        if observes_invocation(args) {
+            return None;
+        }
+        if let Some(mut paths) = Self::discover(env, kind, version, args) {
+            if let Some(probe) = cmake_probe_root(cwd) {
+                paths.add(probe, "/__sccache/cargo/probe");
+                paths.maps.sort_by_key(|map| map.physical.len());
+            }
+            return Some(paths);
+        }
+        if !cfg!(target_os = "linux")
+            || !supports_file_prefix_map(kind, version)
+            || !ordinary_source_replay(args)
+            || args.profile_generate
+        {
+            return None;
+        }
+        let mut paths = Self {
+            maps: Vec::new(),
+            preserve_preprocessed_identity: false,
+            debug_only: true,
+        };
+        let mut roots = Vec::new();
+        for arg in args.common_args.iter().chain(&args.preprocessor_args) {
+            let Some(text) = arg.to_str() else {
+                continue;
+            };
+            if let Some(mapping) = text.strip_prefix("-fmacro-prefix-map=") {
+                let (from, _) = mapping.split_once('=')?;
+                let root = Path::new(from);
+                if !project_coordinate(root) || !root.is_dir() {
+                    continue;
+                }
+                let root = Path::new(from.trim_end_matches('/'));
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            } else if explicit_debug_coordinates(text) {
+                // User debug/file/profile mappings define the output contract.
+                // Do not change their precedence or source spelling.
+                return None;
+            }
+        }
+        for (index, root) in roots.into_iter().enumerate() {
+            paths.add(root, &format!("/__sccache/native/source/{index}"));
+        }
+        let input = cwd.join(&args.input);
+        // Prefer a workspace coordinate to a per-file directory: same
+        // basenames in distinct project subdirectories remain distinct.
+        if !paths.covers(&input)
+            && let Some(root) = input.parent().and_then(workspace_root)
+        {
+            paths.add(root, "/__sccache/native/workspace");
+        }
+        if let Some(probe) = cmake_probe_root(cwd) {
+            paths.add(probe, "/__sccache/native/probe");
+        } else if !paths.covers(cwd) && project_coordinate(cwd) {
+            paths.add(cwd, "/__sccache/native/build");
+        }
+        // A standalone absolute source outside the build directory still
+        // has a typed source root; never remap installed system namespaces.
+        if !paths.covers(&input)
+            && input.is_file()
+            && let Some(parent) = input.parent().filter(|root| project_coordinate(root))
+        {
+            paths.add(parent, "/__sccache/native/source");
+        }
+        paths.maps.sort_by_key(|map| map.physical.len());
+        (!paths.maps.is_empty()).then_some(paths)
+    }
+
+    fn covers(&self, path: &Path) -> bool {
+        self.maps.iter().any(|map| path.starts_with(&map.physical))
+    }
+
+    /// The caller's macro maps remain verbatim in the realized invocation.
+    /// Their source operands are filesystem coordinates, not arbitrary
+    /// strings. Hash their corresponding logical source root and destination.
+    pub(super) fn argument_identity(&self, argument: &std::ffi::OsStr) -> OsString {
+        let Some(text) = argument.to_str() else {
+            return argument.to_owned();
+        };
+        let Some((from, to)) = text
+            .strip_prefix("-fmacro-prefix-map=")
+            .and_then(|mapping| mapping.split_once('='))
+        else {
+            return argument.to_owned();
+        };
+        let mapped = self.map_bytes(from.as_bytes());
+        match mapped {
+            Cow::Borrowed(_) => argument.to_owned(),
+            Cow::Owned(mapped) => format!(
+                "-fmacro-prefix-map={}={to}",
+                String::from_utf8_lossy(&mapped)
+            )
+            .into(),
+        }
+    }
+
+    fn add(&mut self, path: &Path, canonical: &str) {
         if !path.is_absolute() || path == Path::new("/") {
             return;
         }
@@ -139,7 +252,7 @@ impl NativeCargoPaths {
             }
             self.maps.push(PrefixMap {
                 physical: physical.to_owned(),
-                canonical,
+                canonical: canonical.to_owned(),
             });
         }
     }
@@ -208,9 +321,14 @@ impl NativeCargoPaths {
     }
 
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
-        self.maps
-            .iter()
-            .map(|map| format!("-ffile-prefix-map={}={}", map.physical, map.canonical).into())
+        self.maps.iter().map(|map| {
+            let option = if self.debug_only {
+                "-fdebug-prefix-map"
+            } else {
+                "-ffile-prefix-map"
+            };
+            format!("{option}={}={}", map.physical, map.canonical).into()
+        })
     }
 
     /// Map any compiler-observed path, including its DWARF compilation dir,
@@ -309,6 +427,123 @@ impl NativeCargoPaths {
         digest.update(&self.map_bytes(path.as_os_str().as_encoded_bytes()));
         digest.update(b"\0");
     }
+}
+
+/// A CMake try_compile owns a generated CMake project under its documented
+/// scratch parent. Treat the whole scratch project as a build coordinate,
+/// not an arbitrary matching substring in an unrelated path.
+fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().find(|root| {
+        root.file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with("TryCompile-"))
+            && root
+                .parent()
+                .is_some_and(|parent| parent.ends_with("CMakeFiles/CMakeScratch"))
+            && root.join("CMakeLists.txt").is_file()
+    })
+}
+
+/// Never turn the root filesystem or toolchain/system namespaces into a
+/// project coordinate. The same test applies to declared and inferred roots.
+fn project_coordinate(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && ![
+            "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/dev", "/proc", "/sys",
+        ]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+fn workspace_root(directory: &Path) -> Option<&Path> {
+    let roots = || {
+        directory
+            .ancestors()
+            .filter(|root| project_coordinate(root))
+    };
+    roots().find(|root| root.join(".git").exists()).or_else(|| {
+        roots().find(|root| {
+            ["CMakeLists.txt", "meson.build"]
+                .iter()
+                .any(|marker| root.join(marker).is_file())
+        })
+    })
+}
+
+fn ordinary_source_replay(args: &ParsedArguments) -> bool {
+    matches!(
+        args.language,
+        Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+    )
+}
+
+/// Preserve invocation recording, explicit coordinate policy, and arbitrary
+/// extension behavior; these can observe literal driver arguments.
+pub(super) fn observes_invocation(args: &ParsedArguments) -> bool {
+    args.common_args
+        .iter()
+        .chain(&args.preprocessor_args)
+        .chain(&args.arch_args)
+        .chain(&args.unhashed_args)
+        .any(|arg| {
+            let b = arg.as_encoded_bytes();
+            let b = b.strip_prefix(b"-Xclang=").unwrap_or(b);
+            b.starts_with(b"-fplugin-arg-")
+                || [b"-Wp,".as_slice(), b"-Wa,", b"-Wl,"].iter().any(|prefix| {
+                    b.strip_prefix(*prefix).is_some_and(|tail| {
+                        tail.split(|byte| *byte == b',').any(|token| {
+                            token.starts_with(b"-fplugin")
+                                || token.starts_with(b"-plugin")
+                                || token.starts_with(b"--plugin")
+                                || token.starts_with(b"@")
+                        })
+                    })
+                })
+                || b.starts_with(b"@")
+                || [
+                    b"-frecord-gcc-switches".as_slice(),
+                    b"-frecord-command-line",
+                    b"-grecord-command-line",
+                    b"-fcanon-prefix-map",
+                    b"-fdiagnostics-absolute-paths",
+                    b"-fplugin",
+                    b"-fpass-plugin",
+                    b"-load-pass-plugin",
+                    b"-plugin-opt",
+                    b"--plugin-opt",
+                    b"-fdebug-cpp",
+                    b"-grecord-gcc-switches",
+                    b"-load",
+                    b"-add-plugin",
+                    b"-plugin",
+                    b"-wrapper",
+                    b"-specs",
+                    b"--specs",
+                    b"-v",
+                    b"--verbose",
+                ]
+                .iter()
+                .any(|prefix| {
+                    b == *prefix
+                        || b.strip_prefix(*prefix)
+                            .is_some_and(|rest| rest.starts_with(b"="))
+                })
+        })
+}
+
+fn explicit_debug_coordinates(argument: &str) -> bool {
+    [
+        "-fdebug-prefix-map",
+        "-ffile-prefix-map",
+        "-fprofile-prefix-map",
+        "-fdebug-compilation-dir",
+        "-fcoverage-compilation-dir",
+        "-Wa,--debug-prefix-map",
+        "--debug-prefix-map",
+    ]
+    .iter()
+    .any(|prefix| argument.starts_with(prefix))
 }
 
 /// A regular, independent object may be produced at the sandbox's stable
@@ -480,7 +715,7 @@ pub(super) struct PreprocessedAnalysis<'a> {
 }
 
 impl<'a> PreprocessedAnalysis<'a> {
-    pub(super) fn new(bytes: &'a [u8], maps: Option<&NativeCargoPaths>, relative: bool) -> Self {
+    pub(super) fn new(bytes: &'a [u8], maps: Option<&NativeSourcePaths>, relative: bool) -> Self {
         let maps = maps.filter(|paths| !paths.preserve_preprocessed_identity);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let mut relative_parents = 0;
@@ -690,11 +925,12 @@ mod tests {
 
     #[test]
     fn markers_are_not_source_literals_or_comments() {
-        let paths = NativeCargoPaths {
+        let paths = NativeSourcePaths {
             preserve_preprocessed_identity: false,
+            debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/physical".into(),
-                canonical: "/stable",
+                canonical: "/stable".into(),
             }],
         };
         let input = br#"# 1 "/tmp/physical/source.cc"
@@ -758,7 +994,7 @@ char ch = 'a';
 # 8 "next.h" 1
 "#;
         assert_eq!(
-            NativeCargoPaths::native_line_marker_identity(input).as_ref(),
+            NativeSourcePaths::native_line_marker_identity(input).as_ref(),
             expected,
         );
     }
@@ -766,11 +1002,12 @@ char ch = 'a';
     #[cfg(feature = "dist-client")]
     #[test]
     fn combined_source_analysis_preserves_original_marker_coordinates() {
-        let paths = NativeCargoPaths {
+        let paths = NativeSourcePaths {
             preserve_preprocessed_identity: false,
+            debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
-                canonical: "/stable",
+                canonical: "/stable".into(),
             }],
         };
         let input = br#"# 1 "/physical/main.cc"
@@ -805,7 +1042,7 @@ const char *raw = u8R"raw(
 # 4 "../../include/header.h" 1
 # 8 "/stable/last.h""#;
         assert_eq!(combined.key_bytes.as_ref(), expected);
-        let preserved = NativeCargoPaths {
+        let preserved = NativeSourcePaths {
             preserve_preprocessed_identity: true,
             ..paths
         };
@@ -821,11 +1058,12 @@ const char *raw = u8R"raw(
     fn combined_source_analysis_benchmark() {
         use std::{hint::black_box, time::Instant};
 
-        let paths = NativeCargoPaths {
+        let paths = NativeSourcePaths {
             preserve_preprocessed_identity: false,
+            debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
-                canonical: "/stable",
+                canonical: "/stable".into(),
             }],
         };
         let bytes = br#"# 1 "/physical/main.cc"
@@ -906,7 +1144,7 @@ const char *raw = u8R"raw(
     fn source_replay_coordinates_include_parent_relative_headers() {
         let cwd = Path::new("/physical/lease/pkg/obj");
         let observations = super::super::discovery::DiscoveryPaths::default();
-        let maps = NativeCargoPaths::relative_source_maps(
+        let maps = NativeSourcePaths::relative_source_maps(
             cwd,
             Path::new("../src/input.c"),
             &observations,
@@ -954,22 +1192,23 @@ const char *raw = u8R"raw(
         let second = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/actual/program/data\";\n";
         let changed = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/changed/program/data\";\n";
         assert_eq!(
-            NativeCargoPaths::native_line_marker_identity(first),
-            NativeCargoPaths::native_line_marker_identity(second)
+            NativeSourcePaths::native_line_marker_identity(first),
+            NativeSourcePaths::native_line_marker_identity(second)
         );
         assert_ne!(
-            NativeCargoPaths::native_line_marker_identity(first),
-            NativeCargoPaths::native_line_marker_identity(changed)
+            NativeSourcePaths::native_line_marker_identity(first),
+            NativeSourcePaths::native_line_marker_identity(changed)
         );
     }
 
     #[test]
     fn single_object_delivery_path_does_not_partition_result() {
-        let paths = NativeCargoPaths {
+        let paths = NativeSourcePaths {
             preserve_preprocessed_identity: false,
+            debug_only: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/lease".into(),
-                canonical: "/stable",
+                canonical: "/stable".into(),
             }],
         };
         let cwd = Path::new("/tmp/lease");
@@ -1032,7 +1271,7 @@ const char *raw = u8R"raw(
                 anyhow::bail!("failed to parse ordinary C++ arguments");
             };
             assert_eq!(args.language, Language::Cxx);
-            let paths = NativeCargoPaths::discover(
+            let paths = NativeSourcePaths::discover(
                 &env,
                 CCompilerKind::Gcc,
                 compiler.version().as_deref(),

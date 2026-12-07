@@ -895,6 +895,36 @@ impl NativeCompilerClient {
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
     ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
+        // The compiler maps debug coordinates, not arbitrary diagnostic
+        // text. A reusable result with messages may contain a producer's
+        // physical checkout path, even when its artifact bytes are exact.
+        // Fall back to the physical action rather than rewriting user text.
+        let physical = plan.relocated_diagnostics
+            && plan.spec.compiler_result.is_some()
+            && mode == ActionMode::Reuse;
+        if !physical {
+            return self.execute_once(plan, mode, retained, pool).await;
+        }
+        let result = Arc::clone(&self)
+            .execute_once(plan.clone(), mode, retained.clone(), pool)
+            .await?;
+        if result.0.source != crate::protocol::NativeBuildSource::Hit
+            || (result.0.output.stdout.is_empty() && result.0.output.stderr.is_empty())
+        {
+            return Ok(result);
+        }
+        let mut exact = plan;
+        exact.spec.compiler_result = None;
+        self.execute_once(exact, mode, retained, pool).await
+    }
+
+    async fn execute_once(
+        self: Arc<Self>,
+        plan: CompilerPlan,
+        mode: ActionMode,
+        retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<(NativeBuildResult, crate::build_runtime::ActionKey)> {
         let frontend = self.provenance_directory.as_ref().map(|_| {
             if plan.rust_argument_offset.is_some() {
                 crate::compiler::rust::provenance_roles(&plan.spec)
@@ -1302,6 +1332,7 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_argument_offset: Option<usize>,
     codegen_provenance: bool,
+    relocated_diagnostics: bool,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1815,6 +1846,10 @@ impl CompilerPlan {
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
+        let relocated_diagnostics = source_prefix_maps.as_ref().is_some_and(|maps| {
+            maps.iter()
+                .any(|(_, destination)| destination.starts_with(b"/__sccache/"))
+        });
         let compiler_result = match source_prefix_maps {
             Some(maps) => {
                 let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
@@ -1846,6 +1881,7 @@ impl CompilerPlan {
             coordinates,
             rust_argument_offset,
             codegen_provenance: false,
+            relocated_diagnostics,
         })
     }
 }
