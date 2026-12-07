@@ -4743,12 +4743,13 @@ fn write_kbuild_macros(cwd: &Path) -> Result<()> {
 }
 
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::fmt::Write as _;
+
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
     // A real Kbuild config has tens of thousands of arguments. Keep
     // the selected flag at the end so dropping/truncating the file cannot
     // accidentally satisfy the compiler contract.
-    use std::fmt::Write as _;
     let mut config = String::new();
     for index in 0..19_093 {
         writeln!(&mut config, "--cfg=CONFIG_UNUSED_{index}")?;
