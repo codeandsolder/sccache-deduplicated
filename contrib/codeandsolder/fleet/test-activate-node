@@ -19,11 +19,11 @@ cat > "$tmp/usr-local/libexec/sccache-bin/sccache" <<'MOCK'
 set -eu
 state=/var/lib/mock-systemd
 case "$*" in
-    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 ;;
+    --capabilities) printf '%s\n' node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1 ;;
     '--peer compose-node-config '*)
         [[ "$*" == *' --delegate-compiler-cgroup'* ]]
         printf 'fixture node config\n' ;;
-    '--peer node-storage-plan '*)
+    '--peer node-storage-plan '*|'--peer node-reclaim-worker-mounts '*)
         printf '{"worker_roots":["/var/lib/mock-worker/store","/var/lib/mock-worker/index"]}\n' ;;
     '--peer validate-node-config '*) printf 'submission=true worker=true\n' ;;
     '--peer node-status '*)

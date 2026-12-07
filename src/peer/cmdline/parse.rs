@@ -166,16 +166,19 @@ fn node_commands(
                 .arg(flag_infer_long("traces-from").value_parser(["submission", "worker"]))
                 .arg(flag_infer_long("delegate-compiler-cgroup").action(clap::ArgAction::SetTrue).help("Configure a delegated compiler resource domain with fleet background weights")),
         )
-        .subcommand(
-            ClapCommand::new("node-storage-plan")
-                .about("Inventory the dedicated worker ownership roots, excluding other roles")
+        .subcommands([
+            ("node-storage-plan", "Inventory the dedicated worker ownership roots, excluding other roles"),
+            ("node-reclaim-worker-mounts", "Detach abandoned native FUSE views from an exclusively locked stopped worker store"),
+        ].map(|(name, help)| {
+            ClapCommand::new(name)
+                .about(help)
                 .args(["submission", "worker"].map(|name| {
                     flag_infer_long(name)
                         .value_parser(clap::value_parser!(PathBuf))
                         .required(true)
                 }))
-                .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf))),
-        )
+                .arg(flag_infer_long("scheduler").value_parser(clap::value_parser!(PathBuf)))
+        }))
         .subcommand(
             ClapCommand::new("validate-node-config")
                 .about("Validate node configuration and print enabled capabilities without starting either service")
@@ -427,6 +430,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             name @ ("node"
             | "compose-node-config"
             | "node-storage-plan"
+            | "node-reclaim-worker-mounts"
             | "validate-node-config"
             | "node-status"),
             matches,
@@ -473,7 +477,8 @@ fn parse_node_command(
                 delegate_compiler_cgroup: matches.get_flag("delegate-compiler-cgroup"),
             }
         }
-        "node-storage-plan" => NodeCommand::StoragePlan {
+        "node-storage-plan" | "node-reclaim-worker-mounts" => NodeCommand::StoragePlan {
+            reclaim_stopped_views: name == "node-reclaim-worker-mounts",
             submission: matches
                 .get_one::<PathBuf>("submission")
                 .cloned()

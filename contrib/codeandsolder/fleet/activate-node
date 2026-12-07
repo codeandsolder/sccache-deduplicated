@@ -78,11 +78,16 @@ prepare() {
         fail 'installed release does not match approved SHA'
     local capabilities capability unit
     capabilities=$("$live" --capabilities)
-    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1; do
+    for capability in node-config-v1 node-compiler-cgroup-v1 node-ready-notify-v1 node-storage-plan-v1 node-reclaim-worker-mounts-v1; do
         rg -Fxq "$capability" <<< "$capabilities" || fail "missing capability $capability"
     done
     for unit in "$client" "$worker"; do
         running "$unit" || fail "$unit not running the approved binary"
+    done
+    for unit in sccache-local-root.service sccache-native-root.service sccache-openwrt-root.service sccache-strict-local.service; do
+        if systemctl is-active --quiet "$unit"; then
+            fail "additional submission daemon still running: $unit"
+        fi
     done
     service_user=$(show "$client" User)
     service_group=$(show "$client" Group)
@@ -225,6 +230,14 @@ retire_watchdog() {
 verify_split_stopped() {
     if ! stopped "$client" || ! stopped "$worker"; then fail 'both split services must be stopped by the fleet coordinator'; fi
 }
+reclaim_stopped_views() {
+    # Native store locking proves no worker (managed or otherwise) owns
+    # these views. Only the exact native CAS FUSE source is detached.
+    local -a reclaim=("$live" --peer node-reclaim-worker-mounts --submission "$submission_config" --worker "$worker_config")
+    if [[ -e "$scheduler_config" ]]; then reclaim+=(--scheduler "$scheduler_config"); fi
+    "${reclaim[@]}" > "$stage/stopped-storage-plan.json"
+    cmp "$stage/worker-storage-plan.json" "$stage/stopped-storage-plan.json"
+}
 install_topology() {
     verify_binary
     [[ -f "$stage/retired" && ! -e "$stage/rolled-back" ]] || fail 'retire watchdog before installing topology'
@@ -238,10 +251,7 @@ install_topology() {
     done
     sha256sum --check --status "$stage/originals.sha256"
     if [[ "$worker_owner" != 0:0 ]]; then
-        local -a storage_plan=("$live" --peer node-storage-plan --submission "$submission_config" --worker "$worker_config")
-        if [[ -e "$scheduler_config" ]]; then storage_plan+=(--scheduler "$scheduler_config"); fi
-        "${storage_plan[@]}" > "$stage/stopped-storage-plan.json"
-        cmp "$stage/worker-storage-plan.json" "$stage/stopped-storage-plan.json"
+        reclaim_stopped_views
         storage_verify_tree "$worker_owner" "$worker_owner" "${worker_roots[@]}"
     fi
     printf 'install\n' | record "$stage/install-started"
@@ -276,6 +286,7 @@ rollback_topology() {
         remove_installed "$stage/client.conf" "$client_override"
         remove_installed "$stage/worker.conf" "$worker_override"
         if [[ -e "$stage/ownership-started" ]]; then
+            reclaim_stopped_views
             storage_transfer 0:0 "$worker_owner" "${worker_roots[@]}"
             for root in "${worker_roots[@]}"; do sync -f "$root"; done
         fi

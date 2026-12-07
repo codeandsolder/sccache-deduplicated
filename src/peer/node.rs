@@ -36,10 +36,16 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
             delegate_compiler_cgroup,
         ),
         NodeCommand::StoragePlan {
+            reclaim_stopped_views,
             submission,
             worker,
             scheduler,
-        } => storage_plan(&submission, &worker, scheduler.as_deref()),
+        } => storage_plan(
+            &submission,
+            &worker,
+            scheduler.as_deref(),
+            reclaim_stopped_views,
+        ),
         NodeCommand::Validate { submission, worker } => {
             println!("submission={submission} worker={worker}");
             Ok(0)
@@ -51,7 +57,12 @@ pub(super) unsafe fn run(command: super::cmdline::NodeCommand) -> Result<i32> {
     }
 }
 
-fn storage_plan(submission: &Path, worker: &Path, scheduler: Option<&Path>) -> Result<i32> {
+fn storage_plan(
+    submission: &Path,
+    worker: &Path,
+    scheduler: Option<&Path>,
+    reclaim_stopped_views: bool,
+) -> Result<i32> {
     use sccache::config::{FileConfig, node::WorkerStoragePlan, server, try_read_config_file};
     let client: FileConfig =
         try_read_config_file(submission)?.context("missing submission config")?;
@@ -68,6 +79,11 @@ fn storage_plan(submission: &Path, worker: &Path, scheduler: Option<&Path>) -> R
         .collect::<Vec<_>>();
     let plan =
         WorkerStoragePlan::from_roles(&client, &worker_config, scheduler_config.as_ref(), &paths)?;
+    if reclaim_stopped_views {
+        sccache::build_runtime::NativeStore::detach_stopped_views(
+            &worker_config.native_worker.directory,
+        )?;
+    }
     println!("{}", serde_json::to_string(&plan)?);
     Ok(0)
 }
