@@ -274,6 +274,7 @@ pub fn dispatch(
         Artifact { producer: usize, path: BuildPath },
         Finished(usize, Result<()>),
     }
+    let started = std::time::Instant::now();
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let mut active = 0;
@@ -283,6 +284,10 @@ pub fn dispatch(
                 let Some(index) = graph.take_ready() else {
                     break;
                 };
+                debug!(
+                    "native build dispatch node={index} elapsed_us={}",
+                    started.elapsed().as_micros()
+                );
                 let send = sender.clone();
                 let execute = &execute;
                 thread::Builder::new().spawn_scoped(scope, move || {
@@ -309,12 +314,20 @@ pub fn dispatch(
             let result = match receiver.recv()? {
                 Event::Artifact { producer, path } => {
                     if failure.is_none() {
+                        debug!(
+                            "native build artifact node={producer} elapsed_us={}",
+                            started.elapsed().as_micros()
+                        );
                         graph.artifact_ready(producer, &path)
                     } else {
                         Ok(())
                     }
                 }
                 Event::Finished(index, result) => {
+                    debug!(
+                        "native build complete node={index} elapsed_us={}",
+                        started.elapsed().as_micros()
+                    );
                     active -= 1;
                     result.and_then(|()| graph.complete(index))
                 }

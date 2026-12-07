@@ -36,6 +36,8 @@ use sccache::{
 mod cargo_traffic;
 #[path = "harness/executable.rs"]
 mod executable;
+#[path = "harness/metadata_pipeline.rs"]
+mod metadata_pipeline;
 
 #[path = "harness/namespace.rs"]
 mod namespace;
