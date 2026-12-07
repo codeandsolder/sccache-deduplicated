@@ -96,6 +96,8 @@ impl NativeResultSession {
     }
 
     /// Authorize exact originals before deriving any link-facing view.
+    /// # Errors
+    /// Missing authorization, owner lease failure or invalid projection reply.
     pub fn project_archives(
         &self,
         originals: &[BlobRef],

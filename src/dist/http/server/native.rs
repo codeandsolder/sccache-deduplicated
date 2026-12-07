@@ -732,6 +732,7 @@ fn serve_peer_content(
     open: impl FnOnce(BlobRef) -> Result<Option<crate::dist::WorkerBlobSource>>,
     original: bool,
 ) -> Result<Response> {
+    use crate::dist::WorkerBlobSource;
     use sccache_cluster_identity::Role;
     let recipient = match request.role() {
         Role::Scheduler => BlobRecipient::Scheduler,
@@ -746,7 +747,6 @@ fn serve_peer_content(
     if !permitted {
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
-    use crate::dist::WorkerBlobSource;
     match open(blob)? {
         Some(WorkerBlobSource::Physical(file, encoding)) if original => {
             use std::io::{Seek, SeekFrom};
@@ -1299,7 +1299,8 @@ pub(super) fn owner_projection_response(
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = (|| {
-        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+        let body_limit =
+            limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
         let operation = metadata(request, body_limit)?;
         ensure!(
             matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),
