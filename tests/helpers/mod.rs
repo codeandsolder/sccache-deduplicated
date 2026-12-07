@@ -2,7 +2,7 @@ use crate::harness;
 use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
 use fs_err as fs;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use log::trace;
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -30,7 +30,7 @@ static LOGGER: LazyLock<Result<(), Infallible>> = LazyLock::new(|| {
             writeln!(
                 f,
                 "{} [{}] - {}",
-                Zoned::now().strftime("%Y-%m-%dT%H:%M:%S%.3f"),
+                ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.3f"),
                 record.level(),
                 record.args()
             )
