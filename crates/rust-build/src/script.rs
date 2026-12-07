@@ -4,9 +4,8 @@ use crate::TargetKind;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    io::{BufRead, BufReader, Read},
+    path::PathBuf,
 };
 
 #[derive(Debug, Clone)]
@@ -41,11 +40,8 @@ impl ScriptOutput {
     ///
     /// # Errors
     /// Unreadable output or malformed directives.
-    pub fn read(path: &Path) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("open build script output {}", path.display()))?;
-        Self::parse_reader(BufReader::new(file))
-            .with_context(|| format!("read build script output {}", path.display()))
+    pub fn read(reader: impl Read) -> Result<Self> {
+        Self::parse_reader(BufReader::new(reader))
     }
 
     /// Parse ordered build-script directives and dependency metadata.

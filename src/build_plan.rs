@@ -8,7 +8,10 @@ use std::{
     fs,
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
-    os::unix::ffi::OsStrExt as _,
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, OpenOptionsExt as _},
+    },
     path::Path,
     process::{Command, Stdio},
     sync::mpsc,
@@ -16,7 +19,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use sccache_build::{BuildGraph, PlanAction, PlanCommand, PlanNode};
+use sccache_build::{
+    BuildGraph, PlanAction, PlanCommand, PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
+};
 
 use crate::commands::{CompileInvocation, CompileSession};
 
@@ -100,16 +105,102 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn execute_node(
-    session: &CompileSession<'_>,
-    node: &PlanNode,
-    action: &PlanAction,
-) -> Result<()> {
-    node.validate_action(action)?;
+fn local_command(command: &PlanCommand, inherit_stdin: bool) -> Command {
+    let invocation = invocation(command);
+    let mut process = Command::new(invocation.exe);
+    process
+        .args(invocation.cmdline)
+        .current_dir(invocation.cwd)
+        .env_clear()
+        .envs(invocation.env_vars)
+        .stdin(if inherit_stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    process
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    (left.dev(), left.ino(), left.file_type()) == (right.dev(), right.ino(), right.file_type())
+}
+
+// Bind captured diagnostics to the actual streams opened by the executor,
+// not to arbitrary files subsequently installed at their names.
+fn verify_output(path: &Path, file: &fs::File) -> Result<()> {
+    ensure!(
+        same_file(&fs::symlink_metadata(path)?, &file.metadata()?),
+        "build script replaced its declared output {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn capture_stream(path: &Path) -> Result<(fs::File, fs::File)> {
+    let write = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create build script stream {}", path.display()))?;
+    // Independent read position; the child receives a write-only stdout/stderr,
+    // with the same access semantics as ordinary process redirection.
+    let read = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(
+        same_file(&write.metadata()?, &read.metadata()?),
+        "build script stream changed during initialization"
+    );
+    Ok((write, read))
+}
+
+/// Initialize a fresh script-owned tree and streams, never silently reuse or
+/// truncate previous outputs. The process remains in the managed local lease.
+fn execute_script(
+    command: &PlanCommand,
+    outputs: &ScriptOutputs,
+    run: impl FnOnce(Command) -> Result<std::process::ExitStatus>,
+) -> Result<ScriptCompletion> {
+    let tree = outputs.tree.as_path();
+    fs::create_dir(tree)
+        .with_context(|| format!("create fresh build script tree {}", tree.display()))?;
+    let (stdout_write, mut stdout) = capture_stream(outputs.stdout.as_path())?;
+    let (stderr_write, mut stderr) = capture_stream(outputs.stderr.as_path())?;
+    let mut process = local_command(command, false);
+    process.stdout(stdout_write).stderr(stderr_write);
+    let status = run(process)?;
+    if !status.success() {
+        // Read the original captures, not possibly replaced pathnames.
+        let mut diagnostics = io::stderr().lock();
+        for file in [&mut stdout, &mut stderr] {
+            io::copy(file, &mut diagnostics)?;
+        }
+        anyhow::bail!("build script exited with {status}");
+    }
+    // A script may atomically replace its own generated directory. The
+    // final root must be a real directory, not an alias to another tree.
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(tree)
+        .context("open completed build script tree")?;
+    verify_output(tree, &directory)?;
+    verify_output(outputs.stdout.as_path(), &stdout)?;
+    verify_output(outputs.stderr.as_path(), &stderr)?;
+    Ok(ScriptCompletion {
+        tree: directory,
+        stdout,
+        stderr,
+    })
+}
+
+pub fn execute_node(session: &CompileSession<'_>, node: &PlanNode) -> Result<PlanCompletion> {
+    node.validate()?;
     for directory in &node.directories {
         fs::create_dir_all(directory.as_path())?;
     }
-    match action {
+    match &node.action {
         PlanAction::Noop => {}
         PlanAction::Compile { command } => {
             let mut invocation = invocation(command);
@@ -140,37 +231,14 @@ pub fn execute_node(
         }
         PlanAction::Process {
             command,
-            stdout,
-            stderr,
             inherit_stdin,
         } => {
-            let invocation = invocation(command);
-            let mut process = Command::new(invocation.exe);
-            process
-                .args(invocation.cmdline)
-                .current_dir(invocation.cwd)
-                .env_clear()
-                .envs(invocation.env_vars)
-                .stdin(if *inherit_stdin {
-                    Stdio::inherit()
-                } else {
-                    Stdio::null()
-                });
-            if let Some(output) = stdout {
-                process.stdout(fs::File::create(output.as_path())?);
-            }
-            if let Some(output) = stderr {
-                process.stderr(fs::File::create(output.as_path())?);
-            }
-            let status = session.execute_process(process)?;
-            if !status.success() {
-                let mut diagnostics = io::stderr().lock();
-                for path in [stdout, stderr].into_iter().flatten() {
-                    let mut file = fs::File::open(path.as_path())?;
-                    io::copy(&mut file, &mut diagnostics)?;
-                }
-                anyhow::bail!("process exited with {status}");
-            }
+            let status = session.execute_process(local_command(command, *inherit_stdin))?;
+            ensure!(status.success(), "process exited with {status}");
+        }
+        PlanAction::BuildScript { command, outputs } => {
+            return execute_script(command, outputs, |process| session.execute_process(process))
+                .map(PlanCompletion::BuildScript);
         }
         PlanAction::Publish { artifacts } => {
             for artifact in artifacts {
@@ -185,7 +253,7 @@ pub fn execute_node(
             output.as_path().display()
         );
     }
-    Ok(())
+    Ok(PlanCompletion::Finished)
 }
 
 /// Dispatch the ready frontier with a bound on outstanding requests, not a
@@ -248,6 +316,107 @@ mod tests {
         Barrier, Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    fn script_fixture(root: &Path, body: &str) -> Result<(PlanCommand, ScriptOutputs)> {
+        let path = |name| {
+            sccache_build::BuildPath::new(root.join(name).into_os_string().into_encoded_bytes())
+        };
+        let outputs = ScriptOutputs {
+            tree: path("out")?,
+            stdout: path("stdout")?,
+            stderr: path("stderr")?,
+        };
+        let command = PlanCommand {
+            executable: sccache_build::BuildPath::new(b"/bin/sh".to_vec())?,
+            cwd: sccache_build::BuildPath::new(root.as_os_str().as_encoded_bytes().to_vec())?,
+            arguments: vec![b"-c".to_vec(), body.as_bytes().to_vec()],
+            inherit_environment: false,
+            environment: vec![sccache_build::EnvironmentChange {
+                name: b"OUT_DIR".to_vec(),
+                value: Some(outputs.tree.as_bytes().to_vec()),
+            }],
+        };
+        Ok((command, outputs))
+    }
+
+    #[test]
+    fn capture_stream_reads_original_bytes_with_independent_position() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("stdout");
+        let (mut writer, mut reader) = capture_stream(&path)?;
+        writer.write_all(b"original")?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        assert_eq!(bytes, b"original");
+        fs::rename(&path, root.path().join("old"))?;
+        fs::write(&path, b"forged")?;
+        assert!(verify_output(&path, &reader).is_err());
+        writer.write_all(b" suffix")?;
+        bytes.clear();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        assert_eq!(bytes, b" suffix");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_owns_fresh_generated_tree_and_captures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (command, outputs) = script_fixture(
+            root.path(),
+            "test -d \"$OUT_DIR\" && printf data > \"$OUT_DIR/generated\" && printf 'cargo::rustc-env=X=1\n' && printf diagnostic >&2",
+        )?;
+        let mut completed =
+            execute_script(&command, &outputs, |mut process| Ok(process.status()?))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut completed.stdout, &mut bytes)?;
+        assert_eq!(bytes, b"cargo::rustc-env=X=1\n");
+        assert!(completed.tree.metadata()?.is_dir());
+        assert_eq!(fs::read(outputs.tree.as_path().join("generated"))?, b"data");
+        assert_eq!(
+            fs::read(outputs.stdout.as_path())?,
+            b"cargo::rustc-env=X=1\n"
+        );
+        assert_eq!(fs::read(outputs.stderr.as_path())?, b"diagnostic");
+        let ran = AtomicBool::new(false);
+        assert!(
+            execute_script(&command, &outputs, |_| {
+                ran.store(true, Ordering::Relaxed);
+                anyhow::bail!("unexpected execution")
+            })
+            .is_err()
+        );
+        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(fs::read(outputs.tree.as_path().join("generated"))?, b"data");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_can_atomically_replace_generated_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (command, outputs) = script_fixture(
+            root.path(),
+            "mkdir next; printf fresh > next/data; rmdir \"$OUT_DIR\"; mv next \"$OUT_DIR\"",
+        )?;
+        execute_script(&command, &outputs, |mut process| Ok(process.status()?))?;
+        assert_eq!(fs::read(outputs.tree.as_path().join("data"))?, b"fresh");
+        Ok(())
+    }
+
+    #[test]
+    fn build_script_rejects_missing_tree_and_replaced_capture_streams() -> Result<()> {
+        for body in [
+            "mv stdout old; printf forged > stdout",
+            "mv stderr old; ln -s old stderr",
+            "rmdir \"$OUT_DIR\"",
+            "mv \"$OUT_DIR\" old; ln -s old \"$OUT_DIR\"",
+        ] {
+            let root = tempfile::tempdir()?;
+            let (command, outputs) = script_fixture(root.path(), body)?;
+            let result = execute_script(&command, &outputs, |mut process| Ok(process.status()?));
+            assert!(result.is_err(), "accepted replaced output: {body}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn independent_nodes_run_concurrently_and_join_observes_completion() -> Result<()> {

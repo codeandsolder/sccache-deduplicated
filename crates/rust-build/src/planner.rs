@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
     ArtifactPublication, BuildGraph, BuildPath, EnvironmentChange, PlanAction, PlanCommand,
-    PlanNode,
+    PlanCompletion, PlanNode, ScriptOutputs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1088,7 +1088,11 @@ impl<'a> Planner<'a> {
             out: directory.join("out"),
             result: OnceLock::new(),
         };
-        let outputs = vec![state.stdout.clone(), state.stderr.clone()];
+        let outputs = vec![
+            state.out.clone(),
+            state.stdout.clone(),
+            state.stderr.clone(),
+        ];
         ensure!(
             self.script_states.insert(unit, state).is_none(),
             "duplicate script action for unit {unit}"
@@ -1656,8 +1660,6 @@ impl<'a> Planner<'a> {
                 args,
                 env,
             )?,
-            stdout: None,
-            stderr: None,
             inherit_stdin: false,
         })
     }
@@ -1839,11 +1841,13 @@ impl<'a> Planner<'a> {
             .outputs
             .first()
             .context("build script has no executable")?;
-        Ok(PlanAction::Process {
+        Ok(PlanAction::BuildScript {
             command: command(executable, &manifest.root, vec![], env)?,
-            stdout: Some(path(stdout)?),
-            stderr: Some(path(stderr)?),
-            inherit_stdin: false,
+            outputs: ScriptOutputs {
+                tree: path(out)?,
+                stdout: path(stdout)?,
+                stderr: path(stderr)?,
+            },
         })
     }
 
@@ -1884,8 +1888,6 @@ impl<'a> Planner<'a> {
             };
         Ok(PlanAction::Process {
             command: command(&executable, cwd, arguments, env)?,
-            stdout: None,
-            stderr: None,
             inherit_stdin: self.options.mode == Mode::Run,
         })
     }
@@ -1933,9 +1935,6 @@ impl<'a> Planner<'a> {
         {
             directories.push(path(&self.intermediate.join("test-tmp"))?);
         }
-        if let Action::Script { unit, .. } = node.action {
-            directories.push(path(&self.script_state(unit)?.out)?);
-        }
         Ok(PlanNode {
             label: node.label.clone(),
             dependencies: node.deps.iter().copied().collect(),
@@ -1954,26 +1953,34 @@ impl<'a> Planner<'a> {
     ///
     /// # Errors
     /// Invalid action ID or unreadable or malformed build-script output.
-    pub fn complete(&self, index: usize) -> Result<()> {
+    pub fn complete(&self, index: usize, completion: PlanCompletion) -> Result<()> {
         let node = self.nodes.get(index).context("unknown build action")?;
-        if let Action::Script { unit, .. } = node.action {
-            let ScriptState { stdout, result, .. } = self.script_state(unit)?;
-            ensure!(
-                result.get().is_none(),
-                "build script completed twice: {}",
-                node.label
-            );
-            let output = ScriptOutput::read(stdout)?;
-            result
-                .set(Box::new(output))
-                .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
-            for warning in &result
-                .get()
-                .context("missing completed build script result")?
-                .warnings
-            {
-                eprintln!("warning: {}: {warning}", node.label);
+        match (&node.action, completion) {
+            (Action::Script { unit, .. }, PlanCompletion::BuildScript(completed)) => {
+                let result = &self.script_state(*unit)?.result;
+                ensure!(
+                    result.get().is_none(),
+                    "build script completed twice: {}",
+                    node.label
+                );
+                let output = ScriptOutput::read(completed.stdout)
+                    .with_context(|| format!("parse completed {}", node.label))?;
+                result
+                    .set(Box::new(output))
+                    .map_err(|_| anyhow::anyhow!("build script completed twice: {}", node.label))?;
+                for warning in &result
+                    .get()
+                    .context("missing completed build script result")?
+                    .warnings
+                {
+                    eprintln!("warning: {}: {warning}", node.label);
+                }
             }
+            (Action::Script { .. }, PlanCompletion::Finished)
+            | (_, PlanCompletion::BuildScript(_)) => {
+                bail!("completion does not match {}", node.label)
+            }
+            (_, PlanCompletion::Finished) => {}
         }
         Ok(())
     }
@@ -2192,7 +2199,7 @@ crate-type = ["rlib", "staticlib"]
                     .any(|name| name == b"sccache_tag.")
             );
         }
-        prepared.validate_action(&prepared.action)?;
+        prepared.validate()?;
         readiness.complete(publication)?;
         assert!(readiness.is_complete());
         Ok(())
@@ -2330,17 +2337,32 @@ default-run = "shared"
         let Action::Script { unit, .. } = &planner.nodes[index].action else {
             bail!("not a script action");
         };
-        let stdout = &planner.script_state(*unit)?.stdout;
+        let state = planner.script_state(*unit)?;
+        let stdout = &state.stdout;
+        fs::create_dir_all(&state.out)?;
+        fs::write(&state.stderr, b"")?;
+        let completion = || -> Result<PlanCompletion> {
+            Ok(PlanCompletion::BuildScript(
+                sccache_build::ScriptCompletion {
+                    tree: fs::File::open(&state.out)?,
+                    stdout: fs::File::open(stdout)?,
+                    stderr: fs::File::open(&state.stderr)?,
+                },
+            ))
+        };
         assert!(planner.script_result(*unit).is_err());
         fs::write(stdout, b"cargo::error=broken\n")?;
-        assert!(planner.complete(index).is_err());
+        assert!(planner.complete(index, PlanCompletion::Finished).is_err());
+        assert!(planner.complete(index, completion()?).is_err());
         assert!(planner.script_result(*unit).is_err());
         fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\ncargo::rustc-link-search=native=/a\ncargo::rustc-link-search=native=/b\n")?;
-        planner.complete(index)?;
+        let completed = completion()?;
+        let duplicate = completion()?;
+        fs::remove_file(stdout)?;
+        planner.complete(index, completed)?;
         let output = planner.script_result(*unit)?.context("missing result")?;
         assert_eq!(output.env["TEST_VALUE"], "123");
-        fs::remove_file(stdout)?;
-        assert!(planner.complete(index).is_err());
+        assert!(planner.complete(index, duplicate).is_err());
         assert!(std::ptr::eq(
             std::ptr::from_ref(output),
             std::ptr::from_ref(
@@ -2408,6 +2430,7 @@ default-run = "shared"
                 fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
             }
             let prepared = planner.prepare(index)?;
+            prepared.validate()?;
             if let PlanAction::Compile { command } = &prepared.action {
                 assert_script_consumer(planner, index, command)?;
                 assert!(
@@ -2433,7 +2456,7 @@ default-run = "shared"
             if matches!(node.action, Action::Script { .. }) {
                 assert_script_completion(planner, index)?;
             } else {
-                planner.complete(index)?;
+                planner.complete(index, PlanCompletion::Finished)?;
             }
             seen.insert(index);
             ready.complete(index)?;
