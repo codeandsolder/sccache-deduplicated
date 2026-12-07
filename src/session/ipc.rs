@@ -117,6 +117,25 @@ impl IpcSession {
             })
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) async fn run_declared_action(
+        &self,
+        submission: crate::dist::native::broker::ActionSubmission,
+    ) -> Result<crate::dist::native::NativeBuildResult> {
+        let policy = self
+            .handshake
+            .native
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("native scheduler configuration required"))?;
+        crate::dist::native::broker::run_action(
+            self.conn(),
+            self.handshake.transfer_chunk_bytes,
+            policy,
+            submission,
+        )
+        .await
+    }
+
     pub(crate) fn into_session(self) -> Arc<CompilationSession> {
         CompilationSession::new(
             self.handshake.scheduler_endpoint,

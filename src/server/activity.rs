@@ -291,6 +291,7 @@ impl StageEvidence {
             NativeStage::Codegen => "codegen",
             NativeStage::LinkPlan => "link_plan",
             NativeStage::Link => "link",
+            NativeStage::Command => "command",
         };
         let mode = match report.mode {
             ActionMode::Reuse => "reuse",
@@ -1106,7 +1107,7 @@ pub(super) fn outcome(outcome: TraceOutcome) {
     });
 }
 
-pub(super) fn finished(result: &CompileFinished) {
+pub(crate) fn finished(result: &CompileFinished) {
     let _ = CURRENT.try_with(|current| {
         if let Some(activity) = current {
             activity.finished(result);
