@@ -4729,6 +4729,9 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
         ],
         "object-link",
     )?;
+    // Only the archive member contains IR; the main object must not mask
+    // missing archive-member discovery.
+    fixture.run(gcc, &["-O2", "-c", "main.c", "-o", "native-main.o"], None)?;
     for (mode, archive, executable) in [
         ("rcs", "libvalue.a", "archive-link"),
         ("rcsT", "libthin.a", "thin-link"),
@@ -4742,7 +4745,7 @@ fn native_gcc_lto_subprocess_closure(fixture: &DirectCompilerFixture<'_>) -> Res
             "create GCC LTO archive"
         );
         link_and_replay(
-            &["-fuse-ld=bfd", "main.o", archive, "-o", executable],
+            &["-fuse-ld=bfd", "native-main.o", archive, "-o", executable],
             executable,
         )?;
     }

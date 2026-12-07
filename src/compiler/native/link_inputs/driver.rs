@@ -247,7 +247,6 @@ fn dry_assignment<'a>(dry_run: &'a [u8], name: &[u8]) -> Option<&'a OsStr> {
     dry_run
         .split(|byte| *byte == b'\n')
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(b"="))
-        .filter(|value| !value.is_empty())
         .map(OsStr::from_bytes)
 }
 
@@ -281,8 +280,12 @@ impl GccLtoPlan {
             return None;
         }
         Some(Self {
-            driver: dry_assignment(dry_run, b"COLLECT_GCC")?.to_owned(),
-            wrapper: dry_assignment(dry_run, b"COLLECT_LTO_WRAPPER")?.to_owned(),
+            driver: dry_assignment(dry_run, b"COLLECT_GCC")
+                .filter(|value| !value.is_empty())?
+                .to_owned(),
+            wrapper: dry_assignment(dry_run, b"COLLECT_LTO_WRAPPER")
+                .filter(|value| !value.is_empty())?
+                .to_owned(),
             search_arguments: driver_search_arguments(driver_arguments),
             collect_environment: collect_environment(dry_run),
         })
