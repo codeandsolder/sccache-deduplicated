@@ -8,6 +8,11 @@ on:
         required: true
         default: main
         type: string
+      resume_run:
+        description: Reuse the successful build artifacts from this exact-source release run
+        required: false
+        type: string
+        default: ""
       qualification_only:
         description: Build and execute the exact release tests without publishing or promoting the bundle
         required: false
@@ -25,6 +30,7 @@ jobs:
     outputs:
       ready: ${{ steps.gates.outputs.ready }}
       sha: ${{ steps.gates.outputs.sha }}
+      artifact_run: ${{ steps.artifacts.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,31 +45,63 @@ jobs:
         run: |
           contrib/codeandsolder/release-promotion gates ${{ inputs.qualification_only && '--qualification-only' || '' }}
 
+      - name: Validate reusable exact-source build artifacts
+        id: artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN: ${{ inputs.resume_run }}
+          SOURCE_SHA: ${{ steps.gates.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RESUME_RUN" ]]; then
+            echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          [[ "$RESUME_RUN" =~ ^[0-9]+$ ]]
+          workflow="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/publish-ci-client.yml" --jq .id)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --argjson workflow "$workflow" \
+              '.workflow_id == $workflow and .head_repository.full_name == $repo and .event == "workflow_dispatch" and .status == "completed"' >/dev/null
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/jobs?per_page=100")"
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN/artifacts?per_page=100")"
+          for job in required-gates test-build build dashboard-native dashboard-assets; do
+            jq -e --arg job "$job" '[.jobs[]|select(.name == $job and .conclusion == "success")]|length == 1' <<<"$jobs" >/dev/null
+          done
+          for name in release-tests portable-sccache dashboard-native dashboard-assets; do
+            jq -e --arg name "$name-$SOURCE_SHA" '[.artifacts[]|select(.name == $name and (.expired|not) and .size_in_bytes > 0 and (.digest|test("^sha256:[0-9a-f]{64}$")))]|length == 1' <<<"$assets" >/dev/null
+          done
+          echo "run=$RESUME_RUN" >> "$GITHUB_OUTPUT"
+
   release-tests:
     name: Full release integration tests
     needs: [required-gates, test-build]
-    if: needs.required-gates.outputs.ready == 'true' && needs.test-build.result == 'success'
+    if: ${{ !cancelled() && needs.required-gates.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: release-core
       ref: ${{ needs.required-gates.outputs.sha }}
+      artifact_run: ${{ needs.required-gates.outputs.artifact_run }}
 
   release-final-tests:
     name: Dashboard and final executable smoke
     needs: [required-gates, test-build, package]
-    if: needs.required-gates.outputs.ready == 'true'
+    if: ${{ !cancelled() && needs.required-gates.result == 'success' && needs.package.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/linux-tests.yml
     with:
       tier: release-final
       ref: ${{ needs.required-gates.outputs.sha }}
+      artifact_run: ${{ needs.required-gates.outputs.artifact_run }}
 
   test-build:
     needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true'
+    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -155,7 +193,7 @@ jobs:
 
   build:
     needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true'
+    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -269,7 +307,7 @@ jobs:
 
   dashboard-native:
     needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true'
+    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -357,7 +395,7 @@ jobs:
 
   dashboard-assets:
     needs: required-gates
-    if: needs.required-gates.outputs.ready == 'true'
+    if: needs.required-gates.outputs.ready == 'true' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -445,6 +483,7 @@ jobs:
 
   package:
     needs: [required-gates, build, dashboard-native, dashboard-assets]
+    if: ${{ !cancelled() && needs.required-gates.result == 'success' && (inputs.resume_run != '' || (needs.build.result == 'success' && needs.dashboard-native.result == 'success' && needs.dashboard-assets.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -462,14 +501,20 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: portable-sccache-${{ needs.required-gates.outputs.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.required-gates.outputs.artifact_run }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dashboard-native-${{ needs.required-gates.outputs.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.required-gates.outputs.artifact_run }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dashboard-assets-${{ needs.required-gates.outputs.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.required-gates.outputs.artifact_run }}
           path: ${{ runner.temp }}/dashboard/pkg
       - name: Assemble matching release bundle
         shell: bash
@@ -480,8 +525,9 @@ jobs:
           chmod 0755 dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
           sha256sum --strict -c dist/SHA256SUMS
           mkdir -p "$RUNNER_TEMP/native-release-home"
+          install -m 0755 dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$RUNNER_TEMP/native-release-home/sccache"
           env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
-            dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$RUNNER_TEMP/dashboard/pkg" \
+            "$RUNNER_TEMP/native-release-home/sccache" "$RUNNER_TEMP/dashboard/pkg" \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
       - name: Reject unsupported fleet native shared library ABIs
         shell: bash
