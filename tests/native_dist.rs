@@ -4953,6 +4953,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
         fs::create_dir_all(directory)?;
     }
     fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    fs::copy(fixture.cwd.join("rustc_cfg"), cwd.join("rustc_cfg"))?;
     let linker = format!(
         "-Clinker={}",
         fixture.root.join("linker-launchers/cc").display()
@@ -4976,6 +4977,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
             "--out-dir=../codegen",
             "--emit=dep-info=../artifacts/macros.d",
             "--emit=link=../artifacts/libmacros.so",
+            "@rustc_cfg",
             "macros.rs",
         ],
         &["../artifacts/macros.d", "../artifacts/libmacros.so"],
