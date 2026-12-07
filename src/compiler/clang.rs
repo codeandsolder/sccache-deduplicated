@@ -257,8 +257,8 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
         TooHard
     ),
     flag!("-fmodules-reduced-bmi", PassThroughFlag),
-    flag!("-fmodules-validate-system-headers", PassThroughFlag),
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
+    flag!("-fmodules-validate-system-headers", PassThroughFlag),
     take_arg!(
         "-fms-secure-hotpatch-functions-file",
         PathBuf,
