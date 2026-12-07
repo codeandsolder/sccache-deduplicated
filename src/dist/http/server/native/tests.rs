@@ -158,7 +158,7 @@ type Observations = Mutex<Vec<(ServerId, JobId, Observation)>>;
 
 struct TestOwnerTransport {
     worker: ServerId,
-    leases: crate::build_runtime::OwnerLeases,
+    leases: Arc<crate::build_runtime::OwnerLeases>,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     scheduler: Arc<TlsCredentials>,
     pause_owner: Arc<OwnerPause>,
@@ -176,6 +176,34 @@ impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
         Box::pin(async move {
             use crate::build_runtime::wire::OwnerLeaseRequest;
             ensure!(worker == self.worker, "unknown test worker");
+            if matches!(
+                request,
+                crate::build_runtime::wire::OwnerLeaseRequest::ProjectArchives { .. }
+            ) {
+                let routes = self
+                    .route
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("missing worker route")?;
+                let transport = sccache_cluster_identity::ClusterHttpClient::new(
+                    &self.scheduler,
+                    worker,
+                    Role::Worker,
+                    routes.primary,
+                )?;
+                let response = transport
+                    .request(
+                        http::Method::POST,
+                        crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
+                    )?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().serialize(&request)?)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                return crate::dist::native::decode_response_async(response, 1024 * 1024).await;
+            }
             let acquisition = match &request {
                 OwnerLeaseRequest::Acquire { group, .. } => Some(*group),
                 _ => None,
@@ -363,6 +391,7 @@ struct FixtureWorkerState {
     id: ServerId,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     store: NativeStore,
+    leases: Arc<crate::build_runtime::OwnerLeases>,
     ingress: Arc<crate::build_runtime::TreeIngress>,
     authorizer: Arc<super::super::JWTJobAuthorizer>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
@@ -372,6 +401,8 @@ struct FixtureWorkerState {
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
     let worker_store = state.store.clone();
+    let leases = Arc::clone(&state.leases);
+    let projection_leases = Arc::clone(&state.leases);
     let authorizer = Arc::clone(&state.authorizer);
     let control = Arc::clone(&state.ingress);
     let lease = Arc::clone(&state.ingress);
@@ -386,13 +417,31 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     |()| Some(40),
                     move |(): &(), request| {
                         serve_peer_blob(request, &*authorizer, None, |blob| {
-                            Ok(worker_store.open_available_physical(blob)?.map(
-                                |(file, encoding)| {
-                                    crate::dist::WorkerBlobSource::Physical(file, encoding)
-                                },
-                            ))
+                            if let Some((file, encoding)) =
+                                worker_store.open_available_physical(blob)?
+                            {
+                                return Ok(Some(crate::dist::WorkerBlobSource::Physical(
+                                    file, encoding,
+                                )));
+                            }
+                            Ok(leases.open_projected(blob)?.map(|reader| {
+                                crate::dist::WorkerBlobSource::Logical(Box::new(reader))
+                            }))
                         })
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    },
+                ),
+            )
+            .route(
+                crate::dist::http::paths::WORKER_ARCHIVE_PROJECTION,
+                super::super::cluster_http::route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |()| Some(1024 * 1024),
+                    move |(): &(), request| {
+                        owner_projection_response(request, 1024 * 1024, |operation| {
+                            projection_leases.handle(operation)
+                        })
                     },
                 ),
             )
@@ -447,16 +496,17 @@ fn fixture_worker_state(
         },
     )?);
     let pause_owner = Arc::<OwnerPause>::default();
+    let leases = Arc::new(crate::build_runtime::OwnerLeases::new(
+        worker_store.clone(),
+        Duration::from_secs(60),
+        1024 * 1024,
+    )?);
     let transport = Arc::new(TestOwnerTransport {
         worker,
         route: Arc::clone(&worker_route),
         scheduler: Arc::clone(credential),
         pause_owner: Arc::clone(&pause_owner),
-        leases: crate::build_runtime::OwnerLeases::new(
-            worker_store.clone(),
-            Duration::from_secs(60),
-            1024 * 1024,
-        )?,
+        leases: Arc::clone(&leases),
     });
     let results = crate::build_runtime::OwnerResults::new(
         crate::build_runtime::ResultCatalog::open(
@@ -477,6 +527,7 @@ fn fixture_worker_state(
             id: worker,
             route: worker_route,
             store: worker_store,
+            leases,
             ingress,
             authorizer,
             reject_schedule: Arc::default(),
@@ -1147,6 +1198,86 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
         fixture.verify_delivery_metrics(ticket);
         fixture.verify_hit(ticket, &spec, &output)
+    })
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[test]
+fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Result<()> {
+    use crate::build_runtime::{OwnerProjection, archive::ArchiveProjection};
+    let bytes = crate::compiler::projection_archive_fixture()?;
+    let original = BlobRef {
+        id: ContentId::of(&bytes),
+        size: bytes.len() as u64,
+    };
+    let recipe =
+        ArchiveProjection::derive(original, &bytes)?.context("missing fixture projection")?;
+    let projected = recipe.projected();
+    let mut expected = Vec::new();
+    recipe.materialize(original, &mut Cursor::new(&bytes), &mut expected)?;
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client: client.clone(),
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, _) = fixture.admit()?;
+        let manifest = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: original,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, manifest.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &manifest, &[(original, &bytes)])?;
+        fixture.worker_client.commit(ticket, Duration::ZERO, None)?;
+        let group = client.open_retention()?;
+        client.retain_result(group, ticket, manifest.id()?)?;
+        client.close(ticket)?;
+        assert!(client.download_retained(group, projected).is_err());
+        assert!(
+            client
+                .project_retained_archives(
+                    group,
+                    &[BlobRef {
+                        size: original.size + 1,
+                        ..original
+                    }]
+                )
+                .is_err()
+        );
+        let reply = client.project_retained_archives(group, &[original, original])?;
+        assert_eq!(reply, vec![OwnerProjection::Projected(projected); 2]);
+        assert_eq!(
+            client.project_retained_archives(group, &[original])?,
+            vec![OwnerProjection::Projected(projected)]
+        );
+        assert!(
+            endpoint
+                .worker_store
+                .open_available_physical(projected)?
+                .is_none()
+        );
+        let mut received = Vec::new();
+        client
+            .download_retained(group, projected)?
+            .read_to_end(&mut received)?;
+        assert_eq!(received, expected);
+        endpoint.assert_metadata_only()?;
+        client.close_retention(group)?;
+        assert!(client.download_retained(group, projected).is_err());
+        Ok(())
     })
 }
 

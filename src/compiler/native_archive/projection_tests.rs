@@ -105,6 +105,15 @@ fn verify_link(
     Ok(())
 }
 
+#[cfg(feature = "dist-server")]
+pub(crate) fn projection_archive_fixture() -> Result<Vec<u8>> {
+    let rustc = which::which("rustc")?;
+    let temp = tempfile::tempdir()?;
+    std::fs::create_dir(temp.path().join("deps"))?;
+    let (bytes, _, _) = build_dependency(&rustc, temp.path(), "HTTP projection fixture", true, 42)?;
+    Ok(bytes)
+}
+
 #[test]
 fn native_rust_archive_projection_preserves_real_link_outputs() -> Result<()> {
     let rustc = std::env::var_os("RUSTC")

@@ -514,6 +514,7 @@ where
     let retention_sessions = Arc::clone(&commits.sessions);
     let recompute_sessions = Arc::clone(&commits.sessions);
     let package_sessions = Arc::clone(&commits.sessions);
+    let projection_sessions = Arc::clone(&commits.sessions);
     let router = Router::new()
         .route(
             "/api/v5/native/client/admit",
@@ -542,6 +543,20 @@ where
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
                     retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_projection",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                move |_: Arc<F>, request| {
+                    retain_projection_response(
+                        request,
+                        Arc::clone(&projection_sessions),
+                        metadata_limit,
+                    )
                 },
             ),
         )
@@ -1241,6 +1256,58 @@ async fn retain_package_response(
     }
     .await;
     native_response("retain_package", result)
+}
+
+async fn retain_projection_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_SOURCE_BATCH * 40);
+        let data = request
+            .read_bounded(body_limit)
+            .await
+            .context("archive projection body")?;
+        let (group, originals): (crate::build_runtime::wire::Ticket, Vec<BlobRef>) =
+            decode_metadata(&data, body_limit)?;
+        encode(
+            &sessions
+                .project_retained_archives(group, owner, &originals)
+                .await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("retain_projection", result)
+}
+
+/// Derivation runs in the bulk lane, separately from owner control traffic.
+pub(super) fn owner_projection_response(
+    request: &Request,
+    limit: usize,
+    handle: impl FnOnce(
+        crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<crate::build_runtime::wire::OwnerLeaseReply>,
+) -> Response {
+    use crate::build_runtime::wire::OwnerLeaseRequest;
+    if request.role() != Role::Scheduler {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = (|| {
+        let body_limit = limit.min(64 + crate::build_runtime::wire::MAX_ARCHIVE_PROJECTION_BATCH * 40);
+        let operation = metadata(request, body_limit)?;
+        ensure!(
+            matches!(operation, OwnerLeaseRequest::ProjectArchives { .. }),
+            "expected archive projection"
+        );
+        encode(&handle(operation)?, limit)
+    })();
+    native_response("owner_projection", result)
 }
 
 async fn reserve_recompute_response(

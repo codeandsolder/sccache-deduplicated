@@ -730,6 +730,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logical_reader_windows_preserve_content_and_release_failed_read_credits() -> Result<()>
+    {
+        let codec = CasCodec::new(&config(3, 2)).await?;
+        let mut plain = vec![0; 2 * CHUNK + 17];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut plain[..CHUNK]);
+        let (mut wire, header) = BlobWireEncoder::new(plain.len() as u64)?;
+        let mut physical = tempfile::tempfile()?;
+        physical.write_all(&header)?;
+        let mut reader = std::io::Cursor::new(plain.clone());
+        while wire.next_frame_size() != 0 {
+            let (mut window, next) = codec
+                .read_reader_window(&mut wire, reader, (), None)
+                .await?;
+            reader = next;
+            while let Some((frame, _)) = window.next_frame().await? {
+                physical.write_all(&frame)?;
+            }
+        }
+        assert_eq!(reader.position(), plain.len() as u64);
+        physical.rewind()?;
+        let mut decoded = Vec::new();
+        BlobReader::open(physical, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
+        assert_eq!(decoded, plain);
+        assert_eq!(codec.credits.available_permits(), 3);
+        assert_eq!(codec.statistics().cpu_frames, 3);
+
+        let (mut truncated, _) = BlobWireEncoder::new(CHUNK as u64)?;
+        assert!(
+            codec
+                .read_reader_window(&mut truncated, std::io::Cursor::new(vec![1]), (), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(truncated.next_frame_size(), CHUNK);
+        assert_eq!(codec.credits.available_permits(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unread_results_charge_credits_and_truncation_releases_them() -> Result<()> {
         let codec = CasCodec::new(&config(2, 2)).await?;
         let mut file = tempfile::tempfile()?;
