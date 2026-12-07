@@ -524,7 +524,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Expired or unauthorized tree ticket.
     pub fn renew_tree(&self, ticket: Ticket) -> Result<crate::build_runtime::wire::LeaseRenewal> {
-        self.control("tree_renew", &ticket)
+        self.renew_lease(crate::build_runtime::wire::LeaseRenewalRequest::Tree { ticket })
     }
 
     /// Release a direct worker tree offer or committed tree pin.
@@ -1006,7 +1006,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for expired or unauthorized tickets.
     pub fn renew(&self, ticket: Ticket) -> Result<crate::build_runtime::wire::LeaseRenewal> {
-        self.control("renew", &ticket)
+        self.renew_lease(self.action_renewal_request(ticket))
     }
 
     /// Open a build-scoped immutable result retention lease.
@@ -1079,7 +1079,7 @@ impl NativeCacheClient {
         &self,
         group: Ticket,
     ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
-        self.control("retain_renew", &group)
+        self.renew_lease(crate::build_runtime::wire::LeaseRenewalRequest::Retention { group })
     }
 
     /// Release the build lease and its retained content.

@@ -44,6 +44,7 @@ use crate::{
     },
 };
 
+mod lease_control;
 mod maintenance;
 mod network;
 pub(super) use maintenance::MaintenanceGate;
@@ -444,7 +445,8 @@ where
         tree_transport,
         config.session_limits()?,
     )?);
-    let watch_registrations = register_native_watches(&tls, &sessions)?;
+    let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
+    let watch_registrations = register_native_watches(&tls, &sessions, &observe_result)?;
     let marker = scheduler
         .maintenance_drain_file()
         .map(std::path::Path::to_path_buf);
@@ -455,7 +457,6 @@ where
         move || Ok(status_scheduler.handle_status()?.in_progress),
         move |frozen| scheduler.set_maintenance_frozen(frozen),
     );
-    let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -526,7 +527,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 5],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 6],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -542,13 +543,15 @@ fn spawn_native_listener(
 fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 5]> {
+    observe: &Arc<ResultObserver<'static>>,
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 6]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
         register_receipt_watch(tls, sessions)?,
         register_delegation_watch(tls, sessions)?,
         register_admission_watch(tls, sessions)?,
+        lease_control::register(tls, sessions, observe)?,
     ])
 }
 
@@ -574,7 +577,7 @@ fn register_admission_watch(
                 drop(sessions);
                 if result
                     .as_ref()
-                    .is_err_and(|error| error.is::<NativeServiceBusy>())
+                    .is_err_and(anyhow::Error::is::<NativeServiceBusy>)
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
                 }
@@ -752,8 +755,8 @@ fn spawn_maintenance(
 /// operations get access to reserved metadata, dispatch or control capacity.
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
-        "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" | "input_received" | "admission_cancel" => AdmissionClass::Control,
+        "fail" | "retain_close" | "close" | "inputs_staged" | "input_unavailable"
+        | "input_received" | "admission_cancel" => AdmissionClass::Control,
         "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
         | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
         | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
@@ -950,11 +953,6 @@ fn native_tree_routes<F: Send + Sync + 'static>(
             AdmissionClass::Metadata,
         ),
         (
-            "/api/v5/native/client/renew_input",
-            "renew_input",
-            AdmissionClass::Control,
-        ),
-        (
             "/api/v5/native/client/tree_offer",
             "tree_offer",
             AdmissionClass::Metadata,
@@ -963,11 +961,6 @@ fn native_tree_routes<F: Send + Sync + 'static>(
             "/api/v5/native/client/tree_commit",
             "tree_commit",
             AdmissionClass::Metadata,
-        ),
-        (
-            "/api/v5/native/client/tree_renew",
-            "tree_renew",
-            AdmissionClass::Control,
         ),
         (
             "/api/v5/native/client/tree_close",
@@ -1181,7 +1174,7 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
-    let body_limit = if matches!(operation, "renew_input" | "tree_renew" | "tree_close") {
+    let body_limit = if operation == "tree_close" {
         limit.min(SMALL_CONTROL_BODY_LIMIT)
     } else {
         limit
@@ -1205,13 +1198,6 @@ async fn remote_tree_response(
                     .await?;
                 encode(&(), limit)
             }
-            "renew_input" => {
-                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
-                encode(
-                    &sessions.renew_input(ticket, sender, demand, remote).await?,
-                    limit,
-                )
-            }
             "tree_offer" => encode(
                 &sessions
                     .offer_remote_tree(sender, decode_metadata(&data, limit)?)
@@ -1221,12 +1207,6 @@ async fn remote_tree_response(
             "tree_commit" => encode(
                 &sessions
                     .commit_remote_tree(decode_metadata(&data, limit)?, sender)
-                    .await?,
-                limit,
-            ),
-            "tree_renew" => encode(
-                &sessions
-                    .renew_remote_tree(decode_metadata(&data, limit)?, sender)
                     .await?,
                 limit,
             ),
@@ -1887,10 +1867,7 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
-        Err(error)
-            if error.is::<NativeLeaseRejected>()
-                || matches!(operation, "renew" | "retain_renew") =>
-        {
+        Err(error) if error.is::<NativeLeaseRejected>() => {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
                     (StatusCode::GONE, "native lease lost").into_response()
@@ -1902,7 +1879,7 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
                     error!("Native cache {operation} failed: {error:#}");
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "native renewal service failed",
+                        "native lease service failed",
                     )
                         .into_response()
                 }
@@ -2057,30 +2034,6 @@ fn dispatch(
                 );
             }
             encode(&(), limit)
-        }
-        "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
-            let ticket = match metadata(request, limit) {
-                Ok(ticket) => ticket,
-                Err(error) if error.is::<BoundedReadError>() => return Err(error),
-                Err(error) => {
-                    debug!("invalid native renewal request: {error:#}");
-                    return Ok(StatusCode::BAD_REQUEST.into_response());
-                }
-            };
-            let reply = if operation == "renew" {
-                let renewal = sessions.renew(ticket, publisher)?;
-                if let Publisher::Worker { peer, job } = publisher {
-                    observe_result(
-                        peer,
-                        crate::dist::JobId(job),
-                        crate::dist::NativeLifecycleEvent::Renewed,
-                    );
-                }
-                renewal
-            } else {
-                sessions.renew_retention(ticket, request.id())?
-            };
-            encode(&reply, limit)
         }
         "fail" => {
             sessions.fail(metadata(request, limit)?, publisher)?;

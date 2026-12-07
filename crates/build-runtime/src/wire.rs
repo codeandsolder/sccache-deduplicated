@@ -103,6 +103,51 @@ pub struct LeaseRenewal {
     pub valid_for: std::time::Duration,
 }
 
+/// Keep the four independent lease owners on one authenticated control path.
+pub const MESH_RENEW_LEASE: u16 = 13;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum LeaseRenewalRequest {
+    Action {
+        ticket: Ticket,
+        job: Option<u64>,
+    },
+    Retention {
+        group: Ticket,
+    },
+    Tree {
+        ticket: Ticket,
+    },
+    Input {
+        ticket: Ticket,
+        demand: InputDemand,
+        remote: Ticket,
+    },
+}
+
+/// Only definitive ownership rejection proves loss. Busy or unavailable
+/// services, including interrupted downstream renewals, are retryable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseRenewalFailure {
+    Expired,
+    Unauthorized,
+    Busy,
+    Unavailable,
+}
+
+impl std::fmt::Display for LeaseRenewalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Expired => "scheduler no longer owns this lease (expired or restarted); restart the affected build",
+            Self::Unauthorized => "scheduler rejected lease ownership",
+            Self::Busy => "lease renewal service busy",
+            Self::Unavailable => "lease renewal service unavailable",
+        })
+    }
+}
+
+impl std::error::Error for LeaseRenewalFailure {}
+
 /// A manifest and its independently typed exact identity. Result and tree
 /// closures share the same underlying blob pins, but never alias identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

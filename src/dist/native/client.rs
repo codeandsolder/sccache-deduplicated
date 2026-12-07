@@ -845,10 +845,8 @@ impl NativeCacheClient {
 
         loop {
             self.check_action()?;
-            ensure!(
-                start.elapsed() < policy.timeout,
-                "native admission timed out"
-            );
+            let remaining = policy.timeout.saturating_sub(start.elapsed());
+            ensure!(!remaining.is_zero(), "native admission timed out");
             let admission = reservation.admit(trace, spec, mode, &declared)?;
             let resumed =
                 !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some();
@@ -888,13 +886,7 @@ impl NativeCacheClient {
                     generation,
                 } => {
                     self.check_action()?;
-                    let producer = producer.filter(|producer| {
-                        trace.is_none_or(|own| own.trace_id != producer.trace_id)
-                    });
-                    if waiting != Some(producer) {
-                        inputs.progress(NativeProgress::WaitForProducer(producer))?;
-                        waiting = Some(producer);
-                    }
+                    report_producer_wait(inputs, trace, producer, &mut waiting)?;
                     // No speculative duplicate compilation.
                     reservation.wait_for_producer(
                         generation,
@@ -1320,6 +1312,21 @@ impl NativeCacheClient {
             Err(error) => Err(error),
         }
     }
+}
+
+fn report_producer_wait(
+    inputs: &mut impl InputProvider,
+    trace: Option<crate::latency_trace::TraceContext>,
+    producer: Option<crate::latency_trace::TraceContext>,
+    waiting: &mut Option<Option<crate::latency_trace::TraceContext>>,
+) -> Result<()> {
+    let producer =
+        producer.filter(|producer| trace.is_none_or(|own| own.trace_id != producer.trace_id));
+    if *waiting != Some(producer) {
+        inputs.progress(NativeProgress::WaitForProducer(producer))?;
+        *waiting = Some(producer);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_policy(policy: &NativeBuildPolicy) -> Result<()> {

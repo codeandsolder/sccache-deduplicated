@@ -101,7 +101,9 @@ lane is independent of data fragments. The client
 resubscribes to the exact producer incarnation, current job phase, publication state or input demand after
 reconnection, without issuing recurring status requests. Worker delegation
 authorization waits for the exact allocation to commit, using a cancellable
-subscription bound to the immutable execution declaration. Worker job-state
+subscription bound to the immutable execution declaration. Action, build retention,
+remote tree and input-claim renewals reuse the mesh; explicit expiry/ownership
+rejections are distinct from uncertain transport or busy replies. Worker job-state
 updates use this same multiplexed transport. Bulk CAS and large diagnostic
 payloads remain on the existing bounded HTTP data plane; persistent peer
 connectivity does not by itself prove bulk transfer throughput. Execution

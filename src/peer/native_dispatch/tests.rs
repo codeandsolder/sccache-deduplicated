@@ -418,6 +418,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     let url = url::Url::parse(&format!("https://{}/", socket.local_addr()?))?;
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let verification = register_delegation_fixture(&tls, verification_tx, delegation_rx)?;
+    let renewal = register_renewal_fixture(&tls)?;
     let router = delegation_router();
     let router = tls.scheduler_router(enrollment, router)?;
     let handle = thread::spawn(move || -> Result<()> {
@@ -426,7 +427,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             .enable_all()
             .build()?;
         rt.block_on(async move {
-            let _verification = verification;
+            let _verification = (verification, renewal);
             let socket = tokio::net::TcpListener::from_std(socket)?;
             loop {
                 let (connection, _) = tokio::select! {
@@ -459,6 +460,31 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
         stop,
         handle,
     })
+}
+
+fn register_renewal_fixture(
+    tls: &sccache_cluster_identity::ClusterListener,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use sccache_cluster_identity::Role;
+    tls.mesh().register(
+        sccache::build_runtime::wire::MESH_RENEW_LEASE,
+        |peer, body| async move {
+            use sccache::build_runtime::wire::{
+                LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest,
+            };
+            let request: LeaseRenewalRequest = sccache_cluster_identity::mesh::decode(&body)?;
+            let result = if peer.role == Role::Worker
+                && matches!(request, LeaseRenewalRequest::Action { job: Some(_), .. })
+            {
+                Ok(LeaseRenewal {
+                    valid_for: Duration::from_secs(60),
+                })
+            } else {
+                Err(LeaseRenewalFailure::Unauthorized)
+            };
+            sccache_cluster_identity::mesh::encode(&result)
+        },
+    )
 }
 
 fn register_delegation_fixture(
@@ -504,7 +530,6 @@ fn delegation_router() -> axum::Router {
         }
     };
     Router::new()
-        .route("/api/v5/native/worker/renew", post(worker_status))
         .route("/api/v5/native/worker/fail", post(worker_status))
         .fallback(|| async { StatusCode::CONFLICT })
 }

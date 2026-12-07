@@ -506,6 +506,49 @@ impl NativeCacheClient {
         .await
     }
 
+    pub(super) const fn action_renewal_request(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+    ) -> crate::build_runtime::wire::LeaseRenewalRequest {
+        let job = match self.role {
+            Role::Client => None,
+            Role::Worker(job) => Some(job.0),
+        };
+        crate::build_runtime::wire::LeaseRenewalRequest::Action { ticket, job }
+    }
+
+    pub(super) fn renew_lease(
+        &self,
+        request: crate::build_runtime::wire::LeaseRenewalRequest,
+    ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        crate::http_client::io_runtime()?.block_on(self.renew_lease_async(request, self.timeout))
+    }
+
+    pub(super) async fn renew_lease_async(
+        &self,
+        request: crate::build_runtime::wire::LeaseRenewalRequest,
+        timeout: Duration,
+    ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, MESH_RENEW_LEASE};
+        use sccache_cluster_identity::mesh::{decode, encode};
+        let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
+        self.action_wait(deadline.run(async {
+            let link = self
+                .routes
+                .mesh_link(
+                    self.peer.scheduler_id(),
+                    sccache_cluster_identity::Role::Scheduler,
+                    &self.cache_routes(),
+                )
+                .await
+                .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+            let reply = link.call(MESH_RENEW_LEASE, encode(&request)?).await?;
+            decode::<std::result::Result<LeaseRenewal, LeaseRenewalFailure>>(&reply)?
+                .map_err(Into::into)
+        }))
+        .await
+    }
+
     pub(super) async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         operation: &str,

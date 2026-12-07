@@ -606,7 +606,8 @@ fn with_native_service(
     let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    let _watch_registrations = register_native_watches(&tls, &sessions)?;
+    let lease_observer: Arc<ResultObserver<'static>> = Arc::new(|_, _, _| {});
+    let _watch_registrations = register_native_watches(&tls, &sessions, &lease_observer)?;
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, replica_id);
     let network = Arc::new(NetworkMeter::default());
@@ -822,7 +823,7 @@ fn fixture_native_router(
 #[test]
 fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_requests()
 -> Result<()> {
-    use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+    use crate::build_runtime::wire::Ticket;
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let left = client.open_retention()?;
@@ -849,9 +850,10 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         assert!(pending.requested && !pending.ready && !pending.frozen);
         assert_eq!(pending.build_retention_groups, 2);
         client.close_retention(left)?;
-        let renewed = control("retain_renew", codec().serialize(&right)?)?;
-        assert_eq!(renewed.status(), StatusCode::OK);
-        let _: LeaseRenewal = codec().deserialize(&runtime.block_on(renewed.bytes())?)?;
+        assert_eq!(
+            client.renew_retention(right)?.valid_for,
+            limits().idle_timeout
+        );
         assert_eq!(endpoint.maintenance.status()?.build_retention_groups, 1);
 
         // A still-admitted build can start subsequent native work while
@@ -899,58 +901,44 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
 
 #[test]
 fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Result<()> {
-    use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+    use crate::build_runtime::wire::{LeaseRenewalFailure, Ticket};
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(1));
         let group = client.open_retention()?;
-        let transport = endpoint.transport(&endpoint.client)?;
-        let runtime = crate::http_client::io_runtime()?;
-        let renew = |operation: &str, ticket: Ticket| -> Result<wreq::Response> {
-            Ok(runtime.block_on(
-                transport
-                    .request(
-                        http::Method::POST,
-                        &format!("/api/v5/native/client/{operation}"),
-                    )?
-                    .header("Content-Type", "application/octet-stream")
-                    .body(codec().serialize(&ticket)?)
-                    .timeout(Duration::from_secs(5))
-                    .send(),
-            )?)
-        };
-        let response = renew("retain_renew", group)?;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let reply: LeaseRenewal = codec().deserialize(&runtime.block_on(response.bytes())?)?;
-        assert_eq!(reply.valid_for, limits().idle_timeout);
+        assert_eq!(
+            client.renew_retention(group)?.valid_for,
+            limits().idle_timeout
+        );
+        assert_eq!(
+            worker
+                .renew_retention(group)
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Unauthorized)
+        );
         client.close_retention(group)?;
         assert_eq!(
-            renew("retain_renew", group)?.status(),
-            http::StatusCode::GONE
+            client
+                .renew_retention(group)
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Expired)
         );
         assert_eq!(
-            renew("renew", Ticket([0; 32]))?.status(),
-            http::StatusCode::GONE
+            client
+                .renew(Ticket([0; 32]))
+                .unwrap_err()
+                .downcast_ref::<LeaseRenewalFailure>(),
+            Some(&LeaseRenewalFailure::Expired)
         );
         Ok(())
-    })?;
-    assert_eq!(
-        native_response("renew", Err(NativeLeaseRejected::Unauthorized.into())).status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        native_response("renew", Err(NativeServiceBusy.into())).status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        native_response("retain_renew", Err(anyhow::anyhow!("internal failure"))).status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    Ok(())
+    })
 }
 
 #[test]
 fn metadata_refusals_preserve_status_through_native_response() {
-    for operation in ["renew", "retain_renew", "admit", "tree_renew"] {
+    for operation in ["close", "retain_close", "admit", "tree_close"] {
         for (error, expected) in [
             (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
@@ -2146,10 +2134,8 @@ impl DirectUploadFixture<'_> {
         for rejected in [client.renew(ticket), wrong_job.renew(ticket)] {
             let error = rejected.unwrap_err();
             assert_eq!(
-                error
-                    .downcast_ref::<wreq::Error>()
-                    .and_then(wreq::Error::status),
-                Some(http::StatusCode::FORBIDDEN)
+                error.downcast_ref::<crate::build_runtime::wire::LeaseRenewalFailure>(),
+                Some(&crate::build_runtime::wire::LeaseRenewalFailure::Unauthorized)
             );
         }
 

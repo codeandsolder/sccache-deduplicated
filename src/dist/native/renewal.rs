@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::build_runtime::wire::{LeaseRenewal, Ticket};
+use crate::build_runtime::wire::{LeaseRenewal, LeaseRenewalFailure, LeaseRenewalRequest, Ticket};
 
 use super::{NativeCacheClient, retryable_transport_error};
 
@@ -27,7 +27,8 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "renew")
+        let request = client.action_renewal_request(ticket);
+        Self::start_operation(client, interval, request)
     }
 
     pub(super) fn start_tree(
@@ -35,7 +36,7 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "tree_renew")
+        Self::start_operation(client, interval, LeaseRenewalRequest::Tree { ticket })
     }
 
     pub(super) fn start_retention(
@@ -43,7 +44,11 @@ impl Renewal {
         ticket: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        Self::start_operation(client, ticket, interval, "retain_renew")
+        Self::start_operation(
+            client,
+            interval,
+            LeaseRenewalRequest::Retention { group: ticket },
+        )
     }
 
     pub(super) fn start_input(
@@ -53,31 +58,26 @@ impl Renewal {
         remote: Ticket,
         interval: Duration,
     ) -> Result<Self> {
-        let timeout = client.timeout.min(Duration::from_secs(10));
-        Self::spawn(interval, timeout, move |timeout| {
-            let client = client.clone();
-            async move {
-                client
-                    .control_with_timeout_async("renew_input", &(ticket, demand, remote), timeout)
-                    .await
-            }
-        })
+        Self::start_operation(
+            client,
+            interval,
+            LeaseRenewalRequest::Input {
+                ticket,
+                demand,
+                remote,
+            },
+        )
     }
 
     fn start_operation(
         client: NativeCacheClient,
-        ticket: Ticket,
         interval: Duration,
-        operation: &'static str,
+        request: LeaseRenewalRequest,
     ) -> Result<Self> {
         let timeout = client.timeout.min(Duration::from_secs(10));
         Self::spawn(interval, timeout, move |timeout| {
             let client = client.clone();
-            async move {
-                client
-                    .control_with_timeout_async(operation, &ticket, timeout)
-                    .await
-            }
+            async move { client.renew_lease_async(request, timeout).await }
         })
     }
 
@@ -153,25 +153,15 @@ impl Drop for Renewal {
 }
 
 fn retryable_renewal_error(error: &anyhow::Error) -> bool {
-    if let Some(status) = error
-        .downcast_ref::<wreq::Error>()
-        .and_then(wreq::Error::status)
-    {
-        return status.is_server_error()
-            || matches!(
-                status,
-                http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
-            );
-    }
-    retryable_transport_error(error)
-}
-
-fn describe_rejection(error: anyhow::Error) -> anyhow::Error {
-    match error.downcast_ref::<wreq::Error>().and_then(wreq::Error::status) {
-        Some(http::StatusCode::GONE) => error.context("scheduler no longer owns this lease (expired or restarted); restart the affected build"),
-        Some(http::StatusCode::FORBIDDEN) => error.context("scheduler rejected lease ownership"),
-        _ => error.context("scheduler renewal rejected"),
-    }
+    matches!(
+        error.downcast_ref::<LeaseRenewalFailure>(),
+        Some(LeaseRenewalFailure::Busy | LeaseRenewalFailure::Unavailable)
+    ) || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
+        )
+    }) || retryable_transport_error(error)
 }
 
 async fn renewal_loop<F, Fut>(interval: Duration, timeout: Duration, renew: F) -> Result<()>
@@ -256,7 +246,7 @@ where
                 tokio::time::sleep(pause).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
             }
-            Err(error) => return Err(describe_rejection(error)),
+            Err(error) => return Err(error).context("scheduler renewal rejected"),
         }
     }
 }
