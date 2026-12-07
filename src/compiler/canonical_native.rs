@@ -331,42 +331,63 @@ impl NativeSourcePaths {
         })
     }
 
-    /// Ordinary native coordinates have two independent consumers: debug
-    /// information and file-name macros/front-end builtins. The latter must
-    /// be mapped by the compiler as well, not just inferred from the
-    /// preprocessor stream. GCC's combined `-ffile-prefix-map` can override
-    /// explicit `-fmacro-prefix-map` regardless of argument order.
+    /// Filename builtins are evaluated by the front end, after ordinary
+    /// preprocessing. Unlike an expanded `__FILE__`, their runtime value is
+    /// not present in the preprocessed text. Preserve every possible
+    /// caller-mapped filename spelling when debug-only maps are active.
     ///
-    /// Defaults precede all caller macro maps. Do not introduce a more
-    /// specific default inside a caller's existing prefix (Clang chooses
-    /// the longest matching macro prefix).
-    pub(super) fn default_macro_options(&self, args: &ParsedArguments) -> Vec<OsString> {
-        if !self.debug_only {
-            return Vec::new();
+    /// GCC and Clang resolve overlapping macro maps differently. Recording
+    /// the ordered matching replacements is sufficient for either rule,
+    /// without assuming that a debug map also changes a macro.
+    pub(super) fn builtin_file_identity(
+        &self,
+        bytes: &[u8],
+        args: &ParsedArguments,
+    ) -> Option<ContentId> {
+        if !self.debug_only
+            || ![b"__builtin_FILE".as_slice(), b"__builtin_source_location"]
+                .iter()
+                .any(|token| memchr::memmem::find(bytes, token).is_some())
+        {
+            return None;
         }
-        let explicit = args
+        let mappings = args
             .preprocessor_args
             .iter()
             .chain(&args.common_args)
             .chain(&args.arch_args)
             .filter_map(|arg| {
-                arg.as_encoded_bytes()
-                    .strip_prefix(b"-fmacro-prefix-map=")
-                    .and_then(|mapping| {
-                        let separator = memchr::memchr(b'=', mapping)?;
-                        Some(&mapping[..separator])
-                    })
+                let mapping = arg
+                    .as_encoded_bytes()
+                    .strip_prefix(b"-fmacro-prefix-map=")?;
+                let separator = memchr::memchr(b'=', mapping)?;
+                Some((&mapping[..separator], &mapping[separator + 1..]))
             })
             .collect::<Vec<_>>();
-        self.maps
-            .iter()
-            .filter(|map| {
-                !explicit
-                    .iter()
-                    .any(|from| map.physical.as_bytes().starts_with(from))
-            })
-            .map(|map| format!("-fmacro-prefix-map={}={}", map.physical, map.canonical).into())
-            .collect()
+        let mut digest = CompilerKeyHasher::audited("c-builtin-file-coordinates");
+        digest.delimiter(b"native-c-frontend-file-coordinates-v1");
+        // This is a read-only visit of genuine line markers. Never interpret
+        // a source literal or a line inside a raw string as a filename.
+        rewrite_linemarkers(bytes, |name| {
+            if matches!(self.map_bytes(name), Cow::Owned(_)) {
+                let mut matched = false;
+                for (from, to) in &mappings {
+                    if let Some(suffix) = name.strip_prefix(*from) {
+                        digest.delimiter(b"macro-map");
+                        super::c::hash_length_prefixed(&mut digest, to);
+                        super::c::hash_length_prefixed(&mut digest, suffix);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    digest.delimiter(b"physical-name");
+                    super::c::hash_length_prefixed(&mut digest, name);
+                }
+                digest.delimiter(b"end-name");
+            }
+            None
+        });
+        Some(digest.finish())
     }
 
     /// Map any compiler-observed path, including its DWARF compilation dir,

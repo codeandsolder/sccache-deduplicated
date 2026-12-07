@@ -1833,8 +1833,6 @@ where
             )
         };
         if let Some(paths) = &canonical_native {
-            let macro_defaults = paths.default_macro_options(&parsed_args);
-            parsed_args.preprocessor_args.splice(0..0, macro_defaults);
             parsed_args.common_args.extend(paths.compiler_options());
         }
 
@@ -2423,6 +2421,12 @@ where
                 prefix_maps,
             }
         });
+        if let Some(identity) = canonical_native
+            .as_ref()
+            .and_then(|paths| paths.builtin_file_identity(&preprocessor_output, &key_args))
+        {
+            extra_hashes.push(identity);
+        }
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
             if !relocate_native_object {

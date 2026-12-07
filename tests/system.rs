@@ -1603,6 +1603,7 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "relocated compiler diagnostics",
             verify_native_relocated_diagnostics,
         ),
+        ("unmapped builtin file names", verify_unmapped_builtin_file),
     ])
 }
 
@@ -2004,6 +2005,43 @@ fn verify_native_source_coordinates(fixture: &mut WarmDistFixture) -> anyhow::Re
         assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[0], objects[2]);
         assert_ne!(objects[0], objects[3]);
+    }
+    Ok(())
+}
+
+fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    for compiler in ["gcc", "clang"] {
+        let compiler = which(compiler)?;
+        let mut objects = Vec::new();
+        zero_stats();
+        for name in ["physical-first", "physical-second"] {
+            let cwd = case.root.path().join(name);
+            fs::create_dir_all(&cwd)?;
+            let input = cwd.join("source.c");
+            fs::write(&input, "const char *name = __builtin_FILE();\n")?;
+            sccache_command()
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-c"])
+                .arg(&input)
+                .args(["-o", "source.o"])
+                .assert()
+                .success();
+            let object = fs::read(cwd.join("source.o"))?;
+            let physical = input.as_os_str().as_encoded_bytes();
+            assert!(
+                object
+                    .windows(physical.len())
+                    .any(|bytes| bytes == physical)
+            );
+            objects.push(object);
+        }
+        assert_ne!(objects[0], objects[1]);
+        get_stats(|info| {
+            assert_eq!(2, info.stats.cache_misses.all());
+            assert_eq!(0, info.stats.cache_hits.all());
+        });
     }
     Ok(())
 }
