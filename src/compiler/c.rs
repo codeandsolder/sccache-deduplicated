@@ -3693,6 +3693,40 @@ impl CToolchainPackager {
         })
     }
 
+    fn named_tool_output(&self, kind: &str, name: &str) -> Result<process::Output> {
+        let argument = OsString::from(format!("-print-{kind}-name={name}"));
+        #[cfg(target_env = "gnu")]
+        if matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+            && !super::c_driver_environment::opaque_driver_extension(&self.driver_args)
+            && !self.env_vars.iter().any(|(name, value)| {
+                matches!(
+                    name.to_str(),
+                    Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
+                ) && !value.is_empty()
+            })
+            && let Some(memo) = super::preparation::probe_memo()
+        {
+            // Revalidate the actual driver lookup, including absent candidates.
+            // Only the query output is retained: PATH resolution and the
+            // selected file's identity still belong to the current request.
+            let arguments = self.driver_args.iter().cloned().chain([argument]).collect();
+            return memo.run_sync(super::probe_memo::Invocation::new(
+                &self.executable,
+                &self.cwd,
+                &self.env_vars,
+                arguments,
+                None,
+            ));
+        }
+        Ok(process::Command::new(&self.executable)
+            .args(&self.driver_args)
+            .arg(argument)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.env_vars.iter().cloned())
+            .output()?)
+    }
+
     fn named_tool(
         &self,
         kind: &str,
@@ -3700,13 +3734,7 @@ impl CToolchainPackager {
         scope: CToolchainScope,
     ) -> Result<Option<PathBuf>> {
         use std::os::unix::ffi::OsStringExt;
-        let output = process::Command::new(&self.executable)
-            .args(&self.driver_args)
-            .arg(format!("-print-{kind}-name={name}"))
-            .current_dir(&self.cwd)
-            .env_clear()
-            .envs(self.env_vars.iter().cloned())
-            .output()?;
+        let output = self.named_tool_output(kind, name)?;
         if !output.status.success() {
             return Ok(None);
         }
@@ -4059,6 +4087,65 @@ mod reachable_stage_tests {
             .named_tool("prog", name, CToolchainScope::Preprocessed)?
             .with_context(|| format!("missing installed GCC tool {name}"))?
             .canonicalize()?)
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[tokio::test]
+    #[ignore = "requires GCC and Linux ptrace"]
+    async fn repeated_gcc_tool_queries_follow_changed_search_candidates() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut packager = gcc_packager(temp.path())?;
+        packager.executable = "/usr/bin/gcc".into();
+        let preferred = temp.path().join("preferred");
+        fs::create_dir(&preferred)?;
+        let candidate = preferred.join("cc1");
+        let specs = preferred.join("specs");
+        packager.driver_args.push("-B".into());
+        let mut prefix = preferred.into_os_string();
+        prefix.push("/");
+        packager.driver_args.push(prefix);
+        let original = gcc_selected_tool(&packager, "cc1")?;
+        let original_specs = packager.named_tool("file", "specs", CToolchainScope::Preprocessed)?;
+        let store = Arc::new(crate::server::shared::probe_store::ProbeStore::default());
+        let (transport, broker) = crate::server::shared::digests::test_transport(
+            ContentId::of(b"GCC tool lookup fixture"),
+            store,
+        )?;
+        let admission = super::super::preparation::Admission::default().with_probes(Arc::new(
+            super::super::probe_memo::ProbeMemo::shared(transport),
+        ));
+        // Observe the missing preferred candidates after the fixture's
+        // directory timestamp race window, then change the search results.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let query = || gcc_selected_tool(&packager, "cc1");
+        let query_specs = || packager.named_tool("file", "specs", CToolchainScope::Preprocessed);
+        let result = admission
+            .scope(async {
+                for _ in 0..2 {
+                    assert_eq!(query()?, original);
+                    assert_eq!(query_specs()?, original_specs);
+                }
+                std::os::unix::fs::symlink("/usr/bin/true", &candidate)?;
+                fs::write(&specs, b"*cpp:\n\n")?;
+                assert_eq!(query()?, Path::new("/usr/bin/true").canonicalize()?);
+                assert_eq!(
+                    query_specs()?
+                        .context("new specs were not selected")?
+                        .canonicalize()?,
+                    specs.canonicalize()?
+                );
+                fs::remove_file(candidate)?;
+                fs::remove_file(specs)?;
+                assert_eq!(query()?, original);
+                assert_eq!(query_specs()?, original_specs);
+                Ok(())
+            })
+            .await;
+        drop(admission);
+        broker
+            .join()
+            .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
+        result
     }
 
     #[test]
