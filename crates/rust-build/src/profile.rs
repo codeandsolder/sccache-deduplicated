@@ -353,9 +353,10 @@ impl ProfileResolver {
             }
         }
         let incremental = self.incremental_override.unwrap_or_else(|| {
-            options
-                .get("incremental")
-                .map_or(!self.release && source.is_none(), |value| value == "true")
+            options.get("incremental").map_or_else(
+                || !self.release && source.is_none(),
+                |value| value == "true",
+            )
         });
         if incremental {
             options.insert("incremental".into(), "true".into());

@@ -687,6 +687,28 @@ mod tests {
             .rust_incremental_identity()?
             .context("native Clippy family")?;
         assert_ne!(stock.family, native.family);
+        action.command.arguments.extend([
+            b"--sccache-clippy-metadata".to_vec(),
+            b"/build/clippy-inputs/first.json".to_vec(),
+        ]);
+        let previous = action
+            .rust_incremental_identity()?
+            .context("native Clippy input")?;
+        let previous_action = action.action_request()?.action_fingerprint()?;
+        *action
+            .command
+            .arguments
+            .last_mut()
+            .context("missing Clippy input")? = b"/build/clippy-inputs/second.json".to_vec();
+        let successor = action
+            .rust_incremental_identity()?
+            .context("updated Clippy input")?;
+        assert_eq!(previous.family, successor.family);
+        assert_ne!(previous.disambiguator, successor.disambiguator);
+        assert_ne!(
+            previous_action,
+            action.action_request()?.action_fingerprint()?
+        );
         Ok(())
     }
 
