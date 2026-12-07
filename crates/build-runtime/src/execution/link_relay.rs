@@ -169,7 +169,7 @@ impl LinkRequest {
 /// Notifications are bounded decimal request indices followed by a newline.
 /// Each linker process owns a distinct reply FIFO, so parallel invocations
 /// cannot consume each other's status.
-pub(crate) struct LinkRelay {
+pub struct LinkRelay {
     directory: File,
     notifications: File,
     pending: Vec<u8>,
@@ -250,7 +250,7 @@ impl LinkRelay {
     }
 }
 
-pub(crate) struct PendingLink {
+pub struct PendingLink {
     directory: File,
     pub(crate) request: LinkRequest,
     limit: u64,

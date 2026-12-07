@@ -374,7 +374,7 @@ struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
-    _views: BTreeMap<BuildPath, MountedTree>,
+    views: BTreeMap<BuildPath, MountedTree>,
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
 }
@@ -785,7 +785,7 @@ impl PreparedBuild {
             plan,
             stdin,
             outputs,
-            _views: views,
+            views,
             root,
             writable,
         })
@@ -842,17 +842,20 @@ impl RunningChild {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
-            let result = if let Some(relay) = relay.as_ref() {
-                let notifications = relay.notifications();
-                let mut fds = [
-                    PollFd::new(&pidfd, PollFlags::IN),
-                    PollFd::new(&notifications, PollFlags::IN),
-                ];
-                poll(&mut fds, Some(&interval))
-            } else {
-                let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-                poll(&mut fds, Some(&interval))
-            };
+            let result = relay.as_ref().map_or_else(
+                || {
+                    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                    poll(&mut fds, Some(&interval))
+                },
+                |relay| {
+                    let notifications = relay.notifications();
+                    let mut fds = [
+                        PollFd::new(&pidfd, PollFlags::IN),
+                        PollFd::new(&notifications, PollFlags::IN),
+                    ];
+                    poll(&mut fds, Some(&interval))
+                },
+            );
             match result {
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
@@ -1024,7 +1027,7 @@ pub struct LinkExecution<'a> {
 
 impl LinkExecution<'_> {
     /// The original execution plan, including live private writable mounts.
-    #[must_use]
+    #[must_use = "the resolver needs the live compiler namespace"]
     pub const fn plan(&self) -> &SandboxPlan {
         &self.build.plan
     }
@@ -1064,7 +1067,7 @@ impl LinkExecution<'_> {
             .iter()
             .chain(
                 self.build
-                    ._views
+                    .views
                     .keys()
                     .filter(|path| path.as_bytes() != b"/"),
             )
@@ -1129,7 +1132,9 @@ impl LinkExecution<'_> {
 type LinkResolver<'a> =
     dyn FnMut(&LinkRequest, &LinkExecution<'_>, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
 
-/// A live compiler/linker handoff. The resolver may execute the captured
+/// A live compiler/linker handoff.
+///
+/// The resolver may execute the captured
 /// command against the compiler's existing writable mounts and a separately
 /// verified immutable linker closure. It must not publish the parent action
 /// before that closure has been incorporated into its result identity.
@@ -1156,7 +1161,7 @@ fn run_live_child(
 ) -> Result<ProcessResult> {
     // The control directory must be an explicitly writable private mount.
     // The compiler never receives an executor-owned host path.
-    let (point, view) = backing(&build._views, &linker.control)?;
+    let (point, view) = backing(&build.views, &linker.control)?;
     let directory = view.writable_path(relative(&linker.control, point)?)?;
     let mut relay =
         link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
@@ -1214,6 +1219,7 @@ pub fn execute(
 }
 
 /// Run one live compiler with an explicit linker continuation resolver.
+///
 /// The caller owns the final verified dependency identity and lease; this
 /// execution primitive does not register a cache receipt itself.
 ///

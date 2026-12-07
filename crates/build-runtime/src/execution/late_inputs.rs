@@ -96,7 +96,7 @@ impl PreparedBuild {
         else {
             return Ok(None);
         };
-        let (point, view) = backing(&self._views, region)?;
+        let (point, view) = backing(&self.views, region)?;
         let source = view.writable_path(relative(region, point)?)?;
         Ok(Some((
             source.to_owned(),
@@ -109,7 +109,7 @@ impl PreparedBuild {
         view: &MountedTree,
         check: &mut Checkpoint<'_>,
     ) -> Result<SandboxPlan> {
-        sandbox_plan_from_root(&self._views, &self.writable, Some(view), check)
+        sandbox_plan_from_root(&self.views, &self.writable, Some(view), check)
     }
 }
 
@@ -162,7 +162,7 @@ impl LateInputs {
             let absolute = BuildPath::new(absolute)?;
             // Explicit input mounts have their own immutable identity; an
             // extension of the root must not silently add masked inputs.
-            let (point, _) = backing(&build._views, &absolute)?;
+            let (point, _) = backing(&build.views, &absolute)?;
             ensure!(
                 point.as_bytes() == b"/",
                 "late input is masked by explicit mount"
