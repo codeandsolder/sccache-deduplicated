@@ -1312,8 +1312,8 @@ fn process_preprocessor_output(
         let mut deps = HashSet::new();
         let mut stderr_bytes = vec![];
         for line in stderr.lines() {
-            if line.starts_with(includes_prefix) {
-                let dep = normpath(line[includes_prefix.len()..].trim());
+            if let Some(dependency) = line.strip_prefix(includes_prefix) {
+                let dep = normpath(dependency.trim());
                 trace!("included: {dep}");
                 if deps.insert(dep.clone()) && !dep.contains(' ') {
                     write!(f, "{dep} ")?;
@@ -3141,7 +3141,7 @@ mod test {
             assert_eq!(parsed.outputs["obj"].path, Path::new("out.obj"));
             assert_eq!(parsed.extra_hash_files, vec![cwd.join("dep.pcm")]);
         }
-        let CompilerArguments::Ok(parsed) = parse_arguments_clang(&ovec![
+        let CompilerArguments::Ok(parsed) = parse_arguments_clang(&oarray![
             "/c",
             "/std:c++20",
             "-fmodule-output=custom.pcm",
@@ -3152,9 +3152,12 @@ mod test {
         };
         assert_eq!(parsed.outputs["module"].path, Path::new("custom.pcm"));
         assert_eq!(parsed.extra_hash_files, vec![cwd.join("dep.pcm")]);
-        let CompilerArguments::Ok(ordinary) =
-            parse_arguments_clang(&ovec!["/c", "-xc++", "-fmodule-file=dep=dep.pcm", "m.cppm"])
-        else {
+        let CompilerArguments::Ok(ordinary) = parse_arguments_clang(&oarray![
+            "/c",
+            "-xc++",
+            "-fmodule-file=dep=dep.pcm",
+            "m.cppm"
+        ]) else {
             bail!("explicit ordinary C++ rejected");
         };
         assert!(!ordinary.outputs.contains_key("module"));
