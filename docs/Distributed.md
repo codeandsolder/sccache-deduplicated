@@ -410,6 +410,16 @@ Existing reservations are not cancelled simply because a worker reduces its
 advertised capacity. Available slots need not equal the fleet limit minus
 aggregate in-progress jobs.
 
+Placement takes a bounded snapshot of the worker queues, shared input
+closures, residency hints and learned costs. Transfer and pipeline forecasts
+run without holding the live worker registry or cost history locks.
+Competing allocations retain one asynchronous placement lane; before
+reserving a job, the scheduler rechecks the selected worker's incarnation,
+health, platform and current headroom, as well as maintenance and any
+recomputation deadline. Source and replica ranking likewise use advisory
+snapshots and recheck the selected peer before returning a capability or
+destination.
+
 #### Maintenance drain
 
 If `maintenance_drain_file` is configured, creating that file requests a
