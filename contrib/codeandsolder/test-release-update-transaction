@@ -18,6 +18,9 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$root"/{bin,state,etc/sccache-dist,etc/sccache,services,cache}
+# Fixtures deliberately test unreachable endpoints. Keep their watchdogs
+# independent of the production service startup budget.
+printf 'readiness_seconds=2\nservice_probe_seconds=1\n' > "$root/etc/sccache/update-timeouts.conf"
 printf "fixture node\n" > "$root/etc/sccache/node.toml"
 chmod 0600 "$root/etc/sccache/node.toml"
 cp /etc/{passwd,group,nsswitch.conf} "$root/etc/"
