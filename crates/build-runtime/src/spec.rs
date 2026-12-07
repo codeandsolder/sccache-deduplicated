@@ -657,8 +657,93 @@ mod tests {
         action.command.arguments[2] = b"other=/deps/b.rlib".to_vec();
         assert_ne!(action.rust_incremental_family()?, Some(family));
         action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
+        let before_toolchain_update = action.rust_incremental_identity()?;
         action.root.recipe.layers[0].tree = TreeId([8; 32]);
-        assert_ne!(action.rust_incremental_family()?, Some(family));
+        assert_eq!(action.rust_incremental_family()?, Some(family));
+        assert_ne!(action.rust_incremental_identity()?, before_toolchain_update);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_family_supersedes_versioned_crate_and_generated_artifacts() -> Result<()> {
+        let version = |version: &str, dir: &str, metadata: &str| -> Result<ExecutionSpec> {
+            let mut action = spec()?;
+            action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+            action.command.cwd = BuildPath::new(dir.as_bytes().to_vec())?;
+            action.command.arguments = vec![
+                crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec(),
+                b"--crate-name=widget".to_vec(),
+                b"--crate-type=rlib".to_vec(),
+                format!("-Cmetadata={metadata}").into_bytes(),
+                b"-C".to_vec(),
+                format!("extra-filename=-{metadata}").into_bytes(),
+                format!("{dir}/src/lib.rs").into_bytes(),
+                format!("--extern=dep=/target/libdep-{version}.rlib").into_bytes(),
+                format!("--emit=metadata=/target/libwidget-{metadata}.rmeta").into_bytes(),
+                format!("-Lnative=/target/build/native-{version}/out").into_bytes(),
+                format!("--remap-path-prefix={dir}=.").into_bytes(),
+            ];
+            action.command.environment = BTreeMap::from([
+                (b"CARGO_PKG_NAME".to_vec(), b"widget".to_vec()),
+                (b"CARGO_PKG_VERSION".to_vec(), version.as_bytes().to_vec()),
+                (b"CARGO_MANIFEST_DIR".to_vec(), dir.as_bytes().to_vec()),
+                (
+                    b"CARGO_MANIFEST_PATH".to_vec(),
+                    format!("{dir}/Cargo.toml").into_bytes(),
+                ),
+                (
+                    b"OUT_DIR".to_vec(),
+                    format!("/target/build/widget-{metadata}/out").into_bytes(),
+                ),
+                (
+                    b"DEP_NATIVE_ROOT".to_vec(),
+                    format!("/target/native-{version}").into_bytes(),
+                ),
+            ]);
+            Ok(action)
+        };
+        let local = version("1.0.0", "/build", "stable")?;
+        let bumped = version("1.1.0", "/build", "stable")?;
+        assert_eq!(
+            local.rust_incremental_identity()?,
+            bumped.rust_incremental_identity()?
+        );
+        assert_ne!(
+            local.action_request()?.action_fingerprint()?,
+            bumped.action_request()?.action_fingerprint()?
+        );
+        for (old, new) in [
+            (
+                "/cargo/registry/src/index/widget-1.0.0",
+                "/cargo/registry/src/index/widget-1.1.0",
+            ),
+            (
+                "/cargo/git/checkouts/widget-repo/abcdef1/member",
+                "/cargo/git/checkouts/widget-repo/abcdef2/member",
+            ),
+        ] {
+            let a = version("1.0.0", old, "first")?;
+            let b = version("1.1.0", new, "second")?;
+            let a_identity = a.rust_incremental_identity()?.context("missing family")?;
+            let b_identity = b.rust_incremental_identity()?.context("missing family")?;
+            assert_eq!(a_identity.family, b_identity.family);
+            assert_ne!(a_identity.disambiguator, b_identity.disambiguator);
+            assert_ne!(
+                a.action_request()?.action_fingerprint()?,
+                b.action_request()?.action_fingerprint()?
+            );
+        }
+        let other = version("1.0.0", "/build/sibling", "stable")?;
+        assert_ne!(
+            local.rust_incremental_family()?,
+            other.rust_incremental_family()?
+        );
+        let mut other = local.clone();
+        other.command.arguments[2] = b"--crate-type=bin".to_vec();
+        assert_ne!(
+            local.rust_incremental_family()?,
+            other.rust_incremental_family()?
+        );
         Ok(())
     }
 

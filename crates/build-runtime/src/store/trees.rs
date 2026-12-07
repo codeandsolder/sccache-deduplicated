@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
 
+#[derive(Clone, Copy)]
 enum TreeEviction {
     Any,
     #[cfg(target_os = "linux")]

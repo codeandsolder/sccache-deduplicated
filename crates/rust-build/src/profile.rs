@@ -355,8 +355,8 @@ impl ProfileResolver {
         let incremental = self.incremental_override.unwrap_or_else(|| {
             options
                 .get("incremental")
-                .map_or(!self.release, |value| value == "true")
-        }) && source.is_none();
+                .map_or(!self.release && source.is_none(), |value| value == "true")
+        });
         if incremental {
             options.insert("incremental".into(), "true".into());
         } else {
@@ -504,6 +504,17 @@ mod tests {
         assert!(
             !ProfileResolver::new(&document, &empty, "dev")?
                 .resolve(&package, None, false, false)?
+                .incremental()
+        );
+        let document = toml::from_str("[profile.dev]\nincremental = true")?;
+        assert!(
+            ProfileResolver::new(&document, &empty, "dev")?
+                .resolve(
+                    &package,
+                    Some("registry+https://github.com/rust-lang/crates.io-index"),
+                    false,
+                    true
+                )?
                 .incremental()
         );
         let document = toml::from_str("[profile.release]\nincremental = true")?;

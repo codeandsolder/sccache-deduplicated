@@ -1528,6 +1528,43 @@ fn incremental_rustc_root(store: &NativeStore) -> Result<TreeId> {
     store.publish_tree(&manifest, staged.into_values().collect())
 }
 
+fn inspect_incremental_archive(result: &CapturedExecution) -> Result<()> {
+    use object::{Object, ObjectSection, read::archive::ArchiveFile};
+    let blob = result
+        .successful_result()
+        .context("missing archive")?
+        .outputs["object"]
+        .test_file_blob();
+    let mut bytes = Vec::new();
+    result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+    let archive = ArchiveFile::parse(bytes.as_slice())?;
+    for member in archive.members() {
+        let member = member?;
+        let data = member.data(bytes.as_slice())?;
+        eprintln!(
+            "member {:?}: {} {}",
+            String::from_utf8_lossy(member.name()),
+            data.len(),
+            blake3::hash(data).to_hex()
+        );
+        if let Ok(elf) = object::File::parse(data) {
+            for section in elf.sections() {
+                let data = section.data()?;
+                eprintln!(
+                    "  section {:?}: {} {}",
+                    section.name(),
+                    data.len(),
+                    blake3::hash(data).to_hex()
+                );
+                if section.name().is_ok_and(|name| name == ".rmeta-link") {
+                    eprintln!("  rmeta-link bytes: {:?}", String::from_utf8_lossy(data));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
 async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
@@ -1593,49 +1630,89 @@ async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
     let warm = run(43)?;
     assert!(warm.incremental_seed_used());
     if warm.successful_result() != cold.successful_result() {
-        use object::{Object, ObjectSection, read::archive::ArchiveFile};
-        let inspect = |result: &CapturedExecution| -> Result<()> {
-            let blob = result
-                .successful_result()
-                .context("missing archive")?
-                .outputs["object"]
-                .test_file_blob();
-            let mut bytes = Vec::new();
-            result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-            let archive = ArchiveFile::parse(bytes.as_slice())?;
-            for member in archive.members() {
-                let member = member?;
-                let data = member.data(bytes.as_slice())?;
-                eprintln!(
-                    "member {:?}: {} {}",
-                    String::from_utf8_lossy(member.name()),
-                    data.len(),
-                    blake3::hash(data).to_hex()
-                );
-                if let Ok(elf) = object::File::parse(data) {
-                    for section in elf.sections() {
-                        let data = section.data()?;
-                        eprintln!(
-                            "  section {:?}: {} {}",
-                            section.name(),
-                            data.len(),
-                            blake3::hash(data).to_hex()
-                        );
-                        if section.name().is_ok_and(|name| name == ".rmeta-link") {
-                            eprintln!("  rmeta-link bytes: {:?}", String::from_utf8_lossy(data));
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
         eprintln!("cold archive:");
-        inspect(&cold)?;
+        inspect_incremental_archive(&cold)?;
         eprintln!("second cold archive:");
-        inspect(&cold_again)?;
+        inspect_incremental_archive(&cold_again)?;
         eprintln!("warm archive:");
-        inspect(&warm)?;
+        inspect_incremental_archive(&warm)?;
     }
+    assert_eq!(warm.successful_result(), cold.successful_result());
+    assert_ne!(warm.successful_result(), first.successful_result());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
+async fn incremental_rustc_loads_previous_version_across_source_trees() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let base = incremental_rustc_root(&store)?;
+    let (mut spec, mut policy) = shell_output_fixture(
+        temp.path(),
+        base,
+        ContentId::of(b"rustc incremental version"),
+        b"",
+    )?;
+    policy.timeout = Duration::from_secs(120);
+    policy.max_result_bytes = 16 * 1024 * 1024;
+    spec.command.executable = BuildPath::new(b"/compiler/bin/rustc".to_vec())?;
+    spec.command.cwd = BuildPath::new(b"/out/nested".to_vec())?;
+    spec.command
+        .environment
+        .insert(b"LD_LIBRARY_PATH".to_vec(), b"/compiler/lib".to_vec());
+    spec.command.arguments = [
+        crate::RUST_INCREMENTAL_ARGUMENT,
+        "--sysroot=/compiler",
+        "--crate-name=incremental_version",
+        "--crate-type=rlib",
+        "--edition=2024",
+        "-Cmetadata=stable_version_identity",
+        "-Zincremental-verify-ich",
+        "--emit=metadata=/out/nested/object",
+        "/src/source.rs",
+    ]
+    .map(|arg| arg.as_bytes().to_vec())
+    .to_vec();
+    let source_mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |checkout: &str, version: &str, loaded: bool| -> Result<CapturedExecution> {
+        let source = temp.path().join(checkout);
+        fs::create_dir_all(&source)?;
+        fs::write(
+            source.join("source.rs"),
+            "#![no_std]\npub const VERSION: &str = env!(\"CARGO_PKG_VERSION\");\n",
+        )?;
+        let source_tree = store.capture_tree(&source)?;
+        spec.mounts.insert(source_mount.clone(), source_tree.id());
+        let mut invocation = spec.clone();
+        invocation
+            .command
+            .environment
+            .insert(b"CARGO_PKG_VERSION".to_vec(), version.as_bytes().to_vec());
+        invocation.command.arguments.push(if loaded {
+            b"-Zassert-incr-state=loaded".to_vec()
+        } else {
+            b"-Zassert-incr-state=not-loaded".to_vec()
+        });
+        let result = execute_test(&invocation, &store, &policy, None, || Ok(()))?;
+        if result.successful_result().is_none() {
+            let mut diagnostic = String::new();
+            if let Some(stderr) = result.diagnostics().1 {
+                result
+                    .open_blob(stderr.id)?
+                    .read_to_string(&mut diagnostic)?;
+            }
+            anyhow::bail!("rustc failed: {diagnostic}");
+        }
+        Ok(result)
+    };
+    let cold = run("second", "1.1.0", false)?;
+    let mut first = run("first", "1.0.0", false)?;
+    first
+        .retain_incremental(&store, Duration::from_secs(60))
+        .await?;
+    let warm = run("second", "1.1.0", true)?;
+    assert!(warm.incremental_seed_used());
     assert_eq!(warm.successful_result(), cold.successful_result());
     assert_ne!(warm.successful_result(), first.successful_result());
     Ok(())

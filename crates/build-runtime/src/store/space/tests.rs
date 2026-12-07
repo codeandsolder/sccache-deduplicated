@@ -1589,7 +1589,10 @@ fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> 
     std::fs::write(session.join("query-cache"), b"incremental state")?;
     let tree = store.capture_tree(&session)?;
     let id = tree.id();
-    let family = ContentId::of(b"rustc family");
+    let family = crate::incremental::IncrementalIdentity {
+        family: ContentId::of(b"rustc family"),
+        disambiguator: ContentId::of(b"stable metadata"),
+    };
     store.remember_incremental(family, store.begin_incremental()?, tree)?;
     // A very popular advisory seed is still a replaceable performance hint.
     for _ in 0..100 {

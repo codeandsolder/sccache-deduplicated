@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 use super::{NativeStore, TREE_PACKAGES, encoding};
-use crate::{ContentId, TreeId, TreeLease};
+use crate::{TreeId, TreeLease, incremental::IncrementalIdentity};
 
 const FAMILIES: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("rust_incremental_heads");
@@ -24,6 +24,7 @@ const GENERATION: TableDefinition<'static, u8, u64> =
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Head {
     tree: TreeId,
+    disambiguator: crate::ContentId,
     generation: u64,
 }
 
@@ -109,14 +110,22 @@ impl NativeStore {
             .map_err(|_| anyhow::anyhow!("incremental generation overflow"))
     }
 
-    pub(crate) fn incremental_seed(&self, family: ContentId) -> Result<Option<TreeLease>> {
+    pub(crate) fn incremental_seed(
+        &self,
+        identity: IncrementalIdentity,
+    ) -> Result<Option<TreeLease>> {
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
         let families = read.open_table(FAMILIES)?;
-        let Some(value) = families.get(&family.0)? else {
+        let Some(value) = families.get(&identity.family.0)? else {
             return Ok(None);
         };
         let head: Head = encoding().deserialize(value.value())?;
+        if head.disambiguator != identity.disambiguator {
+            // rustc cannot load a different StableCrateId or toolchain.
+            // Avoid restoring an incompatible directory into its successor.
+            return Ok(None);
+        }
         // Resolve the current head and acquire its lease in one consistent
         // index snapshot, before eviction can remove the root.
         self.lookup_tree_in(head.tree, &read, pins)
@@ -124,7 +133,7 @@ impl NativeStore {
 
     pub(crate) fn remember_incremental(
         &self,
-        family: ContentId,
+        identity: IncrementalIdentity,
         generation: u64,
         tree: TreeLease,
     ) -> Result<()> {
@@ -133,6 +142,7 @@ impl NativeStore {
             "incremental head requires an indexed local tree"
         );
         let id = tree.id();
+        let family = identity.family;
         let mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
         // A single transaction updates the head and the invalidation list.
@@ -162,6 +172,7 @@ impl NativeStore {
                     encoding()
                         .serialize(&Head {
                             tree: id,
+                            disambiguator: identity.disambiguator,
                             generation,
                         })?
                         .as_slice(),
@@ -244,7 +255,9 @@ impl NativeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionFingerprint, ActionMode, Artifact, BlobRef, Eviction, ResultManifest};
+    use crate::{
+        ActionFingerprint, ActionMode, Artifact, BlobRef, ContentId, Eviction, ResultManifest,
+    };
     use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
     fn snapshot(store: &NativeStore, root: &Path, name: &str) -> Result<TreeLease> {
@@ -260,7 +273,10 @@ mod tests {
         fs::write(root.join("shared-object"), b"common work product")?;
         let location = temp.path().join("cas");
         let store = NativeStore::open(&location)?;
-        let family = ContentId::of(b"compiler and crate");
+        let family = IncrementalIdentity {
+            family: ContentId::of(b"compiler and crate"),
+            disambiguator: ContentId::of(b"stable metadata"),
+        };
         fs::write(root.join("obsolete-only"), b"obsolete data")?;
         let first = snapshot(&store, &root, "branch-a")?;
         let first_id = first.id();
@@ -340,13 +356,53 @@ mod tests {
     }
 
     #[test]
+    fn changed_disambiguator_supersedes_but_never_restores_incompatible_tree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("session");
+        fs::create_dir(&root)?;
+        let store = NativeStore::open(&temp.path().join("cas"))?;
+        let old = IncrementalIdentity {
+            family: ContentId::of(b"crate family"),
+            disambiguator: ContentId::of(b"old stable crate ID"),
+        };
+        let new = IncrementalIdentity {
+            disambiguator: ContentId::of(b"new stable crate ID"),
+            ..old
+        };
+        let first = snapshot(&store, &root, "old revision")?;
+        let first_id = first.id();
+        store.remember_incremental(old, store.begin_incremental()?, first)?;
+        assert!(store.incremental_seed(new)?.is_none());
+        assert!(store.incremental_seed(old)?.is_some());
+        let next = snapshot(&store, &root, "new revision")?;
+        let next_id = next.id();
+        store.remember_incremental(new, store.begin_incremental()?, next)?;
+        assert!(store.lookup_tree(first_id)?.is_none());
+        assert!(store.incremental_seed(old)?.is_none());
+        assert_eq!(
+            store
+                .incremental_seed(new)?
+                .context("missing replacement")?
+                .id(),
+            next_id
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stale_completion_and_shared_head_do_not_delete_current_state() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("session");
         fs::create_dir(&root)?;
         let store = NativeStore::open(&temp.path().join("cas"))?;
-        let a = ContentId::of(b"family-a");
-        let b = ContentId::of(b"family-b");
+        let a = IncrementalIdentity {
+            family: ContentId::of(b"family-a"),
+            disambiguator: ContentId::of(b"stable metadata"),
+        };
+        let b = IncrementalIdentity {
+            family: ContentId::of(b"family-b"),
+            disambiguator: ContentId::of(b"stable metadata"),
+        };
         let first = snapshot(&store, &root, "first")?;
         let first_id = first.id();
         store.remember_incremental(a, store.begin_incremental()?, first)?;

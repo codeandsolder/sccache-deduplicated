@@ -123,7 +123,7 @@ impl CapturedExecution {
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
             // Always register a committed tree so it remains reclaimable.
-            store.remember_incremental(workspace.family, workspace.generation, lease)
+            store.remember_incremental(workspace.identity, workspace.generation, lease)
         })
         .await?
     }
@@ -413,7 +413,7 @@ impl GeneratedBaseline {
 struct IncrementalWorkspace {
     tree: crate::MaterializedTree,
     _directory: tempfile::TempDir,
-    family: ContentId,
+    identity: crate::incremental::IncrementalIdentity,
     generation: u64,
     seeded: bool,
 }
@@ -426,7 +426,7 @@ impl IncrementalWorkspace {
         root: &TreeLease,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<Self>> {
-        let Some(family) = spec.rust_incremental_family()? else {
+        let Some(identity) = spec.rust_incremental_identity()? else {
             return Ok(None);
         };
         ensure!(
@@ -440,7 +440,7 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let seed = match store.incremental_seed(family) {
+        let seed = match store.incremental_seed(identity) {
             Ok(seed) => seed,
             Err(error) => {
                 log::warn!("incremental candidate lookup failed: {error:#}");
@@ -474,7 +474,7 @@ impl IncrementalWorkspace {
         Ok(Some(Self {
             tree,
             _directory: directory,
-            family,
+            identity,
             generation,
             seeded,
         }))
