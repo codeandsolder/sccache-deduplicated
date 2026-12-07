@@ -3227,5 +3227,80 @@ async fn terminal_receipt_waits_for_exact_action_ownership() -> Result<()> {
     .await;
     service.close(ticket, Publisher::Client)?;
     tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    drop(service);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_watch_resolves_only_after_assignment_commit() -> Result<()> {
+    use crate::wire::DelegationWatch;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let worker = test_peer(1);
+    for accepted in [false, true] {
+        let action = request()?;
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            action.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected compilation");
+        };
+        let SchedulePreparation::Reserve(reservation) =
+            service.prepare_schedule(ticket, &action, test_peer(9), selection())?
+        else {
+            bail!("expected allocation reservation");
+        };
+        let watch = DelegationWatch {
+            ticket,
+            job: 42,
+            declaration: action.declaration_digest()?,
+        };
+        let mut waiting = Box::pin(service.wait_execution(watch, worker));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let wrong = DelegationWatch {
+            declaration: [0; 32],
+            ..watch
+        };
+        assert!(service.wait_execution(wrong, worker).await.is_err());
+        let reply = if accepted {
+            ScheduleReply::Assigned(WorkerAllocation {
+                peer: worker,
+                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+                job: 42,
+                auth: "proof".into(),
+            })
+        } else {
+            ScheduleReply::Unavailable {
+                message: "rejected".into(),
+            }
+        };
+        reservation.finish(reply)?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await?
+                .is_ok(),
+            accepted
+        );
+        assert!(
+            service
+                .wait_execution(DelegationWatch { job: 43, ..watch }, worker)
+                .await
+                .is_err()
+        );
+        service.close(ticket, Publisher::Client)?;
+    }
+    drop(service);
     Ok(())
 }

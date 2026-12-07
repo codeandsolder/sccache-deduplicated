@@ -152,7 +152,7 @@ fn terminal(dispatcher: &NativeDispatcher, id: JobId) -> Result<NativeRunResult>
 
 #[test]
 fn asynchronous_stage_pool_bounds_active_tasks_and_drains_on_close() -> Result<()> {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let runtime = sccache::http_client::io_runtime()?;
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
@@ -417,7 +417,8 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     socket.set_nonblocking(true)?;
     let url = url::Url::parse(&format!("https://{}/", socket.local_addr()?))?;
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let router = delegation_router(verification_tx, delegation_rx);
+    let verification = register_delegation_fixture(&tls, verification_tx, delegation_rx)?;
+    let router = delegation_router();
     let router = tls.scheduler_router(enrollment, router)?;
     let handle = thread::spawn(move || -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -425,6 +426,7 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
             .enable_all()
             .build()?;
         rt.block_on(async move {
+            let _verification = verification;
             let socket = tokio::net::TcpListener::from_std(socket)?;
             loop {
                 let (connection, _) = tokio::select! {
@@ -459,18 +461,41 @@ fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> 
     })
 }
 
-fn delegation_router(
+fn register_delegation_fixture(
+    tls: &sccache_cluster_identity::ClusterListener,
     verification_tx: mpsc::Sender<JobId>,
     delegation_rx: Mutex<HashMap<JobId, tokio::sync::oneshot::Receiver<u16>>>,
-) -> axum::Router {
-    use axum::{
-        Router,
-        extract::Extension,
-        http::{HeaderMap, StatusCode},
-        routing::post,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use sccache::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+    use sccache_cluster_identity::{
+        Role,
+        mesh::{decode, encode},
     };
-    use sccache_cluster_identity::{AuthenticatedPeer, Role};
     let delegation_rx = Arc::new(delegation_rx);
+    tls.mesh()
+        .register(MESH_WATCH_DELEGATION, move |peer, body| {
+            let verification_tx = verification_tx.clone();
+            let delegation_rx = Arc::clone(&delegation_rx);
+            async move {
+                ensure!(peer.role == Role::Worker, "worker required");
+                let watch: DelegationWatch = decode(&body)?;
+                let id = JobId(watch.job);
+                verification_tx.send(id)?;
+                let receive = delegation_rx
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .context("unknown delegation")?;
+                let status = receive.await?;
+                ensure!(status == 200, "delegation denied");
+                encode(&())
+            }
+        })
+}
+
+fn delegation_router() -> axum::Router {
+    use axum::{Router, extract::Extension, http::StatusCode, routing::post};
+    use sccache_cluster_identity::{AuthenticatedPeer, Role};
     let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
         if peer.role() == Role::Worker {
             StatusCode::OK
@@ -479,40 +504,6 @@ fn delegation_router(
         }
     };
     Router::new()
-        .route(
-            "/api/v5/native/worker/verify",
-            post(
-                move |Extension(peer): Extension<AuthenticatedPeer>, headers: HeaderMap| {
-                    let verification_tx = verification_tx.clone();
-                    let delegation_rx = Arc::clone(&delegation_rx);
-                    async move {
-                        if peer.role() != Role::Worker {
-                            return StatusCode::UNAUTHORIZED;
-                        }
-                        let Some(id) = headers
-                            .get("x-sccache-native-job")
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|job| job.parse::<u64>().ok())
-                        else {
-                            return StatusCode::BAD_REQUEST;
-                        };
-                        if verification_tx.send(JobId(id)).is_err() {
-                            return StatusCode::BAD_REQUEST;
-                        }
-                        let receive = delegation_rx.lock().unwrap().remove(&JobId(id));
-                        let Some(receive) = receive else {
-                            return StatusCode::CONFLICT;
-                        };
-                        let status = tokio::time::timeout(Duration::from_secs(5), receive)
-                            .await
-                            .ok()
-                            .and_then(std::result::Result::ok)
-                            .unwrap_or(503);
-                        StatusCode::from_u16(status).unwrap()
-                    }
-                },
-            ),
-        )
         .route("/api/v5/native/worker/renew", post(worker_status))
         .route("/api/v5/native/worker/fail", post(worker_status))
         .fallback(|| async { StatusCode::CONFLICT })
@@ -526,30 +517,25 @@ fn verify_cancelled_delegation(
     delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
 ) -> Result<()> {
     let (first, second, third) = (JobId(1), JobId(2), JobId(3));
-    // A cancelled staging job keeps its reservation until the
-    // outstanding authorization drains, and never starts a compiler.
+    // Cancellation must unwind an outstanding authorization without waiting
+    // for the scheduler's blocked assignment transaction to respond.
     assert_eq!(
         dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
         1
     );
     assert_eq!(
-        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
-        0
-    );
-    assert!(
-        dispatcher
-            .assign(third, assignment(3)?, Arc::clone(requester))
-            .is_err()
-    );
-    delegation_tx
-        .remove(&second)
-        .context("second authorization")?
-        .send(409)
-        .map_err(|_| anyhow::anyhow!("second authorization lost"))?;
-    assert_eq!(
         states.recv_timeout(Duration::from_secs(5))?,
         (second, JobState::Complete)
     );
+    assert_eq!(
+        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        0
+    );
+    // The late result cannot start the cancelled compiler.
+    let _ = delegation_tx
+        .remove(&second)
+        .context("second authorization")?
+        .send(409);
     delegation_tx
         .remove(&first)
         .context("first authorization")?

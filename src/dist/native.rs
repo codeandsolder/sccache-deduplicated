@@ -121,12 +121,6 @@ where
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct ExecutionRequest {
-    pub ticket: Ticket,
-    pub spec: ExecutionSpec,
-}
-
-#[derive(Serialize, Deserialize)]
 pub(super) struct ScheduleRequest {
     pub ticket: Ticket,
     pub trace: Option<crate::latency_trace::TraceContext>,
@@ -442,7 +436,11 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the ticket, publisher or specification differs.
     pub fn verify_execution(&self, ticket: Ticket, spec: ExecutionSpec) -> Result<()> {
-        self.control("verify", &ExecutionRequest { ticket, spec })
+        crate::http_client::io_runtime()?.block_on(self.await_delegation(
+            ticket,
+            &spec,
+            self.timeout,
+        ))
     }
 
     /// Compare a live hit with a compatible worker without reserving capacity.

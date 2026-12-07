@@ -461,6 +461,33 @@ impl NativeCacheClient {
         .await
     }
 
+    pub(super) async fn await_delegation(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        spec: &crate::build_runtime::ExecutionSpec,
+        timeout: Duration,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+        let super::Role::Worker(job) = self.role else {
+            anyhow::bail!("delegation requires worker identity");
+        };
+        let watch = DelegationWatch {
+            ticket,
+            job: job.0,
+            declaration: spec.action_request()?.declaration_digest()?,
+        };
+        let deadline = RequestDeadline::new(self.action_timeout(timeout)?)?;
+        self.mesh_watch(
+            self.peer.scheduler_id(),
+            sccache_cluster_identity::Role::Scheduler,
+            &self.cache_routes(),
+            MESH_WATCH_DELEGATION,
+            &watch,
+            deadline,
+        )
+        .await
+    }
+
     pub(super) async fn watch_publication(
         &self,
         ticket: crate::build_runtime::wire::Ticket,

@@ -606,10 +606,7 @@ fn with_native_service(
     let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
-    let _watch_registrations = (
-        register_publication_watch(&tls, &sessions)?,
-        register_input_watch(&tls, &sessions)?,
-    );
+    let _watch_registrations = register_native_watches(&tls, &sessions)?;
     drop(credential);
     let enrollment = fixture_enrollment(authority, worker, replica_id);
     let network = Arc::new(NetworkMeter::default());
@@ -1539,7 +1536,7 @@ fn verify_local_projected_input(
         &policy,
         delivery,
         WorkerPreparation {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: tokio_util::sync::CancellationToken::new(),
             input_blobs: BTreeMap::from([
                 (original.id, original.size),
                 (projected.id, projected.size),
@@ -3030,7 +3027,7 @@ fn execute_shell_fixture(
         &policy,
         delivery,
         crate::dist::native::WorkerPreparation {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: tokio_util::sync::CancellationToken::new(),
             input_blobs,
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),

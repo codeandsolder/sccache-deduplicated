@@ -230,6 +230,13 @@ pub struct ActionRequest {
 }
 
 impl ActionRequest {
+    /// Exact declaration identity, distinct from its potentially normalized result key.
+    /// # Errors
+    /// The request could not be serialized.
+    pub fn declaration_digest(&self) -> Result<[u8; 32]> {
+        typed_digest(b"sccache-native-allocation-declaration-v1\0", self)
+    }
+
     /// Include the declared artifact contract in the semantic identity.
     ///
     /// # Errors
@@ -1019,6 +1026,14 @@ pub enum NativeRunRequest {
 pub const MESH_WATCH_JOB: u16 = 1;
 pub const MESH_WATCH_PUBLICATION: u16 = 2;
 pub const MESH_WATCH_RECEIPTS: u16 = 10;
+pub const MESH_WATCH_DELEGATION: u16 = 11;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct DelegationWatch {
+    pub ticket: Ticket,
+    pub job: u64,
+    pub declaration: [u8; 32],
+}
 
 /// Exact allocation whose terminal receipt is retained by its worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

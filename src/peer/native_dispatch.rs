@@ -6,7 +6,6 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -96,7 +95,7 @@ struct Reservation {
     accepted_at: Instant,
     phase_since: Instant,
     remaining: RemainingInputs,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
     phase: NativeJobPhase,
     changes: tokio::sync::watch::Sender<NativeJobPhase>,
     trace: Option<PhaseTrace>,
@@ -150,7 +149,7 @@ impl Reservation {
 struct Job {
     id: JobId,
     requester: Arc<dyn ServerOutgoing>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
 }
 
 struct Staging {
@@ -283,7 +282,7 @@ impl Shared {
                 &assignment.spec,
                 &self.queue,
                 WorkerPreparation {
-                    cancelled: Arc::clone(&job.cancelled),
+                    cancelled: job.cancelled.clone(),
                     input_blobs: assignment.input_blobs,
                     on_progress: &mut on_progress,
                     on_authorized: || async {
@@ -771,7 +770,7 @@ impl NativeDispatcher {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = reservations.active.get(&id) {
             ensure!(
-                previous.declaration == declaration && !previous.cancelled.load(Ordering::Acquire),
+                previous.declaration == declaration && !previous.cancelled.is_cancelled(),
                 "conflicting or cancelled native assignment for job {id}"
             );
             return Ok(());
@@ -798,7 +797,7 @@ impl NativeDispatcher {
                 vec![("sccache.job_id", id.0.to_string())],
             )
         });
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancellationToken::new();
         let now = Instant::now();
         if let Some(trace) = &mut trace {
             trace.phase("staging_queue");
@@ -809,7 +808,7 @@ impl NativeDispatcher {
             accepted_at: now,
             phase_since: now,
             remaining,
-            cancelled: Arc::clone(&cancelled),
+            cancelled: cancelled.clone(),
             phase: NativeJobPhase::Queued,
             changes: tokio::sync::watch::channel(NativeJobPhase::Queued).0,
             trace,
@@ -874,15 +873,14 @@ impl NativeDispatcher {
             .unwrap_or_else(PoisonError::into_inner);
         // Retain active reservations until their owning stage drains. A
         // terminal result is independent of the scheduler job's lifetime.
-        let removed = reservations
-            .active
-            .iter()
-            .filter(|(id, entry)| {
-                entry.accepted_at < cutoff
-                    && !known.contains(id)
-                    && !entry.cancelled.swap(true, Ordering::AcqRel)
-            })
-            .count();
+        let mut removed = 0;
+        for (id, entry) in &reservations.active {
+            if entry.accepted_at < cutoff && !known.contains(id) && !entry.cancelled.is_cancelled()
+            {
+                entry.cancelled.cancel();
+                removed += 1;
+            }
+        }
         let reconciled = reservations.reconcile_reporters(known, cutoff);
         drop(reservations);
         if reconciled {
@@ -971,7 +969,7 @@ impl Drop for NativeDispatcher {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for entry in reservations.active.values() {
-                entry.cancelled.store(true, Ordering::Release);
+                entry.cancelled.cancel();
             }
         }
         if let Some(compute) = self.compute.take() {

@@ -5,14 +5,12 @@
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress,
@@ -870,7 +868,7 @@ struct WorkerLease {
     client: NativeCacheClient,
     ticket: Ticket,
     renewals: Option<super::renewal::Renewal>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancellationToken,
 }
 
 impl WorkerLease {
@@ -880,7 +878,7 @@ impl WorkerLease {
         spec: &ExecutionSpec,
         timeout: Duration,
         interval: Duration,
-        cancelled: Arc<AtomicBool>,
+        cancelled: CancellationToken,
     ) -> Result<Self> {
         let mut lease = Self {
             client,
@@ -892,39 +890,12 @@ impl WorkerLease {
         // authorize this worker until its assignment RPC has returned and
         // the session has installed the delegated publisher.
         let result = async {
-            let started = Instant::now();
-            let mut delay = Duration::from_millis(10);
-            loop {
-                ensure!(
-                    !lease.cancelled.load(Ordering::Acquire),
-                    "native worker assignment cancelled"
-                );
-                let remaining = timeout.saturating_sub(started.elapsed());
-                ensure!(
-                    !remaining.is_zero(),
-                    "native assignment authorization timed out"
-                );
-                match lease
-                    .client
-                    .control_with_timeout_async::<_, ()>(
-                        "verify",
-                        &super::ExecutionRequest {
-                            ticket,
-                            spec: spec.clone(),
-                        },
-                        remaining,
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) if retryable_transport_error(&error) => {
-                        debug!("retrying native assignment authorization: {error:#}");
-                        tokio::time::sleep(delay.min(remaining)).await;
-                        delay = (delay * 2).min(Duration::from_millis(200));
-                    }
-                    Err(error) => return Err(error),
-                }
+            tokio::select! {
+                biased;
+                () = lease.cancelled.cancelled() => anyhow::bail!("native worker assignment cancelled"),
+                result = lease.client.await_delegation(ticket, spec, timeout) => result?,
             }
+            lease.check_cancellation()?;
             let renewals = super::renewal::Renewal::start(lease.client.clone(), ticket, interval)?;
 
             Ok(renewals)
@@ -945,11 +916,16 @@ impl WorkerLease {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    fn check_cancellation(&self) -> Result<()> {
         ensure!(
-            !self.cancelled.load(Ordering::Acquire),
+            !self.cancelled.is_cancelled(),
             "native worker assignment cancelled"
         );
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_cancellation()?;
         self.renewals
             .as_ref()
             .context("native worker lease already finished")?
@@ -1000,7 +976,7 @@ pub enum WorkerInputProgress<'a> {
 
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
     pub input_blobs: crate::dist::NativeInputBlobs,
     pub on_progress: &'a mut (dyn FnMut(WorkerInputProgress<'_>) + Send),
     pub on_authorized: A,

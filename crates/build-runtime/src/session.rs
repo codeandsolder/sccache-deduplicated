@@ -514,7 +514,6 @@ impl ScheduleReservation {
                 && matches!(state.phase, Phase::Pending(_)),
             "native allocation cancelled before acknowledgement"
         );
-        state.allocating = None;
         if let ScheduleReply::Assigned(allocation) = &reply {
             ensure!(
                 self.recompute
@@ -534,6 +533,7 @@ impl ScheduleReservation {
                 job: allocation.job,
             };
         }
+        state.allocating = None;
         state.expires = Instant::now() + self.idle_timeout;
         state.changes.send_replace(());
         drop(state);
@@ -1136,8 +1136,7 @@ impl NativeSessions {
         requester: crate::PeerId,
         selection: DeliverySelection,
     ) -> Result<SchedulePreparation> {
-        let declaration =
-            crate::identity::typed_digest(b"sccache-native-allocation-declaration-v1\0", request)?;
+        let declaration = request.declaration_digest()?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         if !matches!(state.phase, Phase::Publishing(_)) {
@@ -1261,6 +1260,51 @@ impl NativeSessions {
         );
         drop(state);
         Ok(())
+    }
+
+    /// Wait for the scheduler's exact assignment transaction to finish.
+    /// A rejected or superseded delegation never authorizes compilation.
+    /// # Errors
+    /// The ticket, publisher or immutable declaration is invalid.
+    pub async fn wait_execution(
+        &self,
+        watch: crate::wire::DelegationWatch,
+        peer: crate::PeerId,
+    ) -> Result<()> {
+        let publisher = Publisher::Worker {
+            peer,
+            job: watch.job,
+        };
+        loop {
+            let mut changes = {
+                let session = self.get(watch.ticket)?;
+                let mut state = Self::lock(&session)?;
+                let Phase::Pending(pending) = &state.phase else {
+                    bail!("native action no longer pending");
+                };
+                if let Some(intent) = &state.allocating {
+                    ensure!(
+                        intent.declaration == watch.declaration,
+                        "execution declaration differs from admission"
+                    );
+                    let changes = state.changes.subscribe();
+                    drop(state);
+                    changes
+                } else {
+                    let declaration = pending.request.declaration_digest()?;
+                    ensure!(
+                        declaration == watch.declaration,
+                        "execution declaration differs from admission"
+                    );
+                    self.authorize(&mut state, publisher)?;
+                    return Ok(());
+                }
+            };
+            changes
+                .changed()
+                .await
+                .map_err(|_| NativeLeaseRejected::Expired)?;
+        }
     }
 
     /// Renew a live compilation lease from its authenticated publisher.

@@ -37,10 +37,9 @@ use crate::{
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
-        BlobSourceRequest, CloseRequest, CommitRequest, ExecutionRequest, InputPrefetchRequest,
-        ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest,
-        PackageLocator, PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest,
-        StatusRequest, codec,
+        BlobSourceRequest, CloseRequest, CommitRequest, InputPrefetchRequest, ManifestRequest,
+        OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest, PackageLocator,
+        PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package},
     },
 };
@@ -527,7 +526,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 3],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 4],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -543,12 +542,38 @@ fn spawn_native_listener(
 fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 3]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 4]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
         register_receipt_watch(tls, sessions)?,
+        register_delegation_watch(tls, sessions)?,
     ])
+}
+
+fn register_delegation_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh()
+        .register(MESH_WATCH_DELEGATION, move |peer, body| {
+            let sessions = sessions.clone();
+            async move {
+                ensure!(
+                    peer.role == Role::Worker,
+                    "delegation requires worker identity"
+                );
+                let watch: DelegationWatch = sccache_cluster_identity::mesh::decode(&body)?;
+                sessions
+                    .upgrade()
+                    .context("native cache is shutting down")?
+                    .wait_execution(watch, peer.id)
+                    .await?;
+                sccache_cluster_identity::mesh::encode(&())
+            }
+        })
 }
 
 fn register_receipt_watch(
@@ -696,10 +721,11 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
         | "input_unavailable" | "input_received" | "admission_cancel" => AdmissionClass::Control,
-        "admission_open" | "admit" | "status" | "poll_input" | "verify" | "input_prefetch"
-        | "retain_open" | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer"
-        | "tree_open" | "package_discover" | "package_pin" | "package_workers" | "trace_live"
-        | "begin" => AdmissionClass::Metadata,
+        "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
+        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
+        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
+            AdmissionClass::Metadata
+        }
         _ => AdmissionClass::Bulk,
     }
 }
@@ -1986,11 +2012,6 @@ fn dispatch(
         "tree_open" if matches!(publisher, Publisher::Worker { .. }) => {
             let OpenTreeRequest { action, tree } = metadata(request, limit)?;
             encode(&sessions.open_tree(tree, publisher, action)?, limit)
-        }
-        "verify" if matches!(publisher, Publisher::Worker { .. }) => {
-            let ExecutionRequest { ticket, spec } = metadata(request, limit)?;
-            sessions.verify_execution(ticket, publisher, &spec.action_request()?)?;
-            encode(&(), limit)
         }
         "begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let ManifestRequest { ticket, manifest } = metadata(request, limit)?;
