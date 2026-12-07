@@ -54,6 +54,12 @@ case "$1" in
         case "$fmt" in
             '') ;;
             '{{.Id}}') printf '%s\n' "$image" ;;
+            *'json .Id'*profile-request*)
+                if [[ $image == "$TEST_BASE" ]]; then
+                    printf '"%s"\n"1"\nnull\nnull\n' "$image"
+                else
+                    printf '"%s"\n"1"\n"%s"\n"%s"\n' "$image" "$(cat "$state/images/${image#sha256:}")" "$TEST_BASE"
+                fi ;;
             *profile-request*) cat "$state/images/${image#sha256:}" ;;
             *profile-base*) printf '%s\n' "$TEST_BASE" ;;
             *version*) printf '1\n' ;;
@@ -110,7 +116,7 @@ rm "$root/client/images/$key"
 [[ $(wc -l < "$root/authority/builds") == 1 ]]
 [[ $(wc -l < "$root/client/imports") == 2 ]]
 # A registered image with wrong ancestry/labels is not silently replaced.
-printf 'wrong\n' > "$root/client/images/$key"
+printf '%064d\n' 0 > "$root/client/images/$key"
 if ensure "$root/request" > "$root/failure" 2>&1; then exit 1; fi
 rg -q 'does not match package request' "$root/failure"
 # Validate authority-side dedup separately from the local import lock.

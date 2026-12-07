@@ -20,13 +20,17 @@ key=$("$profile" key "$manifest")
 [[ $key == "$("$profile" key "$root/equivalent")" ]]
 [[ $key != "$("$profile" key "$root/other")" ]]
 # Export only fake Docker metadata to the test process.
-export TEST_BASE=$base TEST_IMAGE=$image TEST_OTHER=$other TEST_WRONG=$wrong TEST_KEY=$key
+export TEST_BASE=$base TEST_IMAGE=$image TEST_OTHER=$other TEST_WRONG=$wrong TEST_KEY=$key TEST_ROOT=$root
 cat > "$root/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $1 == image && $2 == inspect && $3 == --format ]]
+printf 'inspect\n' >> "$TEST_ROOT/inspect-calls"
 case "$4" in
     '{{.Id}}') printf '%s\n' "$5" ;;
+    *'json .Id'*'profile-request'*)
+        if [[ -f $TEST_ROOT/inspect-override ]]; then cat "$TEST_ROOT/inspect-override"; exit; fi
+        printf '"%s"\n"1"\n"%s"\n"%s"\n' "$5" "$TEST_KEY" "$TEST_BASE" ;;
     *'profile-request'*) printf '%s\n' "$TEST_KEY" ;;
     *'profile-base'*) printf '%s\n' "$TEST_BASE" ;;
     *'version'*) printf '1\n' ;;
@@ -45,6 +49,22 @@ reject() {
     "$@" > "$root/rejection" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/rejection" >&2; printf 'Expected %s, got %s\n' "$expected" "$status" >&2; exit 1; }
 }
+# A single inspection binds all fields to the selected immutable image.
+: > "$root/inspect-calls"
+[[ $("$profile" image-key "$image") == "$key" ]]
+[[ $(wc -l < "$root/inspect-calls") == 1 ]]
+printf '"%s"\n"1"\nnull\nnull\n' "$base" > "$root/inspect-override"
+[[ -z $("$profile" image-key "$base") ]]
+reject_metadata() {
+    printf '%s\n' "$@" > "$root/inspect-override"
+    reject 65 "$profile" image-key "$image"
+}
+reject_metadata "\"$other\"" '"1"' null null
+reject_metadata "\"$image\"" '"2"' null null
+reject_metadata "\"$image\"" '"1"' '"bad\nlabel"' null
+reject_metadata "\"$image\"" '"1"' null '"bad"'
+reject_metadata "\"$image\"" '"1"' null null extra
+rm "$root/inspect-override"
 [[ $("$profile" select "$base" "$root/absent" "$catalog") == "$base" ]]
 [[ $("$profile" select "$base" "$root/empty" "$catalog") == "$base" ]]
 reject 69 "$profile" select "$base" "$manifest" "$catalog"
