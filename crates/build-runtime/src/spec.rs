@@ -25,7 +25,8 @@ impl BuildPath {
         Ok(())
     }
 
-    pub(crate) fn within(&self, parent: &[u8]) -> bool {
+    /// Whether this canonical path is equal to or below the absolute parent.
+    pub fn within(&self, parent: &[u8]) -> bool {
         parent == b"/"
             || self.0 == parent
             || self
