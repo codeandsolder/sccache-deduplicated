@@ -946,7 +946,9 @@ impl ImportedTree {
                 {
                     TreeEntry::File { .. } | TreeEntry::Symlink { .. } => break,
                     TreeEntry::Hardlink(target) => current = target.clone(),
-                    _ => bail!("archive hardlink target is not a regular file or symlink"),
+                    TreeEntry::Directory(_) => {
+                        bail!("archive hardlink target is not a regular file or symlink")
+                    }
                 }
             }
             for link in visited {
