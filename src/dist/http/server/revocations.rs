@@ -34,7 +34,41 @@ pub(super) fn register(
     })
 }
 
-pub(super) async fn subscribe(
+pub(super) struct Subscriber {
+    routes: Arc<ClusterRoutes>,
+    peer: Arc<PeerCredentials>,
+    mesh: Arc<Mesh>,
+    state: Arc<Revocations>,
+}
+
+impl Subscriber {
+    pub(super) fn new(
+        routes: &Arc<ClusterRoutes>,
+        peer: &Arc<PeerCredentials>,
+        mesh: &Arc<Mesh>,
+    ) -> Result<(Arc<Revocations>, Self)> {
+        let state = Arc::new(Revocations::default());
+        let authorized = Arc::clone(&state);
+        let scheduler = peer.scheduler_id();
+        mesh.install_authorizer(move |id, role| match role {
+            Role::Scheduler => id == scheduler,
+            Role::Worker | Role::Client => authorized.permits(id),
+        })?;
+        let subscriber = Self {
+            routes: Arc::clone(routes),
+            peer: Arc::clone(peer),
+            mesh: Arc::clone(mesh),
+            state: Arc::clone(&state),
+        };
+        Ok((state, subscriber))
+    }
+
+    pub(super) async fn run(self) {
+        subscribe(&self.routes, &self.peer, &self.mesh, &self.state).await;
+    }
+}
+
+async fn subscribe(
     routes: &ClusterRoutes,
     peer: &PeerCredentials,
     mesh: &Mesh,

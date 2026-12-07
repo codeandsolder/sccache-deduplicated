@@ -2094,16 +2094,8 @@ mod server {
                         mesh_advertised.as_ref(),
                     )
                 });
-            let revocations = Arc::new(cluster_http::Revocations::default());
-            let authorized = Arc::clone(&revocations);
-            tls.mesh().install_authorizer(move |id, role| match role {
-                Role::Scheduler => id == scheduler_id,
-                Role::Worker | Role::Client => authorized.permits(id),
-            })?;
-            let revocation_routes = Arc::clone(&requester.routes);
-            let revocation_peer = Arc::clone(&peer);
-            let revocation_mesh = Arc::clone(tls.mesh());
-            let revocation_state = Arc::clone(&revocations);
+            let (revocations, revocation_subscriber) =
+                revocations::Subscriber::new(&requester.routes, &peer, tls.mesh())?;
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             let local_content = local_content(
                 &handler,
@@ -2152,7 +2144,7 @@ mod server {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
                     result = membership => result,
-                    () = revocations::subscribe(&revocation_routes, &revocation_peer, &revocation_mesh, &revocation_state) => Err(anyhow!("revocation subscriber terminated")),
+                    () = revocation_subscriber.run() => Err(anyhow!("revocation subscriber terminated")),
                 }
             });
             Ok(WorkerService {

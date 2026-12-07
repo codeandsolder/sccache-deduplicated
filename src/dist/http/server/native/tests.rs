@@ -2137,11 +2137,11 @@ impl DirectUploadFixture<'_> {
             worker_client.renew(ticket)?.valid_for,
             limits().idle_timeout
         );
-        worker_client.verify_execution(ticket, spec.clone())?;
+        worker_client.verify_execution(ticket, &spec)?;
         let mut wrong = spec.clone();
         wrong.command.arguments.push(b"changed".to_vec());
-        assert!(worker_client.verify_execution(ticket, wrong).is_err());
-        assert!(wrong_job.verify_execution(ticket, spec.clone()).is_err());
+        assert!(worker_client.verify_execution(ticket, &wrong).is_err());
+        assert!(wrong_job.verify_execution(ticket, &spec).is_err());
         client.close_tree(offer.ticket)?;
         for rejected in [client.renew(ticket), wrong_job.renew(ticket)] {
             let error = rejected.unwrap_err();
