@@ -3,7 +3,7 @@
 //! and exclusion from the generic source fingerprint.
 
 use super::{ArgData, ArgExtern, Argument, CanonicalRustPaths};
-use crate::util::Digest;
+use crate::util::CompilerKeyHasher;
 use anyhow::{Context, Result, ensure};
 use std::{
     borrow::Cow,
@@ -108,7 +108,7 @@ pub(super) fn split_link_coordinate_identity(
             physical
         }
     };
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.delimiter(b"rust-split-link-coordinates-v2");
     // Serialized codegen-unit and output paths can be relative to the
     // execution cwd. The generated tree's absolute destination alone does
@@ -155,10 +155,13 @@ pub(super) fn split_link_coordinate_identity(
         super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
         super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
     }
-    Ok(digest.finish())
+    Ok(digest.finish_key())
 }
 
-pub(super) fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)]) {
+pub(super) fn hash_rust_extern_bindings(
+    digest: &mut CompilerKeyHasher,
+    bindings: &[(String, String)],
+) {
     // The binding is the input, not the physical file's position in a
     // sorted list of paths. Names and modifiers retain their meaning.
     digest.delimiter(b"rust-extern-bindings-v1");

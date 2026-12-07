@@ -2,7 +2,7 @@
 //! All uses share the same member and index semantics; only the bytes actually
 //! consumed by the compiler determine the identity.
 use crate::errors::{Context, Result};
-use crate::util::{Digest, debug_display, fmt_duration_as_secs, hash_input_batch};
+use crate::util::{CompilerKeyHasher, debug_display, fmt_duration_as_secs, hash_input_batch};
 use fs_err as fs;
 use object::read::archive::ArchiveFile;
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
@@ -100,7 +100,7 @@ fn hash_archive(
                 normalize_archive_headers(&mut archive)
             }
         };
-        let mut digest = Digest::new();
+        let mut digest = CompilerKeyHasher::new();
         digest.delimiter(match usage {
             ArchiveUse::Packed => b"packed-native-archive-v2",
             ArchiveUse::Link => b"linked-native-archive-v2",
@@ -118,7 +118,7 @@ fn hash_archive(
                 Vec::new()
             };
         return Ok(ArchiveIdentity {
-            digest: digest.finish(),
+            digest: digest.finish_key(),
             external_members,
             generated: changed.then_some(archive),
         });
@@ -281,7 +281,7 @@ fn hash_fat_archive<A: FatArch>(
     }
     // Unknown/non-macOS consumers cannot be equated to an arbitrary slice.
     // Keep architecture association and slice boundaries explicit.
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.delimiter(b"fat-archive-v2");
     let mut external_members = Vec::new();
     for arch in arches {
@@ -292,7 +292,7 @@ fn hash_fat_archive<A: FatArch>(
         external_members.extend(slice.external_members);
     }
     Ok(ArchiveIdentity {
-        digest: digest.finish(),
+        digest: digest.finish_key(),
         external_members,
         generated: None,
     })
@@ -300,7 +300,7 @@ fn hash_fat_archive<A: FatArch>(
 
 fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
     let archive = ArchiveFile::parse(data)?;
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.delimiter(b"archive-members-v2");
     let mut external_members = Vec::new();
     for entry in archive.members() {
@@ -332,7 +332,7 @@ fn hash_regular_archive(path: &Path, data: &[u8]) -> Result<ArchiveIdentity> {
         digest.update(content.as_bytes());
     }
     Ok(ArchiveIdentity {
-        digest: digest.finish(),
+        digest: digest.finish_key(),
         external_members,
         generated: None,
     })

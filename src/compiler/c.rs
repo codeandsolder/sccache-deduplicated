@@ -24,7 +24,8 @@ use crate::dist;
 use crate::dist::pkg;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{
-    Digest, decode_path, hash_all, run_input_output, strip_basedirs, strip_basedirs_from_arg,
+    CompilerKeyHasher, decode_path, hash_all, run_input_output, strip_basedirs,
+    strip_basedirs_from_arg,
 };
 use async_trait::async_trait;
 use fs_err as fs;
@@ -1072,13 +1073,13 @@ where
     let flags = native_driver_replacement(driver_line, kind, &native_args)?;
     // The resolved effective CPU switches are the input. Driver transcript
     // paths, including -fdebug-compilation-dir, are not CPU information.
-    let mut digest = Digest::new();
+    let mut digest = CompilerKeyHasher::new();
     digest.update(b"sccache-native-target-resolution-v5\0");
     for flag in &flags {
         digest.delimiter(flag.as_encoded_bytes());
     }
     Ok(Some(NativeCodegenResolution {
-        fingerprint: digest.finish(),
+        fingerprint: digest.finish_key(),
         explicit_args: flags,
     }))
 }
@@ -1293,10 +1294,10 @@ where
             executable,
             executable_digest: {
                 if let Some(version) = compiler.version() {
-                    let mut m = Digest::new();
+                    let mut m = CompilerKeyHasher::new();
                     m.update(digest.as_bytes());
                     m.update(version.as_bytes());
-                    m.finish()
+                    m.finish_key()
                 } else {
                     digest
                 }
@@ -1986,7 +1987,7 @@ where
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
-            let mut digest = Digest::audited("c-source-preprocessor-v2");
+            let mut digest = CompilerKeyHasher::audited("c-source-preprocessor-v2");
             digest.audit_field("options/cwd");
             digest.delimiter(b"native-source-preprocessor-options-v2");
             if absolute_identity {
@@ -2060,7 +2061,7 @@ where
             if let Some(stdin) = &self.stdin {
                 hash_length_prefixed(&mut digest, stdin);
             }
-            extra_hashes.push(digest.finish());
+            extra_hashes.push(digest.finish_key());
             (
                 Some(output),
                 Some((opaque_executable, paths, absolute_identity)),
@@ -2398,7 +2399,7 @@ where
                 // Some outputs reference a companion by name, or encode the
                 // runtime profiling destination. Preserve only that actual
                 // relationship, never arbitrary source/debug directories.
-                let mut digest = Digest::new();
+                let mut digest = CompilerKeyHasher::new();
                 digest.delimiter(b"native-output-relationships-v1");
                 let mut outputs = parsed_args
                     .outputs
@@ -2415,7 +2416,7 @@ where
                     };
                     digest.delimiter(path.as_os_str().as_encoded_bytes());
                 }
-                extra_hashes.push(digest.finish());
+                extra_hashes.push(digest.finish_key());
             }
             if canonical_assembly.is_some() {
                 extra_hashes.push("native-empty-assembly-v1".into());
@@ -3614,7 +3615,7 @@ impl CToolchainPackager {
             .into_iter()
             .next()
             .context("missing driver digest")?;
-        let driver = crate::util::hex(&driver.id.0);
+        let driver = crate::util::CompilerKeyDigest::from_content(driver.id).key_text();
         let mut executables = HashSet::from([self.executable.canonicalize()?]);
         let mut files = super::c_toolchain::selected_compiler_libraries(
             &self.executable,
@@ -3666,14 +3667,14 @@ impl CToolchainPackager {
         let implementation = preparation
             .installed_file_digests(&selected)?
             .into_iter()
-            .map(|blob| crate::util::hex(&blob.id.0))
+            .map(|blob| crate::util::CompilerKeyDigest::from_content(blob.id).key_text())
             .collect();
         let assembler = if external_assembler {
             let path = self
                 .named_tool("prog", "as", CToolchainScope::Preprocessed)?
                 .context("selected assembler unavailable")?;
             executables.insert(path.canonicalize()?);
-            let mut identity = Digest::new();
+            let mut identity = CompilerKeyHasher::new();
             identity.delimiter(b"c-selected-assembler-v1");
             let libraries = super::c_toolchain::selected_compiler_libraries(
                 &path,
@@ -3683,9 +3684,13 @@ impl CToolchainPackager {
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
             for blob in preparation.installed_file_digests(&selected)? {
-                identity.update(crate::util::hex(&blob.id.0).as_bytes());
+                identity.update(
+                    crate::util::CompilerKeyDigest::from_content(blob.id)
+                        .key_text()
+                        .as_bytes(),
+                );
             }
-            Some(identity.finish())
+            Some(identity.finish_key())
         } else {
             None
         };
@@ -4320,7 +4325,7 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 /// C compiler argv may contain non-UTF-8 bytes, including 0xff on Unix.
 /// A one-byte separator therefore aliases a single argument containing that
 /// byte with two distinct arguments. Frame both count and byte lengths.
-pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8>]) {
+pub fn hash_arguments(m: &mut CompilerKeyHasher, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     m.delimiter(b"c-argv-v1");
     m.update(&(arguments.len() as u128).to_le_bytes());
     for arg in arguments {
@@ -4330,7 +4335,7 @@ pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8
 }
 
 /// Distinguish length and payload even when arbitrary, non-UTF8 bytes occur.
-pub(super) fn hash_length_prefixed(m: &mut Digest, bytes: &[u8]) {
+pub(super) fn hash_length_prefixed(m: &mut CompilerKeyHasher, bytes: &[u8]) {
     m.update(&(bytes.len() as u128).to_le_bytes());
     m.update(bytes);
 }
@@ -4338,7 +4343,7 @@ pub(super) fn hash_length_prefixed(m: &mut Digest, bytes: &[u8]) {
 /// Preserve the identity and cardinality of auxiliary inputs separately from
 /// the optional external assembler. They may coincidentally have equal digests.
 pub(super) fn hash_auxiliary_inputs(
-    m: &mut Digest,
+    m: &mut CompilerKeyHasher,
     extra_hashes: &[String],
     assembler_digest: Option<&str>,
 ) {
@@ -4357,7 +4362,7 @@ pub(super) fn hash_auxiliary_inputs(
 
 /// A source filename is embedded in some C objects but not in others.
 /// Keep presence distinct from the next hash field, even for empty names.
-pub(super) fn hash_input_file_name_marker(m: &mut Digest, present: bool) {
+pub(super) fn hash_input_file_name_marker(m: &mut CompilerKeyHasher, present: bool) {
     m.delimiter(INPUT_FILE_NAME_DOMAIN);
     m.update(&[u8::from(present)]);
 }
@@ -4365,7 +4370,7 @@ pub(super) fn hash_input_file_name_marker(m: &mut Digest, present: bool) {
 /// Hash the effective compiler environment dependencies, not the order
 /// of the caller's environment vector or superseded assignments.
 pub(super) fn hash_cached_env_vars(
-    m: &mut Digest,
+    m: &mut CompilerKeyHasher,
     env_vars: &[(OsString, OsString)],
     dependencies: &HashSet<&'static OsStr>,
 ) {
@@ -4497,7 +4502,7 @@ impl<'a> HashKeyParams<'a> {
     /// # Note
     /// If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
     pub fn compute(&self) -> String {
-        let mut m = Digest::audited("c-frontend");
+        let mut m = CompilerKeyHasher::audited("c-frontend");
         m.audit_field("sccache.key.compiler");
         m.update(self.compiler_digest.as_bytes());
         // clang and clang++ have different behavior despite being byte-for-byte identical binaries, so
@@ -4541,12 +4546,12 @@ impl<'a> HashKeyParams<'a> {
 
         m.audit_field("sccache.key.preprocessed");
         m.update(&preprocessor_output_to_hash);
-        let key = m.finish();
+        let digest = m.finish_digest();
         if crate::server::activity::trace_context().is_some() {
             let fields = self.input_evidence();
-            super::input_evidence::emit("c-input-details-v1", &key, fields);
+            super::input_evidence::emit("c-input-details-v2", digest, fields);
         }
-        key
+        digest.key_text()
     }
 
     fn input_evidence(&self) -> Vec<(String, String)> {
@@ -5944,12 +5949,12 @@ asm(".incbin \"payload.bin\"");
         let merged = [OsString::from_vec(b"-DVALUE=a\xff-DOTHER=b".to_vec())];
         let split = [OsString::from("-DVALUE=a"), OsString::from("-DOTHER=b")];
         let old_hash = |args: &[OsString]| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             for arg in args {
                 digest.update(arg.as_encoded_bytes());
                 digest.update(&[0xff]);
             }
-            digest.finish()
+            digest.finish_key()
         };
         assert_eq!(old_hash(&merged), old_hash(&split));
 
@@ -5967,11 +5972,11 @@ asm(".incbin \"payload.bin\"");
         let hashes = [digest.clone()];
         // The former raw-concatenation scheme cannot tell these apart:
         // a single extra input and the same digest for the assembler.
-        let mut old_extra = Digest::new();
+        let mut old_extra = CompilerKeyHasher::new();
         old_extra.update(digest.as_bytes());
-        let mut old_assembler = Digest::new();
+        let mut old_assembler = CompilerKeyHasher::new();
         old_assembler.update(digest.as_bytes());
-        assert_eq!(old_extra.finish(), old_assembler.finish());
+        assert_eq!(old_extra.finish_key(), old_assembler.finish_key());
 
         let extra = HashKeyParams::new("compiler", Language::C, &compiler_args, b"input")
             .with_extra_hashes(&hashes)

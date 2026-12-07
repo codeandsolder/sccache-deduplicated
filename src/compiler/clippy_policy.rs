@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::canonical_paths::CanonicalRustPaths;
-use crate::util::Digest;
+use crate::util::CompilerKeyHasher;
 
 #[derive(Clone, Debug)]
 pub(super) struct ClippyPolicy {
@@ -110,7 +110,7 @@ impl ClippyPolicy {
 
     pub(super) fn hash_identity(
         &self,
-        digest: &mut Digest,
+        digest: &mut CompilerKeyHasher,
         canonical: Option<&CanonicalRustPaths>,
     ) {
         // File contents are independently hashed as selected source inputs.

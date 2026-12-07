@@ -1430,25 +1430,28 @@ mod tests {
             &identity,
             CompileOwner::Daemon,
         ));
-        let hash = |bytes: &[u8]| {
-            let mut digest = crate::util::Digest::new();
-            digest.update(bytes);
-            digest.finish()
-        };
+        let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
         let key = scope(&child, async {
-            let mut digest = crate::util::Digest::audited("test-key");
+            let mut digest = crate::util::CompilerKeyHasher::audited("test-key");
             digest.audit_field("first");
             digest.update(b"one");
             digest.audit_field("second");
             digest.update(b"two");
-            digest.finish()
+            digest.finish_key()
         })
         .await;
-        assert_eq!(key, hash(b"onetwo"));
+        assert_eq!(
+            key,
+            crate::util::CompilerKeyDigest::from_content(crate::build_runtime::ContentId::of(
+                b"onetwo"
+            ))
+            .key_text()
+        );
         parent.observe_executor(child.snapshot())?;
         let history = parent.snapshot().trace;
         let evidence = &history.key_evidence[0];
-        assert_eq!(evidence.digest, key);
+        assert_eq!(evidence.digest, hash(b"onetwo"));
+        assert_eq!(evidence.kind, "test-key-canonical-hex-v1");
         assert_eq!(
             evidence.fields,
             vec![

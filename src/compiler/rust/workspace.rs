@@ -15,7 +15,7 @@ use super::super::canonical_paths::CanonicalRustPaths;
 
 use crate::{
     compiler::{c::hash_length_prefixed, discovery::DiscoveryPaths},
-    util::Digest,
+    util::CompilerKeyHasher,
 };
 
 #[derive(Deserialize)]
@@ -85,7 +85,7 @@ impl Inputs {
 
     pub fn hash_identity(
         &self,
-        digest: &mut Digest,
+        digest: &mut CompilerKeyHasher,
         canonical: Option<&CanonicalRustPaths>,
         verified: Option<&[u8]>,
     ) {
@@ -554,9 +554,9 @@ mod tests {
             ..Inputs::default()
         };
         let key = |inputs: &Inputs| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             inputs.hash_identity(&mut digest, None, None);
-            digest.finish()
+            digest.finish_key()
         };
         let before = key(&inputs);
         fs::write(&target, b"pub fn second() {}")?;

@@ -31,7 +31,7 @@ use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{Digest, fmt_duration_as_secs, hash_all, run_input_output};
+use crate::util::{CompilerKeyHasher, fmt_duration_as_secs, hash_all, run_input_output};
 use crate::util::{HashToDigest, OsStrExt};
 use async_trait::async_trait;
 use fs_err as fs;
@@ -752,7 +752,10 @@ fn parse_env_dep_info(dep_info: &str) -> EnvDependencies {
 /// Hash every explicit compiler observation literally, including absence.
 /// The value may escape into a delivered executable, not merely select a
 /// compile-time file. A canonical virtual path is not a caller-visible path.
-fn hash_observed_environment(digest: &mut Digest, dependencies: &[(OsString, Option<OsString>)]) {
+fn hash_observed_environment(
+    digest: &mut CompilerKeyHasher,
+    dependencies: &[(OsString, Option<OsString>)],
+) {
     digest.delimiter(b"rust-observed-environment-v3");
     digest.update(&(dependencies.len() as u128).to_le_bytes());
     for (name, observed) in dependencies {
@@ -1481,7 +1484,7 @@ fn native_cwd_identity(
 /// spelling. Do not retain an arbitrary checkout prefix or collapse distinct
 /// relative locations that an explicit remap happens to map to one name.
 fn hash_observable_source_records(
-    digest: &mut Digest,
+    digest: &mut CompilerKeyHasher,
     records: &[(PathBuf, String)],
     cwd: &Path,
     remapping: Option<&RustPathRemapping>,
@@ -1550,7 +1553,7 @@ fn clippy_compiler_arguments<'a>(executable: &Path, arguments: &'a [OsString]) -
 // Encode argument records, not an unframed concatenation of their text.
 // Otherwise one -C link-arg containing "-Clink-arg=" can alias two -C options.
 fn hash_rust_argument_pairs<'a>(
-    digest: &mut Digest,
+    digest: &mut CompilerKeyHasher,
     arg_count: usize,
     args: impl Iterator<Item = &'a (OsString, Option<OsString>)>,
 ) {
@@ -1574,7 +1577,7 @@ fn hash_rust_argument_pairs<'a>(
 /// Distinguish source, extern, archive and target JSON inputs even if their
 /// content digests are equal. The previous flat concatenation lost group sizes.
 fn hash_rust_input_group<'a>(
-    digest: &mut Digest,
+    digest: &mut CompilerKeyHasher,
     domain: &[u8],
     hashes: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
 ) {
@@ -4874,7 +4877,7 @@ where
             .collect::<Result<Vec<_>>>()?;
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
-        let mut m = Digest::audited("rust-frontend");
+        let mut m = CompilerKeyHasher::audited("rust-frontend");
         m.audit_field("sccache.key.schema");
         // Hash inputs:
         // 1. A version
@@ -5273,8 +5276,9 @@ where
             .cloned()
             .collect();
 
-        let key = m.finish();
-        input_evidence::record(&key, &source_records, &extern_bindings, &env_deps);
+        let digest = m.finish_digest();
+        input_evidence::record(digest, &source_records, &extern_bindings, &env_deps);
+        let key = digest.key_text();
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_link = self.parsed_args.split_link.then(|| {
@@ -8465,12 +8469,12 @@ bar.rs:
     #[test]
     fn observed_environment_preserves_presence_and_literal_build_paths() {
         let key = |dep_info: &str| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             let mut deps = parse_env_dep_info(dep_info);
             deps.sort();
             deps.dedup();
             hash_observed_environment(&mut digest, &deps);
-            digest.finish()
+            digest.finish_key()
         };
         assert_ne!(key("# env-dep:X"), key("# env-dep:X="));
         assert_ne!(key("# env-dep:X="), key("# env-dep:X=1"));
@@ -9339,12 +9343,12 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             Ok(())
         })
         .unwrap();
-        let mut m = Digest::new();
+        let mut m = CompilerKeyHasher::new();
         m.delimiter(b"archive-members-v2");
         m.update(&5u128.to_le_bytes());
         m.update(b"baz.o");
         m.update(blake3::hash(&vec![0; usize::try_from(BAZ_O_SIZE).unwrap()]).as_bytes());
-        let libbaz_a_digest = m.finish();
+        let libbaz_a_digest = m.finish_key();
 
         let mut hasher = hash_key_fixture(&f, FAKE_DIGEST);
         let creator = new_creator();
@@ -9380,10 +9384,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             })
             .wait()
             .unwrap();
-        let m = Digest::new();
-        let empty_digest = m.finish();
+        let m = CompilerKeyHasher::new();
+        let empty_digest = m.finish_key();
 
-        let mut m = Digest::new();
+        let mut m = CompilerKeyHasher::new();
         // Version.
         m.update(CACHE_VERSION);
         // sysroot shlibs digests.
@@ -9421,7 +9425,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         m.update(b"=");
         OsStr::new("foo").hash(&mut HashToDigest { digest: &mut m });
         f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
-        let digest = m.finish();
+        let digest = m.finish_key();
         assert_eq!(res.key, digest);
         let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
         out.sort();
@@ -9513,9 +9517,9 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         assert_eq!(legacy_join(&single), legacy_join(&split));
 
         let framed_hash = |args: &[(OsString, Option<OsString>)]| {
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             hash_rust_argument_pairs(&mut digest, args.len(), args.iter());
-            digest.finish()
+            digest.finish_key()
         };
         assert_ne!(framed_hash(&single), framed_hash(&split));
         assert_ne!(
@@ -9535,19 +9539,19 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let external = [identical];
 
         // Both old layouts produced the same flat stream of digest bytes.
-        let mut legacy_source = Digest::new();
+        let mut legacy_source = CompilerKeyHasher::new();
         legacy_source.update(source[0].as_bytes());
-        let mut legacy_external = Digest::new();
+        let mut legacy_external = CompilerKeyHasher::new();
         legacy_external.update(external[0].as_bytes());
-        assert_eq!(legacy_source.finish(), legacy_external.finish());
+        assert_eq!(legacy_source.finish_key(), legacy_external.finish_key());
 
-        let mut by_source = Digest::new();
+        let mut by_source = CompilerKeyHasher::new();
         hash_rust_input_group(&mut by_source, b"rust-sources-v1", &source);
         hash_rust_extern_bindings(&mut by_source, &[]);
-        let mut by_extern = Digest::new();
+        let mut by_extern = CompilerKeyHasher::new();
         hash_rust_input_group(&mut by_extern, b"rust-sources-v1", &[]);
         hash_rust_extern_bindings(&mut by_extern, &[("external".into(), external[0].clone())]);
-        assert_ne!(by_source.finish(), by_extern.finish());
+        assert_ne!(by_source.finish_key(), by_extern.finish_key());
     }
 
     #[test]
@@ -11666,9 +11670,9 @@ version='2.0.0'
                 declared_rust_environment(&env),
             );
             let execution = compiler_execution_environment(&env, &observed, "consumer", false);
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             hash_observed_environment(&mut digest, &dependencies);
-            (execution, digest.finish())
+            (execution, digest.finish_key())
         };
         let first = identity(Some("drivers/net/first"), "1");
         assert!(
@@ -12074,9 +12078,9 @@ version='2.0.0'
                 (PathBuf::from("/rust/core.rmeta"), "core".into()),
             ];
             let remapping = remap.then(|| RustPathRemapping::new(cwd, args, None, true));
-            let mut digest = Digest::new();
+            let mut digest = CompilerKeyHasher::new();
             hash_observable_source_records(&mut digest, &records, cwd, remapping.as_ref());
-            digest.finish()
+            digest.finish_key()
         };
         assert_eq!(
             identity("/a", "foo.rs", &[], true),

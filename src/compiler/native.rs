@@ -523,9 +523,9 @@ impl NativePreparation {
             let mut positions = Vec::new();
             for path in files {
                 if path.is_dir() {
-                    digests.push(Some(InputIdentity::Digest(crate::util::Digest::path_sync(
-                        path,
-                    )?)));
+                    digests.push(Some(InputIdentity::Digest(
+                        crate::util::CompilerKeyHasher::path_sync(path)?,
+                    )));
                 } else {
                     positions.push(digests.len());
                     toolchain.push(path.clone());
@@ -537,7 +537,9 @@ impl NativePreparation {
                     .toolchain_digests
                     .file_digests(&toolchain, Some(&self.observed))?,
             ) {
-                digests[position] = Some(InputIdentity::Digest(crate::util::hex(&blob.id.0)));
+                digests[position] = Some(InputIdentity::Digest(
+                    crate::util::CompilerKeyDigest::from_content(blob.id).key_text(),
+                ));
             }
             return digests
                 .into_iter()
@@ -548,7 +550,9 @@ impl NativePreparation {
             .iter()
             .map(|path| {
                 if path.is_dir() {
-                    return Ok(InputIdentity::Digest(crate::util::Digest::path_sync(path)?));
+                    return Ok(InputIdentity::Digest(
+                        crate::util::CompilerKeyHasher::path_sync(path)?,
+                    ));
                 }
                 let file = crate::build_runtime::PinnedInput::open(path, true)?;
                 if let Some(reference) = intermediate_reference(&file)? {
@@ -557,7 +561,9 @@ impl NativePreparation {
                 // Mature observations are reused only inside this request.
                 // Recent files are re-read; no cross-invocation source memo.
                 let blob = self.observed.digest_input(&file)?;
-                Ok(InputIdentity::Digest(crate::util::hex(&blob.id.0)))
+                Ok(InputIdentity::Digest(
+                    crate::util::CompilerKeyDigest::from_content(blob.id).key_text(),
+                ))
             })
             .collect()
     }
@@ -585,7 +591,7 @@ impl NativePreparation {
                 InputIdentity::Digest(digest) => digest,
                 InputIdentity::Retained(reference) => {
                     references.push(reference);
-                    crate::util::hex(&reference.blob.id.0)
+                    crate::util::CompilerKeyDigest::from_content(reference.blob.id).key_text()
                 }
             })
             .collect();
@@ -1085,7 +1091,7 @@ fn additional_stage_identity(
     if paths.is_empty() {
         return Ok(None);
     }
-    let mut digest = crate::util::Digest::new();
+    let mut digest = crate::util::CompilerKeyHasher::new();
     digest.delimiter(b"native-additional-driver-stages-v1");
     for path in paths {
         let path = TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
@@ -1105,7 +1111,7 @@ fn additional_stage_identity(
         };
         digest.update(&blob.id.0);
     }
-    Ok(Some(ContentId::of(digest.finish().as_bytes())))
+    Ok(Some(ContentId::of(digest.finish_key().as_bytes())))
 }
 
 fn extend_compiler_identity(
@@ -1113,11 +1119,11 @@ fn extend_compiler_identity(
     additional: Option<ContentId>,
 ) -> CompilerResultIdentity {
     if let Some(additional) = additional {
-        let mut digest = crate::util::Digest::new();
+        let mut digest = crate::util::CompilerKeyHasher::new();
         digest.delimiter(b"native-extended-compiler-identity-v1");
         digest.update(&identity.semantic.0);
         digest.update(&additional.0);
-        identity.semantic = ContentId::of(digest.finish().as_bytes());
+        identity.semantic = ContentId::of(digest.finish_key().as_bytes());
     }
     identity
 }
@@ -1209,7 +1215,7 @@ fn source_replay_identity(
             );
         }
     }
-    let mut digest = crate::util::Digest::audited("c-source-replay");
+    let mut digest = crate::util::CompilerKeyHasher::audited("c-source-replay");
     digest.audit_field("source-replay/frontend");
     digest.delimiter(b"native-original-source-v1");
     super::c::hash_length_prefixed(&mut digest, key.as_bytes());
@@ -1221,7 +1227,7 @@ fn source_replay_identity(
         super::c::hash_length_prefixed(&mut digest, &content);
         digest.update(&mode.to_le_bytes());
     }
-    Ok(ContentId::of(digest.finish().as_bytes()))
+    Ok(ContentId::of(digest.finish_key().as_bytes()))
 }
 
 #[cfg(test)]
