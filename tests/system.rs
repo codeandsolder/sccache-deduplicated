@@ -2493,7 +2493,7 @@ fn verify_native_split_dwarf_companions(fixture: &mut WarmDistFixture) -> anyhow
                     .windows(companion.len())
                     .any(|bytes| bytes == companion)
             );
-            assert!(!dwo.is_empty());
+            assert_eq!(dwo.get(..4), Some(b"\x7fELF".as_slice()));
             artifacts.push((object, dwo));
         }
         assert_eq!(artifacts[0], artifacts[1]);
