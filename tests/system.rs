@@ -1640,10 +1640,28 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
 fn test_system_native_lto_link_projection() -> anyhow::Result<()> {
     run_warm_regressions(&[
         ("GCC LTO link projection", |fixture| {
-            verify_lto_link_projection(fixture, "gcc", "gcc-ar", &["-flto=1"])
+            verify_lto_link_projection(fixture, "gcc", "gcc-ar", ("-flto", &["-flto=1"]), "rcs")
         }),
         ("LLVM LTO link projection", |fixture| {
-            verify_lto_link_projection(fixture, "clang", "llvm-ar", &["-flto", "-fuse-ld=lld"])
+            verify_lto_link_projection(
+                fixture,
+                "clang",
+                "llvm-ar",
+                ("-flto", &["-flto", "-fuse-ld=lld"]),
+                "rcs",
+            )
+        }),
+        ("GCC implicit thin archive LTO", |fixture| {
+            verify_lto_link_projection(fixture, "gcc", "gcc-ar", ("-flto", &[]), "rcsT")
+        }),
+        ("LLVM ThinLTO thin archive", |fixture| {
+            verify_lto_link_projection(
+                fixture,
+                "clang",
+                "llvm-ar",
+                ("-flto=thin", &["-flto=thin", "-fuse-ld=lld"]),
+                "rcsT",
+            )
         }),
     ])
 }
@@ -1652,7 +1670,8 @@ fn verify_lto_link_projection(
     fixture: &mut WarmDistFixture,
     compiler: &str,
     archiver: &str,
-    flags: &[&str],
+    (compile_flag, link_flags): (&str, &[&str]),
+    archive_mode: &str,
 ) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let compiler = which(compiler)?;
@@ -1668,12 +1687,19 @@ fn verify_lto_link_projection(
     sccache_command()
         .arg(&compiler)
         .current_dir(&first)
-        .args(["-g", "-O2", "-flto", "-c", "main.c", "-o", "main.o"])
+        .args(["-g", "-O2", compile_flag, "-c", "main.c", "-o", "main.o"])
         .assert()
         .success();
-    compile_lto_archive(&compiler, &archiver, &first, 42)?;
-    fs::copy(first.join("main.o"), second.join("main.o"))?;
-    fs::copy(first.join("libvalue.a"), second.join("libvalue.a"))?;
+    compile_lto_archive(
+        &compiler,
+        &archiver,
+        &first,
+        (compile_flag, archive_mode),
+        42,
+    )?;
+    for file in ["main.o", "value.o", "libvalue.a"] {
+        fs::copy(first.join(file), second.join(file))?;
+    }
 
     let link = |cwd: &Path, absolute: bool, refresh: bool| -> anyhow::Result<Vec<u8>> {
         let path = |name| {
@@ -1688,7 +1714,7 @@ fn verify_lto_link_projection(
             .arg(&compiler)
             .current_dir(cwd)
             .args(["-g", "-O2"])
-            .args(flags)
+            .args(link_flags)
             .arg(path("main.o"))
             .arg("-L")
             .arg(path("."))
@@ -1717,7 +1743,13 @@ fn verify_lto_link_projection(
             .code(42);
     }
 
-    compile_lto_archive(&compiler, &archiver, &second, 43)?;
+    compile_lto_archive(
+        &compiler,
+        &archiver,
+        &second,
+        (compile_flag, archive_mode),
+        43,
+    )?;
     zero_stats();
     assert_ne!(baseline, link(&second, true, false)?);
     get_stats(|info| {
@@ -1735,6 +1767,7 @@ fn compile_lto_archive(
     compiler: &Path,
     archiver: &Path,
     cwd: &Path,
+    (compile_flag, archive_mode): (&str, &str),
     value: i32,
 ) -> anyhow::Result<()> {
     fs::write(
@@ -1744,12 +1777,12 @@ fn compile_lto_archive(
     sccache_command()
         .arg(compiler)
         .current_dir(cwd)
-        .args(["-g", "-O2", "-flto", "-c", "value.c", "-o", "value.o"])
+        .args(["-g", "-O2", compile_flag, "-c", "value.c", "-o", "value.o"])
         .assert()
         .success();
     Command::new(archiver)
         .current_dir(cwd)
-        .args(["rcs", "libvalue.a", "value.o"])
+        .args([archive_mode, "libvalue.a", "value.o"])
         .assert()
         .success();
     Ok(())

@@ -305,6 +305,12 @@ fn observes_execution_path(argument: &OsStr) -> bool {
         b"--reproduce".as_slice(),
         b"--dependency-file",
         b"--lto-obj-path",
+        b"--thinlto-cache-dir",
+        b"--thinlto-index-only",
+        b"--thinlto-prefix-replace",
+        b"--thinlto-object-suffix-replace",
+        b"--lto-pass-remarks-output",
+        b"--opt-remarks-filename",
         b"-save-temps",
         b"--save-temps",
     ]
