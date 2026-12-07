@@ -164,6 +164,7 @@ impl ClusterRoutes {
             .unwrap_or_else(PoisonError::into_inner);
         pools.retain(|_, pool| pool.strong_count() != 0);
         if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            drop(pools);
             return pool;
         }
         let pool = Arc::new(Self::new(move || {
@@ -175,6 +176,7 @@ impl ClusterRoutes {
             Ok(current)
         }));
         pools.insert(key, Arc::downgrade(&pool));
+        drop(pools);
         pool
     }
 

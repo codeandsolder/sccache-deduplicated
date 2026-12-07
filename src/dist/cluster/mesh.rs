@@ -321,7 +321,7 @@ impl Membership {
     pub(in crate::dist) fn scheduler(
         routes: Arc<ClusterRoutes>,
         roster: Arc<Roster>,
-        advertise: impl Fn() -> RouteSet + Send + 'static,
+        advertise: impl Fn() -> RouteSet + Send + Sync + 'static,
     ) -> Result<Self> {
         let scheduler = (routes.current)()?.id()?;
         Ok(Self {

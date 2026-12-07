@@ -311,7 +311,7 @@ impl NativeCacheClient {
         }
         .unwrap_or_else(|| RouteSet::new(self.address, []));
         let peer = self.peer.scheduler_id();
-        let rates = crate::build_runtime::wire::CachePathRates {
+        crate::build_runtime::wire::CachePathRates {
             download: self.routes.best_rate(
                 peer,
                 Role::Scheduler,
@@ -321,8 +321,7 @@ impl NativeCacheClient {
             upload: self
                 .routes
                 .best_rate(peer, Role::Scheduler, &routes, Transfer::UploadWire(0)),
-        };
-        rates
+        }
     }
 
     /// Fresh verified worker-to-receiver logical delivery rates, bounded
