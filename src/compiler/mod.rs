@@ -69,7 +69,7 @@ mod native_archive;
     feature = "dist-server",
     target_os = "linux"
 ))]
-pub(crate) use native_archive::projection_archive_fixture;
+pub use native_archive::projection_archive_fixture;
 mod native_command;
 pub use native_command::NativeCommand;
 mod nvcc;

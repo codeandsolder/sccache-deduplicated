@@ -114,7 +114,7 @@ fn oracle_rustc() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(feature = "dist-server")]
-pub(crate) fn projection_archive_fixture() -> Result<Vec<u8>> {
+pub fn projection_archive_fixture() -> Result<Vec<u8>> {
     let rustc = oracle_rustc()?;
     let temp = tempfile::tempdir()?;
     std::fs::create_dir(temp.path().join("deps"))?;

@@ -228,7 +228,7 @@ impl RemoteOwnerGroup {
                 owner.release_on_drop.store(false, Ordering::Relaxed);
                 Err(OwnerLeaseError::Capacity.into())
             }
-            reply => Err(owner.negative(reply)),
+            reply => Err(owner.negative(&reply)),
         }
     }
 
@@ -276,8 +276,8 @@ impl RemoteOwnerGroup {
         Ok(())
     }
 
-    fn negative(&self, reply: OwnerLeaseReply) -> anyhow::Error {
-        if reply == OwnerLeaseReply::Expired {
+    fn negative(&self, reply: &OwnerLeaseReply) -> anyhow::Error {
+        if *reply == OwnerLeaseReply::Expired {
             self.invalidate();
         }
         reply_error(reply)
@@ -315,7 +315,7 @@ impl RemoteOwnerGroup {
                 }))
             }
             OwnerLeaseReply::Unavailable => Ok(None),
-            reply => Err(self.negative(reply)),
+            reply => Err(self.negative(&reply)),
         }
     }
 
@@ -354,7 +354,7 @@ impl RemoteOwnerGroup {
                 self.window()?;
                 Ok(outcomes)
             }
-            reply => Err(self.negative(reply)),
+            reply => Err(self.negative(&reply)),
         }
     }
 
@@ -367,7 +367,7 @@ impl RemoteOwnerGroup {
             .await?
         {
             OwnerLeaseReply::Renewed(renewal) => self.observe(sent, renewal),
-            reply => Err(self.negative(reply)),
+            reply => Err(self.negative(&reply)),
         }
     }
 
@@ -423,7 +423,7 @@ impl Drop for RemoteOwnerGroup {
     }
 }
 
-fn reply_error(reply: OwnerLeaseReply) -> anyhow::Error {
+fn reply_error(reply: &OwnerLeaseReply) -> anyhow::Error {
     match reply {
         OwnerLeaseReply::Expired => OwnerLeaseError::Expired.into(),
         OwnerLeaseReply::Capacity => OwnerLeaseError::Capacity.into(),

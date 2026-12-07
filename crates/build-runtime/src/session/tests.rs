@@ -2843,6 +2843,36 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     Ok(())
 }
 
+fn retain_projection_fixture(
+    service: &TestService,
+    group: Ticket,
+    owner: PeerId,
+    bytes: &[u8],
+) -> Result<BlobRef> {
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let result = manifest(bytes);
+    let blob = result.outputs["obj"].test_file_blob();
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        worker,
+        ActionMode::Refresh,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected fresh action");
+    };
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, bytes)])?;
+    service.commit(ticket, worker)?;
+    service.retain_result(group, ticket, result.id()?, owner)?;
+    service.close(ticket, Publisher::Client)?;
+    Ok(blob)
+}
+
 #[test]
 fn retained_archive_projection_registers_only_authorized_derived_content() -> Result<()> {
     use crate::{
@@ -2851,38 +2881,14 @@ fn retained_archive_projection_registers_only_authorized_derived_content() -> Re
     };
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;
-    let worker = Publisher::Worker {
-        peer: test_peer(1),
-        job: 42,
-    };
     let owner = test_peer(1);
     let other = test_peer(2);
     let group = service.open_retention(owner)?;
     let unrelated = service.open_retention(other)?;
     let archive = small_test_archive(b"frontend metadata")?;
     let plain = b"ordinary content";
-    let retain = |bytes: &[u8]| -> Result<BlobRef> {
-        let result = manifest(bytes);
-        let blob = result.outputs["obj"].test_file_blob();
-        let NativeAdmission::Compile { ticket } = service.admit(
-            None,
-            request()?,
-            worker,
-            ActionMode::Refresh,
-            BTreeMap::new(),
-        )?
-        else {
-            bail!("expected fresh action");
-        };
-        service.begin(ticket, worker, result.clone())?;
-        service.publish_worker(ticket, &result, &[(blob, bytes)])?;
-        service.commit(ticket, worker)?;
-        service.retain_result(group, ticket, result.id()?, owner)?;
-        service.close(ticket, Publisher::Client)?;
-        Ok(blob)
-    };
-    let original = retain(&archive)?;
-    let plain = retain(plain)?;
+    let original = retain_projection_fixture(&service, group, owner, &archive)?;
+    let plain = retain_projection_fixture(&service, group, owner, plain)?;
     let projected = ArchiveProjection::derive(original, &archive)?
         .context("missing archive recipe")?
         .projected();
@@ -2956,5 +2962,6 @@ fn retained_archive_projection_registers_only_authorized_derived_content() -> Re
             .is_err()
     );
     service.close_retention(unrelated, other)?;
+    drop(service);
     Ok(())
 }

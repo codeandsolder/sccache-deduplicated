@@ -102,7 +102,7 @@ fn archive(wide: bool, big: bool, payload: &[u8], note: u32) -> Result<Vec<u8>> 
 }
 
 #[cfg(all(unix, feature = "store"))]
-pub(crate) fn small_test_archive(payload: &[u8]) -> Result<Vec<u8>> {
+pub fn small_test_archive(payload: &[u8]) -> Result<Vec<u8>> {
     archive_with_object(true, false, payload, 12, vec![42; 16])
 }
 

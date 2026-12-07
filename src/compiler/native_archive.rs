@@ -607,4 +607,4 @@ mod projection_tests;
     feature = "dist-server",
     target_os = "linux"
 ))]
-pub(crate) use projection_tests::projection_archive_fixture;
+pub use projection_tests::projection_archive_fixture;

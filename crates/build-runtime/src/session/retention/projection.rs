@@ -193,10 +193,12 @@ impl NativeSessions {
                 .get_mut(&ticket)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            (
+            let prepared = (
                 ProjectionBatch::prepare(group, originals)?,
                 Arc::clone(&group.add_gate),
-            )
+            );
+            drop(groups);
+            prepared
         };
         let derived = batch.derive().await?;
         // Serialize only metadata commitment with result/package additions;
