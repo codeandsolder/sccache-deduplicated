@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{PeerId, Role};
 
 const REGISTRY_LIMIT: u64 = 16 * 1024 * 1024;
+const FORMAT: &[u8; 8] = b"SCCREG02";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Record {
@@ -42,7 +43,12 @@ fn publish(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let bytes = codec().serialize(&updated)?;
+    ensure!(
+        bytes.len() as u64 <= REGISTRY_LIMIT - FORMAT.len() as u64,
+        "enrollment registry too large"
+    );
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(FORMAT)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
@@ -93,7 +99,7 @@ impl Registry {
         Self::open_inner(path, false)
     }
 
-    fn open_inner(path: &Path, initialize: bool) -> Result<Self> {
+    fn lock(path: &Path) -> Result<fs::File> {
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock = fs::OpenOptions::new()
@@ -104,20 +110,79 @@ impl Registry {
             .open(lock_path)?;
         lock.try_lock()
             .context("enrollment registry already in use")?;
+        Ok(lock)
+    }
+
+    fn read(file: fs::File) -> Result<Vec<u8>> {
+        ensure!(
+            file.metadata()?.len() <= REGISTRY_LIMIT,
+            "enrollment registry too large"
+        );
+        let mut bytes = Vec::new();
+        file.take(REGISTRY_LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= REGISTRY_LIMIT,
+            "enrollment registry too large"
+        );
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Records> {
+        let body = bytes
+            .strip_prefix(FORMAT)
+            .context("registry requires offline cluster-migrate-registry")?;
+        Ok(codec().deserialize(body)?)
+    }
+
+    /// Convert the retired split-role registry while the scheduler is stopped.
+    /// Preserve existing executor identities and all revocation tombstones;
+    /// retire the separate submission identities. Never interpret old records
+    /// in the serving runtime.
+    ///
+    /// # Errors
+    /// Returns an error for a locked, missing, invalid or unwritable registry.
+    pub fn migrate(path: &Path) -> Result<bool> {
+        #[derive(Deserialize)]
+        enum LegacyRole {
+            Scheduler,
+            Worker,
+            Client,
+        }
+        #[derive(Deserialize)]
+        struct LegacyRecord {
+            role: LegacyRole,
+            revoked: bool,
+        }
+
+        let _lock = Self::lock(path)?;
+        let bytes = Self::read(fs::File::open(path)?)?;
+        if bytes.starts_with(FORMAT) {
+            Self::decode(&bytes)?;
+            return Ok(false);
+        }
+        let legacy: BTreeMap<PeerId, LegacyRecord> = codec().deserialize(&bytes)?;
+        let mut updated = Records::new();
+        for (id, record) in legacy {
+            ensure!(
+                !matches!(record.role, LegacyRole::Scheduler),
+                "unexpected scheduler enrollment record"
+            );
+            updated.insert(
+                id,
+                Record {
+                    role: Role::Node,
+                    revoked: record.revoked || matches!(record.role, LegacyRole::Client),
+                },
+            );
+        }
+        publish(path, &RwLock::new(Records::new()), updated, None)?;
+        Ok(true)
+    }
+
+    fn open_inner(path: &Path, initialize: bool) -> Result<Self> {
+        let lock = Self::lock(path)?;
         let records = match fs::File::open(path) {
-            Ok(file) => {
-                ensure!(
-                    file.metadata()?.len() <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                let mut bytes = Vec::new();
-                file.take(REGISTRY_LIMIT + 1).read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes.len() as u64 <= REGISTRY_LIMIT,
-                    "enrollment registry too large"
-                );
-                RwLock::new(codec().deserialize(&bytes)?)
-            }
+            Ok(file) => RwLock::new(Self::decode(&Self::read(file)?)?),
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());
                 publish(path, &records, Records::new(), None)?;
@@ -244,6 +309,47 @@ impl Registry {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn offline_migration_preserves_executor_keys_and_permanent_revocations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("registry.bin");
+        let worker = PeerId::from_digest([1; 32]);
+        let revoked = PeerId::from_digest([2; 32]);
+        let client = PeerId::from_digest([3; 32]);
+        // Original fixed-int layout: peer -> (role discriminant, revoked).
+        let original = codec().serialize(&BTreeMap::from([
+            (worker, (1_u32, false)),
+            (revoked, (1_u32, true)),
+            (client, (2_u32, false)),
+        ]))?;
+        fs::write(&path, &original)?;
+        assert!(Registry::open(&path).is_err());
+        let lock = Registry::lock(&path)?;
+        assert!(Registry::migrate(&path).is_err());
+        drop(lock);
+        assert!(Registry::migrate(&path)?);
+        assert!(!Registry::migrate(&path)?);
+        let registry = Registry::open(&path)?;
+        assert!(registry.is_active(worker, Role::Node)?);
+        for id in [revoked, client] {
+            assert!(!registry.is_active(id, Role::Node)?);
+            assert!(registry.register(id, Role::Node).is_err());
+        }
+        assert_eq!(registry.revoked()?, vec![revoked, client]);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rejects_malformed_registry_without_replacing_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("registry.bin");
+        let malformed = [1, 0, 0];
+        fs::write(&path, malformed)?;
+        assert!(Registry::migrate(&path).is_err());
+        assert_eq!(fs::read(path)?, malformed);
+        Ok(())
+    }
 
     #[test]
     fn authorization_remains_available_during_a_writer_transaction() -> Result<()> {
