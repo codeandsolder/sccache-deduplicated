@@ -1086,8 +1086,11 @@ impl CompletedWorker {
             Err(error) => Err(error),
         };
         match result {
-            Ok(captured) => {
+            Ok(mut captured) => {
                 lease.finish().await;
+                if let Err(error) = captured.retain_incremental(store, policy.timeout).await {
+                    log::warn!("could not retain advisory incremental state: {error:#}");
+                }
                 Ok(captured)
             }
             Err(error) => {

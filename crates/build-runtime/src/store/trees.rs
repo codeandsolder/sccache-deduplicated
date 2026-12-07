@@ -688,6 +688,8 @@ impl NativeStore {
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
         };
+        #[cfg(target_os = "linux")]
+        super::incremental::forget_tree(&write, id)?;
         write
             .open_table(USAGE)?
             .remove(&UsageRoot::Tree(id).key())?;

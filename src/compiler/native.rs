@@ -2204,6 +2204,11 @@ fn prepare_dispatch(
             kind: OutputKind::GeneratedFiles,
         });
     }
+    if compilation.native_rust_incremental() {
+        remote
+            .arguments
+            .insert(0, crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.into());
+    }
     let layout = transformer.fork_layout();
     let packagers = compilation.into_native_packaging(transformer)?;
     Ok((outputs, layout, packagers))
@@ -2801,6 +2806,11 @@ mod tests {
                 .map(|output| NativeOutput::file(cwd, output))
                 .collect()
         };
+        if compilation.native_rust_incremental() {
+            remote
+                .arguments
+                .insert(0, crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.into());
+        }
         let layout = transformer.fork_layout();
         let platform = ContentId::of(b"test");
         let plan = CompilerPlan::prepare(
@@ -3415,6 +3425,83 @@ mod tests {
         let start = std::time::Instant::now();
         verify_rust_compiler_plan_static_archive(&fixture, &rustc).context("static archive")?;
         eprintln!("compiler plan static archive: {:.2?}", start.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_rust_incremental_reuses_only_validated_work_products() -> Result<()> {
+        let sysroot = process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        ensure!(sysroot.status.success(), "rustc sysroot lookup failed");
+        let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        let args = [
+            "--crate-name=input",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=link,dep-info",
+            "--out-dir=build",
+            "-Ccodegen-units=16",
+            "-Cincremental=caller-state",
+            "input.rs",
+        ]
+        .map(OsString::from);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let plan = |source: &str| -> Result<CompilerPlan> {
+            std::fs::write(cwd.join("input.rs"), source)?;
+            let hashed = hash_test_invocation(
+                &fixture.rt,
+                &fixture.creator,
+                &rustc,
+                &cwd,
+                &args,
+                &environment,
+                &fixture.config,
+            )?;
+            Ok(plan_fixture_compilation(hashed, &cwd, &fixture.config, false, &fixture.digests)?.0)
+        };
+        let first = plan("pub fn value() -> u32 { 42 } pub fn other() -> u32 { 17 }")?;
+        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        fixture
+            .rt
+            .block_on(baseline.retain_incremental(&fixture.store, Duration::from_secs(60)))?;
+        let second = plan("pub fn value() -> u32 { 43 } pub fn other() -> u32 { 17 }")?;
+        assert_ne!(
+            first.spec.action_request()?.action_fingerprint()?,
+            second.spec.action_request()?.action_fingerprint()?
+        );
+        assert_eq!(
+            first.spec.rust_incremental_family()?,
+            second.spec.rust_incremental_family()?
+        );
+        assert!(first.spec.rust_incremental_family()?.is_some());
+        let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
+        assert!(
+            warm.incremental_seed_used(),
+            "previous session was not restored"
+        );
+        let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
+        let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
+        assert!(!cold.incremental_seed_used());
+        assert_eq!(
+            warm.successful_result(),
+            cold.successful_result(),
+            "seeded rustc changed the result"
+        );
+        assert_ne!(
+            warm.successful_result(),
+            baseline.successful_result(),
+            "changed source was not recompiled"
+        );
+        assert!(
+            !cwd.join("caller-state").exists(),
+            "caller session directory was written"
+        );
         Ok(())
     }
 

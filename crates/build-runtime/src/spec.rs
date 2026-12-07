@@ -363,6 +363,7 @@ impl ExecutionSpec {
                     .all(|output| output.kind != OutputKind::GeneratedFiles),
             "generated file sets require exact action identity"
         );
+        self.rust_incremental_family()?;
         self.validate_working_inputs()
     }
 
@@ -542,6 +543,12 @@ impl ExecutionSpec {
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if self.rust_incremental_enabled() {
+                result_components.insert(
+                    "compiler/incremental-mode".into(),
+                    ContentId::of(b"rustc-incremental-v1"),
+                );
+            }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
@@ -620,6 +627,39 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn incremental_family_shares_seeds_not_exact_results() -> Result<()> {
+        let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+        action.command.arguments = vec![b"--extern".to_vec(), b"dependency=/deps/a.rlib".to_vec()];
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"first"),
+        });
+        let cold = action.action_request()?.action_fingerprint()?;
+        action
+            .command
+            .arguments
+            .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let family = action
+            .rust_incremental_family()?
+            .context("missing family")?;
+        let first = action.action_request()?.action_fingerprint()?;
+        assert_ne!(cold, first);
+        action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
+        action.root.id = TreeId([9; 32]);
+        action.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"second"),
+        });
+        assert_eq!(action.rust_incremental_family()?, Some(family));
+        assert_ne!(first, action.action_request()?.action_fingerprint()?);
+        action.command.arguments[2] = b"other=/deps/b.rlib".to_vec();
+        assert_ne!(action.rust_incremental_family()?, Some(family));
+        action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
+        action.root.recipe.layers[0].tree = TreeId([8; 32]);
+        assert_ne!(action.rust_incremental_family()?, Some(family));
+        Ok(())
     }
 
     const fn result_file(blob: BlobRef) -> Artifact {

@@ -1478,6 +1478,8 @@ impl NativeStore {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
         history::initialize(&write)?;
+        #[cfg(target_os = "linux")]
+        incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
@@ -2960,6 +2962,8 @@ impl<L> Seek for LeasedReader<'_, L> {
 
 mod duplicate_results;
 mod history;
+#[cfg(target_os = "linux")]
+pub(crate) mod incremental;
 pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;

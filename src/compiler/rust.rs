@@ -172,6 +172,7 @@ pub struct RustupProxy {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedArguments {
+    incremental: bool,
     /// The full commandline, with all parsed arguments
     arguments: Vec<Argument<ArgData>>,
     /// The location of compiler outputs.
@@ -226,6 +227,8 @@ struct RustDelivery {
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
 pub struct RustCompilation {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    incremental: bool,
     stdin: Option<Arc<[u8]>>,
     exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
@@ -2851,6 +2854,7 @@ fn parse_arguments(
     let mut color_mode = ColorMode::Auto;
     let mut has_json = false;
     let mut gcno = false;
+    let mut incremental = false;
     let mut target_json = None;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
@@ -2937,15 +2941,16 @@ fn parse_arguments(
                     ("linker" | "link-arg" | "link-args", _) => {
                         has_opaque_linker_args = true;
                     }
-                    // Incremental compilation makes a mess of sccache's entire world
-                    // view. It produces additional compiler outputs that we don't cache,
-                    // and just letting rustc do its work in incremental mode is likely
-                    // to be faster than trying to fetch a result from cache anyway, so
-                    // don't bother caching compiles where it's enabled currently.
-                    // Longer-term we would like to figure out better integration between
-                    // sccache and rustc in the incremental scenario:
-                    // https://github.com/mozilla/sccache/issues/236
-                    ("incremental", _) => cannot_cache!("incremental"),
+                    ("incremental", Some(path))
+                        if cfg!(all(feature = "dist-client", target_os = "linux"))
+                            && !path.is_empty() =>
+                    {
+                        // Discovery must never create caller-owned incremental
+                        // state. The worker selects its own private session.
+                        incremental = true;
+                        continue;
+                    }
+                    ("incremental", _) => cannot_cache!("unsupported incremental invocation"),
                     (_, _) => (),
                 }
             }
@@ -3174,6 +3179,7 @@ fn parse_arguments(
     // deterministic order.
     externs.sort();
     CompilerArguments::Ok(ParsedArguments {
+        incremental,
         arguments: args,
         output_dir,
         exact_outputs,
@@ -4817,6 +4823,9 @@ where
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
+        if self.parsed_args.incremental {
+            m.delimiter(b"rustc-incremental-v1");
+        }
         if let Some(stdin) = &self.stdin {
             m.audit_field("sccache.key.stdin");
             m.delimiter(stdin);
@@ -5324,6 +5333,8 @@ where
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                incremental: self.parsed_args.incremental,
                 stdin: self.stdin.clone(),
                 exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
@@ -5454,6 +5465,11 @@ fn exact_rust_scratch_directories<'a>(
 }
 
 impl Compilation for RustCompilation {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_rust_incremental(&self) -> bool {
+        self.incremental
+    }
+
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.stdin.clone()
@@ -7745,7 +7761,7 @@ LLVM version: 15.0.2
             "--crate-type",
             "lib"
         );
-        let r = fails!(
+        let args = [
             "--emit",
             "link",
             "foo.rs",
@@ -7756,9 +7772,22 @@ LLVM version: 15.0.2
             "--crate-type",
             "lib",
             "-C",
-            "incremental=/foo"
-        );
-        assert_eq!(r, CompilerArguments::CannotCache("incremental", None));
+            "incremental=/foo",
+        ]
+        .map(OsString::from);
+        let parsed = parse_arguments(&args, Path::new("."), NativeLinkPolicy::Unsupported);
+        if cfg!(all(feature = "dist-client", target_os = "linux")) {
+            let CompilerArguments::Ok(incremental) = parsed else {
+                panic!("worker incremental compilation was rejected");
+            };
+            assert!(incremental.incremental);
+            assert!(incremental.arguments.iter().all(|arg| !matches!(
+                arg.get_data(),
+                Some(CodeGen(ArgCodegen { opt, .. })) if opt == "incremental"
+            )));
+        } else {
+            assert!(matches!(parsed, CompilerArguments::CannotCache(..)));
+        }
     }
 
     #[test]
@@ -9215,6 +9244,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
+                incremental: false,
                 exact_outputs: false,
                 arguments: vec![],
                 output_dir: "out".into(),
@@ -9369,6 +9399,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
+                incremental: false,
                 exact_outputs: false,
                 arguments: vec![
                     Argument::Raw("a".into()),
@@ -9947,6 +9978,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let mut arguments = parsed.arguments;
             assert!(!normalize_native_delivery_arguments(&mut arguments));
             let compilation = RustCompilation {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                incremental: false,
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
@@ -10240,6 +10273,8 @@ const _: () = {{
         let canonical = CanonicalRustPaths::from_env(&env, &build, &sysroot)
             .context("canonical Rust paths are unavailable")?;
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            incremental: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10525,6 +10560,8 @@ const _: () = {{
         };
 
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            incremental: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
@@ -10611,6 +10648,8 @@ const _: () = {{
         };
 
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            incremental: false,
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]

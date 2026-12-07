@@ -1548,6 +1548,11 @@ impl<'a> Planner<'a> {
             args.extend(["--target".into(), target.clone()]);
         }
         args.extend(profile.arguments(test).into_iter().map(OsString::from));
+        if profile.incremental()
+            && (metadata || matches!(self.lto[index], LtoPolicy::Object | LtoPolicy::Off))
+        {
+            args.push(sccache_build::RUST_INCREMENTAL_ARGUMENT.into());
+        }
         if !metadata {
             args.extend(self.lto[index].arguments());
         }

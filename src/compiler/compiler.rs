@@ -557,6 +557,12 @@ pub trait Compilation: Send {
         None
     }
 
+    /// Select worker-owned Rust incremental compilation for this invocation.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_rust_incremental(&self) -> bool {
+        false
+    }
+
     /// Compiler-owned temporary directories, privately writable and not published.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {

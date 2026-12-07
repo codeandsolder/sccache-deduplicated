@@ -28,12 +28,12 @@ use rustix::{
 };
 
 use crate::{
-    Artifact, BlobEncoding, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec, MountedTree,
-    NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
-    TreeManifest, TreePath,
+    ActionKey, Artifact, BlobEncoding, BlobRef, BuildPath, Checkpoint, ContentId, ExecutionSpec,
+    MountedTree, NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry,
+    TreeId, TreeLease, TreeManifest, TreePath,
     checkpoint::CheckedReader,
     sandbox::{MountAccess, SandboxInvocation, SandboxPath, SandboxPlan},
-    store::CapturedStage,
+    store::{CapturedStage, incremental::InputSketch},
 };
 
 mod cgroup;
@@ -73,6 +73,7 @@ pub struct CapturedExecution {
     files: BTreeMap<ContentId, Arc<File>>,
     staged: BTreeMap<ContentId, CapturedStage>,
     encoding: BlobEncoding,
+    incremental: Option<IncrementalWorkspace>,
 }
 
 /// Wall-clock phase durations of a native action. Process time includes
@@ -85,6 +86,47 @@ pub struct ExecutionTimings {
 }
 
 impl CapturedExecution {
+    /// Whether a previous incremental session was materialized before execution.
+    #[must_use]
+    pub fn incremental_seed_used(&self) -> bool {
+        self.incremental
+            .as_ref()
+            .is_some_and(|workspace| workspace.seeded)
+    }
+
+    /// Retain the successful compiler's advisory session in the ordinary CAS.
+    /// Call after committing the exact result; this is never part of its identity.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be retained within the budget.
+    pub async fn retain_incremental(
+        &mut self,
+        store: &NativeStore,
+        timeout: Duration,
+    ) -> Result<()> {
+        let Some(workspace) = self.incremental.take() else {
+            return Ok(());
+        };
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now()
+                .checked_add(timeout)
+                .context("incremental retention deadline overflow")?;
+            let mut progress = || Ok(());
+            let mut control = ExecutionControl {
+                store: &store,
+                deadline,
+                last_space: None,
+                progress: &mut progress,
+            };
+            let lease =
+                store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
+            control.check()?;
+            store.remember_incremental(workspace.family, workspace.origin, workspace.inputs, &lease)
+        })
+        .await?
+    }
+
     #[must_use = "the timings report execution phase durations"]
     pub const fn timings(&self) -> ExecutionTimings {
         self.timings
@@ -367,11 +409,99 @@ impl GeneratedBaseline {
     }
 }
 
+struct IncrementalWorkspace {
+    tree: crate::MaterializedTree,
+    _directory: tempfile::TempDir,
+    family: ContentId,
+    origin: ActionKey,
+    inputs: InputSketch,
+    seeded: bool,
+}
+
+impl IncrementalWorkspace {
+    fn prepare(
+        spec: &ExecutionSpec,
+        store: &NativeStore,
+        scratch: &Path,
+        inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
+        root: &TreeLease,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Option<Self>> {
+        let Some(family) = spec.rust_incremental_family()? else {
+            return Ok(None);
+        };
+        ensure!(
+            !root
+                .manifest()
+                .entries
+                .contains_key(b"tmp/sccache-rust-incremental".as_slice()),
+            "incremental state would hide declared input"
+        );
+        let toolchain = spec
+            .root
+            .recipe
+            .layers
+            .first()
+            .context("missing toolchain")?
+            .tree;
+        let inputs = InputSketch::from_trees(
+            inputs
+                .iter()
+                .filter(|(id, _)| **id != toolchain)
+                .map(|(_, lease)| lease.manifest()),
+        );
+        let directory = tempfile::Builder::new()
+            .prefix("build-mutable-rust-incremental-")
+            .tempdir_in(scratch)?;
+        let origin = spec.action_request()?.action_fingerprint()?.key()?;
+        let seed = match store.incremental_seed(family, origin, &inputs) {
+            Ok(seed) => seed,
+            Err(error) => {
+                log::warn!("incremental candidate lookup failed: {error:#}");
+                None
+            }
+        };
+        let restored = seed
+            .as_ref()
+            .map(|seed| seed.materialize(directory.path(), check))
+            .transpose();
+        let seeded = matches!(&restored, Ok(Some(_)));
+        let mut tree = match restored {
+            Ok(Some(tree)) => tree,
+            other => {
+                if let Err(error) = other {
+                    check()?;
+                    log::warn!("incremental candidate could not be restored: {error:#}");
+                }
+                crate::materialize_tree(
+                    &TreeManifest {
+                        root: crate::TreeMetadata::COMPILER_DIRECTORY,
+                        entries: BTreeMap::new(),
+                    },
+                    directory.path(),
+                    check,
+                    |_, _, _| anyhow::bail!("empty incremental tree contains a file"),
+                )?
+            }
+        };
+        tree.mark_writable(Path::new(""));
+        Ok(Some(Self {
+            tree,
+            _directory: directory,
+            family,
+            origin,
+            inputs,
+            seeded,
+        }))
+    }
+}
+
 struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
     _views: BTreeMap<BuildPath, MountedTree>,
+    incremental: Option<IncrementalWorkspace>,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -740,6 +870,8 @@ impl PreparedBuild {
         ]) {
             require_directory(root, host_path(&path[1..]))?;
         }
+        let incremental =
+            IncrementalWorkspace::prepare(spec, store, scratch, &inputs, root, check)?;
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
@@ -754,7 +886,14 @@ impl PreparedBuild {
                 .context("native input view missing")?
                 .mark_writable(&relative, check)?;
         }
-        let plan = sandbox_plan(&views, &root_point, &writable, check)?;
+        let mut plan = sandbox_plan(&views, &root_point, &writable, check)?;
+        if let Some(workspace) = &incremental {
+            plan.bind(
+                workspace.tree.root(),
+                SandboxPath::new(Path::new(crate::RUST_INCREMENTAL_DIRECTORY))?,
+                MountAccess::Writable,
+            )?;
+        }
         let immutable_root = immutable_input_root(spec, &inputs)?;
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref(), check)?;
         check()?;
@@ -763,6 +902,7 @@ impl PreparedBuild {
             stdin,
             outputs,
             _views: views,
+            incremental,
         })
     }
 }
@@ -1033,6 +1173,11 @@ pub fn execute(
         files: capture.files,
         staged: capture.staged,
         encoding: NativeStore::physical_encoding(),
+        incremental: if status.success() {
+            build.incremental
+        } else {
+            None
+        },
     })
 }
 

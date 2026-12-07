@@ -869,6 +869,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         files: capture.files,
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
+        incremental: None,
     };
     drop(capture.budget);
     assert_eq!(
@@ -1118,6 +1119,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         files: capture.files,
         staged: capture.staged,
         encoding: BlobEncoding::ZstdChunks,
+        incremental: None,
     };
     drop(capture.budget);
     let mut staged = result.seal_staged(existing.missing()).await?;
@@ -1360,5 +1362,213 @@ fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> 
         .expect_err("expired capture");
     assert!(error.to_string().contains("native execution timed out"));
     assert!(capture.files.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+async fn incremental_execution_restores_private_branch_sessions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let compiler = br#"#!/bin/sh
+set -eu
+state=${1#-Cincremental=}
+IFS= read -r source < /src/source
+if test -f "$state/previous"; then
+    IFS= read -r previous < "$state/previous"
+    printf '%s' "$previous"
+fi
+printf '%s' "$source" > /out/nested/object
+printf '%s\n' "$source" > "$state/previous"
+"#;
+    let (mut manifest, _) = shell_with_immutable_file(&store, b"bin/rustc", compiler)?;
+    let path = TreePath::new(b"bin/rustc".to_vec())?;
+    let Some(TreeEntry::File {
+        metadata: executable,
+        ..
+    }) = manifest.entries.get_mut(&path)
+    else {
+        anyhow::bail!("missing compiler");
+    };
+    *executable = metadata(0o755);
+    let base = store.publish_tree(&manifest, vec![])?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    let (mut spec, policy) =
+        shell_output_fixture(temp.path(), base, ContentId::of(b"incremental"), b"")?;
+    spec.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
+    spec.command.arguments = vec![crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec()];
+    let source_mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |value: &str| -> Result<CapturedExecution> {
+        fs::write(source.join("source"), format!("{value}\n"))?;
+        let source_tree = store.capture_tree(&source)?;
+        spec.mounts.insert(source_mount.clone(), source_tree.id());
+        let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+        let manifest = result.successful_result().context("compiler failed")?;
+        assert_eq!(
+            manifest.outputs["object"].test_file_blob().id,
+            ContentId::of(value.as_bytes())
+        );
+        Ok(result)
+    };
+    let mut a = run("a")?;
+    assert!(!a.incremental_seed_used());
+    assert!(a.diagnostics().0.is_none());
+    a.retain_incremental(&store, Duration::from_secs(20))
+        .await?;
+    let mut b = run("b")?;
+    let mut c = run("c")?;
+    for result in [&b, &c] {
+        assert!(result.incremental_seed_used());
+        assert_eq!(
+            result
+                .diagnostics()
+                .0
+                .context("missing previous session")?
+                .id,
+            ContentId::of(b"a")
+        );
+    }
+    b.retain_incremental(&store, Duration::from_secs(20))
+        .await?;
+    c.retain_incremental(&store, Duration::from_secs(20))
+        .await?;
+    let again = run("a")?;
+    assert!(again.incremental_seed_used());
+    assert_eq!(
+        again.diagnostics().0.context("missing branch session")?.id,
+        ContentId::of(b"a")
+    );
+    Ok(())
+}
+
+/// Supply the actual compiler, loader closure and standard-library inputs to
+/// the same native sandbox used for worker compilation. No Cargo compilation
+/// or compiler invocation outside that sandbox is needed for the test.
+fn incremental_rustc_root(store: &NativeStore) -> Result<TreeId> {
+    let query = |arg: &str| -> Result<PathBuf> {
+        let output = Command::new("rustc").args(["--print", arg]).output()?;
+        ensure!(output.status.success(), "rustc query failed");
+        Ok(PathBuf::from(std::str::from_utf8(&output.stdout)?.trim()))
+    };
+    let sysroot = query("sysroot")?;
+    let libdir = query("target-libdir")?;
+    let rustc = sysroot.join("bin/rustc");
+    let shell = shell_root(store)?;
+    let mut manifest = store
+        .lookup_tree(shell)?
+        .context("missing base")?
+        .manifest()
+        .clone();
+    let mut files = BTreeMap::from([(PathBuf::from("compiler/bin/rustc"), rustc.clone())]);
+    let dependencies = Command::new("ldd").arg(&rustc).output()?;
+    ensure!(
+        dependencies.status.success(),
+        "cannot determine rustc dependencies"
+    );
+    for line in std::str::from_utf8(&dependencies.stdout)?.lines() {
+        if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
+            let path = PathBuf::from(path);
+            let target = if path.starts_with(&sysroot) {
+                let canonical = path.canonicalize()?;
+                PathBuf::from("compiler").join(canonical.strip_prefix(&sysroot)?)
+            } else {
+                path.strip_prefix("/")?.to_path_buf()
+            };
+            files.insert(target, path);
+        }
+    }
+    for entry in fs::read_dir(&libdir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                name.starts_with("libcore-") || name.starts_with("libcompiler_builtins-")
+            })
+        {
+            files.insert(
+                PathBuf::from("compiler").join(path.strip_prefix(&sysroot)?),
+                path,
+            );
+        }
+    }
+    let mut staged = BTreeMap::new();
+    for (target, source) in files {
+        let path = target.as_os_str().as_bytes();
+        add_parents(&mut manifest.entries, path)?;
+        let blob = store.stage(File::open(source)?)?;
+        let reference = blob.reference();
+        staged.entry(reference.id).or_insert(blob);
+        manifest.entries.insert(
+            TreePath::new(path.to_vec())?,
+            TreeEntry::File {
+                blob: reference,
+                metadata: metadata(0o755),
+            },
+        );
+    }
+    store.publish_tree(&manifest, staged.into_values().collect())
+}
+
+#[tokio::test]
+#[ignore = "requires nightly Rust, Linux Bubblewrap and ldd"]
+async fn incremental_rustc_warm_result_matches_cold_result() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let base = incremental_rustc_root(&store)?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    let (mut spec, mut policy) =
+        shell_output_fixture(temp.path(), base, ContentId::of(b"rustc incremental"), b"")?;
+    policy.timeout = Duration::from_secs(120);
+    policy.max_result_bytes = 16 * 1024 * 1024;
+    spec.command.executable = BuildPath::new(b"/compiler/bin/rustc".to_vec())?;
+    spec.command.arguments = [
+        crate::RUST_INCREMENTAL_ARGUMENT,
+        "--sysroot=/compiler",
+        "--crate-name=incremental_probe",
+        "--crate-type=rlib",
+        "--edition=2024",
+        "-Ccodegen-units=16",
+        "-Zincremental-verify-ich",
+        "--emit=link=/out/nested/object",
+        "/src/source.rs",
+    ]
+    .map(|arg| arg.as_bytes().to_vec())
+    .to_vec();
+    let source_mount = BuildPath::new(b"/src".to_vec())?;
+    let mut run = |value: u32| -> Result<CapturedExecution> {
+        fs::write(
+            source.join("source.rs"),
+            format!(
+                "#![no_std]\\npub fn value() -> u32 {{ {value} }}\\npub fn unchanged() -> u32 {{ 17 }}\\n"
+            ),
+        )?;
+        let source_tree = store.capture_tree(&source)?;
+        spec.mounts.insert(source_mount.clone(), source_tree.id());
+        let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+        if result.successful_result().is_none() {
+            let mut diagnostic = String::new();
+            if let Some(stderr) = result.diagnostics().1 {
+                result
+                    .open_blob(stderr.id)?
+                    .read_to_string(&mut diagnostic)?;
+            }
+            anyhow::bail!("rustc failed: {diagnostic}");
+        }
+        Ok(result)
+    };
+    let cold = run(43)?;
+    assert!(!cold.incremental_seed_used());
+    let mut first = run(42)?;
+    assert!(!first.incremental_seed_used());
+    first
+        .retain_incremental(&store, Duration::from_secs(60))
+        .await?;
+    let warm = run(43)?;
+    assert!(warm.incremental_seed_used());
+    assert_eq!(warm.successful_result(), cold.successful_result());
+    assert_ne!(warm.successful_result(), first.successful_result());
     Ok(())
 }

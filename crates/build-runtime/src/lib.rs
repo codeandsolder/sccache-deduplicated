@@ -50,6 +50,8 @@ pub use plan::{
     ScriptCompletion, ScriptOutputs,
 };
 mod identity;
+mod incremental;
+pub use incremental::{RUST_INCREMENTAL_ARGUMENT, RUST_INCREMENTAL_DIRECTORY};
 mod installation;
 mod network;
 pub mod test_runtime;

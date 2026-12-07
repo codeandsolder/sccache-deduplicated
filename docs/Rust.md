@@ -7,7 +7,13 @@ artifact-producing compiler invocation runs on a worker.
 
 The native path supports Rust library and metadata outputs and, with unstable compiler
 options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
-static libraries and dynamic libraries. Incremental rustc is not supported.
+static libraries and dynamic libraries. The native worker supports an advisory
+rustc incremental session, independent of exact output caching. The native
+planner enables it for mutable development/test/check/Clippy packages and
+honors profile/configuration overrides; immutable package sources and
+bitcode/LTO-consuming actions use ordinary compilation. Stock Cargo selects
+its own incremental policy; the native compiler adapter consumes the
+incremental directory argument without materializing it on the caller.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
 
@@ -212,3 +218,27 @@ identities. Statistics count actions, not just compiler invocations.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).
+
+## Incremental sessions
+
+An exact action lookup always precedes execution. On an exact miss the worker
+derives a separate incremental family identity from the compiler toolchain,
+platform, realized command environment and stable arguments. Changed source
+and extern contents remain in the exact result identity. Extern paths are
+excluded from the advisory family identity, but binding names and modifiers
+are retained. The worker ranks its own bounded recent branch candidates by
+exact originating action, input-content overlap and recency.
+
+A selected CAS tree is leased, materialized as a private writable directory,
+and bound to the reserved incremental path in the sandbox. The compiler
+validates its own query and work-product cache. Neither this tree nor its
+contents become part of the result manifest. Successful executions may
+retain a new immutable session tree in the same worker CAS after exact
+publication; ordinary tree eviction removes its advisory index entry.
+Retention and seed restoration failures do not replace exact results.
+There is no shared mutable compiler session or separate payload cache.
+
+Qualification must establish real rustc/Clippy behavior including warm and
+cold output equivalence, changed externs, split linking and workload speedup.
+The initial index is worker-local; scheduler affinity and cross-worker
+session acquisition remain separate work.
