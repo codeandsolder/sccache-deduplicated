@@ -190,6 +190,22 @@ impl Default for DistAuth {
 }
 
 /// Explicit scheduler-owned cache and execution policy for a native client.
+const fn default_native_request_timeout_secs() -> u64 {
+    180
+}
+const fn default_native_build_timeout_secs() -> u64 {
+    3600
+}
+const fn default_native_renewal_interval_secs() -> u64 {
+    10
+}
+const fn default_native_idle_timeout_secs() -> u64 {
+    300
+}
+const fn default_native_execution_timeout_secs() -> u64 {
+    2700
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClientConfig {
@@ -198,8 +214,11 @@ pub struct NativeClientConfig {
     #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
     pub endpoint: String,
     pub platform_contract: String,
+    #[serde(default = "default_native_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    #[serde(default = "default_native_build_timeout_secs")]
     pub build_timeout_secs: u64,
+    #[serde(default = "default_native_renewal_interval_secs")]
     pub renewal_interval_secs: u64,
     pub max_metadata_bytes: u64,
     pub max_result_bytes: u64,
@@ -1056,6 +1075,7 @@ pub mod scheduler {
         pub advertised_routes: Option<Vec<SocketAddr>>,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
+        #[serde(default = "super::default_native_idle_timeout_secs")]
         pub idle_timeout_secs: u64,
         pub max_sessions: usize,
         pub max_result_bytes: u64,
@@ -1064,6 +1084,10 @@ pub mod scheduler {
         pub max_tree_blobs: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
+        /// Administratively trusted persistent replica recipients. Worker
+        /// advertisements alone never authorize receiving another peer's data.
+        #[serde(default)]
+        pub replica_receivers: std::collections::BTreeSet<sccache_peer_identity::PeerId>,
         /// Persistent action receipts; independent of request and session memory.
         #[serde(default = "default_result_catalog_bytes")]
         pub result_catalog_bytes: u64,
@@ -1377,7 +1401,9 @@ pub mod server {
         pub scratch: PathBuf,
         pub bubblewrap: PathBuf,
         pub platform_contract: String,
+        #[serde(default = "super::default_native_renewal_interval_secs")]
         pub renewal_interval_secs: u64,
+        #[serde(default = "super::default_native_execution_timeout_secs")]
         pub execution_timeout_secs: u64,
         pub max_result_bytes: u64,
         #[serde(default = "default_artifact_grace_secs")]
@@ -1395,6 +1421,7 @@ pub mod server {
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
         pub execution: Option<NativeExecutionConfig>,
+        #[serde(default = "super::default_native_request_timeout_secs")]
         pub request_timeout_secs: u64,
         pub max_metadata_bytes: u64,
         pub package_import: Option<crate::build_runtime::PackageImportLimits>,
@@ -1402,6 +1429,8 @@ pub mod server {
         pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
         #[serde(default)]
         pub package_transfer: crate::build_runtime::PackageTransferCost,
+        #[serde(default)]
+        pub replication: crate::build_runtime::wire::ReplicaPolicy,
     }
 
     impl NativeWorkerConfig {
@@ -1409,6 +1438,7 @@ pub mod server {
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
+            anyhow::ensure!(self.replication.valid(), "invalid replica retention policy");
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()

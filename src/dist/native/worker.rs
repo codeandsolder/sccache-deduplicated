@@ -95,6 +95,11 @@ impl PackageTransportTracker {
         self.slots.acquire(check).await
     }
 
+    #[cfg(feature = "dist-server")]
+    pub(super) fn try_raw_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.slots.permits.try_acquire().ok()
+    }
+
     /// A point-in-time estimate to send with a package selection request.
     #[must_use = "the estimate changes as the worker observes real work"]
     pub fn estimate(&self) -> PackageTransferCost {

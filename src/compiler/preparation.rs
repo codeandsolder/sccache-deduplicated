@@ -40,7 +40,8 @@ impl Admission {
     ) -> Self {
         Self {
             _permit: permit.map(Arc::new),
-            timeout: Duration::from_secs(policy.build_timeout_secs),
+            timeout: Duration::from_secs(policy.build_timeout_secs)
+                .min(sccache_timing::timeouts().compiler_discovery()),
             output_limit: policy.max_result_bytes,
             #[cfg(all(
                 target_env = "gnu",

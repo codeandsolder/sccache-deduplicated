@@ -37,6 +37,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         package_import: None,
         package_upstreams: BTreeMap::new(),
         package_transfer: sccache::build_runtime::PackageTransferCost::default(),
+        replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
     }
 }
 
@@ -618,7 +619,7 @@ fn verify_terminal_expiry(
         matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
     );
     let old = Instant::now()
-        .checked_sub(RESULT_RETENTION + Duration::from_secs(1))
+        .checked_sub(sccache_timing::timeouts().worker_result_replay() + Duration::from_secs(1))
         .context("retention timestamp")?;
     {
         let mut reservations = dispatcher.shared.reservations.lock().unwrap();

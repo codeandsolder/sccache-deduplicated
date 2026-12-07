@@ -442,7 +442,7 @@ mod tests {
             history.observe_delivery(receipt, fresh);
         }
         assert_same_advice(&restored, &book, scope, class, profile, fresh);
-        let delivery_ttl = super::super::receiver::TTL;
+        let delivery_ttl = sccache_timing::timeouts().scheduler_delivery_sample_lifetime();
         let after_delivery = now + delivery_ttl;
         let restored = load(
             &path,

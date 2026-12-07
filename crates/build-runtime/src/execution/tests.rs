@@ -980,7 +980,7 @@ fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
 #[tokio::test]
 async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Result<()> {
     use std::io::Write as _;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open_managed(
         1,
         &dir.path().join("store"),
@@ -1059,7 +1059,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
     use crate::{ActionFingerprint, ActionMode, SpacePolicy};
     use std::io::Write as _;
 
-    let dir = tempfile::tempdir()?;
+    let dir = crate::store::immediate_allocation_tempdir()?;
     let probe_dir = tempfile::tempdir_in(dir.path())?;
     let probe = NativeStore::open(probe_dir.path())?;
     let footprint = probe.stage(&b"first"[..])?.allocated_bytes()

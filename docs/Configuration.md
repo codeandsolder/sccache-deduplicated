@@ -36,7 +36,7 @@ basedirs = ["/home/user/project"]
 [connection_limits]
 # Omit max_connections for the capacity-derived default.
 # max_connections = 1024
-idle_request_timeout_secs = 90
+idle_request_timeout_secs = 30
 
 [dist]
 # where to find the scheduler
@@ -54,9 +54,9 @@ scheduler_id = "<64-digit scheduler peer ID>"
 [dist.native]
 endpoint = "https://1.2.3.4:10502"
 platform_contract = "site-defined-linux-execution-contract-v1"
-request_timeout_secs = 120
-build_timeout_secs = 600
-renewal_interval_secs = 15
+request_timeout_secs = 180
+build_timeout_secs = 3600
+renewal_interval_secs = 10
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 
@@ -91,79 +91,83 @@ file defaults. No new environment variables are needed.
 
 ```toml
 [timeouts]
-ipc_connect_ms = 5_000
-ipc_inactivity_ms = 90_000
-ipc_heartbeat_ms = 15_000
-ipc_observer_report_ms = 1_000
-daemon_idle_ms = 600_000
-daemon_shutdown_ms = 10_000
-cluster_control_ms = 15_000
-cluster_body_idle_ms = 90_000
-cluster_pool_idle_ms = 10_000
-cluster_heartbeat_ms = 5_000
-cluster_heartbeat_request_ms = 5_000
-cluster_state_update_ms = 90_000
-cluster_heartbeat_failure_ms = 10_000
-cluster_peer_expiry_ms = 90_000
-cluster_assignment_ms = 20_000
+ipc_connect_ms = 3_000
+ipc_inactivity_ms = 120_000
+ipc_heartbeat_ms = 5_000
+ipc_observer_report_ms = 500
+daemon_idle_ms = 0
+daemon_shutdown_ms = 30_000
+cluster_connect_ms = 3_000
+cluster_handshake_ms = 10_000
+cluster_header_ms = 120_000
+cluster_assignment_freshness_ms = 15_000
+cluster_control_ms = 20_000
+cluster_body_idle_ms = 60_000
+cluster_pool_idle_ms = 90_000
+cluster_heartbeat_ms = 3_000
+cluster_heartbeat_request_ms = 8_000
+cluster_state_update_ms = 30_000
+cluster_heartbeat_failure_ms = 2_000
+cluster_peer_expiry_ms = 120_000
+cluster_assignment_ms = 12_000
 cluster_status_ms = 5_000
-http_body_idle_ms = 90_000
-http_metadata_body_ms = 90_000
-http_control_body_ms = 10_000
-legacy_control_ms = 90_000
-auth_request_ms = 15_000
+http_body_idle_ms = 60_000
+http_metadata_body_ms = 120_000
+http_control_body_ms = 5_000
+legacy_control_ms = 30_000
+auth_request_ms = 20_000
 oauth_shutdown_ms = 2_000
-native_cleanup_ms = 5_000
-native_renewal_request_ms = 10_000
-native_trace_report_ms = 2_000
-native_route_discovery_ms = 500
-native_route_refresh_ms = 30_000
-native_route_lifetime_ms = 90_000
-peer_probe_ms = 350
-peer_header_min_ms = 1_000
-peer_header_max_ms = 5_000
+native_cleanup_ms = 3_000
+native_renewal_request_ms = 8_000
+native_trace_report_ms = 1_000
+native_route_discovery_ms = 1_000
+native_route_refresh_ms = 10_000
+native_route_lifetime_ms = 120_000
+peer_probe_ms = 500
+peer_header_min_ms = 500
+peer_header_max_ms = 4_000
 peer_header_unmeasured_ms = 2_000
 peer_header_margin_ms = 250
-peer_transfer_margin_ms = 5_000
-peer_source_lifetime_ms = 45_000
-scheduler_allocation_ms = 7_200_000
-scheduler_placement_freshness_ms = 20_000
-scheduler_live_trace_lifetime_ms = 10_000
-scheduler_unclaimed_pending_ms = 900_000
-scheduler_unclaimed_ready_ms = 300_000
+peer_transfer_margin_ms = 15_000
+peer_source_lifetime_ms = 30_000
+scheduler_allocation_ms = 45_000
+scheduler_placement_freshness_ms = 12_000
+scheduler_live_trace_lifetime_ms = 15_000
+scheduler_unclaimed_pending_ms = 120_000
+scheduler_unclaimed_ready_ms = 60_000
 scheduler_completion_replay_ms = 600_000
-scheduler_admission_idle_ms = 30_000
-scheduler_peer_discovery_ms = 25
-scheduler_package_placement_ms = 1_000
-scheduler_package_discovery_ms = 2_000
-scheduler_package_pin_ms = 2_000
-worker_result_replay_ms = 300_000
-worker_completion_ack_ms = 250
-package_upstream_connect_ms = 10_000
-compiler_discovery_ms = 7_200_000
-zfs_settlement_ms = 30_000
-metrics_request_ms = 1_000
+scheduler_admission_idle_ms = 120_000
+scheduler_peer_discovery_ms = 100
+scheduler_package_placement_ms = 300
+scheduler_package_discovery_ms = 3_000
+scheduler_package_pin_ms = 5_000
+worker_result_replay_ms = 600_000
+worker_completion_ack_ms = 1_000
+package_upstream_connect_ms = 5_000
+compiler_discovery_ms = 120_000
+zfs_settlement_ms = 60_000
+metrics_request_ms = 2_000
 registry_index_request_ms = 60_000
-trace_export_request_ms = 5_000
-trace_flush_ms = 5_000
-dashboard_request_ms = 10_000
-dashboard_trace_search_ms = 30_000
-dashboard_status_request_ms = 5_000
-route_interface_lifetime_ms = 30_000
-route_overlap_lifetime_ms = 600_000
-scheduler_delivery_sample_lifetime_ms = 3_600_000
-route_success_lifetime_ms = 60_000
-route_failure_lifetime_ms = 10_000
-route_rate_lifetime_ms = 180_000
-scheduler_input_hint_lifetime_ms = 20_000
+trace_export_request_ms = 2_000
+trace_flush_ms = 3_000
+dashboard_request_ms = 5_000
+dashboard_trace_search_ms = 20_000
+dashboard_status_request_ms = 3_000
+route_interface_lifetime_ms = 5_000
+route_overlap_lifetime_ms = 120_000
+scheduler_delivery_sample_lifetime_ms = 900_000
+route_success_lifetime_ms = 30_000
+route_failure_lifetime_ms = 2_000
+route_rate_lifetime_ms = 60_000
+scheduler_input_hint_lifetime_ms = 12_000
 scheduler_result_hint_lifetime_ms = 1_800_000
 ```
 
 The allocation budget also bounds scheduler-side waiting for placement,
 including a stalled worker allocation request; on expiry, the dispatch
 reservation is released and the client receives a retryable service-busy
-response within its own deadline. The two-hour default is a new upper bound
-on previously unbounded server-side allocation waiting.
+response within its own deadline. The 45-second default bounds one allocation RPC, not total queue time.
+The client retries saturation within the build deadline.
 
 Offline `native-import-rust` accepts `--decoder-timeout-secs` (default 600).
 Retry backoff, polling cadence, immutable filesystem coherence policies, and
@@ -181,7 +185,7 @@ control and transfer connections as well as compilers. Both settings must be
 positive when specified.
 
 Initial daemon TCP and Unix-domain connection attempts and post-start
-reconnection each use `timeouts.ipc_connect_ms` (default five seconds), including retry waits.
+reconnection each use `timeouts.ipc_connect_ms` (default three seconds), including retry waits.
 This is separate from the server startup notification timeout and the
 connected IPC inactivity timeout. A connection timeout does not trigger
 an automatic daemon startup: an existing listener may be saturated.
@@ -228,9 +232,9 @@ github_request_seconds=30
 download_stall_seconds=60
 tcp_probe_seconds=2
 dashboard_probe_seconds=5
-service_probe_seconds=10
-readiness_seconds=5
-distributed_readiness_seconds=60
+service_probe_seconds=15
+readiness_seconds=30
+distributed_readiness_seconds=120
 ```
 
 Readiness budgets cover probes as well as retry waits. Fleet activation

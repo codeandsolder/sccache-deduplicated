@@ -158,11 +158,20 @@ impl PackageService {
     }
 }
 
+pub(super) type ReplicaPlanner = dyn Fn(
+        Arc<crate::build_runtime::RemoteResult>,
+        crate::build_runtime::wire::ActionObservation,
+        Arc<SourcePlanner<'static>>,
+    ) + Send
+    + Sync
+    + 'static;
+
 #[derive(Clone)]
 struct CommitRoutes {
     sessions: Arc<NativeSessions>,
     observe_result: Arc<ResultObserver<'static>>,
     source_plan: Arc<SourcePlanner<'static>>,
+    replicate: Option<Arc<ReplicaPlanner>>,
 }
 
 async fn commit_response(
@@ -187,6 +196,16 @@ async fn commit_response(
             observation,
         } = decode_metadata(&data, limit)?;
         let manifest = routes.sessions.commit_async(ticket, publisher).await?;
+        if let (Some(replicate), Some(observation)) = (
+            &routes.replicate,
+            observation.filter(|sample| sample.valid()),
+        ) {
+            match routes.sessions.take_replica_source(ticket, publisher) {
+                Ok(Some(source)) => replicate(source, observation, Arc::clone(&routes.source_plan)),
+                Ok(None) => {}
+                Err(error) => debug!("replica source no longer available: {error:#}"),
+            }
+        }
         tokio::task::spawn_blocking(move || {
             if let Publisher::Worker { peer, job } = publisher {
                 (routes.observe_result)(
@@ -205,6 +224,27 @@ async fn commit_response(
     }
     .await;
     native_response(operation, result)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn replica_response(
+    request: &mut Request,
+    receiver: Arc<crate::dist::native::ReplicaReceiver>,
+    limit: usize,
+) -> Response {
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("replica offer metadata: {error:?}"))?;
+        let offer = decode_metadata(&data, limit)?;
+        encode(&receiver.pull(offer).await?, limit)
+    }
+    .await;
+    native_response("replica_pull", result)
 }
 
 pub(super) async fn package_catalog_response<S: crate::dist::ServerIncoming + 'static>(
@@ -335,6 +375,7 @@ pub(super) type QuotePlanner = dyn Fn(
     + 'static;
 
 pub(super) struct PublicationCallbacks<S, O, Q> {
+    pub replicate: Option<Arc<ReplicaPlanner>>,
     pub quote: Q,
     pub source_plan: S,
     pub observe_result: O,
@@ -384,6 +425,7 @@ where
         source_plan,
         observe_result,
         quote,
+        replicate,
     } = publication;
     let socket = match socket {
         Some(socket) => socket,
@@ -398,8 +440,8 @@ where
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
+        replicate,
     };
-    let maintenance = Arc::downgrade(&sessions);
     let metadata_limit = config.max_metadata_bytes;
     network::start(
         network,
@@ -457,6 +499,18 @@ where
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
+    spawn_maintenance(Arc::downgrade(&retained_sessions))?;
+    thread::Builder::new()
+        .name("native-cache-http".into())
+        .spawn(move || {
+            if let Err(error) = server.run(ListenerKind::SchedulerNative) {
+                error!("native cache HTTPS listener terminated: {error:#}");
+            }
+        })?;
+    Ok((bound, retained_sessions))
+}
+
+fn spawn_maintenance(maintenance: std::sync::Weak<NativeSessions>) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-maintenance".into())
         .spawn(move || {
@@ -471,14 +525,7 @@ where
                 thread::sleep(Duration::from_secs(1));
             }
         })?;
-    thread::Builder::new()
-        .name("native-cache-http".into())
-        .spawn(move || {
-            if let Err(error) = server.run(ListenerKind::SchedulerNative) {
-                error!("native cache HTTPS listener terminated: {error:#}");
-            }
-        })?;
-    Ok((bound, retained_sessions))
+    Ok(())
 }
 
 /// Unknown operations stay in the bulk lane; only the enumerated protocol

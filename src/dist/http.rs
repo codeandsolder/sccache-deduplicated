@@ -1341,11 +1341,39 @@ mod server {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    fn worker_replica_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new().route(
+            "/api/v1/distserver/replica_pull",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                |state: Arc<WorkerHttp<S>>, mut request| async move {
+                    if let Some(response) = role_error(&request, Role::Scheduler) {
+                        return response;
+                    }
+                    let Some(receiver) = state.handler.replica_receiver() else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    native::replica_response(
+                        &mut request,
+                        receiver,
+                        state.handler.native_metadata_limit(),
+                    )
+                    .await
+                },
+            ),
+        )
+    }
+
     fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
-        worker_package_routes()
+        let router = worker_package_routes()
             .merge(worker_content_routes())
             .merge(worker_tree_routes())
-            .merge(worker_execution_routes())
+            .merge(worker_execution_routes());
+        #[cfg(target_os = "linux")]
+        let router = router.merge(worker_replica_routes());
+        router
     }
 
     fn worker_routes<S: dist::ServerIncoming + 'static>(state: WorkerHttp<S>) -> Router {
@@ -1511,7 +1539,8 @@ mod server {
                     result_transport,
                     config.session_limits()?.peer_discovery_timeout,
                     crate::build_runtime::wire::MAX_BLOB_SOURCES,
-                )?;
+                )?
+                .with_duplicate_observer(super::trace_duplicate_publication);
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
@@ -1519,6 +1548,12 @@ mod server {
                 let quote_handler = Arc::clone(&handler);
                 let source_handler = Arc::clone(&handler);
                 let source_routes = Arc::clone(&requester);
+                let replicate = replica_planner(
+                    Arc::clone(&handler),
+                    Arc::clone(&requester),
+                    config.replica_receivers.clone(),
+                    config.max_metadata_bytes,
+                );
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
                 let (bound, sessions) = native::spawn(
                     (&config, results, &cluster_directory, cache_socket),
@@ -1553,6 +1588,7 @@ mod server {
                         }
                     },
                     native::PublicationCallbacks {
+                        replicate,
                         quote: move |assignment,
                                      snapshot,
                                      packages: Arc<crate::build_runtime::PackageCatalog>,
@@ -1726,13 +1762,26 @@ mod server {
             path: &str,
             request: &T,
         ) -> Result<R> {
+            self.worker_control_until(worker, path, request, Instant::now() + ASSIGN_JOB_TIMEOUT)
+                .await
+        }
+
+        async fn worker_control_until<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            path: &str,
+            request: &T,
+            deadline: Instant,
+        ) -> Result<R> {
             let data = crate::dist::native::codec().serialize(request)?;
             let mut last_error = None;
             for address in self.endpoints(worker)? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(!remaining.is_zero(), "worker control deadline exceeded");
                 let client = self.endpoint(worker, address)?;
                 let req = client
                     .request(http::Method::POST, path)?
-                    .timeout(sccache_timing::timeouts().cluster_assignment())
+                    .timeout(remaining)
                     .header("Content-Type", "application/octet-stream")
                     .body(data.clone());
                 let reply = async {
@@ -1758,6 +1807,112 @@ mod server {
             }
             Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
         }
+    }
+
+    /// No replica queue grows on the commit path. Each configured trusted
+    /// receiver contributes one asynchronous opportunity; the destination
+    /// also enforces its own single low-priority lane and managed CAS budget.
+    fn replica_planner<S: dist::SchedulerIncoming + 'static>(
+        handler: Arc<S>,
+        requester: Arc<SchedulerRequester>,
+        trusted: std::collections::BTreeSet<ServerId>,
+        metadata_limit: usize,
+    ) -> Option<Arc<native::ReplicaPlanner>> {
+        if trusted.is_empty() {
+            return None;
+        }
+        let lanes = Arc::new(tokio::sync::Semaphore::new(trusted.len()));
+        let trusted = Arc::new(trusted);
+        Some(Arc::new(move |source, observation, source_plan| {
+            let Ok(permit) = Arc::clone(&lanes).try_acquire_owned() else {
+                return;
+            };
+            let handler = Arc::clone(&handler);
+            let requester = Arc::clone(&requester);
+            let trusted = Arc::clone(&trusted);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = replicate_result(
+                    handler,
+                    requester,
+                    trusted,
+                    source,
+                    observation,
+                    source_plan,
+                    metadata_limit,
+                )
+                .await
+                {
+                    debug!("opportunistic replica skipped: {error:#}");
+                }
+            });
+        }))
+    }
+
+    async fn replicate_result<S: dist::SchedulerIncoming + 'static>(
+        handler: Arc<S>,
+        requester: Arc<SchedulerRequester>,
+        trusted: Arc<std::collections::BTreeSet<ServerId>>,
+        source: Arc<crate::build_runtime::RemoteResult>,
+        observation: crate::build_runtime::wire::ActionObservation,
+        source_plan: Arc<native::SourcePlanner<'static>>,
+        metadata_limit: usize,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            BlobRecipient, BlobSourcePlan, ReplicaPull, ReplicaReply,
+        };
+        // One later execution saved is the initial explicit benefit. Do not
+        // assume an arbitrary number of future hits or force WAN replication.
+        let deadline = Instant::now() + Duration::from_nanos(observation.execution_nanoseconds);
+        if source.blobs().is_empty() || !source.valid() {
+            return Ok(());
+        }
+        let leased = Arc::clone(&source);
+        let prepared = tokio::task::spawn_blocking(
+            move || -> Result<Option<(ServerId, Vec<BlobSourcePlan>)>> {
+                let producer = leased.worker();
+                let Some(target) = handler.replica_target(producer, leased.blobs(), &trusted)?
+                else {
+                    return Ok(None);
+                };
+                let mut plans = Vec::with_capacity(leased.blobs().len());
+                for (&id, &size) in leased.blobs() {
+                    if Instant::now() >= deadline || !leased.valid() {
+                        return Ok(None);
+                    }
+                    let blob = BlobRef { id, size };
+                    let sources = source_plan(blob, BlobRecipient::Worker(target), Some(producer))?;
+                    plans.push(BlobSourcePlan { blob, sources });
+                }
+                Ok(Some((target, plans)))
+            },
+        )
+        .await??;
+        let Some((target, plans)) = prepared else {
+            return Ok(());
+        };
+        let offer = ReplicaPull {
+            plans,
+            max_cost: deadline.saturating_duration_since(Instant::now()),
+        };
+        if offer.max_cost.is_zero()
+            || !source.valid()
+            || crate::dist::native::codec().serialized_size(&offer)?
+                > u64::try_from(metadata_limit)?
+        {
+            return Ok(());
+        }
+        let reply: ReplicaReply = requester
+            .worker_control_until(target, "/api/v1/distserver/replica_pull", &offer, deadline)
+            .await?;
+        debug!(
+            "opportunistic replica {:?} from {} to {target}: {reply:?}",
+            source.id(),
+            source.worker()
+        );
+        // Keep the exact source lease alive until the direct transfer finishes.
+        drop(source);
+        Ok(())
     }
 
     impl crate::build_runtime::TreeIngressTransport for SchedulerRequester {
@@ -2395,4 +2550,61 @@ mod server {
             assert!(!debug.contains("query-secret"));
         }
     }
+}
+
+#[cfg(feature = "dist-server")]
+fn trace_duplicate_publication(
+    parent: crate::latency_trace::TraceContext,
+    admission: Option<u64>,
+    publication: &crate::build_runtime::analytics::DuplicatePublication,
+) {
+    use crate::build_runtime::analytics::DuplicateOutputClass;
+    if !crate::latency_trace::enabled() {
+        return;
+    }
+    let mut span = crate::latency_trace::SpanGuard::new(
+        parent,
+        "sccache-scheduler",
+        "native_duplicate_publication",
+    );
+    let hex = |digest| blake3::Hash::from_bytes(digest).to_hex().to_string();
+    span.attribute("sccache.action_key", hex(publication.action.0));
+    span.attribute("sccache.result_id", hex(publication.result.0));
+    span.attribute("sccache.producer", publication.producer.to_string());
+    span.attribute(
+        "sccache.duplicate_class",
+        match publication.class {
+            DuplicateOutputClass::Payload => "payload",
+            DuplicateOutputClass::ZeroByte => "zero_byte",
+            DuplicateOutputClass::NoArtifacts => "no_artifacts",
+        }
+        .into(),
+    );
+    for (matched, fields) in [
+        (
+            publication.output_match,
+            [
+                "sccache.duplicate_output_action",
+                "sccache.duplicate_output_producer",
+                "sccache.duplicate_output_before_admission",
+            ],
+        ),
+        (
+            publication.result_match,
+            [
+                "sccache.duplicate_result_action",
+                "sccache.duplicate_result_producer",
+                "sccache.duplicate_result_before_admission",
+            ],
+        ),
+    ] {
+        if let Some(matched) = matched {
+            span.attribute(fields[0], hex(matched.action.0));
+            span.attribute(fields[1], matched.producer.to_string());
+            if let Some(admission) = admission {
+                span.attribute(fields[2], (matched.generation < admission).to_string());
+            }
+        }
+    }
+    span.succeed();
 }

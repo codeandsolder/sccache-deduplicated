@@ -206,6 +206,7 @@ fn native_worker_config(
             package_import: Some(package_limits(true)),
             package_upstreams: BTreeMap::new(),
             package_transfer: transfer,
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         },
     }
 }
@@ -8033,6 +8034,7 @@ fn fixture_native_cache_config(
         max_tree_blobs: 32_768,
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
+        replica_receivers: std::collections::BTreeSet::new(),
         result_catalog_bytes: 64 * 1024 * 1024,
     }
 }

@@ -48,7 +48,7 @@ use crate::errors::{Context, Result, anyhow, bail};
 pub const DEFAULT_PORT: u16 = 4226;
 
 /// The number of milliseconds to wait for server startup.
-const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_millis(10000);
+const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
 const REQUIRE_ROOT_MANAGED_SERVER_START: &str = "/etc/sccache/require-root-managed-server-start";

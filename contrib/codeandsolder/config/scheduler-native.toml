@@ -7,7 +7,7 @@ metrics_ingress_host = "sccache.onhir.eu"
 [native_cache]
 public_addr = "100.73.74.69:10602"
 index_directory = "/var/lib/sccache-native-index/scheduler"
-idle_timeout_secs = 120
+idle_timeout_secs = 300
 max_sessions = 256
 max_result_bytes = 1073741824
 max_result_blobs = 4096

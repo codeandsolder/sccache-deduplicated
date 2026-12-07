@@ -60,9 +60,9 @@ allowed_uids = [$uid]
 [dist.native]
 endpoint = "$cache_url"
 platform_contract = "$platform"
-request_timeout_secs = 120
-build_timeout_secs = 1800
-renewal_interval_secs = 15
+request_timeout_secs = 180
+build_timeout_secs = 3600
+renewal_interval_secs = 10
 max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 EOF
@@ -221,15 +221,15 @@ scheduler_id = "$scheduler_id"
 cache_url = "$cache_url"
 directory = "/var/cache/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
-request_timeout_secs = 120
+request_timeout_secs = 180
 max_metadata_bytes = 67108864
 
 [native_worker.execution]
 scratch = "/var/cache/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "$platform"
-renewal_interval_secs = 15
-execution_timeout_secs = 1200
+renewal_interval_secs = 10
+execution_timeout_secs = 2700
 max_result_bytes = 1073741824
 artifact_grace_secs = 300
 

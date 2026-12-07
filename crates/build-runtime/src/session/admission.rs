@@ -216,7 +216,7 @@ impl NativeSessions {
                     let resolution = sessions.resolve_action_inputs(&request, declared)?;
                     match resolution {
                         Ok(inputs) => Ok::<_, anyhow::Error>(Ok(pending_action(
-                            request, inputs, permit, None,
+                            request, inputs, *permit, None,
                         ))),
                         Err(trees) => Ok(Err(trees)),
                     }

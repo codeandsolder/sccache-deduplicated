@@ -363,7 +363,7 @@ impl ClusterListener {
         // The listener already bounds accepted sockets. Queue handshake
         // admission instead of resetting valid connections during a burst.
         // Admission and TLS negotiation share one deadline.
-        let deadline = tokio::time::Instant::now() + sccache_timing::timeouts().cluster_control();
+        let deadline = tokio::time::Instant::now() + sccache_timing::timeouts().cluster_handshake();
         let handshake = tokio::time::timeout_at(deadline, self.handshakes.acquire()).await??;
         let address = match socket.peer_addr()? {
             SocketAddr::V6(address) if address.ip().to_ipv4_mapped().is_some() => SocketAddr::new(
@@ -410,7 +410,7 @@ impl ClusterListener {
         });
         http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(sccache_timing::timeouts().cluster_control())
+            .header_read_timeout(sccache_timing::timeouts().cluster_header())
             .max_buf_size(HTTP_HEADER_LIMIT)
             .serve_connection(
                 TokioIo::new(idle_write::IdleWrite::new(

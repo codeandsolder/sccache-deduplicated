@@ -339,7 +339,7 @@ impl NativeCacheClient {
         plans
     }
 
-    fn direct_candidates<'a>(
+    pub(super) fn direct_candidates<'a>(
         &self,
         plan: &'a BlobSourcePlan,
     ) -> Vec<(DeliveryRoute, &'a BlobSource)> {

@@ -8,7 +8,7 @@ use crate::{
     ActionFingerprint, ActionKey, ActionMode, OwnerDirectory, OwnerDiscovery, OwnerLeaseError,
     OwnerLeaseTransport, OwnerMissEvidence, PeerId, RemoteResult, ResultCatalog,
     ResultCatalogStats, ResultId, ResultManifest, ResultReceipt, VerifiedOwnerManifest,
-    analytics::DuplicateMisses,
+    analytics::{DuplicateMisses, DuplicatePublication},
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
     wire::{RecomputeWitness, TraceContext},
 };
@@ -29,7 +29,7 @@ pub enum OwnerLookup {
 pub enum OwnerAdmission {
     Hit(RemoteResult),
     InFlight(Option<TraceContext>),
-    Compile(OwnerCompilePermit),
+    Compile(Box<OwnerCompilePermit>),
 }
 
 impl RecomputeWitness {
@@ -65,6 +65,8 @@ pub struct OwnerCompilePermit {
     mode: ActionMode,
     recompute_target: Option<PeerId>,
     results: OwnerResults,
+    trace: Option<TraceContext>,
+    admission_generation: Option<u64>,
 }
 
 impl OwnerCompilePermit {
@@ -114,7 +116,7 @@ impl OwnerCompilePermit {
             .context("producing worker does not own its declared result")?;
         ensure!(lease.valid(), OwnerLeaseError::Expired);
         tokio::task::spawn_blocking(move || {
-            let id = results.catalog.publish(
+            let (id, duplicate) = results.catalog.publish(
                 &self.fingerprint,
                 &verified,
                 producer,
@@ -126,6 +128,11 @@ impl OwnerCompilePermit {
                 "published receipt differs from owner lease"
             );
             ensure!(lease.valid(), OwnerLeaseError::Expired);
+            if let (Some(observe), Some(trace), Some(duplicate)) =
+                (results.duplicate_observer, self.trace, duplicate)
+            {
+                observe(trace, self.admission_generation, &duplicate);
+            }
             // Explicit drop keeps the complete permit alive through commit.
             drop(self);
             Ok::<_, anyhow::Error>(lease)
@@ -139,6 +146,7 @@ impl OwnerCompilePermit {
 /// ordering and worker discovery.
 #[derive(Clone)]
 pub struct OwnerResults {
+    duplicate_observer: Option<fn(TraceContext, Option<u64>, &DuplicatePublication)>,
     catalog: Arc<ResultCatalog>,
     owners: OwnerDirectory,
     flights: ActionFlights,
@@ -154,10 +162,21 @@ impl OwnerResults {
         max_parallel_probes: usize,
     ) -> Result<Self> {
         Ok(Self {
+            duplicate_observer: None,
             catalog: Arc::new(catalog),
             owners: OwnerDirectory::new(transport, hedge_delay, max_parallel_probes)?,
             flights: ActionFlights::default(),
         })
+    }
+
+    /// Attach bounded evidence for committed new-key duplicate publications.
+    #[must_use = "use the result service with its observation sink"]
+    pub fn with_duplicate_observer(
+        mut self,
+        observer: fn(TraceContext, Option<u64>, &DuplicatePublication),
+    ) -> Self {
+        self.duplicate_observer = Some(observer);
+        self
     }
 
     /// Reserve a single compilation before examining the durable receipt.
@@ -186,17 +205,35 @@ impl OwnerResults {
             }
             (self.previous(key).await?, None)
         };
+        // The watermark is taken before releasing the compile permit to
+        // scheduling. Matches published later are not evidence of an
+        // already-existing cache entry at admission.
+        let admission_generation = if mode == ActionMode::Reuse
+            && previous.is_none()
+            && trace.is_some()
+            && self.duplicate_observer.is_some()
+            && matches!(&reservation, FlightAdmission::Reserved(_))
+        {
+            let catalog = Arc::clone(&self.catalog);
+            Some(tokio::task::spawn_blocking(move || catalog.generation_watermark()).await??)
+        } else {
+            None
+        };
         Ok(match reservation {
             FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
-            FlightAdmission::Reserved(flight) => OwnerAdmission::Compile(OwnerCompilePermit {
-                flight,
-                fingerprint,
-                previous,
-                owner_miss: owner_miss.map(Box::new),
-                mode,
-                recompute_target: None,
-                results: self.clone(),
-            }),
+            FlightAdmission::Reserved(flight) => {
+                OwnerAdmission::Compile(Box::new(OwnerCompilePermit {
+                    flight,
+                    fingerprint,
+                    previous,
+                    owner_miss: owner_miss.map(Box::new),
+                    mode,
+                    recompute_target: None,
+                    results: self.clone(),
+                    trace,
+                    admission_generation,
+                }))
+            }
         })
     }
 
@@ -266,6 +303,8 @@ impl OwnerResults {
             mode: ActionMode::Refresh,
             recompute_target: Some(target),
             results: self.clone(),
+            trace,
+            admission_generation: None,
         }))
     }
 
@@ -445,6 +484,55 @@ mod tests {
             ))
         );
         drop(permit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replica_retention_survives_producer_loss_without_local_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = NativeStore::open(&dir.path().join("producer"))?;
+        let destination = dir.path().join("replica");
+        let replica = NativeStore::open(&destination)?;
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(a, first.clone())?;
+        let results = OwnerResults::new(
+            ResultCatalog::open(&dir.path().join("scheduler"), 11, 64 * 1024)?,
+            fleet.clone(),
+            Duration::from_millis(10),
+            2,
+        )?;
+        let fingerprint = action("replicated-action");
+        let manifest = publish_worker(&first, &fingerprint, b"immutable result")?;
+        let committed = publish(
+            &results,
+            fingerprint.clone(),
+            manifest.clone(),
+            a,
+            None,
+            ActionMode::Reuse,
+        )
+        .await?;
+        let closure = manifest.blobs()?;
+        let root = NativeStore::replica_retention_manifest(&closure)?;
+        assert!(replica.publish_tree(&root, Vec::new()).is_err());
+        assert!(replica.lookup_tree(root.id()?)?.is_none());
+        replica.publish_tree(&root, vec![replica.stage(b"immutable result".as_slice())?])?;
+        assert!(replica.lookup(fingerprint.key()?)?.is_none());
+        assert_eq!(replica.stats()?.actions, 0);
+        drop(replica);
+        drop(committed);
+        fleet.remove(a);
+        drop(first);
+        let reopened = NativeStore::open(&destination)?;
+        fleet.add(b, reopened.clone())?;
+        let OwnerLookup::Hit(hit) = results.lookup(fingerprint.key()?).await? else {
+            anyhow::bail!("replica did not recover exact result");
+        };
+        assert_eq!(hit.worker(), b);
+        assert_eq!(hit.manifest(), &manifest);
+        assert_eq!(reopened.stats()?.actions, 0);
         Ok(())
     }
 

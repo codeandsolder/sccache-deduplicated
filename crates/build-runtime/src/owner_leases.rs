@@ -122,6 +122,7 @@ pub struct OwnerLeases {
     lifetime: Duration,
     max_metadata_bytes: usize,
     package_policy: Option<PackagePolicy>,
+    replica_retention: bool,
     state: Mutex<State>,
     #[cfg(feature = "archive")]
     projection_memo: projection::ProjectionMemo,
@@ -142,6 +143,7 @@ impl OwnerLeases {
             lifetime,
             max_metadata_bytes,
             package_policy: None,
+            replica_retention: false,
             state: Mutex::default(),
             #[cfg(feature = "archive")]
             projection_memo: projection::ProjectionMemo::new(max_metadata_bytes / 4),
@@ -152,6 +154,13 @@ impl OwnerLeases {
     #[must_use = "the returned owner service enables verified package leases"]
     pub const fn with_package_policy(mut self, policy: Option<PackagePolicy>) -> Self {
         self.package_policy = policy;
+        self
+    }
+
+    /// Account exact replica reuse in the ordinary eviction utility.
+    #[must_use = "the returned owner service records replica accesses"]
+    pub const fn with_replica_retention(mut self, enabled: bool) -> Self {
+        self.replica_retention = enabled;
         self
     }
 
@@ -276,6 +285,9 @@ impl OwnerLeases {
             let pins = self.store.reserve_blobs(blobs)?;
             if !pins.missing().is_empty() {
                 return Ok(None);
+            }
+            if self.replica_retention {
+                self.store.touch_replica_retention(blobs)?;
             }
             Ok(Some(ObjectPins::Blobs(pins)))
         }

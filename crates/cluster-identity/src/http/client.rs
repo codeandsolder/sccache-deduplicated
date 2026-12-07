@@ -105,15 +105,9 @@ impl ClusterHttpClient {
             .no_proxy()
             .pool_max_idle_per_host(IDLE_CONNECTIONS_PER_ROUTE)
             // Retire idle pooled connections before the server's header timer.
-            .pool_idle_timeout(
-                sccache_timing::timeouts().cluster_pool_idle().min(
-                    sccache_timing::timeouts()
-                        .cluster_control()
-                        .saturating_sub(std::time::Duration::from_millis(1)),
-                ),
-            )
+            .pool_idle_timeout(sccache_timing::timeouts().cluster_pool_idle())
             .redirect(wreq::redirect::Policy::none())
-            .connect_timeout(sccache_timing::timeouts().cluster_control())
+            .connect_timeout(sccache_timing::timeouts().cluster_connect())
             .read_timeout(sccache_timing::timeouts().cluster_body_idle());
         if let Trust::Member(credentials) = trust {
             builder = builder.tls_identity(HttpIdentity::from_parts(

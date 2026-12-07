@@ -175,8 +175,8 @@ raise SystemExit(0 if values and max(values) >= not_before else 1)' "$not_before
 declare -A update_timeouts=(
     [metrics_connect_seconds]=2 [metrics_request_seconds]=3
     [github_connect_seconds]=10 [github_request_seconds]=30 [download_stall_seconds]=60
-    [tcp_probe_seconds]=2 [dashboard_probe_seconds]=5 [service_probe_seconds]=10
-    [readiness_seconds]=5 [distributed_readiness_seconds]=60
+    [tcp_probe_seconds]=2 [dashboard_probe_seconds]=5 [service_probe_seconds]=15
+    [readiness_seconds]=30 [distributed_readiness_seconds]=120
 )
 update_timeout_file=/etc/sccache/update-timeouts.conf
 if [[ ${1:-} == --timeouts ]]; then
