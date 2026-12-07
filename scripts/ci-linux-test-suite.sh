@@ -10,7 +10,19 @@ args=(--locked --workspace --target x86_64-unknown-linux-gnu
       --no-default-features
       --features "sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr"
       )
-tier="${1:?expected routine or release}"
+# Deny warnings only when compiling our own test graph, never in the
+# independent Cargo fixtures that intentionally exercise warnings.
+compile_inventory() {
+  mkdir -p "$CARGO_TARGET_DIR"
+  metadata=$(mktemp "$CARGO_TARGET_DIR/.nextest-binaries.XXXXXXXX")
+  trap 'rm -f -- "$metadata"' EXIT
+  CARGO_BUILD_WARNINGS=deny cargo nextest list "$@" --list-type binaries-only --message-format json > "$metadata"
+}
+run_inventory() {
+  env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
+    --no-fail-fast --no-tests=fail "$@"
+}
+tier="${1:?expected routine, focused, archive, release or smoke}"
 case "$tier" in
   routine)
     # Expensive external-toolchain, large-payload and storage stress tests
@@ -51,6 +63,22 @@ case "$tier" in
     smoke_filter=${smoke_filter% | }
     ignored=default
     ;;
+  focused)
+    binary="${2:?integration test target required}"
+    filter="${3:?Nextest filter expression required}"
+    [[ "$binary" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && -f "tests/$binary.rs" ]] || {
+      echo "Unknown integration test target: $binary" >&2; exit 2;
+    }
+    [[ "$binary" != dashboard_browser ]] || {
+      echo 'Dashboard browser qualification requires the verified production bundle; use the release workflow.' >&2; exit 2;
+    }
+    # Compile only the selected integration binary and its actual application
+    # subject. A manual selection never changes the ordinary PR/release gates.
+    compile_inventory --locked -p sccache --target x86_64-unknown-linux-gnu \
+      --no-default-features --features dist-tests --cargo-profile ci --test "$binary"
+    run_inventory --run-ignored all --success-output immediate -E "$filter"
+    exit
+    ;;
   archive)
     : "${2:?absolute archive path required}"
     [[ "$2" == /* ]]
@@ -90,19 +118,12 @@ case "$tier" in
     ;;
   *) exit 2 ;;
 esac
-mkdir -p "$CARGO_TARGET_DIR"
-metadata=$(mktemp "$CARGO_TARGET_DIR/.nextest-binaries.XXXXXXXX")
-trap 'rm -f -- "$metadata"' EXIT
-# Deny warnings only when compiling our own test graph, never in the
-# independent Cargo fixtures that intentionally exercise warnings.
-CARGO_BUILD_WARNINGS=deny cargo nextest list "${args[@]}" --lib --bins --list-type binaries-only --message-format json > "$metadata"
+compile_inventory "${args[@]}" --lib --bins
 # Both Nextest selections use the same test inventory, without recompilation.
 # Retain a failure from any selection while collecting the others' results.
 status=0
-env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
-  --run-ignored "$ignored" --no-fail-fast --no-tests=fail -E "$filter" || status=$?
-env -u CARGO_BUILD_WARNINGS cargo nextest run --binaries-metadata "$metadata" --profile ci-isolated \
-  --run-ignored only --no-fail-fast --no-tests=fail -E "$smoke_filter" || status=$?
+run_inventory --run-ignored "$ignored" -E "$filter" || status=$?
+run_inventory --run-ignored only -E "$smoke_filter" || status=$?
 # Rustdoc does not participate in Nextest's inventory. Reuse the same target,
 # features and build profile in this job rather than compiling another lane.
 CARGO_BUILD_WARNINGS=deny cargo test "${args[@]}" --doc || status=$?
