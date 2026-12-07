@@ -1527,7 +1527,7 @@ pub mod server {
 
     impl NativeWorkerConfig {
         /// The configured execution capacity is independent of other node services.
-        #[must_use]
+        #[must_use = "execution capacity controls whether the node runs jobs"]
         pub fn execution_cores(&self) -> usize {
             self.execution_cores.unwrap_or_else(|| {
                 self.execution

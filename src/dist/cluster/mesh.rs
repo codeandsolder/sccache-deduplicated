@@ -223,18 +223,34 @@ async fn maintain(
     }
 }
 
+fn scheduler_routes(routes: &ClusterRoutes, peer: &PeerCredentials) -> RouteSet {
+    let primary = peer.scheduler_address();
+    routes
+        .roster_routes()
+        .and_then(|roster| {
+            roster
+                .borrow()
+                .as_ref()
+                .map(|advertisement| RouteSet::new(primary, advertisement.iter()))
+        })
+        .unwrap_or_else(|| RouteSet::new(primary, []))
+}
+
 async fn read_roster(
     routes: &ClusterRoutes,
     peer: &PeerCredentials,
     output: &watch::Sender<Vec<Advertisement>>,
 ) -> Result<()> {
-    let bootstrap = RouteSet::new(peer.scheduler_address(), []);
     let mut since = None;
     let mut delay = Duration::from_millis(100);
     loop {
         let attempt = async {
             let link = routes
-                .mesh_link(peer.scheduler_id(), Role::Scheduler, &bootstrap)
+                .mesh_link(
+                    peer.scheduler_id(),
+                    Role::Scheduler,
+                    &scheduler_routes(routes, peer),
+                )
                 .await?;
             let mut query = Query { since, after: None };
             let mut entries = Vec::new();
@@ -263,6 +279,13 @@ async fn read_roster(
                     after: page.next,
                 };
                 if query.after.is_none() {
+                    let scheduler = entries
+                        .iter()
+                        .find(|entry| {
+                            entry.peer == peer.scheduler_id() && entry.role == Role::Scheduler
+                        })
+                        .ok_or_else(|| anyhow::anyhow!("mesh roster lacks scheduler endpoints"))?;
+                    routes.update_roster_routes(scheduler.routes.clone());
                     since = query.since;
                     output.send_if_modified(|previous| {
                         if *previous == entries {
@@ -297,11 +320,23 @@ impl Membership {
     #[cfg(feature = "dist-server")]
     pub(in crate::dist) fn scheduler(
         routes: Arc<ClusterRoutes>,
-        roster: watch::Receiver<Vec<Advertisement>>,
+        roster: Arc<Roster>,
+        advertise: impl Fn() -> RouteSet + Send + 'static,
     ) -> Result<Self> {
+        let scheduler = (routes.current)()?.id()?;
         Ok(Self {
             _task: PathTask(crate::http_client::io_runtime()?.spawn(async move {
-                if let Err(error) = maintain(routes, roster).await {
+                let result = tokio::select! {
+                    result = maintain(routes, roster.subscribe()) => result,
+                    result = async {
+                        let mut interfaces = InterfaceEvents::new();
+                        loop {
+                            roster.update_scheduler_routes(scheduler, advertise())?;
+                            interfaces.changed().await;
+                        }
+                    } => result,
+                };
+                if let Err(error) = result {
                     warn!("scheduler mesh membership stopped: {error:#}");
                 }
             })),
@@ -330,13 +365,16 @@ async fn publish(
     peer: &PeerCredentials,
     advertise: impl Fn() -> RouteSet,
 ) -> Result<()> {
-    let bootstrap = RouteSet::new(peer.scheduler_address(), []);
     let mut delay = Duration::from_millis(100);
     let mut interfaces = InterfaceEvents::new();
     loop {
         let attempt = async {
             let link = routes
-                .mesh_link(peer.scheduler_id(), Role::Scheduler, &bootstrap)
+                .mesh_link(
+                    peer.scheduler_id(),
+                    Role::Scheduler,
+                    &scheduler_routes(routes, peer),
+                )
                 .await?;
             let published = advertise();
             let advertisement = link.call(

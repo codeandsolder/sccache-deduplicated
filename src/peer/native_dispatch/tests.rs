@@ -493,7 +493,9 @@ fn register_delegation_fixture(
     verification_tx: mpsc::Sender<JobId>,
     delegation_rx: Mutex<HashMap<JobId, tokio::sync::oneshot::Receiver<u16>>>,
 ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
-    use sccache::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+    use sccache::build_runtime::wire::{
+        DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION,
+    };
     use sccache_cluster_identity::{
         Role,
         mesh::{decode, encode},
@@ -514,8 +516,12 @@ fn register_delegation_fixture(
                     .remove(&id)
                     .context("unknown delegation")?;
                 let status = receive.await?;
-                ensure!(status == 200, "delegation denied");
-                encode(&())
+                let result = match status {
+                    200 => Ok(()),
+                    410 => Err(LeaseRenewalFailure::Expired),
+                    _ => Err(LeaseRenewalFailure::Unauthorized),
+                };
+                encode(&result)
             }
         })
 }

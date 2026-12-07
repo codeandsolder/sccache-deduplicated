@@ -1,7 +1,8 @@
 //! Cluster transport shared by the legacy archive and native CAS RPCs.
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -138,6 +139,7 @@ pub struct ClusterRoutes {
     current: Arc<Current>,
     paths: Mutex<LruCache<PathKey, Arc<TransportPath>>>,
     book: Arc<RouteBook>,
+    roster_routes: OnceLock<tokio::sync::watch::Sender<Option<RouteSet>>>,
 }
 
 impl ClusterRoutes {
@@ -146,18 +148,62 @@ impl ClusterRoutes {
             current: Arc::new(current),
             paths: Mutex::new(LruCache::new(ROUTE_POOL_CAPACITY)),
             book: Arc::default(),
+            roster_routes: OnceLock::new(),
         }
     }
 
-    pub fn for_peer(peer: Arc<PeerCredentials>) -> Self {
-        Self::new(move || {
+    /// One transport and measurement pool for every operation using this
+    /// process-owned credential lifecycle. The pool keeps the credential
+    /// alive, so its address cannot be recycled while the weak entry upgrades.
+    pub fn for_peer(peer: Arc<PeerCredentials>) -> Arc<Self> {
+        static POOLS: OnceLock<Mutex<HashMap<usize, Weak<ClusterRoutes>>>> = OnceLock::new();
+        let key = Arc::as_ptr(&peer).addr();
+        let mut pools = POOLS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pools.retain(|_, pool| pool.strong_count() != 0);
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) {
+            return pool;
+        }
+        let pool = Arc::new(Self::new(move || {
             let current = peer.current()?;
             anyhow::ensure!(
                 !current.renewal_due(Duration::ZERO),
                 "cluster credential expired"
             );
             Ok(current)
-        })
+        }));
+        pools.insert(key, Arc::downgrade(&pool));
+        pool
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(super) fn enable_roster_routes(&self) {
+        self.roster_routes
+            .get_or_init(|| tokio::sync::watch::channel(None).0);
+    }
+
+    /// Managed nodes discover the scheduler's data endpoints through the
+    /// authenticated membership subscription, not another polling loop.
+    pub(super) fn roster_routes(&self) -> Option<tokio::sync::watch::Receiver<Option<RouteSet>>> {
+        self.roster_routes
+            .get()
+            .map(tokio::sync::watch::Sender::subscribe)
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(super) fn update_roster_routes(&self, routes: RouteSet) {
+        if let Some(sender) = self.roster_routes.get() {
+            sender.send_if_modified(|previous| {
+                if previous.as_ref() == Some(&routes) {
+                    false
+                } else {
+                    *previous = Some(routes);
+                    true
+                }
+            });
+        }
     }
 
     async fn probe(&self, peer: PeerId, role: Role, probe: Probe) {
@@ -413,7 +459,13 @@ impl ClusterRoutes {
         if let Some(link) = self.existing_mesh_link(peer, role)? {
             return Ok(link);
         }
-        let mut attempts = stream::iter(self.ordered(peer, role, routes))
+        let mut candidates = self.ordered(peer, role, routes);
+        for route in routes.iter().map(Route::unbound) {
+            if !candidates.contains(&route) {
+                candidates.push(route);
+            }
+        }
+        let mut attempts = stream::iter(candidates)
             .map(|route| async move { self.endpoint(peer, role, route)?.mesh_link().await })
             .buffer_unordered(8);
         let mut last = None;

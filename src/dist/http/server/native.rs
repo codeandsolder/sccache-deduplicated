@@ -588,7 +588,7 @@ fn register_delegation_watch(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
 ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
-    use crate::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+    use crate::build_runtime::wire::{DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION};
     let sessions = Arc::downgrade(sessions);
     tls.mesh()
         .register(MESH_WATCH_DELEGATION, move |peer, body| {
@@ -599,12 +599,22 @@ fn register_delegation_watch(
                     "delegation requires worker identity"
                 );
                 let watch: DelegationWatch = sccache_cluster_identity::mesh::decode(&body)?;
-                sessions
+                let result = sessions
                     .upgrade()
                     .context("native cache is shutting down")?
                     .wait_execution(watch, peer.id)
-                    .await?;
-                sccache_cluster_identity::mesh::encode(&())
+                    .await;
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => match error.downcast_ref::<NativeLeaseRejected>() {
+                        Some(NativeLeaseRejected::Expired) => Err(LeaseRenewalFailure::Expired),
+                        Some(NativeLeaseRejected::Unauthorized) => {
+                            Err(LeaseRenewalFailure::Unauthorized)
+                        }
+                        None => return Err(error),
+                    },
+                };
+                sccache_cluster_identity::mesh::encode(&result)
             }
         })
 }

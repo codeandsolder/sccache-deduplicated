@@ -1255,7 +1255,7 @@ mod tests {
         use crate::dist::{WorkerBlobSource, native::LocalContent};
         use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
         let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
-        let peer_id = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let peer_id = client_id;
         let contents = b"exact worker-owned result bytes";
         let blob = BlobRef {
             id: ContentId::of(contents),

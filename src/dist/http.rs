@@ -1392,7 +1392,7 @@ mod server {
                         source_plan: move |blob, recipient, producer| {
                             let requester = match recipient {
                                 crate::build_runtime::wire::BlobRecipient::Node(peer) => Some(peer),
-                                _ => None,
+                                crate::build_runtime::wire::BlobRecipient::Scheduler => None,
                             };
                             let sources = source_handler
                                 .native_blob_sources(blob, requester, recipient, producer, None)?;
@@ -1487,9 +1487,17 @@ mod server {
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
             let _worker_reports = worker_report::register(tls.mesh(), &handler, &requester)?;
             let _revocations = revocations::register(tls.mesh(), Arc::clone(&enrollment))?;
+            let advertised_native = native_endpoint.clone();
             let _mesh_membership = crate::dist::cluster::mesh::Membership::scheduler(
                 Arc::clone(&requester.routes),
-                roster.subscribe(),
+                roster,
+                move || {
+                    crate::dist::cluster_routes::advertise(
+                        advertised_native.0,
+                        advertised_native.1,
+                        advertised_native.2.as_ref(),
+                    )
+                },
             )?;
             let server = Listener::from_socket(
                 match control_socket {
@@ -2006,6 +2014,7 @@ mod server {
     impl<S: dist::ServerIncoming + 'static> WorkerService<S> {
         /// The submission and execution services share this one enrolled identity.
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        #[must_use = "both node services must use the same enrolled credential"]
         pub fn peer(&self) -> Arc<PeerCredentials> {
             Arc::clone(&self.peer)
         }
@@ -2152,9 +2161,10 @@ mod server {
             let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
             let requester = Arc::new(ServerRequester {
-                routes: Arc::new(ClusterRoutes::for_peer(Arc::clone(&peer))),
+                routes: ClusterRoutes::for_peer(Arc::clone(&peer)),
                 peer: Arc::clone(&peer),
             });
+            requester.routes.enable_roster_routes();
             let mesh_routes = Arc::clone(&requester.routes);
             let mesh_peer = Arc::clone(&peer);
             let mesh_advertised = advertised_routes.clone();

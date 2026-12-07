@@ -176,6 +176,11 @@ impl NativeCacheClient {
     /// then refresh it independently of the caller's RPC or transfer budget.
     pub(super) fn cache_routes(&self) -> RouteSet {
         let fallback = || RouteSet::new(self.address, []);
+        if let Some(roster) = self.routes.roster_routes() {
+            return roster.borrow().as_ref().map_or_else(fallback, |routes| {
+                RouteSet::new(self.address, routes.iter())
+            });
+        }
         let (routes, attempt) = {
             let Ok(mut cached) = self.candidates.lock() else {
                 return fallback();
@@ -253,6 +258,17 @@ impl NativeCacheClient {
     // The healthy path never waits. A caller that has exhausted replay-safe
     // routes may use the remaining budget to observe one discovery completion.
     async fn routes_after_failure(&self, deadline: RequestDeadline) -> Result<RouteSet> {
+        if let Some(mut roster) = self.routes.roster_routes() {
+            let _ = deadline
+                .capped(DISCOVERY_TIMEOUT)
+                .run(async {
+                    drop(roster.wait_for(Option::is_some).await?);
+                    Ok(())
+                })
+                .await;
+            deadline.remaining()?;
+            return Ok(self.cache_routes());
+        }
         let pending = self
             .candidates
             .lock()
@@ -282,25 +298,30 @@ impl NativeCacheClient {
     #[must_use = "the snapshot supplies current route costs"]
     pub fn path_rates(&self) -> crate::build_runtime::wire::CachePathRates {
         use sccache_peer_identity::Role;
-        let cached = self.candidates.try_lock().ok();
-        let fallback = RouteSet::new(self.address, []);
-        let routes = cached
-            .as_deref()
-            .and_then(|cached| cached.usable_routes(Instant::now()))
-            .unwrap_or(&fallback);
+        let routes = if let Some(roster) = self.routes.roster_routes() {
+            roster
+                .borrow()
+                .as_ref()
+                .map(|routes| RouteSet::new(self.address, routes.iter()))
+        } else {
+            self.candidates
+                .try_lock()
+                .ok()
+                .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
+        }
+        .unwrap_or_else(|| RouteSet::new(self.address, []));
         let peer = self.peer.scheduler_id();
         let rates = crate::build_runtime::wire::CachePathRates {
             download: self.routes.best_rate(
                 peer,
                 Role::Scheduler,
-                routes,
+                &routes,
                 Transfer::DownloadWire(0),
             ),
             upload: self
                 .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::UploadWire(0)),
+                .best_rate(peer, Role::Scheduler, &routes, Transfer::UploadWire(0)),
         };
-        drop(cached);
         rates
     }
 
@@ -468,7 +489,9 @@ impl NativeCacheClient {
         spec: &crate::build_runtime::ExecutionSpec,
         timeout: Duration,
     ) -> Result<()> {
-        use crate::build_runtime::wire::{DelegationWatch, MESH_WATCH_DELEGATION};
+        use crate::build_runtime::wire::{
+            DelegationWatch, LeaseRenewalFailure, MESH_WATCH_DELEGATION,
+        };
         let super::ActionRole::Worker(job) = self.role else {
             anyhow::bail!("delegation requires worker identity");
         };
@@ -478,7 +501,7 @@ impl NativeCacheClient {
             declaration: spec.action_request()?.declaration_digest()?,
         };
         let deadline = RequestDeadline::new(self.action_timeout(timeout)?)?;
-        self.mesh_watch(
+        self.mesh_watch::<_, std::result::Result<(), LeaseRenewalFailure>>(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             &self.cache_routes(),
@@ -486,7 +509,8 @@ impl NativeCacheClient {
             &watch,
             deadline,
         )
-        .await
+        .await?
+        .map_err(Into::into)
     }
 
     pub(super) async fn watch_publication(
@@ -844,6 +868,49 @@ mod tests {
         );
         assert_eq!(reply?, 7);
         assert_eq!(client.cache_routes(), advertised);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn managed_node_shares_route_evidence_and_recovers_via_roster() -> Result<()> {
+        use sccache_cluster_identity::Role;
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (origin, advertised, _server) = discovery_fixture(directory.path(), release).await?;
+        let executor = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{}/", advertised.primary))?,
+            std::sync::Arc::clone(&origin.peer),
+            Duration::from_secs(5),
+            1024,
+        )?;
+        origin.routes.enable_roster_routes();
+        assert_eq!(
+            executor.cache_routes(),
+            RouteSet::new(advertised.primary, [])
+        );
+        // The HTTP advertisement endpoint never responds. Only the roster can
+        // enable recovery after the configured route fails.
+        let (reply, ()) = tokio::join!(biased;
+            executor.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            async { origin.routes.update_roster_routes(advertised.clone()); },
+        );
+        assert_eq!(reply?, 7);
+        assert_eq!(origin.cache_routes(), advertised);
+        assert_eq!(executor.cache_routes(), advertised);
+        let peer = origin.peer.scheduler_id();
+        let successful = executor.routes.ordered(peer, Role::Scheduler, &advertised)[0];
+        assert_ne!(successful.address, advertised.primary);
+        assert_eq!(
+            origin.routes.ordered(peer, Role::Scheduler, &advertised)[0],
+            successful
+        );
+        origin.routes.failed(peer, Role::Scheduler, successful);
+        assert!(
+            !executor
+                .routes
+                .delivery_allowed(peer, Role::Scheduler, successful)
+        );
         Ok(())
     }
 

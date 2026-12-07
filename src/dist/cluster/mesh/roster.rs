@@ -56,6 +56,29 @@ impl Roster {
         })
     }
 
+    pub(super) fn update_scheduler_routes(
+        &self,
+        scheduler: PeerId,
+        routes: RouteSet,
+    ) -> Result<()> {
+        ensure!(routes.valid(), "invalid scheduler endpoint advertisement");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let member = state
+            .members
+            .get_mut(&scheduler)
+            .ok_or_else(|| anyhow::anyhow!("scheduler missing from roster"))?;
+        ensure!(
+            member.advertisement.role == Role::Scheduler,
+            "not the scheduler"
+        );
+        if member.advertisement.routes != routes {
+            member.advertisement.routes = routes;
+            self.announce(&mut state);
+        }
+        drop(state);
+        Ok(())
+    }
+
     pub(in crate::dist) fn subscribe(&self) -> watch::Receiver<Vec<Advertisement>> {
         self.changed.subscribe()
     }
@@ -198,6 +221,21 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scheduler_route_change_wakes_roster_subscribers() -> Result<()> {
+        let scheduler = PeerId::from_digest([1; 32]);
+        let initial = RouteSet::new("127.0.0.1:10501".parse()?, []);
+        let roster = Roster::new(scheduler, initial.clone());
+        let mut changed = roster.subscribe();
+        roster.update_scheduler_routes(scheduler, initial)?;
+        assert!(!changed.has_changed()?);
+        let updated = RouteSet::new("127.0.0.1:10501".parse()?, ["127.0.0.2:10501".parse()?]);
+        roster.update_scheduler_routes(scheduler, updated.clone())?;
+        changed.changed().await?;
+        assert_eq!(changed.borrow()[0].routes, updated);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn replacement_advertisement_survives_old_connection_drop() -> Result<()> {

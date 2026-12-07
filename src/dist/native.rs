@@ -234,9 +234,7 @@ impl NativeCacheClient {
             metadata_limit > 0 && metadata_limit < u64::MAX && !timeout.is_zero(),
             "invalid native client bounds"
         );
-        let routes = std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
-            std::sync::Arc::clone(&peer),
-        ));
+        let routes = crate::dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(&peer));
         Ok(Self {
             routes,
             peer,
