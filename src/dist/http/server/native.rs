@@ -440,8 +440,11 @@ where
         None => super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?,
     };
     let bound = socket.local_addr()?;
-    let limits = config.session_limits()?;
-    let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
+    let sessions = Arc::new(NativeSessions::new(
+        results,
+        tree_transport,
+        config.session_limits()?,
+    )?);
     let watch_registrations = register_native_watches(&tls, &sessions)?;
     let marker = scheduler
         .maintenance_drain_file()
@@ -468,13 +471,12 @@ where
         config.public_addr,
     )?;
     let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(network);
     let quote_sessions = Arc::clone(&sessions);
-    let quote_network = Arc::clone(network);
+    let (schedule_network, quote_network) = (Arc::clone(network), Arc::clone(network));
+    let retained_sessions = Arc::clone(&sessions);
     let request_sessions = Arc::clone(&sessions);
-    let retained_sessions = sessions;
-    let quote: Arc<QuotePlanner> = Arc::new(quote);
-    let allocate = Arc::new(allocate);
+    drop(sessions);
+    let (quote, allocate): (Arc<QuotePlanner>, _) = (Arc::new(quote), Arc::new(allocate));
     let server = Listener::from_socket(
         socket,
         tls,
