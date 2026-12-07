@@ -556,19 +556,49 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn descriptor_batch_mixed_hits_and_misses_preserve_order() -> Result<()> {
-        use std::io::Seek;
-        let dir = tempfile::tempdir()?;
-        let paths = [
-            dir.path().join("a"),
-            dir.path().join("b"),
-            dir.path().join("c"),
-        ];
-        for (index, path) in paths.iter().enumerate() {
-            std::fs::write(path, [u8::try_from(index)?])?;
+    fn prepare_mature_dir(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<PathBuf> {
+        let dir = root.join(name);
+        fs::create_dir(&dir)?;
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes)?;
         }
+        Ok(dir)
+    }
+
+    #[test]
+    fn mature_descriptor_and_catalog_contracts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mixed = prepare_mature_dir(
+            root.path(),
+            "mixed",
+            &[("a", &[0]), ("b", &[1]), ("c", &[2])],
+        )?;
+        let scopes = prepare_mature_dir(
+            root.path(),
+            "scopes",
+            &[("tool", b"original"), ("other", b"distinct")],
+        )?;
+        let snapshots = prepare_mature_dir(
+            root.path(),
+            "snapshots",
+            &[("tool", b"compiler"), ("successor", b"replacement")],
+        )?;
+        let memo = prepare_mature_dir(root.path(), "memo", &[("tool", b"compiler")])?;
+        // All four scenarios need the same real filesystem maturity window.
         std::thread::sleep(std::time::Duration::from_secs(3));
+        descriptor_batch_mixed_hits_and_misses_preserve_order(&mixed)
+            .context("mixed descriptor batch")?;
+        supervisor_attests_across_scopes_without_opening_peer_paths(&scopes)
+            .context("cross-scope attestation")?;
+        catalog_snapshot_observes_atomic_replacement_and_removal(&snapshots)
+            .context("catalog replacement and removal")?;
+        ordinary_memo_hits_do_not_observe_catalogs(&memo).context("memo without catalog lookup")?;
+        Ok(())
+    }
+
+    fn descriptor_batch_mixed_hits_and_misses_preserve_order(dir: &Path) -> Result<()> {
+        use std::io::Seek;
+        let paths = [dir.join("a"), dir.join("b"), dir.join("c")];
         let (client, server) = UnixStream::pair()?;
         let scope = ContentId::of(b"test scope");
         let worker = std::thread::spawn(move || {
@@ -611,18 +641,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn supervisor_attests_across_scopes_without_opening_peer_paths() -> Result<()> {
+    fn supervisor_attests_across_scopes_without_opening_peer_paths(dir: &Path) -> Result<()> {
         use crate::build_runtime::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
         };
         use std::{io::Seek, os::unix::ffi::OsStrExt};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
-        let other_path = dir.path().join("other");
-        fs::write(&path, b"original")?;
-        fs::write(&other_path, b"distinct")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let path = dir.join("tool");
+        let other_path = dir.join("other");
         let path = path.canonicalize()?;
         let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
         mapping.add_file(
@@ -632,7 +657,7 @@ mod tests {
         )?;
         let (catalog, report) = InstallationCatalog::from_prepared(&mapping.prepare()?)?;
         assert_eq!(report.verified_files, 1);
-        let catalog_path = dir.path().join("installation.catalog");
+        let catalog_path = dir.join("installation.catalog");
         catalog.write(File::create(&catalog_path)?)?;
         let attestations = Arc::new(SourceDigestCache::default().with_catalogs(vec![catalog_path]));
         let memo = Arc::new(DescriptorMemo::default());
@@ -719,20 +744,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn catalog_snapshot_observes_atomic_replacement_and_removal() -> Result<()> {
+    fn catalog_snapshot_observes_atomic_replacement_and_removal(dir: &Path) -> Result<()> {
         use crate::build_runtime::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath,
         };
         use std::io::Seek;
 
-        let dir = tempfile::tempdir()?;
-        let source = dir.path().join("tool");
-        let successor = dir.path().join("successor");
-        let catalog_path = dir.path().join("catalog");
-        fs::write(&source, b"compiler")?;
-        fs::write(&successor, b"replacement")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let source = dir.join("tool");
+        let successor = dir.join("successor");
+        let catalog_path = dir.join("catalog");
         let source = source.canonicalize()?;
         let successor = successor.canonicalize()?;
         let make_catalog = |path: &Path| -> Result<_> {
@@ -755,7 +775,7 @@ mod tests {
             Ok((version, file))
         };
         let empty = catalogs.snapshot_with(open)?;
-        let replacement = tempfile::NamedTempFile::new_in(dir.path())?;
+        let replacement = tempfile::NamedTempFile::new_in(dir)?;
         catalog.write(replacement.as_file())?;
         replacement.persist(&catalog_path)?;
         let first = catalogs.snapshot_with(open)?;
@@ -778,7 +798,7 @@ mod tests {
                 .attested(&first, &successor, &next_file)?
                 .is_none()
         );
-        let replacement = tempfile::NamedTempFile::new_in(dir.path())?;
+        let replacement = tempfile::NamedTempFile::new_in(dir)?;
         next_catalog.write(replacement.as_file())?;
         replacement.persist(&catalog_path)?;
         let second = catalogs.snapshot_with(open)?;
@@ -815,13 +835,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ordinary_memo_hits_do_not_observe_catalogs() -> Result<()> {
+    fn ordinary_memo_hits_do_not_observe_catalogs(dir: &Path) -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("tool");
-        fs::write(&path, b"compiler")?;
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let path = dir.join("tool");
         let memo = Arc::new(DescriptorMemo::default());
         let observations = Arc::new(AtomicUsize::new(0));
         for expected in [1, 1] {

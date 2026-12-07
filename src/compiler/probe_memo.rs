@@ -290,25 +290,48 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
-    #[tokio::test]
-    #[ignore = "requires Linux ptrace and GCC"]
-    async fn concurrent_probe_reuse_and_negative_lookup_invalidation() -> Result<()> {
-        verify_reuse(false).await
+    #[test]
+    #[ignore = "requires Linux ptrace, GCC and its ELF loader"]
+    fn mature_compiler_probe_contracts() -> Result<()> {
+        use anyhow::Context as _;
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let shared = root.path().join("shared");
+        let selection = root.path().join("selection");
+        let loader = root.path().join("loader");
+        for dir in [&local, &shared] {
+            fs_err::create_dir_all(dir.join("include"))?;
+        }
+        let a = selection.join("a");
+        let b = selection.join("b");
+        fs_err::create_dir_all(&a)?;
+        fs_err::create_dir_all(&b)?;
+        fs_err::write(a.join("selected.h"), b"FIRST_DIRECTORY\n")?;
+        fs_err::write(b.join("selected.h"), b"SECOND_DIRECTORY\n")?;
+        symlink(&a, selection.join("cwd"))?;
+        fs_err::create_dir_all(loader.join("preferred"))?;
+        // Mature all independent probe input trees together. Each probe still
+        // uses its own store, backend, source directories and observations.
+        std::thread::sleep(Duration::from_secs(4));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime
+            .block_on(verify_reuse(&local, false))
+            .context("local probe reuse")?;
+        runtime
+            .block_on(verify_reuse(&shared, true))
+            .context("shared probe reuse")?;
+        reselected_working_directory_invalidates_probe(&selection)
+            .context("working-directory reselection")?;
+        loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(&loader)
+            .context("loader selection")?;
+        Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "requires Linux ptrace and GCC"]
-    async fn compiler_probe_reuse_across_executor_connections() -> Result<()> {
-        verify_reuse(true).await
-    }
-
-    async fn verify_reuse(shared: bool) -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
+    async fn verify_reuse(root: &Path, shared: bool) -> Result<()> {
         let include = root.join("include");
-        fs_err::create_dir(&include)?;
-        // Installed-file reuse explicitly excludes the timestamp race window.
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let environment = [
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("LC_ALL".into(), "C".into()),
@@ -373,21 +396,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires Linux ptrace and GCC"]
-    fn reselected_working_directory_invalidates_probe() -> Result<()> {
+    fn reselected_working_directory_invalidates_probe(root: &Path) -> Result<()> {
         use std::os::unix::fs::symlink;
-
-        let directory = tempfile::tempdir()?;
-        let a = directory.path().join("a");
-        let b = directory.path().join("b");
-        let cwd = directory.path().join("cwd");
-        fs_err::create_dir(&a)?;
-        fs_err::create_dir(&b)?;
-        fs_err::write(a.join("selected.h"), b"FIRST_DIRECTORY\n")?;
-        fs_err::write(b.join("selected.h"), b"SECOND_DIRECTORY\n")?;
-        symlink(&a, &cwd)?;
-        std::thread::sleep(Duration::from_secs(4));
+        let b = root.join("b");
+        let cwd = root.join("cwd");
         let environment = [
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("LC_ALL".into(), "C".into()),
@@ -470,24 +482,21 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires Linux ptrace and the installed ELF loader"]
-    fn loader_probe_reuses_exact_selection_and_invalidates_absent_candidate() -> Result<()> {
+    fn loader_probe_reuses_exact_selection_and_invalidates_absent_candidate(
+        root: &Path,
+    ) -> Result<()> {
         use super::super::dynamic_dependencies::{ElfLoader, parse_selection};
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
-        let root = tempfile::tempdir()?;
-        let preferred = root.path().join("preferred");
-        fs_err::create_dir(&preferred)?;
-        std::thread::sleep(Duration::from_secs(4));
+        let preferred = root.join("preferred");
         let executable = Path::new("/usr/bin/gcc");
-        let interpreter = ElfLoader::open(executable.to_owned(), root.path())?
+        let interpreter = ElfLoader::open(executable.to_owned(), root)?
             .interpreter
             .ok_or_else(|| anyhow::anyhow!("GCC has no ELF interpreter"))?;
         let environment = [("LD_LIBRARY_PATH".into(), preferred.as_os_str().to_owned())];
         let query = || {
             Invocation::new(
                 &interpreter,
-                root.path(),
+                root,
                 &environment,
                 vec!["--list".into(), executable.as_os_str().to_owned()],
                 None,
@@ -506,10 +515,10 @@ mod tests {
             matches!(Record::decode(&bytes), Some(Record::Observed(_))),
             "loader query did not retain a complete witness"
         );
-        let expected = parse_selection(&first.stdout, root.path())?;
+        let expected = parse_selection(&first.stdout, root)?;
         let (hit, update) = ProbeMemo::query(query(), Some(&bytes))?;
         assert!(matches!(update, Update::Keep));
-        assert_eq!(parse_selection(&hit.stdout, root.path())?, expected);
+        assert_eq!(parse_selection(&hit.stdout, root)?, expected);
         let name = b"libc.so.6".as_slice();
         let original = expected
             .get(name)
@@ -519,12 +528,12 @@ mod tests {
         let (changed, _) = ProbeMemo::query(query(), Some(&bytes))?;
         assert!(changed.status.success());
         assert_eq!(
-            parse_selection(&changed.stdout, root.path())?.get(name),
+            parse_selection(&changed.stdout, root)?.get(name),
             Some(&candidate)
         );
         fs_err::remove_file(candidate)?;
         let (restored, _) = ProbeMemo::query(query(), Some(&bytes))?;
-        assert_eq!(parse_selection(&restored.stdout, root.path())?, expected);
+        assert_eq!(parse_selection(&restored.stdout, root)?, expected);
         Ok(())
     }
 
