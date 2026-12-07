@@ -120,9 +120,20 @@ change. Do not mix the trace-aware binaries with the previous protocol.
 The database can be installed before the coordinated rollout. No synthetic
 benchmark records should be imported into production.
 
+### C/C++ option evidence
+
+The `c-input-details-v4` key-evidence span shares the C frontend key digest.
+In addition to ordered argument and auxiliary-input digests, `option/` fields
+identify the actual option families and hash their ordered operands and
+occurrences. An inserted flag does not shift every subsequent family. Compare
+both positional and option-family evidence to distinguish value changes from
+inter-family ordering changes. Values and positional operands remain digests;
+large roles use the same bounded digest partitions as other input evidence.
+The diagnostic consumes the canonical key bytes and does not change the key.
+
 ### Rust dependency evidence
 
-The `rust-input-details-v1` key-evidence span shares the Rust frontend key
+The `rust-input-details-v4` key-evidence span shares the Rust frontend key
 digest. It separates selected source records, extern-name bindings and
 observed environment values after the same canonicalization used for the
 actual key. Field names identify logical names by BLAKE3, not raw paths or

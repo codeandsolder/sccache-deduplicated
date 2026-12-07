@@ -1928,7 +1928,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     for _ in 0..2 {
         let output = service
             .command(executable::sccache())
-            .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "probe.o"])
+            .args(["/usr/bin/gcc", "-O2", "-c", "probe.c", "-o", "probe.o"])
             .current_dir(root)
             .output()?;
         ensure!(
@@ -1946,6 +1946,14 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
             >= 2
             && spans.iter().any(|span| span.name == "worker_job")
             && spans.iter().any(|span| span.name == "allocate_worker")
+            && spans
+                .iter()
+                .filter(|span| {
+                    trace_attribute(span, "sccache.key.kind").as_deref()
+                        == Some("c-input-details-v4")
+                })
+                .count()
+                >= 2
     })?;
     let worker_name = fixture_worker_name(root)?;
     verify_trace_pair(&spans, &worker_name, fleet.worker_id)?;
@@ -2059,6 +2067,37 @@ fn verify_trace_pair(
         trace_attribute(hit, "sccache.action_key").as_deref(),
         Some(action.as_str())
     );
+    let evidence = |root: &opentelemetry_proto::tonic::trace::v1::Span| -> Result<_> {
+        let span = spans
+            .iter()
+            .find(|span| {
+                span.trace_id == root.trace_id
+                    && trace_attribute(span, "sccache.key.kind").as_deref()
+                        == Some("c-input-details-v4")
+            })
+            .context("missing C option evidence")?;
+        let frontend = spans
+            .iter()
+            .find(|span| {
+                span.trace_id == root.trace_id
+                    && trace_attribute(span, "sccache.key.kind").as_deref()
+                        == Some("c-frontend-canonical-hex-v1")
+            })
+            .context("missing frontend evidence")?;
+        assert_eq!(
+            trace_attribute(span, "sccache.key.digest"),
+            trace_attribute(frontend, "sccache.key.digest")
+        );
+        let fields = serde_json::from_str::<Vec<(String, String)>>(
+            &trace_attribute(span, "sccache.key.components")
+                .context("missing C option components")?,
+        )?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        assert!(fields.contains_key("option/-O"));
+        Ok(fields)
+    };
+    assert_eq!(evidence(miss)?, evidence(hit)?);
     for name in [
         "allocate_worker",
         "worker_job",
