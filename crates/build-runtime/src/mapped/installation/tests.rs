@@ -95,7 +95,7 @@ fn prepare_verified_installation(parent: &Path) -> Result<impl FnOnce() -> Resul
     Ok(move || {
         let (still_fresh, _) = InstallationCatalog::from_prepared(&fresh_prepared)?;
         assert!(still_fresh.files.is_empty());
-        verify_mature_installation(&directory, decoded, metadata)
+        verify_mature_installation(&directory, decoded, metadata, blob)
     })
 }
 
@@ -103,6 +103,7 @@ fn verify_mature_installation(
     directory: &Path,
     decoded: InstallationManifest,
     metadata: TreeMetadata,
+    blob: BlobRef,
 ) -> Result<()> {
     let root = directory.join("install");
     let tool = root.join("tool");
