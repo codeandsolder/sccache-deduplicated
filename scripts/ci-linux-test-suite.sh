@@ -27,7 +27,7 @@ case "$tier" in
     ;;
   release)
     : "${2:?release test archive required}"
-    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process)'
+    filter='not test(/_benchmark$|(^|::)benchmark_/) & not test(=dashboard_fixture_process) & not test(=native_final_binary_smoke)'
     extract="$CARGO_TARGET_DIR/nextest-release"
     mkdir -p "$extract"
     env -u CARGO_BUILD_WARNINGS cargo nextest run --archive-file "$2" --extract-to "$extract" \
@@ -51,7 +51,7 @@ case "$tier" in
         --cargo-metadata "$target/nextest/cargo-metadata.json" \
         --workspace-remap "$PWD" --target-dir-remap "$target" \
         --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
-        -E 'binary(=native_dist) & (test(=unified_peer_cli_has_matching_identity_and_commands) | test(=native_worker_https_executes_real_assembler_and_reuses_result))'
+        -E 'binary(=native_dist) & test(=native_final_binary_smoke)'
     done
     exit
     ;;

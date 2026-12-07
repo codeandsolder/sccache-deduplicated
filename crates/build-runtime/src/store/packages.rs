@@ -1100,6 +1100,13 @@ mod tests {
             PackageDecoder::InProcess,
         )?);
         store.checkpoint_usage()?;
+        ensure!(
+            store
+                .maintain_space()?
+                .context("missing managed space report")?
+                .minimum_satisfied,
+            "space pressure in fixture"
+        );
         for width in [1, 8] {
             let barrier = Barrier::new(width);
             let elapsed = std::thread::scope(|scope| -> Result<_> {
@@ -1113,13 +1120,11 @@ mod tests {
                                     .lookup_package(source.identity, policy)?
                                     .context("missing warm package")?;
                                 ensure!(lease.source() == source, "package identity changed");
-                                ensure!(
-                                    store
-                                        .maintain_space()?
-                                        .context("missing space policy")?
-                                        .minimum_satisfied,
-                                    "space pressure in fixture"
-                                );
+                                // A concurrent maintenance owner may legitimately
+                                // cause this nonblocking call to return no report.
+                                if let Some(report) = store.maintain_space()? {
+                                    ensure!(report.minimum_satisfied, "space pressure in fixture");
+                                }
                                 std::hint::black_box(lease);
                             }
                             Ok(started.elapsed())
@@ -1133,6 +1138,13 @@ mod tests {
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
+            ensure!(
+                store
+                    .maintain_space()?
+                    .context("missing post-contention space report")?
+                    .minimum_satisfied,
+                "space pressure after benchmark"
+            );
             let elapsed = elapsed.iter().max().context("missing benchmark sample")?;
             println!(
                 "PACKAGE_ADMISSION threads={width} iterations=16 files=512 wall_ms={:.3}",
