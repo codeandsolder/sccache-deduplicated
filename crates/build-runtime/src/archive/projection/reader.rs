@@ -1,24 +1,27 @@
 //! Seekable view over an immutable source and synthesized archive records.
 use super::Segment;
 use anyhow::{Context, Result, ensure};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{
+    io::{self, Read, Seek, SeekFrom},
+    sync::Arc,
+};
 
 /// A projected archive can be served directly from retained source ranges.
 /// No byte outside a declared segment is read from the original.
-pub struct ProjectionReader<'a, R> {
+pub struct ProjectionReader<R> {
     source: R,
-    segments: &'a [Segment],
+    segments: Arc<Vec<Segment>>,
     ends: Vec<u64>,
     length: u64,
     position: u64,
 }
 
-impl<'a, R: Read + Seek> ProjectionReader<'a, R> {
+impl<R: Read + Seek> ProjectionReader<R> {
     pub(super) fn new(
         mut source: R,
         original: u64,
         length: u64,
-        segments: &'a [Segment],
+        segments: Arc<Vec<Segment>>,
     ) -> Result<Self> {
         ensure!(
             source.seek(SeekFrom::End(0))? == original,
@@ -26,7 +29,7 @@ impl<'a, R: Read + Seek> ProjectionReader<'a, R> {
         );
         let mut ends = Vec::with_capacity(segments.len());
         let mut end = 0u64;
-        for segment in segments {
+        for segment in segments.iter() {
             let size = match segment {
                 Segment::Bytes(bytes) => u64::try_from(bytes.len())?,
                 Segment::Original { offset, length } => {
@@ -56,7 +59,7 @@ impl<'a, R: Read + Seek> ProjectionReader<'a, R> {
     }
 }
 
-impl<R: Read + Seek> Read for ProjectionReader<'_, R> {
+impl<R: Read + Seek> Read for ProjectionReader<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() || self.position >= self.length {
             return Ok(0);
@@ -84,7 +87,7 @@ impl<R: Read + Seek> Read for ProjectionReader<'_, R> {
     }
 }
 
-impl<R: Read + Seek> Seek for ProjectionReader<'_, R> {
+impl<R: Read + Seek> Seek for ProjectionReader<R> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let position = match from {
             SeekFrom::Start(offset) => i128::from(offset),
