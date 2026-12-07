@@ -26,6 +26,7 @@ impl BuildPath {
     }
 
     /// Whether this canonical path is equal to or below the absolute parent.
+    #[must_use = "the containment result must be checked"]
     pub fn within(&self, parent: &[u8]) -> bool {
         parent == b"/"
             || self.0 == parent
