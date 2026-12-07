@@ -5,9 +5,10 @@ use super::{
     fs, fs_error, io, lock, missing, rfs,
 };
 use fuser::{
-    BsdFileFlags, Filesystem, FopenFlags, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxMask, TimeOrNow, WriteFlags,
+    BsdFileFlags, Filesystem, FopenFlags, IoctlFlags, LockOwner, OpenFlags, Owner, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyIoctl,
+    ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxMask, TimeOrNow,
+    WriteFlags,
 };
 use rustix::time::Timespec;
 use std::os::unix::fs::DirEntryExt;
@@ -133,6 +134,23 @@ impl Filesystem for IntermediateFs {
             .add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC)
             .map_err(|_| io::Error::other("kernel lacks atomic truncating open"))?;
         Ok(())
+    }
+
+    fn ioctl(
+        &self,
+        _: &Request,
+        _: INodeNo,
+        _: FileHandle,
+        _: IoctlFlags,
+        _: u32,
+        _: &[u8],
+        _: u32,
+        reply: ReplyIoctl,
+    ) {
+        // This filesystem exposes regular files, not devices. In particular,
+        // terminal-capability probes must fail like ordinary non-terminal files.
+        // Never forward arbitrary ioctls to the backing store.
+        reply.error(Errno::ENOTTY);
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
