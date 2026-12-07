@@ -165,8 +165,6 @@ fn append_noncacheable_record(
     }
 }
 
-/// If the server is idle for this many seconds, shut down.
-
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerStartup {
