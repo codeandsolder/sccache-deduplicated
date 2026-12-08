@@ -3,7 +3,10 @@ use super::{
     BTreeMap, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest, Serialize,
     TreeId, TreeManifest, ensure,
 };
-use crate::{Artifact, BuildPath, CommandSpec, TreeLayer};
+use crate::{
+    Artifact, BuildPath, CommandSpec, TreeLayer,
+    spec::{validate_arguments, validate_environment_entry},
+};
 use bincode::Options as _;
 
 /// Worker execution uses the relay arguments; the ordinary command is the
@@ -24,10 +27,10 @@ impl LinkContinuation {
         );
         ensure!(self.max_requests > 0, "zero linker request limit");
         ensure!(
-            !self.relay_arguments.is_empty()
-                && self.relay_arguments.iter().all(|arg| !arg.contains(&0)),
-            "invalid linker relay arguments"
+            !self.relay_arguments.is_empty(),
+            "empty linker relay arguments"
         );
+        validate_arguments(self.relay_arguments.iter().map(Vec::as_slice))?;
         Ok(())
     }
 }
@@ -48,18 +51,9 @@ impl LinkRequest {
     /// Malformed path, argument, environment or response-file index.
     pub fn validate(&self) -> Result<()> {
         self.cwd.validate()?;
-        ensure!(
-            self.arguments.iter().all(|arg| !arg.contains(&0)),
-            "invalid linker argument"
-        );
+        validate_arguments(self.arguments.iter().map(Vec::as_slice))?;
         for (name, value) in &self.environment {
-            ensure!(
-                !name.is_empty()
-                    && !name.contains(&0)
-                    && !name.contains(&b'=')
-                    && !value.contains(&0),
-                "invalid linker environment"
-            );
+            validate_environment_entry(name, value)?;
         }
         ensure!(
             self.responses.keys().all(|&index| self

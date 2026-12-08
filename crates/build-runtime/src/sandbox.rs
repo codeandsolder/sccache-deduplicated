@@ -17,7 +17,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use crate::{BuildPath, CommandSpec, ContentId, QueryControl, identity::typed_digest};
+use crate::{
+    BuildPath, CommandSpec, ContentId, QueryControl,
+    identity::typed_digest,
+    spec::{validate_arguments, validate_environment_entry, validate_umask},
+};
 
 #[cfg(all(
     target_endian = "little",
@@ -443,21 +447,14 @@ impl SandboxInvocation {
         umask: u32,
     ) -> Result<Self> {
         ensure!(
-            !executable.is_empty() && valid_os(&executable),
+            !executable.is_empty() && !executable.as_bytes().contains(&0),
             "invalid sandbox executable"
         );
-        ensure!(
-            arguments.iter().all(|arg| valid_os(arg)),
-            "sandbox argument contains NUL"
-        );
-        ensure!(umask <= 0o777, "invalid sandbox umask");
+        validate_arguments(arguments.iter().map(|arg| arg.as_bytes()))?;
+        validate_umask(umask)?;
         let mut explicit = BTreeMap::new();
         for (name, value) in environment {
-            ensure!(
-                !name.is_empty() && valid_os(&name) && !name.as_bytes().contains(&b'='),
-                "invalid environment variable name"
-            );
-            ensure!(valid_os(&value), "environment value contains NUL");
+            validate_environment_entry(name.as_bytes(), value.as_bytes())?;
             ensure!(
                 explicit.insert(name, value).is_none(),
                 "duplicate environment variable"
@@ -478,21 +475,26 @@ impl SandboxInvocation {
     /// Returns an error if the declaration is invalid.
     pub fn from_spec(spec: &CommandSpec) -> Result<Self> {
         spec.validate()?;
-        Self::new(
-            OsStr::from_bytes(spec.executable.as_bytes()).to_os_string(),
-            spec.arguments
+        Ok(Self {
+            umask: spec.umask,
+            executable: OsStr::from_bytes(spec.executable.as_bytes()).to_os_string(),
+            arguments: spec
+                .arguments
                 .iter()
                 .map(|arg| OsStr::from_bytes(arg).to_os_string())
                 .collect(),
-            Path::new(OsStr::from_bytes(spec.cwd.as_bytes())),
-            spec.environment.iter().map(|(key, value)| {
-                (
-                    OsStr::from_bytes(key).to_os_string(),
-                    OsStr::from_bytes(value).to_os_string(),
-                )
-            }),
-            spec.umask,
-        )
+            cwd: SandboxPath::new(Path::new(OsStr::from_bytes(spec.cwd.as_bytes())))?,
+            environment: spec
+                .environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        OsStr::from_bytes(key).to_os_string(),
+                        OsStr::from_bytes(value).to_os_string(),
+                    )
+                })
+                .collect(),
+        })
     }
 
     /// Per-component digests for exact command and environment differences.
@@ -518,10 +520,6 @@ impl SandboxInvocation {
         }
         .input_components()
     }
-}
-
-fn valid_os(value: &OsStr) -> bool {
-    !value.as_bytes().contains(&0)
 }
 
 #[cfg(test)]
