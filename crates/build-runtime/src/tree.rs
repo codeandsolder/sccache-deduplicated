@@ -250,11 +250,15 @@ impl TreeManifest {
     /// Returns an error for invalid paths, missing parents, unsupported
     /// permissions, invalid hardlinks or inconsistent content lengths.
     pub fn validate(&self) -> Result<()> {
-        self.validate_and_blobs()?;
+        self.blobs()?;
         Ok(())
     }
 
-    pub(crate) fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+    /// Validate topology and metadata and collect the unique file content closure.
+    ///
+    /// # Errors
+    /// Returns an error for invalid topology, metadata or conflicting content lengths.
+    pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
         let mut blobs = BTreeMap::new();
         self.collect_validated_blobs(|id, size| {
             if let Some(previous) = blobs.insert(id, size) {
@@ -314,25 +318,13 @@ impl TreeManifest {
         Ok(self.identity_and_blobs()?.0)
     }
 
-    pub(crate) fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
-        let blobs = self.validate_and_blobs()?;
-        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
-    }
-
-    /// Unique file contents required by this tree.
+    /// Derive the tree identity and its validated content closure in one operation.
     ///
     /// # Errors
-    /// Returns an error for conflicting lengths for the same content.
-    pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
-        let mut blobs = BTreeMap::new();
-        for entry in self.entries.values() {
-            if let TreeEntry::File { blob, .. } = entry
-                && let Some(previous) = blobs.insert(blob.id, blob.size)
-            {
-                ensure!(previous == blob.size, "inconsistent tree content length");
-            }
-        }
-        Ok(blobs)
+    /// Returns an error for an invalid tree or serialization failure.
+    pub fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
+        let blobs = self.blobs()?;
+        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
     }
 }
 
@@ -372,6 +364,7 @@ mod tests {
                 )]),
             };
             assert!(tree.id().is_err());
+            assert!(tree.blobs().is_err());
         }
         for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
             let path = TreePath::new(valid.to_vec())?;
@@ -440,6 +433,7 @@ mod tests {
             ]),
         };
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         tree.entries.remove(&child);
         let alias = TreePath::new(b"alias".to_vec())?;
         tree.entries
@@ -448,8 +442,10 @@ mod tests {
         tree.entries
             .insert(a.clone(), TreeEntry::Directory(metadata()));
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         tree.entries.insert(a, TreeEntry::Hardlink(alias));
         assert!(tree.id().is_err());
+        assert!(tree.blobs().is_err());
         Ok(())
     }
 }

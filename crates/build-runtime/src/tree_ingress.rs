@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore,
+    BlobEncoding, BlobRef, ContentId, NativeLeaseRejected, NativeServiceBusy, NativeStore,
     NativeUploadAlreadyStaged, PeerId, PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
     transfer::Transfer,
     wire::{LeaseRenewal, Ticket, TreeIngressReply, TreeIngressRequest, TreeOffer},
@@ -282,7 +282,7 @@ impl TreeIngress {
         };
         // Pin or reserve physical storage without holding either registry or
         // session locks. A cancelled preparation cannot resurrect the ticket.
-        let prepared = self.prepare(manifest, id);
+        let prepared = self.prepare(manifest, id, &blobs);
         let mut state = Self::session(&session)?;
         if let Err(error) = state.touch(self.limits) {
             drop(state);
@@ -307,11 +307,16 @@ impl TreeIngress {
         }
     }
 
-    fn prepare(&self, manifest: TreeManifest, id: TreeId) -> Result<Phase> {
+    fn prepare(
+        &self,
+        manifest: TreeManifest,
+        id: TreeId,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<Phase> {
         if let Some(lease) = self.store.lookup_tree(id)? {
             return Ok(Phase::Ready(lease));
         }
-        let transfer = Transfer::new(&self.store, self.store.reserve_tree_upload(&manifest)?)?;
+        let transfer = Transfer::new(&self.store, self.store.reserve_blobs(blobs)?)?;
         Ok(Phase::Pending(Box::new(Pending { manifest, transfer })))
     }
 
