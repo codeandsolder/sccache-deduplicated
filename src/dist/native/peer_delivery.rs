@@ -343,11 +343,9 @@ impl NativeCacheClient {
         &self,
         plan: &'a BlobSourcePlan,
     ) -> Vec<(DeliveryRoute, &'a BlobSource)> {
-        let transfer = Transfer::DownloadCas(plan.blob.size);
-        let mut candidates = plan
-            .sources
-            .iter()
-            .filter(|source| {
+        self.wire_candidates(
+            plan.blob,
+            plan.sources.iter().filter(|source| {
                 if self.is_own_worker(source.peer) {
                     return false;
                 }
@@ -356,7 +354,17 @@ impl NativeCacheClient {
                     return false;
                 }
                 true
-            })
+            }),
+        )
+    }
+
+    fn wire_candidates<'a>(
+        &self,
+        blob: BlobRef,
+        sources: impl Iterator<Item = &'a BlobSource>,
+    ) -> Vec<(DeliveryRoute, &'a BlobSource)> {
+        let transfer = Transfer::DownloadCas(blob.size);
+        let mut candidates = sources
             .flat_map(|source| {
                 self.routes
                     .delivery_routes(source.peer, Role::Worker, &source.routes, transfer)
@@ -441,7 +449,8 @@ impl NativeCacheClient {
             .collect()
     }
 
-    /// Synchronous test sink using the same verified asynchronous transfer.
+    /// Exercise the wire transport explicitly, including one-worker fixtures
+    /// that intentionally send a worker's own authenticated grant over HTTP.
     #[cfg(test)]
     pub(in crate::dist) fn try_peer_blob<T>(
         &self,
@@ -453,8 +462,9 @@ impl NativeCacheClient {
     ) -> Option<T> {
         crate::http_client::io_runtime()
             .ok()?
-            .block_on(self.try_peer_blob_async(
+            .block_on(self.try_peer_routes(
                 plan,
+                self.wire_candidates(plan.blob, plan.sources.iter()),
                 Instant::now() + self.timeout,
                 None,
                 |reader, encoding| {
@@ -498,6 +508,22 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
+        stats: Option<&mut PeerDownloadStats>,
+        consume: F,
+    ) -> Option<T>
+    where
+        F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.try_peer_routes(plan, self.direct_candidates(plan), deadline, stats, consume)
+            .await
+    }
+
+    async fn try_peer_routes<T, F, Fut>(
+        &self,
+        plan: &BlobSourcePlan,
+        candidates: Vec<(DeliveryRoute, &BlobSource)>,
+        deadline: Instant,
         mut stats: Option<&mut PeerDownloadStats>,
         mut consume: F,
     ) -> Option<T>
@@ -507,7 +533,6 @@ impl NativeCacheClient {
     {
         let blob = plan.blob;
         let mut unavailable = std::collections::BTreeSet::new();
-        let candidates = self.direct_candidates(plan);
         if let Some(stats) = stats.as_deref_mut() {
             stats.pass(candidates.is_empty());
         }
@@ -1479,10 +1504,26 @@ mod tests {
     }
 
     #[cfg(feature = "dist-server")]
+    fn test_ingress(
+        store: &crate::build_runtime::NativeStore,
+    ) -> Result<std::sync::Arc<crate::build_runtime::TreeIngress>> {
+        use crate::build_runtime::{TreeIngress, TreeIngressLimits};
+        Ok(std::sync::Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(30),
+                metadata_bytes: 64 * 1024,
+                concurrent_uploads: 2,
+                uploads_per_tree: 1,
+            },
+        )?))
+    }
+
+    #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn local_ingress_publishes_verified_trees_without_a_network_route() -> Result<()> {
         use crate::build_runtime::{
-            NativeInputRejected, NativeLeaseRejected, NativeStore, TreeIngress, TreeIngressLimits,
+            NativeInputRejected, NativeLeaseRejected, NativeStore,
             wire::{RoutedTreeOffer, Ticket},
         };
         use std::{
@@ -1492,15 +1533,7 @@ mod tests {
         let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
         let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
         let store = NativeStore::open(&root.path().join("cas"))?;
-        let ingress = Arc::new(TreeIngress::new(
-            store.clone(),
-            TreeIngressLimits {
-                idle_timeout: Duration::from_secs(30),
-                metadata_bytes: 64 * 1024,
-                concurrent_uploads: 2,
-                uploads_per_tree: 1,
-            },
-        )?);
+        let ingress = test_ingress(&store)?;
         let service = Arc::clone(&ingress);
         let local = super::super::LocalContent::new(
             worker,
@@ -1534,6 +1567,15 @@ mod tests {
                 blob,
             ))
         };
+        let verify = |blob: BlobRef, expected: &[u8]| -> Result<()> {
+            let mut read = Vec::new();
+            store
+                .open_available_blob(blob)?
+                .context("missing committed blob")?
+                .read_to_end(&mut read)?;
+            assert_eq!(read, expected);
+            Ok(())
+        };
         let contents = b"input read directly into the worker CAS";
         let (routed, blob) = offer(contents, sender)?;
         let other = crate::build_runtime::PeerId::from_digest([8; 32]);
@@ -1554,12 +1596,7 @@ mod tests {
         // A replay can finish before consuming any bytes, including after commit.
         client.upload_origin_input(&routed, blob, std::io::empty())?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        let mut read = Vec::new();
-        store
-            .open_available_blob(blob)?
-            .context("missing committed blob")?
-            .read_to_end(&mut read)?;
-        assert_eq!(read, contents);
+        verify(blob, contents)?;
         let stored = b"raw file descriptor ingress";
         let (routed, blob) = offer(stored, sender)?;
         let mut file = tempfile::tempfile()?;
@@ -1569,12 +1606,7 @@ mod tests {
             .upload_stored_file_async(&routed, blob, BlobEncoding::Raw, file)
             .await?;
         assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
-        let mut read = Vec::new();
-        store
-            .open_available_blob(blob)?
-            .context("missing committed blob")?
-            .read_to_end(&mut read)?;
-        assert_eq!(read, stored);
+        verify(blob, stored)?;
         let (routed, blob) = offer(b"unadmitted after close", sender)?;
         local.close();
         assert!(

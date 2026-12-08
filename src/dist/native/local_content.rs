@@ -85,7 +85,10 @@ impl LocalContent {
             .and_then(|services| services.ingress.as_ref())
             .ok_or(NativeLeaseRejected::Expired)?;
         let ingress = ingress(sender)?.ok_or(NativeLeaseRejected::Unauthorized)?;
-        ingress.upload_reader(offer.ticket, sender, blob, encoding, reader)
+        let result = ingress.upload_reader(offer.ticket, sender, blob, encoding, reader);
+        // Keep shutdown fenced until the admitted synchronous upload completes.
+        drop(services);
+        result
     }
 
     pub(super) fn package(&self, sender: PeerId) -> Result<Arc<PackageService>> {
@@ -97,7 +100,10 @@ impl LocalContent {
             .as_ref()
             .and_then(|services| services.package.as_ref())
             .ok_or(NativeLeaseRejected::Expired)?;
-        package(sender)?.ok_or_else(|| anyhow::anyhow!("local package service unavailable"))
+        let result =
+            package(sender)?.ok_or_else(|| anyhow::anyhow!("local package service unavailable"));
+        drop(services);
+        result
     }
 
     pub(super) fn run(
@@ -118,7 +124,9 @@ impl LocalContent {
             .as_ref()
             .and_then(|services| services.run.as_ref())
             .ok_or(NativeLeaseRejected::Expired)?;
-        run(sender, allocation, operation)
+        let result = run(sender, allocation, operation);
+        drop(services);
+        result
     }
 
     // Revoke every clone and wait for admitted synchronous operations.

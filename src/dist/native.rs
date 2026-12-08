@@ -273,6 +273,8 @@ enum Role {
 pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    identity: crate::build_runtime::PeerId,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     role: Role,
@@ -306,6 +308,8 @@ impl NativeCacheClient {
             routes: std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
                 std::sync::Arc::clone(&peer),
             )),
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            identity: peer.current()?.id()?,
             peer,
             address,
             candidates: std::sync::Arc::default(),
@@ -327,13 +331,9 @@ impl NativeCacheClient {
         self
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
     fn is_own_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
-        matches!(self.role, Role::Worker(_))
-            && self
-                .peer
-                .current()
-                .and_then(|credentials| credentials.id())
-                .is_ok_and(|id| id == peer)
+        self.identity == peer
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
@@ -987,6 +987,11 @@ impl NativeCacheClient {
             // Cancellation must not release the transfer budget while the
             // blocking decoder is still consuming the retained original.
             let _permit = permit;
+            if let Some((file, encoding)) = store.open_available_physical(blob)? {
+                return store
+                    .stage_expected_physical(blob, encoding, file)
+                    .map(Some);
+            }
             owners
                 .open_projected(blob)?
                 .map(|reader| store.stage_expected(blob, reader))
