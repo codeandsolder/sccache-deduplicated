@@ -47,6 +47,8 @@ fleet_decision=
 protocol_transition=
 participant_uncertain=0
 selected_tag=
+offline_required=0
+offline_approval=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
 EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2026-11-20}"
 EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
@@ -109,6 +111,17 @@ capabilities_satisfy_requirements() {
     done
 }
 
+# Checksum extraction is independent of the displayed filename (which
+# coreutils may escape), and preserves the hashing command's failure status.
+sha256_file() {
+    local output digest
+    output=$(sha256sum -- "$1") || return
+    digest=${output%% *}
+    digest=${digest: -64}
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
 managed_processes_match() {
     local expected_hash="$1"
     local service pid running_hash
@@ -116,7 +129,7 @@ managed_processes_match() {
         systemctl is-active --quiet "$service" || continue
         pid="$(systemctl show -p MainPID --value "$service" 2>/dev/null || echo 0)"
         [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/exe" ]] || return 1
-        running_hash="$(sha256sum "/proc/$pid/exe" 2>/dev/null | awk '{print $1}')"
+        running_hash="$(sha256_file "/proc/$pid/exe" 2>/dev/null)" || return 1
         [[ "$running_hash" == "$expected_hash" ]] || return 1
     done
 }
@@ -252,6 +265,12 @@ wait_ready() {
 case "${1:-}" in
     "") ;;
     --check-only) MODE=check ;;
+    --check-offline)
+        [[ $# == 2 && $EUID == 0 && "$2" =~ ^sccache-ci-[a-f0-9]{40}$ ]] || exit 2
+        MODE=check
+        selected_tag=$2
+        offline_required=1
+        ;;
     --plan-only) MODE=plan ;;
     --fleet-participant)
         [[ ( $# == 3 || $# == 4 || $# == 5 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
@@ -283,10 +302,10 @@ case "${1:-}" in
         verify_metrics_heartbeat "$2"
         exit $?
         ;;
-    *) echo "usage: $0 [--timeouts FILE] [--check-only|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--timeouts FILE] [--check-only|--check-offline TAG|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
 esac
 
-if [[ "$MODE" == check ]]; then
+if [[ "$MODE" == check && "$offline_required" == 0 ]]; then
     [[ -n "${SCCACHE_AUTOUPDATE_STATE_DIR+x}" ]] || STATE_DIR="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/state"
     [[ -n "${SCCACHE_AUTOUPDATE_CACHE_DIR+x}" ]] || CACHE_DIR="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/cache"
     [[ -n "${SCCACHE_AUTOUPDATE_LOCK+x}" ]] || LOCK="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/lock"
@@ -514,6 +533,19 @@ local_sccache() {
     fi
 }
 
+# A preserved Unix socket can survive a killed daemon. Require a real
+# application-level response, not merely an existing socket inode.
+local_client_responding() {
+    local budget
+    local_client_ready || return 1
+    budget=$(probe_seconds "${update_timeouts[service_probe_seconds]}") || return 1
+    if [[ -n "$CLIENT_PORT" ]]; then
+        timeout "$budget" env -u SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT="$CLIENT_PORT" SCCACHE_START_SERVER=0 "$LIVE" --show-stats >/dev/null
+    else
+        timeout "$budget" env -u SCCACHE_SERVER_PORT SCCACHE_SERVER_UDS="$CLIENT_UDS" SCCACHE_START_SERVER=0 "$LIVE" --show-stats >/dev/null
+    fi
+}
+
 
 scheduler_status() {
     local budget
@@ -548,9 +580,19 @@ interrupt_service() {
 # only the coordinator's activation/recovery command removes the marker.
 protocol_fence=/etc/sccache/update-state/protocol-stopped
 protocol_units() {
-    printf '%s\n' "$SCHEDULER_PROXY_SOCKET" sccache-dist-worker-watchdog.timer \
+    local unit
+    local -A seen=()
+    for unit in "$SCHEDULER_PROXY_SOCKET" sccache-dist-worker-watchdog.timer \
         "$SCHEDULER_PROXY_SERVICE" sccache-dist-worker-watchdog.service \
-        "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE" | awk '!seen[$0]++'
+        "${CLIENT_SERVICES[@]}" "$DIST_SERVICE" "$SCHEDULER_SERVICE"; do
+        # Keep the first occurrence and the dependency/stop order.
+        if [[ -z "$unit" ]]; then
+            printf '\n'
+        elif [[ ! -v 'seen[$unit]' ]]; then
+            seen[$unit]=1
+            printf '%s\n' "$unit"
+        fi
+    done
 }
 protocol_fence_content() {
     printf '# sccache fleet protocol %s\n[Unit]\nConditionPathExists=!%s\n' "$transaction" "$protocol_fence"
@@ -631,7 +673,7 @@ recover_node_topology() {
     expected=$(jq -er .candidate "$plan") || return
     source=$(jq -er .target "$plan") || return
     [[ $(state_read source_sha) == "$source" && $(state_read binary_sha256) == "$expected" &&
-       $(sha256sum "$LIVE" | cut -d ' ' -f1) == "$expected" ]] || return 1
+       $(sha256_file "$LIVE") == "$expected" ]] || return 1
     mapfile -t active < <(jq -er '.active[]' "$plan")
     if [[ "$decision" == commit ]]; then
         [[ "$phase" == activated || "$phase" == committed ]] || return 1
@@ -659,7 +701,7 @@ recover_node_topology() {
         "$node_topology_helper" restore-watchdog "$snapshot/topology" "$transaction" >&2 || return 1
         "$node_topology_helper" verify "$snapshot/topology" "$transaction" original >&2 || return 1
     fi
-    local_client_ready && local_sccache --show-stats >/dev/null && scheduler_reachable
+    wait_ready "${update_timeouts[readiness_seconds]}" local_client_responding && scheduler_reachable
 }
 
 # Recover solely from the durable local preimage and the coordinator's
@@ -789,7 +831,7 @@ recover_participant() {
     fi
 
     if [[ -n "$expected" ]]; then
-        [[ $(sha256sum "$LIVE" | cut -d' ' -f1) == "$expected" ]] || return 1
+        [[ $(sha256_file "$LIVE") == "$expected" ]] || return 1
     fi
     if [[ -n "$protocol_transition" ]]; then protocol_allow_start || return 1; fi
     for unit in "${active[@]}"; do
@@ -798,11 +840,7 @@ recover_participant() {
     done
     # A local socket is not sufficient: confirm a response from the daemon.
     if [[ " ${active[*]} " == *" $LOCAL_SERVICE "* ]]; then
-        for _ in $(seq 1 100); do
-            if local_client_ready && local_sccache --show-stats >/dev/null 2>&1; then break; fi
-            sleep .05
-        done
-        local_client_ready && local_sccache --show-stats >/dev/null || return 1
+        wait_ready "${update_timeouts[readiness_seconds]}" local_client_responding || return 1
     fi
     for unit in "${active[@]}"; do
         case "$unit" in
@@ -885,7 +923,7 @@ IFS='|' read -r tag published_at <<< "$release_selection"
 if [[ "$MODE" == apply && -z "$fleet_role" && -r "$state_file" && -x "$LIVE" ]]; then
     managed_tag="$(state_read release_tag)"
     managed_hash="$(state_read binary_sha256)"
-    live_hash="$(sha256sum "$LIVE" | awk '{print $1}')"
+    live_hash="$(sha256_file "$LIVE")"
     managed_kind="$(state_read build | sed -n 's/^build_kind=//p')"
     desired_kind=portable
     native_identity_matches=1
@@ -914,6 +952,45 @@ fi
 
 release_dir="$CACHE_DIR/$tag"
 mkdir -p "$release_dir"
+# An explicitly selected, locally staged release may carry an operator's
+# root-owned offline approval. Never use it for automatic release discovery.
+# Bind the approval to the exact predecessor and complete checksum manifest.
+if [[ -n "$selected_tag" && ( -e "$release_dir/offline-approval.json" || -L "$release_dir/offline-approval.json" || "$offline_required" == 1 ) ]]; then
+    offline_approval="$release_dir/offline-approval.json"
+    [[ $EUID == 0 && "$tag" =~ ^sccache-ci-[a-f0-9]{40}$ && -z "$NATIVE_BUNDLE_ROOT" &&
+       -d "$release_dir" && ! -L "$release_dir" &&
+       $(stat -c '%u:%a' "$release_dir") =~ ^0:(700|755)$ &&
+       -d "$CACHE_DIR" && ! -L "$CACHE_DIR" &&
+       $(stat -c '%u:%a' "$CACHE_DIR") =~ ^0:(700|755)$ ]] || {
+        echo 'sccache-release-update: offline release requires a protected portable cache directory' >&2
+        exit 1
+    }
+    for file in "$offline_approval" "$release_dir/SHA256SUMS" "$release_dir/build.txt" "$release_dir/sccache-linux-x86_64-v2"; do
+        [[ -s "$file" && -f "$file" && ! -L "$file" &&
+           $(stat -c '%u:%a' "$file") =~ ^0:(400|444|600|644|500|555|700|755)$ ]] || {
+            echo "sccache-release-update: missing or unprotected offline file $file" >&2
+            exit 1
+        }
+    done
+    # The approval is deliberately local publication metadata, not a
+    # fabricated GitHub response. The operator validates ancestry before
+    # staging it and explicitly authorizes this exact predecessor.
+    approved_predecessor=$(state_read source_sha)
+    approved_manifest=$(sha256_file "$release_dir/SHA256SUMS")
+    published_at=$(jq -er --arg source "${tag#sccache-ci-}" --arg previous "$approved_predecessor" --arg manifest "$approved_manifest" '
+        select(.schema == 1 and .source_sha == $source and .previous_source_sha == $previous and .manifest_sha256 == $manifest)
+        | .approved_at | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+    ' "$offline_approval") || {
+        echo 'sccache-release-update: offline approval does not match the candidate and installed predecessor' >&2
+        exit 1
+    }
+    installed_digest=$(sha256_file "$LIVE") || exit 1
+    [[ $(state_read binary_sha256) == "$installed_digest" ]] || {
+        echo 'sccache-release-update: installed binary differs from predecessor receipt' >&2
+        exit 1
+    }
+    echo "sccache-release-update: explicitly approved local bundle $tag"
+fi
 base="https://github.com/$REPO/releases/download/$tag"
 download_asset() {
     local asset="$1"
@@ -929,9 +1006,20 @@ download_asset() {
     mv -f "$partial" "$final"
 }
 
-for asset in sccache-linux-x86_64-v2 SHA256SUMS build.txt; do
-    download_asset "$asset"
-done
+if [[ -z "$offline_approval" ]]; then
+    for asset in sccache-linux-x86_64-v2 SHA256SUMS build.txt; do
+        download_asset "$asset"
+    done
+else
+    # In offline mode the manifest must cover both exact assets, once each.
+    # Do not accept a checksum manifest with alternate paths or omissions.
+    [[ $(wc -l < "$release_dir/SHA256SUMS") == 2 ]] &&
+    [[ $(rg -c '^[a-f0-9]{64}  sccache-linux-x86_64-v2$' "$release_dir/SHA256SUMS") == 1 ]] &&
+    [[ $(rg -c '^[a-f0-9]{64}  build.txt$' "$release_dir/SHA256SUMS") == 1 ]] || {
+        echo 'sccache-release-update: invalid offline bundle checksum manifest' >&2
+        exit 1
+    }
+fi
 
 if ! (
     cd "$release_dir"
@@ -1004,6 +1092,13 @@ else
     ln -sfn "sccache-linux-x86_64-v2" "$release_dir/sccache"
 fi
 version="$("$release_dir/sccache" --version)"
+if [[ -n "$offline_approval" ]]; then
+    [[ "$source_sha" == "${tag#sccache-ci-}" && "$version" == *"($source_sha)"* &&
+       $(sed -n 's/^qualification=//p' "$release_dir/build.txt") == operator-authorized-offline ]] || {
+        echo 'sccache-release-update: offline binary revision or qualification metadata mismatch' >&2
+        exit 1
+    }
+fi
 [[ "$("$release_dir/sccache" --peer --version)" == "$version" ]]
 [[ "$("$release_dir/sccache" --peer verify-dashboard)" == "$dashboard_generation" ]] || {
     echo "sccache-release-update: executable resource generation mismatch" >&2
@@ -1036,7 +1131,7 @@ if [[ -z "$published_at" ]]; then
     )"
 fi
 
-if [[ -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
+if [[ -z "$offline_approval" && -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
     compare="$(
         curl -fsSL --retry 3 --connect-timeout "${update_timeouts[github_connect_seconds]}" --max-time "${update_timeouts[github_request_seconds]}" \
             -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" \
@@ -1049,9 +1144,9 @@ if [[ -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
     }
 fi
 
-candidate_sha="$(sha256sum "$release_dir/sccache" | awk '{print $1}')"
+candidate_sha="$(sha256_file "$release_dir/sccache")"
 live_sha=""
-[[ -x "$LIVE" ]] && live_sha="$(sha256sum "$LIVE" | awk '{print $1}')"
+[[ -x "$LIVE" ]] && live_sha="$(sha256_file "$LIVE")"
 
 echo "release=$tag source_sha=$source_sha published_at=$published_at"
 echo "candidate_sha256=$candidate_sha live_sha256=${live_sha:-missing}"
@@ -1190,8 +1285,7 @@ activate_node_topology() {
     node_mode=1
     systemctl start "$LOCAL_SERVICE"
     "$node_topology_helper" verify "$snapshot/topology" "$transaction" target >&2
-    local_client_ready
-    local_sccache --show-stats >/dev/null
+    wait_ready "${update_timeouts[readiness_seconds]}" local_client_responding
     scheduler_reachable
     participant_finish
     trap - EXIT INT TERM
@@ -1498,8 +1592,7 @@ rollback() {
     [[ -z "$smoke" ]] || rm -rf -- "$smoke"
     if (( client_services_touched )); then
         systemctl is-active --quiet "$LOCAL_SERVICE"
-        local_client_ready
-        local_sccache --show-stats >/dev/null
+        wait_ready "${update_timeouts[readiness_seconds]}" local_client_responding
     fi
     if (( dist_services_touched )); then
         for service in "${ACTIVE_DIST_SERVICES[@]}"; do systemctl is-active --quiet "$service"; done
@@ -1587,9 +1680,8 @@ if (( dist_was_active )); then
 fi
 
 systemctl start "$LOCAL_SERVICE"
-wait_ready "${update_timeouts[readiness_seconds]}" local_client_ready
+wait_ready "${update_timeouts[readiness_seconds]}" local_client_responding
 systemctl is-active --quiet "$LOCAL_SERVICE"
-local_sccache --show-stats >/dev/null
 
 if (( root_local_was_active )); then
     systemctl start "$ROOT_LOCAL_SERVICE"
