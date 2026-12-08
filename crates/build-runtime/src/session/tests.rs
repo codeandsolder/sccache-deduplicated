@@ -2769,14 +2769,18 @@ fn build_package_retention_pins_verified_index_independently_of_action_slots() -
     assert!(!run(service.retain_package(group, forged, owner))?);
     assert!(run(service.retain_package(group, package.clone(), other)).is_err());
 
-    let (a, b) = run(async {
+    let (a, b, same_group) = run(async {
         tokio::try_join!(
             service.retain_package(group, package.clone(), owner),
-            service.retain_package(concurrent, package.clone(), other)
+            service.retain_package(concurrent, package.clone(), other),
+            service.retain_package(group, package.clone(), owner)
         )
     })?;
-    assert!(a && b);
+    assert!(a && b && same_group);
     assert!(run(service.retain_package(group, package.clone(), owner))?);
+    let mut conflicting = package.clone();
+    conflicting.receipt.source.size += 1;
+    assert!(run(service.retain_package(group, conflicting, owner)).is_err());
     drop(imported);
 
     assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);

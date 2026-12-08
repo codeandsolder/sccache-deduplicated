@@ -107,6 +107,53 @@ pub struct BlobRef {
     pub size: u64,
 }
 
+impl BlobRef {
+    /// Verify that the observed bytes have exactly the declared length and identity.
+    ///
+    /// # Errors
+    /// The observed content differs from this reference.
+    pub fn verify(self, actual: Self) -> Result<()> {
+        self.verify_size(actual.size)?;
+        ensure!(self.id == actual.id, BlobIntegrityError::Digest);
+        Ok(())
+    }
+
+    /// Check the exact logical length independently of the digest.
+    ///
+    /// # Errors
+    /// The observed logical length differs from this reference.
+    pub fn verify_size(self, actual: u64) -> Result<()> {
+        ensure!(
+            self.size == actual,
+            BlobIntegrityError::Length {
+                expected: self.size,
+                actual
+            }
+        );
+        Ok(())
+    }
+}
+
+/// Distinguish invalid immutable bytes from interrupted streams and storage errors.
+#[derive(Debug)]
+pub enum BlobIntegrityError {
+    Length { expected: u64, actual: u64 },
+    Digest,
+}
+
+impl std::fmt::Display for BlobIntegrityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Length { expected, actual } => {
+                write!(f, "native blob length {actual} differs from {expected}")
+            }
+            Self::Digest => f.write_str("native blob digest mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for BlobIntegrityError {}
+
 /// The kind of filesystem object promised by an output declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputKind {
