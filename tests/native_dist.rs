@@ -7867,7 +7867,11 @@ fn native_clang_ir_stage_reuses_result() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/clang");
         let cwd = fixture.cwd;
-        fs::write(cwd.join("main.c"), b"int main(void) { return 7; }\n")?;
+        fs::write(cwd.join("config.h"), b"void unused(void);\n")?;
+        fs::write(
+            cwd.join("main.c"),
+            b"#include \"config.h\"\nint main(void) { return 7; }\n",
+        )?;
         let emit = [
             "-O2",
             "-emit-llvm",
@@ -7897,6 +7901,23 @@ fn native_clang_ir_stage_reuses_result() -> Result<()> {
         assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
         fixture.run(cc, &["main.o", "-o", "program"], None)?;
         assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(7));
+        // Different source closures can still emit the same backend input.
+        // This is the kernel config case: an unused function changes from an
+        // external declaration to a static inline stub.
+        fs::write(
+            cwd.join("config.h"),
+            b"static inline void unused(void) {}\n",
+        )?;
+        let modified_front = fixture.run(cc, &emit, None)?;
+        assert_eq!(action_report(&modified_front)?.1, "worker");
+        assert_eq!(fs::read(cwd.join("main.bc"))?, ir);
+        let before = fixture.service.stats()?;
+        let reused_backend = fixture.run(cc, &back, None)?;
+        assert_eq!(action_report(&reused_backend)?, (key.clone(), "hit".into()));
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        assert_eq!(fs::read(cwd.join("main.o"))?, object);
         // Implicit IR input selection must be accepted as well.
         fixture.run(cc, &["-O2", "-c", "main.bc", "-o", "implicit.o"], None)?;
         assert_eq!(fs::read(cwd.join("implicit.o"))?, object);
