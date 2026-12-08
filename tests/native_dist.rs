@@ -7913,6 +7913,30 @@ fn native_empty_translation_unit_reuses_result() -> Result<()> {
         let after = fixture.service.stats()?;
         assert_eq!(before.dist_compiles, after.dist_compiles);
         assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        for (warning, output) in [
+            ("-Werror=empty-translation-unit", "rejected-empty.o"),
+            ("-Wunknown-cache-probe-test", "rejected-flag.o"),
+        ] {
+            let result = fixture.run_raw(
+                cc,
+                &[
+                    "-Werror",
+                    warning,
+                    "-c",
+                    "-x",
+                    "c",
+                    "/dev/null",
+                    "-o",
+                    output,
+                ],
+                None,
+                |_| {},
+            )?;
+            assert!(!result.status.success());
+            assert!(!cwd.join(output).exists());
+        }
+        let after_rejection = fixture.service.stats()?;
+        assert_eq!(after_rejection.cache_hits.all(), after.cache_hits.all());
         Ok(())
     })
 }

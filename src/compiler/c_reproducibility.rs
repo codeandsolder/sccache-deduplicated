@@ -940,7 +940,8 @@ mod target {
             if [
                 b"-fsanitize".as_slice(),
                 b"-fprofile",
-                b"-fcoverage",
+                b"-fcoverage-mapping",
+                b"-fcoverage-mcdc",
                 b"-fembed-bitcode",
                 b"-finstrument",
                 b"-fxray",
@@ -1066,9 +1067,12 @@ mod target {
         pub async fn validate(&self) -> Option<Vec<u8>> {
             let (program, original) = self.stage(self.original).await?;
             let (candidate_program, candidate) = self.stage(self.candidate).await?;
-            if program != candidate_program
-                || empty_cc1_identity(&original)? != empty_cc1_identity(&candidate)?
-            {
+            let original_identity = empty_cc1_identity(&original)?;
+            let candidate_identity = empty_cc1_identity(&candidate)?;
+            if program != candidate_program || original_identity != candidate_identity {
+                log::debug!(
+                    "Tokenless Clang module-level arguments differ: original={original_identity:?}; candidate={candidate_identity:?}"
+                );
                 return None;
             }
             let mut syntax = Vec::new();
