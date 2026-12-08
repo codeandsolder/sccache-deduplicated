@@ -1475,15 +1475,16 @@ impl NativeCacheClient {
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     fn download_owner(&self, operation: &str, ticket: Ticket, blob: BlobRef) -> Result<File> {
-        let mut file = tempfile::tempfile()?;
-        crate::http_client::io_runtime()?.block_on(self.download_owner_into(
+        let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
             operation,
             ticket,
             blob,
-            std::sync::Arc::new(file.try_clone()?),
+            None,
             Instant::now() + self.timeout,
             None,
         ))?;
+        let mut file = std::sync::Arc::try_unwrap(file)
+            .map_err(|_| anyhow::anyhow!("owner descriptor remained shared after delivery"))?;
         file.rewind()?;
         Ok(file)
     }
