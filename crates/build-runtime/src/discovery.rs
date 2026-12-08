@@ -1735,15 +1735,15 @@ impl Observations<'_> {
         {
             return Ok(());
         }
-        if self.mode.observes() {
-            if let Some(metadata) = surviving_metadata(&path, resolved.metadata())? {
-                self.record(
-                    path,
-                    resolved.path,
-                    flags.is_some(),
-                    ObservedKind::from_metadata(&metadata),
-                );
-            }
+        if self.mode.observes()
+            && let Some(metadata) = surviving_metadata(&path, resolved.metadata())?
+        {
+            self.record(
+                path,
+                resolved.path,
+                flags.is_some(),
+                ObservedKind::from_metadata(&metadata),
+            );
         }
         Ok(())
     }
