@@ -743,31 +743,19 @@ impl NativeCacheClient {
         (deadline, check): (Instant, &LeaseCheck<'_>),
         on_tree: &mut (dyn FnMut(&TreeLease) + Send),
     ) -> Result<(Arc<TreeLease>, bool)> {
-        let already_resident = cached.is_some();
-        let (tree, hit) = if let Some(tree) = cached {
-            (tree, true)
-        } else {
-            let cancelled = async {
-                loop {
-                    check()?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            };
-            Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
-                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-            }))
-            .await?
+        if let Some(tree) = cached {
+            return Ok((tree, true));
+        }
+        let cancelled = async {
+            loop {
+                check()?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         };
-        // Cold acquisition may race assignment/admission on another
-        // job. Join the same verified resident lease without blocking
-        // the async transport executor on a cold per-tree lookup.
-        let tree = if already_resident {
-            tree
-        } else {
-            let store = store.clone();
-            tokio::task::spawn_blocking(move || store.remember_resident_tree(tree)).await??
-        };
-        Ok((tree, hit))
+        Box::pin(store.acquire_tree(id, deadline, cancelled, || {
+            self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+        }))
+        .await
     }
 
     async fn announce_worker_inputs(
@@ -1061,7 +1049,7 @@ fn compile(
                         let existing = leases.iter().map(|lease| lease.id()).collect::<std::collections::BTreeSet<_>>();
                         let added = resolution.root.recipe.layers.iter().map(|layer| layer.tree).filter(|id| !existing.contains(id)).collect::<std::collections::BTreeSet<_>>();
                         for id in added {
-                            let cached = context.store.lookup_resident_tree(id)?;
+                            let cached = context.store.lookup_shared_tree(id)?;
                             let (lease, hit) = client.acquire_worker_input(context.ticket, (id, cached), context.store, delivery, (deadline, check), &mut |_| {}).await?;
                             trace_tree_access(id, &lease, hit)?;
                             leases.push(lease);

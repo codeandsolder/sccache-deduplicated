@@ -1077,7 +1077,7 @@ pub fn acquire_execution_inputs(
         .into_iter()
         .map(|id| {
             store
-                .lookup_resident_tree(id)?
+                .lookup_shared_tree(id)?
                 .context("native input tree unavailable")
         })
         .collect()
