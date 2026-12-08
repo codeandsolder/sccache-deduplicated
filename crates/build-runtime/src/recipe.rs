@@ -173,10 +173,20 @@ impl TreeRecipe {
         // Select path mappings first, so forward hardlinks are handled just
         // like backward ones. A selected subtree can reference an inode whose
         // original regular-file entry is outside that subtree.
+        let place = |relative: &[u8]| {
+            layer.destination.as_ref().map_or_else(
+                || TreePath::new(relative.to_vec()),
+                |destination| destination.join(relative),
+            )
+        };
         let mut selected = BTreeMap::new();
-        for path in package.entries.keys() {
-            if let Some(mapped) = map_path(path, layer)? {
-                selected.insert(path, mapped);
+        if let Some(source) = &layer.source {
+            for (path, _, relative) in source.descendants(&package.entries) {
+                selected.insert(path, place(relative)?);
+            }
+        } else {
+            for path in package.entries.keys() {
+                selected.insert(path, place(path.as_bytes())?);
             }
         }
         project_entries(package, &selected, output)
@@ -200,6 +210,80 @@ impl TreeRecipe {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Membership lookup over immutable prepared input layers.
+///
+/// A validated recipe's path set is their union, including synthesized destination
+/// directories. This is not a new composition proof or root identity.
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub struct PreparedPathLookup<'a> {
+    layers: Vec<(&'a TreeLayer, &'a TreeManifest)>,
+}
+
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+impl<'a> PreparedPathLookup<'a> {
+    /// Resolve the participating layers without materializing their entries.
+    ///
+    /// # Errors
+    /// Invalid recipe, missing package or invalid selected directory.
+    pub fn new(recipe: &'a TreeRecipe, packages: &'a [crate::PreparedTree]) -> Result<Self> {
+        recipe.validate()?;
+        let packages = packages
+            .iter()
+            .map(|tree| (tree.id(), tree.manifest()))
+            .collect::<BTreeMap<_, _>>();
+        let layers = recipe
+            .layers
+            .iter()
+            .map(|layer| {
+                let manifest = *packages
+                    .get(&layer.tree)
+                    .context("recipe package unavailable")?;
+                if let Some(source) = &layer.source {
+                    ensure!(
+                        matches!(manifest.entries.get(source), Some(TreeEntry::Directory(_))),
+                        "recipe source is not a declared directory"
+                    );
+                }
+                Ok((layer, manifest))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { layers })
+    }
+
+    /// Check whether a path is present in any selected layer, without
+    /// cloning a manifest or visiting unrelated entries.
+    ///
+    /// # Errors
+    /// Invalid mapped source path.
+    pub fn contains(&self, path: &TreePath) -> Result<bool> {
+        for (layer, manifest) in &self.layers {
+            let relative = match &layer.destination {
+                Some(destination) => {
+                    // The destination and all its ancestors are directories.
+                    if destination == path || destination.relative_to(path).is_some() {
+                        return Ok(true);
+                    }
+                    let Some(relative) = path.relative_to(destination) else {
+                        continue;
+                    };
+                    relative
+                }
+                None => path.as_bytes(),
+            };
+            let present = if let Some(source) = &layer.source {
+                let source = source.join(relative)?;
+                manifest.entries.contains_key(&source)
+            } else {
+                manifest.entries.contains_key(relative)
+            };
+            if present {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -293,22 +377,6 @@ pub fn project_entries(
         insert(&mut output.entries, mapped.clone(), entry)?;
     }
     Ok(())
-}
-
-fn map_path(path: &TreePath, layer: &TreeLayer) -> Result<Option<TreePath>> {
-    let relative = if let Some(source) = &layer.source {
-        let Some(rest) = path.relative_to(source) else {
-            return Ok(None);
-        };
-        rest
-    } else {
-        path.as_bytes()
-    };
-    let mapped = match &layer.destination {
-        Some(destination) => destination.join(relative)?,
-        None => TreePath::new(relative.to_vec())?,
-    };
-    Ok(Some(mapped))
 }
 
 fn insert(
@@ -434,6 +502,51 @@ mod tests {
             expected
         );
         assert_eq!(incremental.finish()?, expected);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    fn prepared_membership_respects_selected_subtrees_and_destination_directories() -> Result<()> {
+        let package = prepared(sample()?)?;
+        let recipe = TreeRecipe {
+            directories: package.manifest().root,
+            layers: vec![TreeLayer {
+                tree: package.id(),
+                source: Some(path(b"component")?),
+                destination: Some(path(b"toolchain/bin")?),
+            }],
+        };
+        let lookup = PreparedPathLookup::new(&recipe, std::slice::from_ref(&package))?;
+        for present in [
+            b"toolchain".as_slice(),
+            b"toolchain/bin",
+            b"toolchain/bin/a",
+            b"toolchain/bin/b",
+            b"toolchain/bin/file",
+        ] {
+            assert!(lookup.contains(&path(present)?)?);
+        }
+        for absent in [
+            b"original".as_slice(),
+            b"component",
+            b"toolchain/binary",
+            b"toolchain/bin/original",
+            b"toolchain/bin/a/sub",
+            b"toolchain/bin/file2",
+        ] {
+            assert!(!lookup.contains(&path(absent)?)?);
+        }
+        let root = recipe.compose_prepared(std::slice::from_ref(&package))?;
+        assert_eq!(root.entries.len(), 5);
+        assert!(matches!(
+            root.entries.get(&path(b"toolchain/bin/a")?),
+            Some(TreeEntry::File { .. })
+        ));
+        assert_eq!(
+            root.entries.get(&path(b"toolchain/bin/b")?),
+            Some(&TreeEntry::Hardlink(path(b"toolchain/bin/a")?))
+        );
         Ok(())
     }
 

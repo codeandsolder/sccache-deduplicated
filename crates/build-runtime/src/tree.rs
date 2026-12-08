@@ -104,7 +104,6 @@ impl TreePath {
 
     /// The matching contiguous range in a byte-ordered tree map. Return the
     /// original key, value and path relative to the selected directory.
-    #[cfg(any(test, target_os = "linux", all(unix, feature = "store")))]
     pub(crate) fn descendants<'a, K: Ord + std::borrow::Borrow<[u8]>, V>(
         &self,
         entries: &'a BTreeMap<K, V>,
