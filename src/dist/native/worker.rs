@@ -84,6 +84,12 @@ impl PackageTransportTracker {
         self.slots.limit
     }
 
+    /// The same admission budget used by incoming tree body streams.
+    #[must_use = "ingress must share the worker staging budget"]
+    pub fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.slots.permits)
+    }
+
     /// Acquire one raw HTTP-and-staging slot, checking cancellation while
     /// waiting. A slot is released on every return path, including failures.
     /// # Errors
