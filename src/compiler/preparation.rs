@@ -2,7 +2,11 @@
 //! it, including when its async caller is dropped. A per-operation token
 //! makes dropping the waiter observable to synchronous discovery.
 use crate::jobserver::remote::RemotePermit;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{runtime::Handle, task::JoinError};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
@@ -97,15 +101,28 @@ pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
         .flatten()
 }
 
-pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
+pub(super) fn with_discovery_control<T>(
+    run: impl FnOnce(&crate::build_runtime::QueryControl<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use anyhow::Context as _;
     let (timeout, output_limit) = ADMISSION
         .try_with(|admission| (admission.timeout, admission.output_limit))
         .unwrap_or_else(|_| {
             let default = Admission::default();
             (default.timeout, default.output_limit)
         });
-    let cancellation = CANCELLATION.try_with(Clone::clone).unwrap_or_default();
-    (timeout, output_limit, cancellation)
+    let cancellation = cancellation_token();
+    run(&crate::build_runtime::QueryControl {
+        deadline: Instant::now()
+            .checked_add(timeout)
+            .context("invalid native probe timeout")?,
+        output_limit,
+        cancelled: &|| cancellation.is_cancelled(),
+    })
+}
+
+pub(super) fn cancellation_token() -> CancellationToken {
+    CANCELLATION.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// Check the cancellation of the current blocking preparation, if any.
@@ -167,7 +184,7 @@ async fn cancelled_waiter_keeps_scratch_and_admission_until_blocking_cleanup() -
                 started
                     .send(())
                     .map_err(|()| anyhow::anyhow!("waiter startup"))?;
-                let (_, _, token) = discovery_limits();
+                let token = cancellation_token();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !token.is_cancelled() {
                     anyhow::ensure!(

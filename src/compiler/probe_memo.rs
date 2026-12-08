@@ -325,7 +325,7 @@ impl ProbeMemo {
         invocation: &Invocation,
         candidate: Option<Record>,
     ) -> Result<(Output, Update)> {
-        let (_, _, cancellation) = super::preparation::discovery_limits();
+        let cancellation = super::preparation::cancellation_token();
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
         match candidate {
             Some(Record::Observed(previous)) if previous.is_current(&invocation.cwd) => {

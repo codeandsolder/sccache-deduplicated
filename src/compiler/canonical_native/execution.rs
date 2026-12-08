@@ -359,9 +359,10 @@ impl ExecutionProjection {
                 .map(|(name, value)| (name.into(), value.into())),
             0o022,
         )?;
-        let output = inputs
-            .projected_discovery(&invocation)
-            .context("projected preprocessing failed")?;
+        let output = super::super::preparation::with_discovery_control(|control| {
+            inputs.projected_discovery(&invocation, control)
+        })
+        .context("projected preprocessing failed")?;
         ensure!(
             output.stdout == expected,
             "projected preprocessing changed compiler-observed source"

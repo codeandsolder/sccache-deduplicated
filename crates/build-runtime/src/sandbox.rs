@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use crate::{BuildPath, CommandSpec, ContentId, identity::typed_digest};
+use crate::{BuildPath, CommandSpec, ContentId, QueryControl, identity::typed_digest};
 
 #[cfg(all(
     target_endian = "little",
@@ -251,11 +251,11 @@ impl SandboxPlan {
         &self,
         bubblewrap: &Path,
         invocation: &SandboxInvocation,
+        control: &QueryControl<'_>,
     ) -> Result<Output> {
         let mut status = tempfile::tempfile()?;
-        let output = self
-            .discovery_command(bubblewrap, invocation, status.try_clone()?)?
-            .output()?;
+        let command = self.discovery_command(bubblewrap, invocation, status.try_clone()?)?;
+        let output = crate::process_capture::capture_command(command, control)?;
         status.rewind()?;
         verify_status(status, output.status).with_context(|| {
             format!(
