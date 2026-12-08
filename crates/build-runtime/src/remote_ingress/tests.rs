@@ -1,8 +1,7 @@
 use super::*;
 use crate::{
     NativeStore, OwnerLeaseFuture, OwnerLeaseTransport, OwnerLeases, ResultCatalog, TreeIngress,
-    TreeIngressLimits, TreeMetadata,
-    wire::{OwnerLeaseReply, OwnerLeaseRequest},
+    TreeIngressLimits, TreeMetadata, wire::OwnerLeaseRequest,
 };
 use tokio::sync::Notify;
 
