@@ -48,6 +48,8 @@ pub mod session;
 pub use compiler::rust_link;
 pub mod config;
 pub mod dist;
+#[doc(hidden)]
+pub mod frontend;
 #[cfg(feature = "http-client")]
 pub mod http_client;
 mod ipc;
@@ -98,8 +100,6 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     telemetry::CAPABILITY,
 ];
 
-use std::env;
-
 /// VERSION is the pkg version of sccache.
 ///
 /// This version is safe to be used in cache services to indicate the version
@@ -127,107 +127,49 @@ pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 /// runtime initialization or acquisition of owned nonstandard descriptors.
 pub unsafe fn main() {
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    if let Some(result) = script_supervisor::run_if_requested() {
-        std::process::exit(match result {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("sccache build script supervisor: {error:#}");
-                2
-            }
-        });
-    }
+    frontend::exit_requested(
+        "sccache build script supervisor",
+        script_supervisor::run_if_requested(),
+        2,
+    );
     #[cfg(target_os = "linux")]
-    if let Some(result) = server::shared::run_if_requested() {
-        std::process::exit(match result {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("sccache shared executor: {error:#}");
-                1
-            }
-        });
-    }
+    frontend::exit_requested(
+        "sccache shared executor",
+        server::shared::run_if_requested().map(|result| result.map(|()| 0)),
+        1,
+    );
     init_logging();
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    if let Some(result) = action_cli::run_if_requested() {
-        std::process::exit(match result {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("sccache native action: {error:#}");
-                2
-            }
-        });
-    }
-
+    frontend::exit_requested("sccache native action", action_cli::run_if_requested(), 2);
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    if let Some(result) = rust_build::run_if_requested() {
-        std::process::exit(match result {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("sccache native Rust frontend: {error:#}");
-                2
-            }
-        });
-    }
-
+    frontend::exit_requested(
+        "sccache native Rust frontend",
+        rust_build::run_if_requested(),
+        2,
+    );
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    if let Some(result) = dist::native::run_nextest_observation() {
-        std::process::exit(match result {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("sccache native Nextest observation: {error:#}");
-                2
-            }
-        });
-    }
-
+    frontend::exit_requested(
+        "sccache native Nextest observation",
+        dist::native::run_nextest_observation(),
+        2,
+    );
     #[cfg(target_os = "linux")]
-    if let Some(result) = cargo_launcher::run_if_requested() {
-        std::process::exit(match result {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("sccache Cargo launcher: {error:#}");
-                2
-            }
-        });
-    }
+    frontend::exit_requested(
+        "sccache Cargo launcher",
+        cargo_launcher::run_if_requested(),
+        2,
+    );
 
-    let command = match cmdline::try_parse() {
-        Ok(cmd) => cmd,
-        Err(e) => match e.downcast::<clap::error::Error>() {
-            // If the error is from clap then let them handle formatting and exiting
-            Ok(clap_err) => clap_err.exit(),
-            Err(some_other_err) => {
-                println!("sccache: {some_other_err}");
-                for source in some_other_err.chain().skip(1) {
-                    println!("sccache: caused by: {source}");
-                }
-                std::process::exit(1);
-            }
-        },
-    };
-
+    let command = frontend::parse_or_exit("sccache", cmdline::try_parse());
     // SAFETY: the startup contract is unchanged by synchronous argument parsing.
-    std::process::exit(match unsafe { commands::run_command(command) } {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("sccache: error: {e}");
-            for e in e.chain().skip(1) {
-                eprintln!("sccache: caused by: {e}");
-            }
-            2
-        }
-    });
+    frontend::exit_command("sccache", unsafe { commands::run_command(command) });
 }
 
 fn init_logging() {
-    let mut builder =
+    let builder =
         env_logger::Builder::from_env(env_logger::Env::new().filter_or(LOGGING_ENV, "warn"));
-    // Enable millisecond precision timestamps if SCCACHE_LOG_MILLIS is set.
-    if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-        builder.format_timestamp_millis();
-    }
-    if let Err(error) = builder.try_init() {
+    if let Err(error) = frontend::initialize_logging(builder) {
         eprintln!("sccache: failed to initialize logging: {error}");
     }
 }

@@ -145,19 +145,13 @@ impl LinkDiscovery {
         for request in &self.requests {
             request.validate()?;
         }
-        Ok(bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .serialize(self)?)
+        Ok(sccache_binary_codec::encoding().serialize(self)?)
     }
 
     /// # Errors
     /// Malformed, empty or oversized discovery.
     pub fn decode(bytes: &[u8], max_requests: u32) -> Result<Self> {
-        let discovery: Self = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .reject_trailing_bytes()
-            .with_limit(u64::try_from(bytes.len())?)
-            .deserialize(bytes)?;
+        let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
         ensure!(
             u32::try_from(discovery.requests.len())? <= max_requests,
             "too many linker requests"

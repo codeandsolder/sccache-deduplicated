@@ -114,10 +114,7 @@ fn unix_millis() -> Result<u64> {
 }
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(LIMIT)
 }
 
 impl Snapshot {
@@ -278,7 +275,7 @@ fn load(path: &Path, listener: SocketAddr, now: Instant, wall: u64) -> Result<Co
     };
     let bytes =
         sccache_bounded_io::read_file(file, LIMIT).context("read action cost checkpoint")?;
-    let snapshot: Snapshot = codec().deserialize(&bytes)?;
+    let snapshot: Snapshot = sccache_binary_codec::decode(&bytes, LIMIT)?;
     snapshot.restore(listener, now, wall)
 }
 

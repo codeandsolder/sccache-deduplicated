@@ -25,10 +25,7 @@ struct Record {
 type Records = BTreeMap<PeerId, Record>;
 
 fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(REGISTRY_LIMIT)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(REGISTRY_LIMIT)
 }
 
 fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
@@ -93,7 +90,7 @@ impl Registry {
             Ok(file) => {
                 let bytes = sccache_bounded_io::read_file(file, REGISTRY_LIMIT)
                     .context("read enrollment registry")?;
-                RwLock::new(codec().deserialize(&bytes)?)
+                RwLock::new(sccache_binary_codec::decode(&bytes, REGISTRY_LIMIT)?)
             }
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
                 let records = RwLock::new(Records::new());

@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::build_runtime::{
@@ -542,7 +541,7 @@ impl NativeCacheClient {
         }
         let response = request.send().await?.error_for_status()?;
         let bytes = crate::http_client::read_bounded_bytes_async(response, 9).await?;
-        Ok(bincode::deserialize(&bytes)?)
+        Ok(sccache_binary_codec::decode(&bytes, 9)?)
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.
@@ -1809,15 +1808,10 @@ pub(super) async fn decode_response_async<T: DeserializeOwned>(
 ) -> Result<T> {
     let bytes =
         crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
-    Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
+    Ok(sccache_binary_codec::decode(&bytes, limit)?)
 }
 
-pub(super) fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .reject_trailing_bytes()
-}
+pub(super) use sccache_binary_codec::encoding as codec;
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod grace;

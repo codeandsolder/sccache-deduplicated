@@ -2,10 +2,10 @@
 
 use crate::{
     BlobRef, PackageIdentity, PackageSource, TreeEntry, TreeId, TreeManifest, TreePath, TreeRecipe,
-    identity::encoding,
 };
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
+use sccache_binary_codec::encoding;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -34,9 +34,7 @@ pub fn read_document<T: serde::de::DeserializeOwned>(
     ensure!(header == magic, "unsupported installation metadata format");
     let bytes = sccache_bounded_io::read(reader, MAX_METADATA_BYTES)
         .context("read installation metadata")?;
-    Ok(encoding()
-        .with_limit(MAX_METADATA_BYTES)
-        .deserialize(&bytes)?)
+    Ok(sccache_binary_codec::decode(&bytes, MAX_METADATA_BYTES)?)
 }
 
 pub fn write_document<T: Serialize>(

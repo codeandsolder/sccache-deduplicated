@@ -23,10 +23,7 @@ const MAGIC: &[u8; 8] = b"SRPLAN02";
 const MAX_PAYLOAD: u64 = 128 * 1024 * 1024;
 
 fn codec() -> impl bincode::Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_PAYLOAD)
-        .reject_trailing_bytes()
+    sccache_binary_codec::encoding().with_limit(MAX_PAYLOAD)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,7 +359,7 @@ impl ResolutionSnapshot {
             blake3::hash(&payload).as_bytes() == &digest,
             "resolution snapshot digest mismatch"
         );
-        Ok(codec().deserialize(&payload)?)
+        Ok(sccache_binary_codec::decode(&payload, MAX_PAYLOAD)?)
     }
 
     /// Reuse a still-current snapshot, reprojecting sources into the new

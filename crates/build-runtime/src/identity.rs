@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
+use sccache_binary_codec::encoding;
 use serde::{Deserialize, Serialize};
 
 /// BLAKE3 digest of the exact uncompressed bytes of a file or input component.
@@ -432,13 +433,6 @@ pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
         .serialize_into(&mut hasher, value)
         .context("encoding native build identity")?;
     Ok(*hasher.finalize().as_bytes())
-}
-
-pub fn encoding() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .reject_trailing_bytes()
 }
 
 #[cfg(test)]
