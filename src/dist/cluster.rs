@@ -131,6 +131,28 @@ impl TransportPath {
 
 const ROUTE_POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 
+/// One authenticated outbound transport context for a member.
+///
+/// Every service using this identity shares its credential generation, path
+/// pool and observations. Different identities never share TLS sessions.
+#[derive(Clone)]
+pub struct PeerTransport {
+    peer: Arc<PeerCredentials>,
+    routes: Arc<ClusterRoutes>,
+}
+
+impl PeerTransport {
+    #[must_use = "retain and clone the transport for services using this peer"]
+    pub fn new(peer: Arc<PeerCredentials>) -> Self {
+        let routes = Arc::new(ClusterRoutes::for_peer(Arc::clone(&peer)));
+        Self { peer, routes }
+    }
+
+    pub(super) fn into_parts(self) -> (Arc<PeerCredentials>, Arc<ClusterRoutes>) {
+        (self.peer, self.routes)
+    }
+}
+
 /// Reusable per-path pools, scoped to the exact credential generation.
 pub struct ClusterRoutes {
     current: Arc<Current>,

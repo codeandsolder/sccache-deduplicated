@@ -350,19 +350,18 @@ impl NativeCacheClient {
     /// Returns an error for invalid endpoint configuration or HTTP setup.
     pub fn new(
         base: &url::Url,
-        peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+        transport: crate::dist::cluster::PeerTransport,
         timeout: Duration,
         metadata_limit: u64,
     ) -> Result<Self> {
+        let (peer, routes) = transport.into_parts();
         let address = sccache_cluster_identity::endpoint(base)?;
         ensure!(
             metadata_limit > 0 && metadata_limit < u64::MAX && !timeout.is_zero(),
             "invalid native client bounds"
         );
         Ok(Self {
-            routes: std::sync::Arc::new(crate::dist::cluster::ClusterRoutes::for_peer(
-                std::sync::Arc::clone(&peer),
-            )),
+            routes,
             #[cfg(all(target_os = "linux", feature = "native-store"))]
             identity: peer.current()?.id()?,
             peer,

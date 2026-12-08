@@ -1329,6 +1329,122 @@ mod tests {
         Ok((root, unavailable, address, peer, client_id))
     }
 
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn services_using_one_peer_reuse_connections_and_route_evidence() -> Result<()> {
+        use crate::dist::cluster::PeerTransport;
+        use std::sync::Arc;
+        let (_root, _unavailable, address, peer, _) = local_delivery_identity().await?;
+        let transport = PeerTransport::new(peer);
+        let url = url::Url::parse(&format!("https://{address}"))?;
+        let cache = NativeCacheClient::new(&url, transport.clone(), Duration::from_secs(2), 1024)?;
+        let (_, control_routes) = transport.into_parts();
+        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let route = Route::unbound(address);
+        let connection = control_routes.endpoint(worker, Role::Worker, route)?;
+        let reused = cache.routes.endpoint(worker, Role::Worker, route)?;
+        assert!(
+            Arc::ptr_eq(&connection, &reused),
+            "duplicate connection pools for a single peer"
+        );
+        let routes = sccache_peer_identity::RouteSet::new(address, []);
+        control_routes.failed(worker, Role::Worker, route);
+        assert!(
+            cache
+                .routes
+                .delivery_routes(worker, Role::Worker, &routes, Transfer::DownloadCas(1024))
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn cached_package_lookup_and_acquisition_need_no_scheduler_route() -> Result<()> {
+        use crate::{
+            build_runtime::{
+                ArchiveLength, NativeStore, PackageCompression, PackageDecoder, PackageIdentity,
+                PackageImportLimits,
+            },
+            dist::{cluster::PeerTransport, http::PackageService, native::PackageLocator},
+        };
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
+        let store = NativeStore::open(&root.path().join("cas"))?;
+        let config: crate::config::server::Config =
+            toml::from_str(crate::config::WORKER_CONFIG_FIXTURE)?;
+        let mut config = config.native_worker;
+        let limits = PackageImportLimits {
+            retain_original: true,
+            max_concurrent_imports: 2,
+            max_archive_bytes: 1 << 20,
+            max_entries: 100,
+            max_expanded_bytes: 4 << 20,
+            max_tar_bytes: 5 << 20,
+            max_metadata_bytes: 1 << 20,
+            decoder_memory_bytes: 512 << 20,
+            decoder_timeout_secs: 120,
+        };
+        config.package_import = Some(limits);
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(4);
+        header.set_cksum();
+        tar.append_data(&mut header, "package/content", &b"data"[..])?;
+        let archive = tar.into_inner()?;
+        let identity = PackageIdentity {
+            sha256: Sha256::digest(&archive).into(),
+            compression: PackageCompression::Tar,
+        };
+        let verified = store.import_package(
+            identity,
+            ArchiveLength::Exact(archive.len() as u64),
+            limits.policy()?,
+            &archive[..],
+            PackageDecoder::InProcess,
+        )?;
+        let expected = verified.receipt();
+        let service =
+            Arc::new(PackageService::new(store, &config)?.context("missing package service")?);
+        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let local = super::super::LocalContent::new(
+            worker,
+            |_, _, _| Ok(None),
+            None,
+            Some(Box::new(move |client| {
+                anyhow::ensure!(client == sender, "wrong local package principal");
+                Ok(Some(Arc::clone(&service)))
+            })),
+            None,
+            None,
+        );
+        let client = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{address}"))?,
+            PeerTransport::new(peer),
+            Duration::from_secs(2),
+            1 << 20,
+        )?
+        .with_local_content(Some(local));
+        let result = client
+            .lookup_package(identity)
+            .await?
+            .context("local package not found")?;
+        assert_eq!(result, expected);
+        let result = client
+            .acquire_package(&PackageLocator {
+                identity,
+                expected_size: Some(archive.len() as u64),
+                upstream: "repo".into(),
+                path: "package.tar".into(),
+            })
+            .await?;
+        assert!(result.reused);
+        assert_eq!(result.package, expected);
+        Ok(())
+    }
+
     // The local path must work without any listening worker network endpoint,
     // yet still reject a wrong grant or corrupted stored content.
     #[cfg(feature = "dist-server")]
@@ -1373,7 +1489,7 @@ mod tests {
         );
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(2),
             1024,
         )?
@@ -1479,7 +1595,7 @@ mod tests {
         let _phase = phase;
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(2),
             1024,
         )?
@@ -1561,7 +1677,7 @@ mod tests {
         );
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(2),
             64 * 1024,
         )?
