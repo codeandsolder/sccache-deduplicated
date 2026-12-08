@@ -464,7 +464,7 @@ impl PhysicalStager {
     }
 
     pub(crate) fn read_from(&mut self, reader: impl Read) -> Result<()> {
-        blob_codec::read_blocks(reader, |bytes| self.feed(bytes))
+        crate::blob_digest::read_blocks(reader, |bytes| self.feed(bytes))
     }
 
     /// Finish an immutable verified staging file.

@@ -281,54 +281,6 @@ impl Namespace {
         }
     }
 }
-// Only the bytes successfully written into the private staging file enter
-// the verifier. The content provider cannot seek or modify earlier bytes.
-struct VerifiedSpool<W> {
-    writer: W,
-    expected: BlobRef,
-    remaining: u64,
-    hasher: blake3::Hasher,
-}
-
-impl<W: Write> VerifiedSpool<W> {
-    fn new(writer: W, expected: BlobRef) -> Self {
-        Self {
-            writer,
-            expected,
-            remaining: expected.size,
-            hasher: blake3::Hasher::new(),
-        }
-    }
-
-    fn finish(self) -> Result<()> {
-        ensure!(self.remaining == 0, "intermediate length mismatch");
-        ensure!(
-            self.hasher.finalize().as_bytes() == &self.expected.id.0,
-            "intermediate digest mismatch"
-        );
-        Ok(())
-    }
-}
-
-impl<W: Write> Write for VerifiedSpool<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "intermediate length mismatch",
-            ));
-        }
-        let count = self.writer.write(bytes)?;
-        self.hasher.update(&bytes[..count]);
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
 struct IntermediateFs {
     session: Ticket,
     content: Arc<dyn IntermediateContent>,

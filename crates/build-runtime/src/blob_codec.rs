@@ -11,7 +11,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{BlobRef, ContentId};
+#[cfg(test)]
+use crate::ContentId;
+use crate::{
+    BlobRef,
+    blob_digest::{BlobDigest, read_blocks},
+};
 
 const MAGIC: [u8; 16] = *b"SC-CAS-ZSTD-0002";
 const CHUNK: usize = 256 * 1024;
@@ -366,70 +371,6 @@ impl Seek for BlobReader {
             self.position = target;
         }
         Ok(self.position)
-    }
-}
-
-// Logical content accounting is independent of the physical representation.
-pub struct BlobDigest {
-    hash: blake3::Hasher,
-    size: u64,
-    bound: Option<u64>,
-}
-
-impl BlobDigest {
-    pub fn new(bound: Option<u64>) -> Self {
-        Self {
-            hash: blake3::Hasher::new(),
-            size: 0,
-            bound,
-        }
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) -> Result<()> {
-        let size = self
-            .size
-            .checked_add(u64::try_from(bytes.len())?)
-            .context("CAS logical length overflow")?;
-        if let Some(expected) = self.bound {
-            ensure!(
-                size <= expected,
-                crate::BlobIntegrityError::Length {
-                    expected,
-                    actual: size
-                }
-            );
-        }
-        self.size = size;
-        self.hash.update(bytes);
-        Ok(())
-    }
-
-    pub fn finish(self) -> BlobRef {
-        BlobRef {
-            id: ContentId(*self.hash.finalize().as_bytes()),
-            size: self.size,
-        }
-    }
-
-    pub const fn size(&self) -> u64 {
-        self.size
-    }
-}
-
-/// Read a stream with bounded memory, retrying interrupted reads.
-/// A callback owns the interpretation of each completed read.
-pub fn read_blocks(
-    mut reader: impl Read,
-    mut consume: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut buffer = vec![0_u8; 128 * 1024];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(count) => consume(&buffer[..count])?,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
     }
 }
 

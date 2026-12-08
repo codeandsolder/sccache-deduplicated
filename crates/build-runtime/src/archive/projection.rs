@@ -5,7 +5,7 @@
 //! remains the authority for Rust metadata and is never modified.
 
 use super::{parse_gnu_archive, serialize_gnu_archive, write_symbol_names};
-use crate::{BlobRef, ContentId};
+use crate::{BlobRef, ContentId, blob_digest::DigestWriter};
 use anyhow::{Context, Result, ensure};
 use object::read::{ReadCache, ReadRef, archive::ArchiveMember};
 use serde::{Deserialize, Serialize};
@@ -74,24 +74,16 @@ impl ArchiveProjection {
         let Some(recipe) = projection_recipe(source)? else {
             return Ok(None);
         };
-        let mut output = io::sink();
-        let mut sink = VerifiedWriter {
-            output: &mut output,
-            digest: blake3::Hasher::new(),
-            remaining: recipe.size,
-        };
+        let mut sink = DigestWriter::new(io::sink(), recipe.size);
         let segments = Arc::new(recipe.segments);
         let mut reader =
             ProjectionReader::new(source, original.size, recipe.size, Arc::clone(&segments))?;
         io::copy(&mut reader, &mut sink)?;
-        ensure!(sink.remaining == 0, "archive projection length mismatch");
+        let projected = sink.finish()?;
         Ok(Some(Self {
             version: 1,
             original,
-            projected: BlobRef {
-                id: ContentId(*sink.digest.finalize().as_bytes()),
-                size: recipe.size,
-            },
+            projected,
             segments,
         }))
     }
@@ -164,18 +156,8 @@ impl ArchiveProjection {
         output: &mut impl Write,
     ) -> Result<()> {
         let mut reader = self.reader(original, source)?;
-        let mut sink = VerifiedWriter {
-            output,
-            digest: blake3::Hasher::new(),
-            remaining: self.projected.size,
-        };
-        io::copy(&mut reader, &mut sink)?;
-        ensure!(
-            sink.remaining == 0
-                && ContentId(*sink.digest.finalize().as_bytes()) == self.projected.id,
-            "archive projection content mismatch"
-        );
-        Ok(())
+        crate::copy_verified(&mut reader, self.projected, output)
+            .context("archive projection content mismatch")
     }
 }
 
@@ -349,28 +331,6 @@ impl Write for RecipeWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-struct VerifiedWriter<'a, W> {
-    output: &'a mut W,
-    digest: blake3::Hasher,
-    remaining: u64,
-}
-
-impl<W: Write> Write for VerifiedWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        if length > self.remaining {
-            return Err(io::Error::other("archive projection exceeds declared size"));
-        }
-        let count = self.output.write(bytes)?;
-        self.digest.update(&bytes[..count]);
-        self.remaining -= u64::try_from(count).map_err(io::Error::other)?;
-        Ok(count)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
     }
 }
 
