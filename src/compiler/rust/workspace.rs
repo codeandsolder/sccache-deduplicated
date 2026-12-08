@@ -204,9 +204,10 @@ impl Inputs {
             paths.env_to_canonical_preserving(environment, observed),
             0o022,
         )?;
-        let output = plan
-            .projected_discovery(&invocation)
-            .context("canonical Cargo metadata query failed")?;
+        let output = super::super::preparation::with_discovery_control(|control| {
+            plan.projected_discovery(&invocation, control)
+        })
+        .context("canonical Cargo metadata query failed")?;
         let actual: Value = serde_json::from_slice(&output.stdout)?;
         let mut expected = relocate_metadata(original.clone(), Some(paths))?;
         reconcile_output_directories(

@@ -13,7 +13,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,6 +32,7 @@ use crate::{
     NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
     TreeManifest, TreePath,
     checkpoint::CheckedReader,
+    process_capture::RunningChild,
     sandbox::{MountAccess, SandboxInvocation, SandboxPath, SandboxPlan},
     store::CapturedStage,
 };
@@ -943,18 +944,6 @@ impl PreparedBuild {
             writable,
             incremental,
         })
-    }
-}
-
-struct RunningChild(Child);
-
-impl Drop for RunningChild {
-    fn drop(&mut self) {
-        // Reap on timeout, callback failure, or any other early return.
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
     }
 }
 

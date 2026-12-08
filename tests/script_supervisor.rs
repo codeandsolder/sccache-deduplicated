@@ -306,10 +306,7 @@ fn launcher_death_reaps_detached_children() -> Result<()> {
 #[test]
 #[ignore = "invoked by nested_discovery_remains_available_under_supervisor"]
 fn nested_discovery_fixture() -> Result<()> {
-    use sccache::build_runtime::{
-        DiscoveryMode,
-        discovery::{QueryControl, query},
-    };
+    use sccache::build_runtime::{DiscoveryMode, QueryControl, discovery::query};
     let root = tempfile::tempdir()?;
     let mut command = Command::new("/bin/sh");
     command

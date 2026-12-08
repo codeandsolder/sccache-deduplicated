@@ -5,6 +5,14 @@ use std::{
 
 use super::*;
 
+fn control() -> QueryControl<'static> {
+    QueryControl {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        output_limit: 1 << 20,
+        cancelled: &|| false,
+    }
+}
+
 fn invocation(env: Vec<(OsString, OsString)>) -> Result<SandboxInvocation> {
     SandboxInvocation::new(
         "/usr/bin/env".into(),
@@ -201,7 +209,7 @@ fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()
         Vec::new(),
         0o077,
     )?;
-    let result = plan.discovery_output(Path::new("/usr/bin/bwrap"), &discovery)?;
+    let result = plan.discovery_output(Path::new("/usr/bin/bwrap"), &discovery, &control())?;
     assert_eq!(result.stdout, b"original");
     assert!(String::from_utf8_lossy(&result.stderr).contains("Operation not permitted"));
     Ok(())
@@ -217,7 +225,7 @@ fn discovery_rejects_successful_launcher_without_child_status() -> Result<()> {
     let plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
     let invocation = invocation(Vec::new())?;
     let error = plan
-        .discovery_output(Path::new("/bin/true"), &invocation)
+        .discovery_output(Path::new("/bin/true"), &invocation, &control())
         .err()
         .context("missing child status accepted")?;
     assert!(format!("{error:#}").contains("missing Bubblewrap start record"));

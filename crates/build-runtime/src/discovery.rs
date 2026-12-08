@@ -5,7 +5,10 @@
 //! the discovery contract. No caller inode, compiler binary or environment
 //! variable is modified. The same canonical timestamp and executable class
 //! are used by the immutable worker snapshot.
-use crate::{DiscoveryMode, TreeMetadata, TreeTimestamp};
+use crate::{
+    DiscoveryMode, QueryControl, TreeMetadata, TreeTimestamp,
+    process_capture::{CaptureState, drain_output},
+};
 use anyhow::{Context, Result, ensure};
 use nix::{
     errno::Errno,
@@ -18,16 +21,15 @@ use nix::{
     unistd::Pid,
 };
 use rustix::{
-    event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
+    event::{EventfdFlags, eventfd},
     fs::{Mode, OFlags, open},
     process::{PidfdFlags, pidfd_open, pidfd_send_signal},
-    time::Timespec,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
+    io::{self, IoSlice, IoSliceMut, Seek, Write},
     mem::{offset_of, size_of},
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -35,13 +37,15 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{ChildStderr, ChildStdout, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 mod executable;
 mod witness;
@@ -766,25 +770,6 @@ struct Pending {
     operation: Operation,
     path: Result<Option<PathBuf>>,
     flags: Result<Option<u64>>,
-}
-
-/// Absolute query deadline and total output budget. Cancellation is supplied
-/// by the request owner, independently of the blocking tracer thread.
-pub struct QueryControl<'a> {
-    pub deadline: Instant,
-    pub output_limit: u64,
-    pub cancelled: &'a (dyn Fn() -> bool + Sync),
-}
-
-impl QueryControl<'_> {
-    fn check(&self) -> Result<()> {
-        ensure!(!(self.cancelled)(), "compiler discovery cancelled");
-        ensure!(
-            Instant::now() < self.deadline,
-            "compiler discovery timed out"
-        );
-        Ok(())
-    }
 }
 
 /// The reader monitors cancellation even if both output pipes are closed.
@@ -1927,92 +1912,6 @@ pub fn query(
     })
 }
 
-/// Drain both pipes and monitor the entire query lifetime. The completion
-/// eventfd avoids adding a polling delay to normal compiler discovery.
-fn drain_output(
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-    monitor: &QueryMonitor,
-    control: &QueryControl<'_>,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut stdout = Some(stdout);
-    let mut stderr = Some(stderr);
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let mut remaining = control.output_limit;
-    let mut buffer = [0; 8192];
-    loop {
-        let complete = monitor.finished.load(Ordering::Acquire);
-        if complete && monitor.failed.load(Ordering::Relaxed) {
-            return Ok((out, err));
-        }
-        control.check()?;
-        if complete && stdout.is_none() && stderr.is_none() {
-            return Ok((out, err));
-        }
-        let (out_ready, err_ready) = {
-            let mut fds = Vec::with_capacity(3);
-            let mut add = |fd: Option<_>| {
-                fd.map(|fd| {
-                    let index = fds.len();
-                    fds.push(fd);
-                    index
-                })
-            };
-            let oi = add(stdout.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
-            let ei = add(stderr.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
-            let _ = add((!complete).then(|| PollFd::new(&monitor.complete, PollFlags::IN)));
-            let interval = Timespec::try_from(
-                control
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            )?;
-            match poll(&mut fds, Some(&interval)) {
-                Err(rustix::io::Errno::INTR) => continue,
-                result => {
-                    result?;
-                }
-            }
-            let ready = |index: Option<usize>| index.is_some_and(|i| !fds[i].revents().is_empty());
-            (ready(oi), ready(ei))
-        };
-        if out_ready
-            && let Some(reader) = stdout.as_mut()
-            && !read_output_chunk(reader, &mut buffer, &mut out, &mut remaining)?
-        {
-            stdout = None;
-        }
-        if err_ready
-            && let Some(reader) = stderr.as_mut()
-            && !read_output_chunk(reader, &mut buffer, &mut err, &mut remaining)?
-        {
-            stderr = None;
-        }
-    }
-}
-
-fn read_output_chunk(
-    reader: &mut impl Read,
-    buffer: &mut [u8],
-    output: &mut Vec<u8>,
-    remaining: &mut u64,
-) -> Result<bool> {
-    loop {
-        match reader.read(buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => {
-                let read = result?;
-                *remaining = remaining
-                    .checked_sub(u64::try_from(read)?)
-                    .context("compiler discovery output exceeded its budget")?;
-                output.extend_from_slice(&buffer[..read]);
-                return Ok(read != 0);
-            }
-        }
-    }
-}
-
 fn query_on_tracer(
     mut command: Command,
     private: &Path,
@@ -2107,7 +2006,23 @@ fn query_on_tracer(
                     }
                 }
                 let mut stop = StopOnDrop(&monitor, true);
-                let result = drain_output(stdout, stderr, &monitor, control);
+                let result = drain_output(
+                    stdout,
+                    stderr,
+                    &monitor.complete,
+                    || {
+                        Ok(if monitor.finished.load(Ordering::Acquire) {
+                            if monitor.failed.load(Ordering::Relaxed) {
+                                CaptureState::Failed
+                            } else {
+                                CaptureState::Complete
+                            }
+                        } else {
+                            CaptureState::Running
+                        })
+                    },
+                    control,
+                );
                 stop.1 = result.is_err();
                 result
             })?;
