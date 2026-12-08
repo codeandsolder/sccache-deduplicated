@@ -105,6 +105,7 @@ struct Reservation {
     remaining: RemainingInputs,
     cancelled: Arc<AtomicBool>,
     state: State,
+    changes: tokio::sync::watch::Sender<NativeJobPhase>,
     trace: Option<PhaseTrace>,
 }
 
@@ -140,6 +141,10 @@ const fn trace_phase(phase: NativeJobPhase) -> &'static str {
 }
 
 impl Reservation {
+    fn expired(&self) -> bool {
+        matches!(&self.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= sccache_timing::timeouts().worker_result_replay())
+    }
+
     fn progress(&self, now: Instant) -> NativeJobProgress {
         let phase = match self.state {
             State::Active(phase) => phase,
@@ -187,9 +192,7 @@ struct Shared {
 
 impl Shared {
     fn reap(reservations: &mut HashMap<JobId, Reservation>) {
-        reservations.retain(|_, entry| {
-            !matches!(&entry.state, State::Terminal { completed_at, .. } if completed_at.elapsed() >= sccache_timing::timeouts().worker_result_replay())
-        });
+        reservations.retain(|_, entry| !entry.expired());
     }
 
     fn phase(&self, job: JobId, phase: NativeJobPhase) {
@@ -199,6 +202,13 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = reservations.get_mut(&job) {
             entry.state = State::Active(phase);
+            entry.changes.send_if_modified(|previous| {
+                if *previous == phase {
+                    return false;
+                }
+                *previous = phase;
+                true
+            });
             entry.phase_since = Instant::now();
             if let Some(trace) = &mut entry.trace {
                 trace.phase(trace_phase(phase));
@@ -271,6 +281,7 @@ impl Shared {
                 result: Arc::new(result),
                 completed_at: now,
             };
+            entry.changes.send_replace(NativeJobPhase::Terminal);
             entry.phase_since = now;
             entry.remaining = RemainingInputs::default();
             entry.trace.take()
@@ -726,6 +737,14 @@ impl ServerIncoming for NativeDispatcher {
         })
     }
 
+    #[cfg(feature = "dist-client")]
+    fn watch_native_job(
+        &self,
+        id: JobId,
+    ) -> Result<Option<tokio::sync::watch::Receiver<NativeJobPhase>>> {
+        Ok(self.subscribe_job(id))
+    }
+
     fn handle_run_native_job(
         &self,
         job_id: JobId,
@@ -859,6 +878,7 @@ impl NativeDispatcher {
             remaining,
             cancelled: Arc::clone(&cancelled),
             state: State::Active(NativeJobPhase::Queued),
+            changes: tokio::sync::watch::channel(NativeJobPhase::Queued).0,
             trace,
         });
         let task = Staging {
@@ -955,6 +975,21 @@ impl NativeDispatcher {
         removed
     }
 
+    #[cfg(feature = "dist-client")]
+    fn subscribe_job(&self, id: JobId) -> Option<tokio::sync::watch::Receiver<NativeJobPhase>> {
+        let mut reservations = self
+            .shared
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reservations.get(&id).is_some_and(Reservation::expired) {
+            reservations.remove(&id);
+        }
+        let receiver = reservations.get(&id).map(|entry| entry.changes.subscribe());
+        drop(reservations);
+        receiver
+    }
+
     /// Polls only observe state; assignment already initiated execution.
     /// Terminal data survives lost responses until explicit acknowledgement.
     pub(super) fn poll(&self, id: JobId, request: NativeRunRequest) -> Result<NativeRunResult> {
@@ -963,7 +998,9 @@ impl NativeDispatcher {
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Shared::reap(&mut reservations);
+        if reservations.get(&id).is_some_and(Reservation::expired) {
+            reservations.remove(&id);
+        }
         if request == NativeRunRequest::Acknowledge {
             if reservations
                 .get(&id)

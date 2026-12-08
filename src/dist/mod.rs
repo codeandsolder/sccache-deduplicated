@@ -1143,6 +1143,17 @@ pub trait ServerIncoming: Send + Sync {
         job_id: JobId,
         assignment: NativeAssignment,
     ) -> ExtResult<AssignJobResult, Error>;
+    /// Subscribe to a single local assignment's phase without polling its reservation.
+    /// # Errors
+    /// Worker reservation state is unavailable.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn watch_native_job(
+        &self,
+        id: JobId,
+    ) -> ExtResult<
+        Option<tokio::sync::watch::Receiver<crate::build_runtime::wire::NativeJobPhase>>,
+        Error,
+    >;
     /// Observe an already dispatched native action without blocking for compilation.
     ///
     /// # Errors

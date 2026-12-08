@@ -1369,6 +1369,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
@@ -1434,7 +1435,9 @@ mod tests {
     #[cfg(feature = "dist-server")]
     #[tokio::test]
     async fn local_job_observation_acknowledges_without_a_network_route() -> Result<()> {
-        use crate::build_runtime::wire::{NativeRunRequest, NativeRunResult, WorkerAllocation};
+        use crate::build_runtime::wire::{
+            NativeJobPhase, NativeRunRequest, NativeRunResult, WorkerAllocation,
+        };
         use std::{
             ops::ControlFlow,
             sync::{
@@ -1446,6 +1449,7 @@ mod tests {
         let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
         let acknowledged = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&acknowledged);
+        let (phase, receiver) = tokio::sync::watch::channel(NativeJobPhase::Terminal);
         let local = super::super::LocalContent::new(
             worker,
             |_, _, _| Ok(None),
@@ -1464,7 +1468,15 @@ mod tests {
                     }
                 })
             })),
+            Some(Box::new(move |client, allocation| {
+                anyhow::ensure!(
+                    client == sender && allocation.job == 42 && allocation.auth == "grant",
+                    "invalid allocation"
+                );
+                Ok(Some(receiver.clone()))
+            })),
         );
+        let _phase = phase;
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
             peer,
@@ -1543,6 +1555,7 @@ mod tests {
             worker,
             |_, _, _| Ok(None),
             Some(Box::new(move |_| Ok(Some(Arc::clone(&service))))),
+            None,
             None,
             None,
         );
