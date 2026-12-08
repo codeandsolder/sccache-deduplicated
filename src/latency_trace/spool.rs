@@ -55,9 +55,9 @@ impl Drop for SpoolOwner {
     }
 }
 
-fn record_digest(count: &[u8; 8], body: &[u8]) -> blake3::Hash {
+fn record_digest(count: [u8; 8], body: &[u8]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
-    hash.update(count);
+    hash.update(&count);
     hash.update(body);
     hash.finalize()
 }
@@ -169,7 +169,7 @@ impl Spool {
             .tempfile_in(&self.directory)?;
         let count = count.to_le_bytes();
         file.write_all(&count)?;
-        file.write_all(record_digest(&count, body).as_bytes())?;
+        file.write_all(record_digest(count, body).as_bytes())?;
         file.write_all(body)?;
         let path = self.path(seq);
         sccache_atomic_file::create_new_from(&path, sccache_atomic_file::Durability::File, file)?;
@@ -212,7 +212,7 @@ impl Spool {
         let encoded_count = bytes[..8].try_into()?;
         let count = u64::from_le_bytes(encoded_count);
         if count == 0
-            || record_digest(&encoded_count, &bytes[HEADER..]).as_bytes() != &bytes[8..HEADER]
+            || record_digest(encoded_count, &bytes[HEADER..]).as_bytes() != &bytes[8..HEADER]
         {
             return Ok(None);
         }
