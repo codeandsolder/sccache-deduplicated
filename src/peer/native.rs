@@ -93,7 +93,7 @@ pub struct NativeWorker {
 impl NativeWorker {
     pub(super) fn new(
         config: NativeWorkerConfig,
-        peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+        transport: sccache::dist::cluster::PeerTransport,
     ) -> Result<Self> {
         config.validate_execution()?;
 
@@ -160,7 +160,7 @@ impl NativeWorker {
         let package_transfer = PackageTransportTracker::new(timing)?;
         let client = NativeCacheClient::new(
             &config.cache_url.to_url(),
-            peer,
+            transport,
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?;

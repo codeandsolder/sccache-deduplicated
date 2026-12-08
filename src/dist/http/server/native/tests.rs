@@ -103,12 +103,12 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
             let token = token.to_owned();
             return NativeCacheClient::new(
                 &endpoint.url,
-                crate::dist::cluster::open_peer(
+                crate::dist::cluster::PeerTransport::new(crate::dist::cluster::open_peer(
                     endpoint.rejected_config.clone(),
                     &endpoint.url,
                     Role::Client,
                     move || Ok(token.clone()),
-                )?,
+                )?),
                 Duration::from_secs(10),
                 1024 * 1024,
             );
@@ -116,7 +116,7 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     };
     NativeCacheClient::new(
         &endpoint.url,
-        Arc::clone(peer),
+        crate::dist::cluster::PeerTransport::new(Arc::clone(peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )
@@ -1054,7 +1054,7 @@ fn verify_peer_delivery(
             let base = url::Url::parse(&format!("https://{}/", unavailable.local_addr()?))?;
             let direct = NativeCacheClient::new(
                 &base,
-                Arc::clone(&endpoint.client),
+                crate::dist::cluster::PeerTransport::new(Arc::clone(&endpoint.client)),
                 Duration::from_secs(10),
                 1024 * 1024,
             )?;
@@ -2619,7 +2619,7 @@ fn observe_delayed_early_receipt(
 ) -> Result<Option<crate::build_runtime::wire::EarlyArtifactReceipt>> {
     let watcher = NativeCacheClient::new(
         &endpoint.url,
-        Arc::clone(&endpoint.client),
+        crate::dist::cluster::PeerTransport::new(Arc::clone(&endpoint.client)),
         Duration::from_millis(25),
         1024 * 1024,
     )?;
@@ -3481,8 +3481,12 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         )?;
         let recipient = replica.current()?.id()?;
         let producer = endpoint.worker.current()?.id()?;
-        let client =
-            NativeCacheClient::new(&endpoint.url, replica, Duration::from_secs(10), 1024 * 1024)?;
+        let client = NativeCacheClient::new(
+            &endpoint.url,
+            crate::dist::cluster::PeerTransport::new(replica),
+            Duration::from_secs(10),
+            1024 * 1024,
+        )?;
         let receiver = ReplicaReceiver::new(
             store.clone(),
             client,

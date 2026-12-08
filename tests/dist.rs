@@ -864,12 +864,12 @@ fn failing_server_process() -> Result<()> {
         server_addr,
         Some(server_addr),
         None,
-        sccache::dist::cluster::open_peer(
+        sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             cluster,
             &url::Url::parse(&scheduler_url)?,
             sccache_cluster_identity::Role::Worker,
             move || Ok(token.clone()),
-        )?,
+        )?),
         None,
         FailingServer { ingress },
     )

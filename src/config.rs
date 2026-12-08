@@ -2035,7 +2035,7 @@ fn explicit_forwarded_route_configuration() -> Result<()> {
 }
 
 #[cfg(all(test, feature = "dist-server"))]
-const WORKER_CONFIG_FIXTURE: &str = r#"
+pub(crate) const WORKER_CONFIG_FIXTURE: &str = r#"
 public_addr = "192.168.1.1:10501"
 bind_address = "0.0.0.0:10501"
 advertised_routes = ["[fd7a:115c:a1e0::1]:10502"]

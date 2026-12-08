@@ -725,7 +725,7 @@ mod tests {
         .await?;
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{missing}/"))?,
-            Arc::new(peer),
+            crate::dist::cluster::PeerTransport::new(Arc::new(peer)),
             Duration::from_secs(5),
             1024,
         )?;

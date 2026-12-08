@@ -939,7 +939,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     };
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -948,12 +948,12 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
-        sccache::dist::cluster::open_peer(
+        sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             fleet.worker_cluster.clone(),
             &fleet.scheduler_url,
             sccache_cluster_identity::Role::Worker,
             move || Ok(format!("{worker_id} {WORKER_TOKEN}")),
-        )?,
+        )?),
         Duration::from_secs(5),
         1024 * 1024,
     )?
@@ -1083,7 +1083,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
         1024 * 1024,
     )?;
@@ -1160,7 +1160,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     verify_system_sync(&config)?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(60),
         1024 * 1024,
     )?;
@@ -1378,7 +1378,7 @@ fn native_final_binary_smoke() -> Result<()> {
     let fleet = Fleet::start(root, BTreeMap::new())?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1416,7 +1416,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let cache_url = fleet.cache_url.clone();
     let client = NativeCacheClient::new(
         &cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1528,7 +1528,7 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     let worker_pid = fleet.worker.as_ref().context("missing worker")?.child.id();
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;
@@ -1813,7 +1813,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         };
         let client = NativeCacheClient::new(
             &fleet.cache_url,
-            std::sync::Arc::clone(&fleet.peer),
+            sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
             Duration::from_secs(10),
             1024 * 1024,
         )?;
@@ -11024,7 +11024,7 @@ fn native_action_result_contracts() -> Result<()> {
     )?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
-        std::sync::Arc::clone(&fleet.peer),
+        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
         1024 * 1024,
     )?;

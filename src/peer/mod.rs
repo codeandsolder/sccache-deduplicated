@@ -223,7 +223,7 @@ fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeC
     )?;
     NativeCacheClient::new(
         &native.endpoint.to_url(),
-        peer,
+        dist::cluster::PeerTransport::new(peer),
         Duration::from_secs(native.request_timeout_secs),
         native.max_metadata_bytes,
     )
@@ -946,7 +946,8 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         sccache_cluster_identity::Role::Worker,
         move || worker_bootstrap_token(server_id, &scheduler_auth),
     )?;
-    let worker = NativeWorker::new(native_worker, Arc::clone(&peer))?;
+    let transport = dist::cluster::PeerTransport::new(peer);
+    let worker = NativeWorker::new(native_worker, transport.clone())?;
     let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(
         std::num::NonZeroUsize::new(sccache::util::num_cpus())
             .unwrap_or(std::num::NonZeroUsize::MIN),
@@ -957,7 +958,7 @@ fn worker_server(config: server_config::Config) -> Result<dist::http::Server<Nat
         public_addr,
         bind_address,
         advertised_routes.as_deref(),
-        peer,
+        transport,
         Some(worker_name),
         server,
     )

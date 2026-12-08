@@ -878,7 +878,7 @@ impl NativeCompilerClient {
         )?;
         let client = NativeCacheClient::new(
             &config.endpoint.to_url(),
-            peer,
+            crate::dist::cluster::PeerTransport::new(peer),
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?
