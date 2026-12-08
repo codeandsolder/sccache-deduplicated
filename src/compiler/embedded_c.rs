@@ -258,7 +258,7 @@ mod tests {
                     arguments,
                     ovec!["-Em", "-o", "source.d", "source.c", "-Iheaders", "-fabc"]
                 );
-                Ok(MockChild::new(exit_status(i32::from(!success)), "", ""))
+                Ok(MockChild::new(exit_status((!success).into()), "", ""))
             });
             if success {
                 next_command_calls(&creator, |arguments| {
