@@ -944,7 +944,7 @@ impl NativeCompilerClient {
                     current = initial.clone();
                     native.observed = Arc::default();
                 }
-                let capture = link_capture::CapturedInvocation::from_live(&demand.request);
+                let capture = link_capture::CapturedInvocation::from_request(&demand.request)?;
                 let generated = current.generated_paths(&capture)?;
                 let prepared = inputs.prepare_captured(
                     &capture,
@@ -2494,7 +2494,7 @@ async fn prepare_link_action(
             let _scratch = scratch;
             completed.complete_link_inputs(
                 &inputs,
-                capture.read()?,
+                capture.read(preparation.client.policy.max_metadata_bytes)?,
                 &preparation.client.toolchain_digests,
                 Some(&preparation),
             )?;
@@ -3232,7 +3232,12 @@ mod tests {
             )?;
             let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
             publish_fixture_trees(&capture_plan, &captured)?;
-            link_plan.complete_link_inputs(&link.inputs, capture.read()?, &cache, None)?;
+            link_plan.complete_link_inputs(
+                &link.inputs,
+                capture.read(64 * 1024 * 1024)?,
+                &cache,
+                None,
+            )?;
         } else {
             link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
         }
