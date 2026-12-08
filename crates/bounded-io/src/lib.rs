@@ -124,14 +124,14 @@ mod tests {
                 b"ok".as_slice().read(buffer)
             }
         }
-        let reader = InterruptedOnce(false).take(2);
-        assert_eq!(read(reader, 2)?, b"ok");
         struct Fails;
         impl Read for Fails {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 Err(io::ErrorKind::PermissionDenied.into())
             }
         }
+        let reader = InterruptedOnce(false).take(2);
+        assert_eq!(read(reader, 2)?, b"ok");
         assert!(
             matches!(read(Fails, 4), Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
         );
