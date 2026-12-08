@@ -26,6 +26,7 @@ enum TreeEviction {
 }
 
 mod acquisition;
+pub use acquisition::BlobAcquisition;
 pub(super) use acquisition::TreeSlots;
 
 pub(super) struct PreparedTree<'a> {

@@ -93,8 +93,10 @@ pub use network::{
     NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,
     TransferMeter, transfer_seconds,
 };
+mod owner_ranking;
 mod package;
 mod placement_class;
+pub use owner_ranking::ranked_worker_routes;
 pub mod provenance;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{
@@ -195,11 +197,11 @@ pub use session::{
 mod store;
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
-    CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, EvictionObservation,
-    EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore, PackageArchiveLease,
-    PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy, PackagePreparation,
-    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultLease, ResultReceipt,
-    SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    BlobAcquisition, CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction,
+    EvictionObservation, EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore,
+    PackageArchiveLease, PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy,
+    PackagePreparation, PackageSlot, PhysicalStager, Published, ResultCatalog, ResultLease,
+    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
     StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
     decode_package_process,
 };

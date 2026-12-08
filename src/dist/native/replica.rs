@@ -8,7 +8,7 @@ use std::{
 
 use super::{NativeCacheClient, PackageTransportTracker};
 use crate::build_runtime::{
-    BlobRef, ContentId, NativeStore, TreeLease, TreeManifest, UploadReservation,
+    BlobAcquisition, BlobRef, ContentId, NativeStore, TreeLease, TreeManifest, UploadReservation,
     wire::{BlobSourcePlan, ReplicaPull, ReplicaReply},
 };
 use anyhow::{Context, Result, ensure};
@@ -132,35 +132,23 @@ impl ReplicaReceiver {
         plan: &BlobSourcePlan,
         deadline: Instant,
     ) -> Result<Arc<TreeLease>> {
-        let manifest = NativeStore::blob_retention_manifest(blob)?;
-        let id = manifest.id()?;
-        let (lease, _) = self
-            .store
-            .acquire_tree(id, deadline, std::future::pending(), || async {
-                let reservation = reserve(&self.store, &manifest).await?;
-                let staged = if reservation.missing().is_empty() {
-                    Vec::new()
-                } else {
-                    // Use exactly the same digest-verified transfer path and
-                    // single-flight content root as normal execution inputs.
-                    let slot = self
-                        .transport
-                        .try_raw_slot()
-                        .context("foreground raw transfer slots occupied")?;
-                    let staged = self
-                        .client
-                        .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
-                        .await
-                        .context("no authorized replica source available")?;
-                    drop(slot);
-                    vec![staged]
-                };
-                self.store
-                    .publish_tree_pinned_async(manifest, staged, reservation)
+        self.store
+            .acquire_blob(blob, deadline, std::future::pending(), || async {
+                // Foreground transfers still own the blocking admission policy;
+                // this speculative producer only takes an immediately free slot.
+                let slot = self
+                    .transport
+                    .try_raw_slot()
+                    .context("foreground raw transfer slots occupied")?;
+                let staged = self
+                    .client
+                    .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
                     .await
+                    .context("no authorized replica source available")?;
+                drop(slot);
+                Ok(BlobAcquisition::staged(staged))
             })
-            .await?;
-        Ok(lease)
+            .await
     }
 }
 

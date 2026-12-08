@@ -773,20 +773,18 @@ impl RemoteTreeOffers {
     ) -> Result<RoutedTreeOffer> {
         self.reap()?;
         let id = verified.id();
-        let mut workers = self.transport.workers()?;
-        workers.retain(|_, routes| routes.valid());
-        ensure!(!workers.is_empty(), NativeServiceBusy);
+        let mut candidates = crate::ranked_worker_routes(self.transport.workers()?, &id.0);
+        ensure!(!candidates.is_empty(), NativeServiceBusy);
         // Prefer a complete verified owner, even if it has no local tree alias.
-        // Otherwise distribute cold trees deterministically over live workers.
+        // Otherwise use the common cold content-affinity order.
         let warm = self.owners.discover(None, &verified).await?.into_lease();
-        let preferred = warm.as_ref().map(crate::RemoteTree::worker);
-        let mut candidates: Vec<_> = workers.into_iter().collect();
-        candidates.sort_unstable_by_key(|(peer, _)| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(&id.0);
-            hash.update(peer.to_string().as_bytes());
-            (Some(*peer) != preferred, *hash.finalize().as_bytes())
-        });
+        if let Some(owner) = warm.as_ref()
+            && let Some(index) = candidates
+                .iter()
+                .position(|(peer, _)| *peer == owner.worker())
+        {
+            candidates[..=index].rotate_right(1);
+        }
         let (routed, entry) = self.create_offer(sender, verified, candidates).await?;
         let mut entries = self.entries()?;
         ensure!(

@@ -7863,6 +7863,143 @@ fn native_elf_output_destination_reuses_result() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        let first = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wall",
+                "-Wno-unused-command-line-argument",
+                "-fno-strict-overflow",
+                "-fstack-protector-strong",
+                "-fno-builtin-wcslen",
+                "-fmacro-prefix-map=/first=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "first.o",
+            ],
+            None,
+        )?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first.o"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wextra",
+                "-Wno-unused-command-line-argument",
+                "-fno-stack-protector",
+                "-fstrict-overflow",
+                "-fmacro-prefix-map=/second=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "second.o",
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(artifact, fs::read(cwd.join("second.o"))?);
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        for (warning, output) in [
+            ("-Werror=empty-translation-unit", "rejected-empty.o"),
+            ("-Wunknown-cache-probe-test", "rejected-flag.o"),
+        ] {
+            let result = fixture.run_raw(
+                cc,
+                &[
+                    "-Werror",
+                    warning,
+                    "-c",
+                    "-x",
+                    "c",
+                    "/dev/null",
+                    "-o",
+                    output,
+                ],
+                None,
+                |_| {},
+            )?;
+            assert!(!result.status.success());
+            assert!(!cwd.join(output).exists());
+        }
+        let after_rejection = fixture.service.stats()?;
+        assert_eq!(after_rejection.cache_hits.all(), after.cache_hits.all());
+        verify_tokenless_source_boundary(fixture, cc)
+    })
+}
+
+fn verify_tokenless_source_boundary(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    // The same proof applies to regular tokenless source, not only
+    // /dev/null. A forced include that emits code must remain distinct.
+    fs::write(cwd.join("empty.c"), b"/* no tokens */\n")?;
+    let mut empty_key = None;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "empty-first.o"),
+        ("-fno-stack-protector", "empty-second.o"),
+    ] {
+        let result = fixture.run(cc, &["-Werror", flag, "-c", "empty.c", "-o", name], None)?;
+        let (action, origin) = action_report(&result)?;
+        if let Some(first) = &empty_key {
+            assert_eq!(&action, first);
+            assert_eq!(origin, "hit");
+        } else {
+            assert_eq!(origin, "worker");
+            empty_key = Some(action);
+        }
+    }
+    assert_eq!(
+        fs::read(cwd.join("empty-first.o"))?,
+        fs::read(cwd.join("empty-second.o"))?,
+    );
+    fs::write(
+        cwd.join("forced.h"),
+        b"int probe(int i) { volatile char buffer[64]; buffer[0] = i; return buffer[0]; }\n",
+    )?;
+    for (flag, name) in [
+        ("-fstack-protector-strong", "code-first.o"),
+        ("-fno-stack-protector", "code-second.o"),
+    ] {
+        let result = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                flag,
+                "-include",
+                "forced.h",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                name,
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&result)?.1, "worker");
+    }
+    assert_ne!(
+        fs::read(cwd.join("code-first.o"))?,
+        fs::read(cwd.join("code-second.o"))?,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_elf_unused_search_directories_reuse_result() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/gcc");

@@ -87,58 +87,29 @@ impl Drop for TreeReadGuard {
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
-enum AcquiredInput {
-    Resident(crate::build_runtime::UploadReservation),
-    Staged(Vec<crate::build_runtime::StagedBlob>),
-}
+use crate::build_runtime::BlobAcquisition;
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
-impl AcquiredInput {
-    fn local(
-        store: &crate::build_runtime::NativeStore,
-        owners: &crate::build_runtime::OwnerLeases,
-        blob: BlobRef,
-    ) -> Result<Option<Self>> {
-        // A producer can publish after the caller's missing-input snapshot.
-        // Pin the actual indexed content rather than reading or staging it again.
-        let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
-        if pins.missing().is_empty() {
-            return Ok(Some(Self::Resident(pins)));
-        }
-        drop(pins);
-        owners
-            .open_projected(blob)?
-            .map(|reader| store.stage_expected(blob, reader).map(Self::staged))
-            .transpose()
+fn acquire_local_content(
+    store: &crate::build_runtime::NativeStore,
+    owners: &crate::build_runtime::OwnerLeases,
+    blob: BlobRef,
+) -> Result<Option<BlobAcquisition>> {
+    // A producer can publish after the caller's missing-input snapshot.
+    // Pin the actual indexed content rather than reading or staging it again.
+    let pins = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+    if pins.missing().is_empty() {
+        return Ok(Some(BlobAcquisition::Resident(vec![pins])));
     }
-
-    fn staged(blob: crate::build_runtime::StagedBlob) -> Self {
-        Self::Staged(vec![blob])
-    }
-
-    fn into_parts(
-        self,
-    ) -> (
-        Vec<crate::build_runtime::StagedBlob>,
-        Option<crate::build_runtime::UploadReservation>,
-    ) {
-        match self {
-            Self::Resident(pins) => (Vec::new(), Some(pins)),
-            Self::Staged(staged) => (staged, None),
-        }
-    }
-
-    async fn publish(
-        self,
-        store: &crate::build_runtime::NativeStore,
-        manifest: TreeManifest,
-        reservation: crate::build_runtime::UploadReservation,
-    ) -> Result<crate::build_runtime::TreeLease> {
-        let (staged, pins) = self.into_parts();
-        store
-            .publish_tree_pinned_async(manifest, staged, (reservation, pins))
-            .await
-    }
+    drop(pins);
+    owners
+        .open_projected(blob)?
+        .map(|reader| {
+            store
+                .stage_expected(blob, reader)
+                .map(BlobAcquisition::staged)
+        })
+        .transpose()
 }
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -925,8 +896,7 @@ impl NativeCacheClient {
             {
                 return Ok(None);
             }
-            let mut staged = Vec::new();
-            let mut pins = Vec::new();
+            let mut acquired = Vec::new();
             for batch in reserved
                 .missing()
                 .chunks(crate::build_runtime::wire::MAX_SOURCE_BATCH)
@@ -941,25 +911,36 @@ impl NativeCacheClient {
                     |blob| {
                         let plan = plans.get(&blob.id);
                         async move {
-                            self.fetch_peer_input(blob, plan, store, delivery, (deadline, check))
+                            let cancelled = async {
+                                loop {
+                                    check()?;
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            };
+                            Box::pin(store.acquire_blob(blob, deadline, cancelled, || async {
+                                self.fetch_peer_input(
+                                    blob,
+                                    plan,
+                                    store,
+                                    delivery,
+                                    (deadline, check),
+                                )
                                 .await?
                                 .context("incremental seed content unavailable")
+                            }))
+                            .await
                         }
                     },
                 )
                 .await?;
-                for input in blobs {
-                    let (stage, pin) = input.into_parts();
-                    staged.extend(stage);
-                    pins.extend(pin);
-                }
+                acquired.extend(blobs);
             }
             check()?;
             let tree = store
                 .publish_tree_pinned_async(
                     std::sync::Arc::unwrap_or_clone(manifest),
-                    staged,
-                    (reserved, pins),
+                    Vec::new(),
+                    (reserved, acquired),
                 )
                 .await?;
             // The verified local tree is independent of the remote lease now.
@@ -1033,7 +1014,7 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
         check: &LeaseCheck<'_>,
-    ) -> Result<Option<AcquiredInput>> {
+    ) -> Result<Option<BlobAcquisition>> {
         let permit = delivery.transport.raw_slot(check).await?;
         let store = store.clone();
         let owners = std::sync::Arc::clone(delivery.owner_leases);
@@ -1041,7 +1022,7 @@ impl NativeCacheClient {
             // Cancellation must not release the transfer budget while the
             // blocking decoder is still consuming the retained original.
             let _permit = permit;
-            AcquiredInput::local(&store, &owners, blob)
+            acquire_local_content(&store, &owners, blob)
         })
         .await??;
         check()?;
@@ -1076,31 +1057,19 @@ impl NativeCacheClient {
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
         let (deadline, check) = staging;
         check()?;
-        let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
-        let id = manifest.id()?;
         let cancelled = async {
             loop {
                 check()?;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let (lease, _) = Box::pin(store.acquire_tree(id, deadline, cancelled, || async {
+        let lease = Box::pin(store.acquire_blob(blob, deadline, cancelled, || async {
             check()?;
-            let reservation = {
-                let store = store.clone();
-                let manifest = manifest.clone();
-                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
-            };
-            if reservation.missing().is_empty() {
-                return store
-                    .publish_tree_pinned_async(manifest, Vec::new(), reservation)
-                    .await;
-            }
             let rediscovered;
             let plan = if local {
                 if let Some(input) = Self::acquire_local_input(blob, store, delivery, check).await?
                 {
-                    return input.publish(store, manifest, reservation).await;
+                    return Ok(input);
                 }
                 // The original owner lease may have closed between planning
                 // and staging. Rediscover ordinary exact sources before
@@ -1115,7 +1084,7 @@ impl NativeCacheClient {
             if let Some(input) =
                 Box::pin(self.fetch_peer_input(blob, plan, store, delivery, staging)).await?
             {
-                return input.publish(store, manifest, reservation).await;
+                return Ok(input);
             }
             self.prefetch_inputs(ticket, vec![blob], staging).await?;
             // Wait on publication of the exact digest in this worker's CAS.
@@ -1131,9 +1100,7 @@ impl NativeCacheClient {
                     () = tokio::time::sleep(Duration::from_secs(1)) => None,
                 };
                 if let Some(pins) = pins {
-                    return store
-                        .publish_tree_pinned_async(manifest, Vec::new(), (pins, reservation))
-                        .await;
+                    return Ok(BlobAcquisition::Resident(pins));
                 }
                 check()?;
                 ensure!(
@@ -1152,7 +1119,7 @@ impl NativeCacheClient {
                 ))
                 .await?
                 {
-                    return input.publish(store, manifest, reservation).await;
+                    return Ok(input);
                 }
             }
         }))
@@ -1175,7 +1142,7 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
         (deadline, check): (Instant, &LeaseCheck<'_>),
-    ) -> Result<Option<AcquiredInput>> {
+    ) -> Result<Option<BlobAcquisition>> {
         let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) else {
             return Ok(None);
         };
@@ -1195,7 +1162,7 @@ impl NativeCacheClient {
             .fetch_peer_staged(blob, plan, store, transport, deadline)
             .await;
         drop(slot);
-        Ok(result.map(AcquiredInput::staged))
+        Ok(result.map(BlobAcquisition::staged))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1745,21 +1712,30 @@ async fn late_resident_input_survives_eviction_without_staging_a_duplicate() -> 
         id: ContentId::of(bytes),
         size: bytes.len() as u64,
     };
-    let manifest = NativeStore::blob_retention_manifest(blob)?;
-    let reservation = store.reserve_tree_upload(&manifest)?;
-    assert_eq!(reservation.missing(), &[blob]);
-    let id = store.publish_tree(&manifest, vec![store.stage_expected(blob, &bytes[..])?])?;
     let owners = OwnerLeases::new(store.clone(), Duration::from_secs(30), 64 * 1024)?;
-    let input = AcquiredInput::local(&store, &owners, blob)?.context("missing local content")?;
-    assert!(
-        std::fs::read_dir(store.root().join("staging"))?
-            .next()
-            .is_none(),
-        "resident input created a second physical staging file"
-    );
-    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-    assert_eq!(store.collect_garbage(8)?.blobs, 0);
-    let lease = input.publish(&store, manifest, reservation).await?;
+    let lease = store
+        .acquire_blob(
+            blob,
+            Instant::now() + Duration::from_secs(5),
+            std::future::pending(),
+            || async {
+                let manifest = NativeStore::blob_retention_manifest(blob)?;
+                let id =
+                    store.publish_tree(&manifest, vec![store.stage_expected(blob, &bytes[..])?])?;
+                let input = acquire_local_content(&store, &owners, blob)?
+                    .context("missing local content")?;
+                assert!(
+                    std::fs::read_dir(store.root().join("staging"))?
+                        .next()
+                        .is_none(),
+                    "resident input created a second physical staging file"
+                );
+                assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+                assert_eq!(store.collect_garbage(8)?.blobs, 0);
+                Ok(input)
+            },
+        )
+        .await?;
     let mut actual = Vec::new();
     lease.open_blob(blob.id)?.read_to_end(&mut actual)?;
     assert_eq!(actual, bytes);
