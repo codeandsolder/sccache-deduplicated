@@ -15,17 +15,10 @@ pub const INPUTS: &[&str] = &[
     "rust-toolchain.toml",
     "src",
     "build_support",
-    "crates/rust-build/Cargo.toml",
-    "crates/rust-build/src",
-    "crates/build-runtime/Cargo.toml",
-    "crates/build-runtime/src",
-    "crates/cluster-identity/Cargo.toml",
-    "crates/cluster-identity/src",
-    "crates/peer-identity/Cargo.toml",
-    "crates/peer-identity/src",
-    "crates/scheduler-dashboard/Cargo.toml",
-    "crates/scheduler-dashboard/build.rs",
-    "crates/scheduler-dashboard/src",
+    // The entire workspace crate tree is a product source boundary, not a
+    // manually maintained list of its current packages. New packages and
+    // build-time inputs must affect the revision before their first commit.
+    "crates",
     "scripts/build-scheduler-dashboard.sh",
     "scripts/repository-rust-toolchain",
     "scripts/publish-dashboard-assets.sh",

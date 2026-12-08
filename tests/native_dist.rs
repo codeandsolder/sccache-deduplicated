@@ -5872,7 +5872,7 @@ fn relocated_null_probe_contract(
     fs::create_dir_all(cwd.join("second/deeper/.tmp_456"))?;
     let first_dir = cwd.join("first");
     let second_dir = cwd.join("second/deeper");
-    let mut probe_keys = Vec::new();
+    let mut previous_key = None;
     for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
         let probe = |directory: &Path, output: &str| {
             fixture.run_configured(
@@ -5884,18 +5884,27 @@ fn relocated_null_probe_contract(
                 },
             )
         };
+        let before = fixture.service.stats()?;
         let first = probe(&first_dir, ".tmp_123/tmp")?;
         let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
+        if let Some(previous) = &previous_key {
+            assert_eq!(&key, previous);
+            assert_eq!(origin, "hit");
+            let after = fixture.service.stats()?;
+            assert_eq!(after.dist_compiles, before.dist_compiles);
+            assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        } else {
+            assert_eq!(origin, "worker");
+        }
         let bytes = fs::read(first_dir.join(".tmp_123/tmp"))?;
         assert!(bytes.starts_with(b"\x7fELF"));
         let relocated = probe(&second_dir, ".tmp_456/tmp")?;
         assert_eq!(action_report(&relocated)?, (key.clone(), "hit".into()));
         assert_eq!(fs::read(second_dir.join(".tmp_456/tmp"))?, bytes);
-        probe_keys.push(key);
+        previous_key = Some(key);
     }
-    // Equal empty objects do not prove equal compiler capabilities.
-    assert_ne!(probe_keys[0], probe_keys[1]);
+    // Unsupported options are checked independently by the capability
+    // probe below, even when a reusable empty object already exists.
     Ok(())
 }
 
