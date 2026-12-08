@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    BLOB_PACKAGES, Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob,
-    TreeLease, encoding,
+    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob, TreeLease, encoding,
 };
 use crate::{
     ArchiveLength, BlobRef, ContentId, NativeServiceBusy, PackageArchive, PackageIdentity,
@@ -135,6 +134,10 @@ pub(super) struct PackageRecord {
 }
 
 impl PackageRecord {
+    pub(super) const fn has_delivery(&self, origins: &BTreeSet<PackageOrigin>) -> bool {
+        self.archive.is_some() || !origins.is_empty()
+    }
+
     pub const fn metadata(&self) -> crate::PackageTransportMetadata {
         crate::PackageTransportMetadata {
             source: self.source,
@@ -438,15 +441,7 @@ impl NativeStore {
         );
         let read = self.inner.db.begin_read()?;
         let origins = read.open_table(PACKAGE_ORIGINS)?;
-        let locations: BTreeSet<PackageOrigin> = origins
-            .get(&package.key.0)?
-            .map(|entry| encoding().deserialize(entry.value()))
-            .transpose()?
-            .unwrap_or_default();
-        for origin in &locations {
-            origin.validate()?;
-        }
-        Ok(locations)
+        index::load_origins(&origins, package.key)
     }
 
     /// Verify the compressed package against its upstream SHA-256 and length,
@@ -518,37 +513,7 @@ impl NativeStore {
     }
 }
 
-/// Attach provenance in the same transaction as the verified package tree.
-pub(super) fn record_origin(
-    write: &redb::WriteTransaction,
-    key: ContentId,
-    record: &PackageRecord,
-    blobs: &BTreeMap<ContentId, u64>,
-    origin: PackageOrigin,
-) -> Result<()> {
-    use crate::package::MAX_ORIGINS_PER_PACKAGE;
-    origin.validate()?;
-    let mut origins = write.open_table(PACKAGE_ORIGINS)?;
-    let mut locations: BTreeSet<PackageOrigin> = origins
-        .get(&key.0)?
-        .map(|entry| encoding().deserialize(entry.value()))
-        .transpose()?
-        .unwrap_or_default();
-    let needs_reverse_index = record.archive.is_none() && locations.is_empty();
-    if locations.insert(origin) {
-        if locations.len() > MAX_ORIGINS_PER_PACKAGE {
-            drop(locations.pop_last());
-        }
-        origins.insert(&key.0, encoding().serialize(&locations)?.as_slice())?;
-        if needs_reverse_index {
-            let mut reverse = write.open_multimap_table(BLOB_PACKAGES)?;
-            for id in blobs.keys() {
-                reverse.insert(&id.0, &key.0)?;
-            }
-        }
-    }
-    Ok(())
-}
+mod index;
 
 #[derive(Default)]
 struct PackageProvenance {

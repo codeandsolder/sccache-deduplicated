@@ -11,10 +11,10 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
-use super::packages::{PackagePublication, PackageRecord, record_origin};
+use super::packages::PackagePublication;
 use super::{
-    BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins,
-    Publication, StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin,
+    Eviction, Inner, LeasedReader, NativeStore, Pins, Publication, StagedBlob, TREES, USAGE,
+    UploadReservation, encoding, release_pin,
     space::{Root, UsageRoot},
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
@@ -442,78 +442,15 @@ impl NativeStore {
         let write = self.inner.db.begin_write()?;
         let mut publication = Publication::default();
         prepared.attach(self, &write, &mut publication)?;
-        let blobs = &prepared.blobs;
-        {
-            if let Some(PackagePublication {
-                key: package,
-                source,
-                original,
-                origin,
-            }) = package
-            {
-                let mut packages = write.open_table(PACKAGES)?;
-                let previous = packages
-                    .get(&package.0)?
-                    .map(|entry| encoding().deserialize::<PackageRecord>(entry.value()))
-                    .transpose()?;
-                let expanded_bytes =
-                    manifest.entries.values().try_fold(0_u64, |total, entry| {
-                        let bytes = match entry {
-                            crate::TreeEntry::File { blob, .. } => blob.size,
-                            _ => 0,
-                        };
-                        total
-                            .checked_add(bytes)
-                            .context("original package expanded size overflow")
-                    })?;
-                let mut record = PackageRecord {
-                    source,
-                    tree: id,
-                    archive: original.as_ref().map(StagedBlob::reference),
-                    expanded_bytes,
-                    entry_count: u64::try_from(manifest.entries.len())?,
-                };
-                if let Some(previous) = previous {
-                    ensure!(
-                        previous.source == source
-                            && previous.tree == id
-                            && previous.expanded_bytes == record.expanded_bytes
-                            && previous.entry_count == record.entry_count,
-                        "conflicting upstream package tree"
-                    );
-                    if let Some(archive) = previous.archive {
-                        ensure!(
-                            record.archive.is_none_or(|new| new == archive),
-                            "conflicting upstream package archive"
-                        );
-                        record.archive = Some(archive);
-                        self.inner.check_blob(archive.id, archive.size)?;
-                    } else if let Some(original) = original {
-                        self.attach_package_archive(
-                            &write,
-                            package,
-                            original,
-                            blobs,
-                            &mut publication,
-                        )?;
-                    }
-                } else if let Some(original) = original {
-                    self.attach_package_archive(
-                        &write,
-                        package,
-                        original,
-                        blobs,
-                        &mut publication,
-                    )?;
-                }
-                if let Some(origin) = origin {
-                    record_origin(&write, package, &record, blobs, origin)?;
-                }
-                packages.insert(&package.0, encoding().serialize(&record)?.as_slice())?;
-                write
-                    .open_multimap_table(TREE_PACKAGES)?
-                    .insert(&id.0, &package.0)?;
-            }
+        if let Some(package) = package {
+            self.attach_package(
+                &write,
+                package,
+                id,
+                manifest,
+                &prepared.blobs,
+                &mut publication,
+            )?;
         }
         publication.commit(&self.inner, write)?;
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
@@ -534,25 +471,6 @@ impl NativeStore {
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
             trees.insert(&id.0, encoding().serialize(manifest)?.as_slice())?;
-        }
-        Ok(())
-    }
-
-    fn attach_package_archive(
-        &self,
-        write: &redb::WriteTransaction,
-        package: ContentId,
-        original: StagedBlob,
-        contents: &BTreeMap<ContentId, u64>,
-        publication: &mut Publication,
-    ) -> Result<()> {
-        let BlobRef { id, size } = original.reference();
-        let blobs = BTreeMap::from([(id, size)]);
-        let staged = self.prepare_staging(&blobs, vec![original])?;
-        self.attach_blobs(write, &package.0, &blobs, staged, false, publication)?;
-        let mut reverse = write.open_multimap_table(BLOB_PACKAGES)?;
-        for id in contents.keys() {
-            reverse.insert(&id.0, &package.0)?;
         }
         Ok(())
     }
@@ -731,40 +649,8 @@ impl NativeStore {
             };
             let manifest: TreeManifest = encoding().deserialize(record.value())?;
             ensure!(manifest.id()? == id, "invalid indexed tree");
-            let mut packages = write.open_table(PACKAGES)?;
-            let mut reverse = write.open_multimap_table(TREE_PACKAGES)?;
             let contents = manifest.blobs()?;
-            let mut archive_bytes = 0_u64;
-            for key in reverse.remove_all(&id.0)? {
-                let package = *key?.value();
-                let previous = packages
-                    .remove(&package)?
-                    .context("missing reverse package reference")?;
-                let record: PackageRecord = encoding().deserialize(previous.value())?;
-                ensure!(record.tree == id, "inconsistent package index");
-                let has_origin = write
-                    .open_table(PACKAGE_ORIGINS)?
-                    .remove(&package)?
-                    .is_some();
-                if record.archive.is_some() || has_origin {
-                    let mut by_blob = write.open_multimap_table(BLOB_PACKAGES)?;
-                    for id in contents.keys() {
-                        ensure!(
-                            by_blob.remove(&id.0, &package)?,
-                            "missing original package content reference"
-                        );
-                    }
-                }
-                if let Some(blob) = record.archive {
-                    archive_bytes = archive_bytes
-                        .checked_add(Self::detach_blobs(
-                            &write,
-                            &package,
-                            BTreeMap::from([(blob.id, blob.size)]),
-                        )?)
-                        .context("archive eviction size overflow")?;
-                }
-            }
+            let archive_bytes = Self::evict_tree_packages(&write, id, &contents)?;
             archive_bytes
                 .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
