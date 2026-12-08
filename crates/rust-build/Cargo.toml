@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 sccache-binary-codec = { path = "../binary-codec" }
+sccache-bounded-io = { path = "../bounded-io" }
 sccache-atomic-file = { path = "../atomic-file" }
 anyhow = "1"
 bincode.workspace = true

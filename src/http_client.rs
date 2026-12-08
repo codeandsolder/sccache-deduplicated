@@ -90,27 +90,6 @@ pub fn initialize_node_runtime(blocking_threads: usize) -> Result<tokio::runtime
     Ok(runtime)
 }
 
-/// Collect bounded metadata from any byte stream without trusting a peer's
-/// size hints. Preserve the stream's original error type and construct the
-/// caller's size-limit error only when the limit is exceeded.
-pub(crate) async fn collect_bounded_body<E>(
-    stream: impl futures::Stream<Item = std::result::Result<bytes::Bytes, E>>,
-    limit: usize,
-    oversized: impl FnOnce() -> E,
-) -> std::result::Result<Vec<u8>, E> {
-    use futures::StreamExt;
-    let mut data = Vec::new();
-    let mut stream = std::pin::pin!(stream);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if chunk.len() > limit.saturating_sub(data.len()) {
-            return Err(oversized());
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
-}
-
 /// Read an authentication response body with an explicit byte budget.
 ///
 /// # Errors
@@ -124,7 +103,7 @@ pub async fn read_bounded_bytes_async(response: wreq::Response, limit: usize) ->
     {
         return Err(oversized());
     }
-    collect_bounded_body(
+    sccache_bounded_io::collect(
         response.bytes_stream().map_err(anyhow::Error::from),
         limit,
         oversized,
@@ -223,14 +202,14 @@ mod tests {
             Bytes::from_static(b"def"),
         ];
         let oversized = || std::io::Error::other("body exceeds limit");
-        let body = collect_bounded_body(
+        let body = sccache_bounded_io::collect(
             futures::stream::iter(chunks.iter().cloned().map(Ok)),
             6,
             oversized,
         )
         .await?;
         assert_eq!(body, b"abcdef");
-        let error = collect_bounded_body(
+        let error = sccache_bounded_io::collect(
             futures::stream::iter(chunks.into_iter().map(Ok)),
             5,
             oversized,
@@ -238,7 +217,7 @@ mod tests {
         .await
         .expect_err("sum exceeds limit");
         assert_eq!(error.to_string(), "body exceeds limit");
-        let body = collect_bounded_body(futures::stream::empty(), 0, oversized).await?;
+        let body = sccache_bounded_io::collect(futures::stream::empty(), 0, oversized).await?;
         assert_eq!(body, b"");
         Ok(())
     }
@@ -253,7 +232,7 @@ mod tests {
                 "malformed transfer framing",
             )),
         ]);
-        let error = collect_bounded_body(stream, 8, || std::io::Error::other("size limit"))
+        let error = sccache_bounded_io::collect(stream, 8, || std::io::Error::other("size limit"))
             .await
             .expect_err("transport failure");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);

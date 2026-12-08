@@ -64,11 +64,9 @@ fn read_optional(dir: &File, name: &str, remaining: &mut u64) -> Result<Option<V
     let Some(file) = regular_file(dir, name)? else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take(remaining.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    let bytes =
+        sccache_bounded_io::read_file(file, *remaining).context("read link capture metadata")?;
     let length = u64::try_from(bytes.len())?;
-    ensure!(length <= *remaining, "link capture exceeds metadata budget");
     *remaining -= length;
     Ok(Some(bytes))
 }

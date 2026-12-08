@@ -353,12 +353,8 @@ impl ResolutionSnapshot {
         ensure!(&magic == MAGIC, "unknown native resolution snapshot schema");
         let mut digest = [0; 32];
         reader.read_exact(&mut digest)?;
-        let mut payload = Vec::new();
-        reader.take(MAX_PAYLOAD + 1).read_to_end(&mut payload)?;
-        ensure!(
-            payload.len() as u64 <= MAX_PAYLOAD,
-            "resolution snapshot exceeds size limit"
-        );
+        let payload =
+            sccache_bounded_io::read(reader, MAX_PAYLOAD).context("read resolution snapshot")?;
         ensure!(
             blake3::hash(&payload).as_bytes() == &digest,
             "resolution snapshot digest mismatch"

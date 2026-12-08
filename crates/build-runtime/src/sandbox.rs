@@ -371,12 +371,7 @@ impl SandboxPlan {
 /// without emitting the terminal JSON record. Require both records.
 pub(crate) fn verify_status(reader: impl Read, status: ExitStatus) -> Result<()> {
     const LIMIT: u64 = 64 * 1024;
-    let mut bytes = Vec::new();
-    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= LIMIT,
-        "oversized Bubblewrap status"
-    );
+    let bytes = sccache_bounded_io::read(reader, LIMIT).context("read Bubblewrap status")?;
     let mut records = serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>();
     let started = records
         .next()

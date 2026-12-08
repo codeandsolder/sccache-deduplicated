@@ -35,6 +35,7 @@ lto = "off"
 
 [dependencies]
 sccache-binary-codec = { path = "crates/binary-codec" }
+sccache-bounded-io = { path = "crates/bounded-io", features = ["async"] }
 anyhow = { version = "1.0", features = ["backtrace"] }
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
@@ -207,7 +208,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/atomic-file", "crates/binary-codec", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
+members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile"]
 
 [workspace.package]
 edition = "2024"

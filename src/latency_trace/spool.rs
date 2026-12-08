@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -211,10 +211,11 @@ impl Spool {
         if length <= HEADER as u64 || length > (HEADER + MAX_BODY) as u64 {
             return Ok(None);
         }
-        let mut bytes = Vec::new();
-        File::open(self.path(seq))?
-            .take(length + 1)
-            .read_to_end(&mut bytes)?;
+        let mut bytes = match sccache_bounded_io::read_file(File::open(self.path(seq))?, length) {
+            Ok(bytes) => bytes,
+            Err(sccache_bounded_io::ReadError::LimitExceeded(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if u64::try_from(bytes.len())? != length {
             return Ok(None);
         }

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 sccache-binary-codec = { path = "../binary-codec" }
+sccache-bounded-io = { path = "../bounded-io" }
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
