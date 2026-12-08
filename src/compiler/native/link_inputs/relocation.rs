@@ -11,12 +11,13 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use super::{closure::LinkClosure, driver::DriverPlan};
 use crate::compiler::{
     args::{ArgsIter, Argument},
+    canonical_paths::lexical_path,
     clang,
     gcc::{self, ArgData},
     native::link_capture::CapturedInvocation,
@@ -165,24 +166,8 @@ pub(super) fn equivalent_driver_arguments(
         && normalize(original_args) == normalize(candidate.arguments.clone()))
 }
 
-/// Resolve lexical parents for choosing an anchor, not for opening files.
-/// The package builder still records the actual symlink topology.
-fn lexical(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            other => result.push(other),
-        }
-    }
-    result
-}
-
 fn contains_path(path: &Path, root: &Path) -> bool {
-    lexical(path).starts_with(root)
+    lexical_path(path).starts_with(root)
         || path
             .canonicalize()
             .is_ok_and(|resolved| resolved.starts_with(root))
@@ -191,7 +176,7 @@ fn contains_path(path: &Path, root: &Path) -> bool {
 fn anchor(cwd: &Path, relatives: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     let mut root = cwd.to_owned();
     for path in relatives {
-        let path = lexical(&path);
+        let path = lexical_path(&path);
         while !path.starts_with(&root) {
             if !root.pop() {
                 return None;
@@ -366,7 +351,7 @@ fn safe_output_parent(path: &Path) -> bool {
     path.parent().is_some_and(|parent| {
         parent
             .canonicalize()
-            .is_ok_and(|physical| physical == lexical(parent))
+            .is_ok_and(|physical| physical == lexical_path(parent))
     })
 }
 

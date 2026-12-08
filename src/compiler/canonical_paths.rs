@@ -24,13 +24,12 @@ impl RootMapping {
     }
 
     fn best_match<'a>(&self, path: &'a Path) -> Option<(usize, &'a Path)> {
-        self.aliases
-            .iter()
-            .filter_map(|physical| {
-                let suffix = path.strip_prefix(physical).ok()?;
-                Some((physical.components().count(), suffix))
-            })
-            .min_by_key(|(specificity, _)| std::cmp::Reverse(*specificity))
+        dist::roots::longest_prefix(
+            path,
+            self.aliases.iter().map(|alias| (alias.as_path(), self)),
+            [],
+        )
+        .map(|(specificity, _, suffix)| (specificity, suffix))
     }
 
     fn destination(&self, suffix: &Path) -> PathBuf {
@@ -152,21 +151,15 @@ impl RootMappings {
     }
 
     fn mapped_root<'a, 'b>(&'a self, path: &'b Path) -> Option<(usize, &'a RootMapping, &'b Path)> {
-        let mapped = self
-            .iter()
-            .filter_map(|root| {
-                let (specificity, suffix) = root.best_match(path)?;
-                Some((specificity, root, suffix))
-            })
-            .min_by_key(|(specificity, _, _)| std::cmp::Reverse(*specificity));
-        if dist::literal_placement_wins(
+        dist::roots::longest_prefix(
             path,
-            mapped.as_ref().map(|(depth, _, _)| *depth),
+            self.iter().flat_map(|root| {
+                root.aliases
+                    .iter()
+                    .map(move |alias| (alias.as_path(), root))
+            }),
             self.literal_roots.iter().map(PathBuf::as_path),
-        ) {
-            return None;
-        }
-        mapped
+        )
     }
 
     fn to_canonical(&self, path: &Path) -> PathBuf {
@@ -386,6 +379,12 @@ pub(super) fn logical_absolute_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
+    Some(lexical_path(path))
+}
+
+/// Normalize coordinates lexically, without consulting the host filesystem.
+/// A rooted logical Windows path may have no drive prefix.
+pub(super) fn lexical_path(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {
@@ -396,7 +395,7 @@ pub(super) fn logical_absolute_path(path: &Path) -> Option<PathBuf> {
             other => result.push(other),
         }
     }
-    Some(result)
+    result
 }
 
 /// Resolve an operand against the invocation's physical cwd before applying
