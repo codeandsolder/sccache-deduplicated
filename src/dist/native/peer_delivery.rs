@@ -1398,13 +1398,86 @@ mod tests {
 
     #[cfg(feature = "dist-server")]
     #[tokio::test]
+    async fn local_job_observation_acknowledges_without_a_network_route() -> Result<()> {
+        use crate::build_runtime::wire::{NativeRunRequest, NativeRunResult, WorkerAllocation};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let (_root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
+        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&acknowledged);
+        let local = super::super::LocalContent::new(
+            worker,
+            |_, _, _| Ok(None),
+            None,
+            None,
+            Some(Box::new(move |client, allocation, operation| {
+                anyhow::ensure!(
+                    client == sender && allocation.job == 42 && allocation.auth == "grant",
+                    "invalid allocation"
+                );
+                Ok(match operation {
+                    NativeRunRequest::Poll => NativeRunResult::Stored,
+                    NativeRunRequest::Acknowledge => {
+                        observed.store(true, Ordering::SeqCst);
+                        NativeRunResult::Acknowledged
+                    }
+                })
+            })),
+        );
+        let client = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{address}"))?,
+            peer,
+            Duration::from_secs(2),
+            1024,
+        )?
+        .with_local_content(Some(local));
+        let mut allocation = WorkerAllocation {
+            peer: worker,
+            worker_name: None,
+            routes: sccache_peer_identity::RouteSet::new(address, []),
+            job: 42,
+            auth: "bad".into(),
+        };
+        assert!(
+            client
+                .observe_worker(
+                    &allocation,
+                    std::time::Instant::now() + Duration::from_secs(2),
+                    1024,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(!acknowledged.load(Ordering::SeqCst));
+        allocation.auth = "grant".into();
+        assert!(matches!(
+            client
+                .observe_worker(
+                    &allocation,
+                    std::time::Instant::now() + Duration::from_secs(2),
+                    1024,
+                    None
+                )
+                .await?,
+            ControlFlow::Continue(NativeRunResult::Stored)
+        ));
+        assert!(acknowledged.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
     async fn local_ingress_publishes_verified_trees_without_a_network_route() -> Result<()> {
         use crate::build_runtime::{
             NativeInputRejected, NativeLeaseRejected, NativeStore, TreeIngress, TreeIngressLimits,
             wire::{RoutedTreeOffer, Ticket},
         };
         use std::{
-            io::{Read, Seek, Write},
+            io::{Read, Write},
             sync::Arc,
         };
         let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
@@ -1482,7 +1555,7 @@ mod tests {
         let (routed, blob) = offer(stored, sender)?;
         let mut file = tempfile::tempfile()?;
         file.write_all(stored)?;
-        file.rewind()?;
+        // The upload owns the complete file, not its current cursor.
         client
             .upload_stored_file_async(&routed, blob, BlobEncoding::Raw, file)
             .await?;
