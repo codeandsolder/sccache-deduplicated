@@ -25,6 +25,7 @@ pub use transport::CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-server")]
 mod common {
+    use bincode::Options as _;
     use http::header;
     use serde::{Deserialize, Serialize};
     #[cfg(all(test, feature = "dist-server"))]
@@ -40,8 +41,9 @@ mod common {
     }
     impl RequestBuilderExt for wreq::RequestBuilder {
         fn bincode<T: serde::Serialize + ?Sized>(self, bincode: &T) -> Result<Self> {
-            let bytes =
-                bincode::serialize(bincode).context("Failed to serialize body to bincode")?;
+            let bytes = sccache_binary_codec::encoding()
+                .serialize(bincode)
+                .context("Failed to serialize body to bincode")?;
             Ok(self.bytes(bytes))
         }
         fn bytes(self, bytes: Vec<u8>) -> Self {
@@ -605,7 +607,9 @@ mod server {
     where
         T: serde::Serialize,
     {
-        let data = bincode::serialize(content).context("Failed to serialize response body");
+        let data = sccache_binary_codec::encoding()
+            .serialize(content)
+            .context("Failed to serialize response body");
         let data = try_or_500_log!("bincode body serialization", data);
 
         binary(data)

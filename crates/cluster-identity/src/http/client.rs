@@ -241,7 +241,8 @@ impl EnrollmentClient {
             );
             bytes.extend_from_slice(&chunk);
         }
-        let issued: EnrollmentResponse = codec().deserialize(&bytes)?;
+        let issued: EnrollmentResponse =
+            sccache_binary_codec::decode(&bytes, super::CONTROL_LIMIT as u64)?;
         let (leaf, assigned_role) = issued.into_certificate()?;
         ensure!(assigned_role == role, "unexpected issued role");
         TlsCredentials::new(identity, leaf, self.ca.clone(), role)

@@ -2,6 +2,7 @@
 //! once, independent of how often the compiler reuses it. The action record
 //! is the final publication marker; readers verify all referenced objects.
 
+use sccache_binary_codec::encoding;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -14,7 +15,7 @@ use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
-use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest, identity::encoding};
+use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest};
 
 /// A caller-owned directory dedicated to one build observation session.
 ///
@@ -167,7 +168,7 @@ impl ProvenanceJournal {
             u64::try_from(bytes.len())? <= self.limit,
             "provenance object exceeds metadata limit"
         );
-        Ok(encoding().with_limit(self.limit).deserialize(&bytes)?)
+        Ok(sccache_binary_codec::decode(&bytes, self.limit)?)
     }
 }
 

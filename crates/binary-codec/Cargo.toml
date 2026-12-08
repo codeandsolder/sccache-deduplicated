@@ -1,0 +1,16 @@
+[package]
+name = "sccache-binary-codec"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Canonical binary encoding for sccache identities and protocols"
+
+[dependencies]
+bincode.workspace = true
+serde = "1"
+
+[lints]
+workspace = true

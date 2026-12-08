@@ -1,3 +1,4 @@
+use sccache_binary_codec::encoding;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -25,7 +26,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     ActionFingerprint, ActionKey, ActionMode, BlobEncoding, BlobReader, BlobRef, ContentId,
-    ResultId, ResultManifest, blob_codec, identity::encoding,
+    ResultId, ResultManifest, blob_codec,
 };
 
 mod allocation;
