@@ -518,7 +518,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 6],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 7],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -535,10 +535,11 @@ fn register_native_watches(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
     observe: &Arc<ResultObserver<'static>>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 6]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 7]> {
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
+        register_link_watch(tls, sessions)?,
         register_receipt_watch(tls, sessions)?,
         register_delegation_watch(tls, sessions)?,
         register_admission_watch(tls, sessions)?,
@@ -686,6 +687,39 @@ fn register_publication_watch(
         })
 }
 
+fn register_link_watch(
+    tls: &ClusterListener,
+    sessions: &Arc<NativeSessions>,
+) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+    use crate::build_runtime::wire::{LinkWatch, MESH_WAIT_LINK};
+    let sessions = Arc::downgrade(sessions);
+    tls.mesh().register(MESH_WAIT_LINK, move |peer, body| {
+        let sessions = sessions.clone();
+        async move {
+            ensure!(
+                peer.role == Role::Node,
+                "link observation requires node identity"
+            );
+            let request: LinkWatch = codec().with_limit(128).deserialize(&body)?;
+            let sessions = sessions
+                .upgrade()
+                .context("native cache is shutting down")?;
+            let result = sessions
+                .wait_link(
+                    request.ticket,
+                    Publisher::Worker {
+                        peer: peer.id,
+                        job: request.job,
+                    },
+                    request.sequence,
+                )
+                .await?;
+            drop(sessions);
+            Ok(codec().serialize(&result)?)
+        }
+    })
+}
+
 fn register_input_watch(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
@@ -758,9 +792,8 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
         | "input_received" | "admission_cancel" => AdmissionClass::Control,
         "admission_open" | "admit" | "status" | "poll_input" | "input_prefetch" | "retain_open"
         | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
-            AdmissionClass::Metadata
-        }
+        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin"
+        | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -2102,6 +2135,20 @@ fn dispatch(
         "input_received" if matches!(publisher, Publisher::Worker { .. }) => {
             let (ticket, blob) = metadata(request, limit)?;
             sessions.input_received(ticket, publisher, blob)?;
+            encode(&(), limit)
+        }
+        "link_request" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, demand) = metadata(request, limit)?;
+            encode(&sessions.link_request(ticket, publisher, demand)?, limit)
+        }
+        "link_supply" if publisher == Publisher::Client => {
+            let (ticket, supply) = metadata(request, limit)?;
+            sessions.link_supply(ticket, request.id(), supply)?;
+            encode(&(), limit)
+        }
+        "link_begin" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, manifest) = metadata(request, limit)?;
+            sessions.link_begin(ticket, publisher, manifest)?;
             encode(&(), limit)
         }
         "inputs_staged" if matches!(publisher, Publisher::Worker { .. }) => {

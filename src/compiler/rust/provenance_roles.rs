@@ -83,6 +83,7 @@ mod tests {
     fn spec(args: &[&str]) -> Result<ExecutionSpec> {
         let root = TreeId(ContentId::of(b"fixture").0);
         Ok(ExecutionSpec {
+            late_link: None,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

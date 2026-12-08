@@ -43,6 +43,7 @@ pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
 enum Event {
+    LinkDemand(Box<crate::build_runtime::wire::LinkDemand>),
     Progress(NativeProgress),
     EarlyArtifact(EarlyArtifactReceipt),
     NeedTree(TreeId),
@@ -138,6 +139,18 @@ struct RemoteInputs<'a> {
 }
 
 impl InputProvider for RemoteInputs<'_> {
+    fn resolve_link(
+        &mut self,
+        demand: &crate::build_runtime::wire::LinkDemand,
+    ) -> Result<crate::build_runtime::wire::LinkResolution> {
+        send(
+            self.stream,
+            &Event::LinkDemand(Box::new(demand.clone())),
+            self.limit,
+        )?;
+        receive(self.stream, self.limit)
+    }
+
     fn trace_context(&self) -> Option<crate::latency_trace::TraceContext> {
         self.trace
     }
@@ -302,8 +315,13 @@ fn serve_inner(
                         missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
                         "invalid missing result closure"
                     );
-                    if let Some(replacement) =
-                        delivery.consider_recompute(&spec, missing, &mut inputs, &build_policy)?
+                    if spec.late_link.is_none()
+                        && let Some(replacement) = delivery.consider_recompute(
+                            &spec,
+                            missing,
+                            &mut inputs,
+                            &build_policy,
+                        )?
                     {
                         drop(renewal);
                         outcome = replacement;
@@ -401,6 +419,7 @@ fn serve_result_bytes(
 }
 
 pub struct ActionSubmission {
+    pub(crate) link_resolver: Option<super::client::OriginLinkResolver>,
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
     pub inputs: Vec<PreparedTree>,
@@ -419,6 +438,7 @@ pub async fn run_action(
     submission: ActionSubmission,
 ) -> Result<NativeBuildResult> {
     let ActionSubmission {
+        link_resolver,
         spec,
         mode,
         inputs,
@@ -442,7 +462,7 @@ pub async fn run_action(
     let cancellation = action.cancellation().clone().drop_guard();
     let result = connection_task(connection, move |connection| {
         crate::server::activity::sync_scope(activity, || {
-            let inputs = LocalInputs::new(&spec, &inputs)?;
+            let mut inputs = LocalInputs::new(&spec, &inputs)?.with_link_resolver(link_resolver);
             let destinations = verify_destinations(&spec, &destinations)?;
             ensure!(
                 matches!(
@@ -456,7 +476,7 @@ pub async fn run_action(
                 &policy,
                 &spec,
                 &build_policy,
-                &inputs,
+                &mut inputs,
                 &destinations,
                 retained,
             );
@@ -510,7 +530,7 @@ fn run_inner(
     policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
     build_policy: &NativeBuildPolicy,
-    inputs: &LocalInputs<'_>,
+    inputs: &mut LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
@@ -728,7 +748,7 @@ struct EarlyInstall<'a> {
 
 fn receive_result_event(
     stream: &mut pipe::CallerStream<'_>,
-    inputs: &LocalInputs<'_>,
+    inputs: &mut LocalInputs<'_>,
     advertised: &mut BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
     buffer: &mut [u8],
     limit: u64,
@@ -738,6 +758,10 @@ fn receive_result_event(
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
+            Event::LinkDemand(demand) => {
+                let resolution = inputs.resolve_link(&demand)?;
+                send(stream, &resolution, limit)?;
+            }
             Event::EarlyArtifact(receipt) => {
                 ensure!(
                     receipt.blob.size <= early.max_result_bytes,

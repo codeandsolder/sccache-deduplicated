@@ -244,18 +244,37 @@ When no crate type is passed, rustc's root parser supplies the effective
 crate attributes (including injected attributes), and its target query
 filters unsupported crate types. The linker invocation count is carried
 with the compilation plan rather than reconstructed from argv.
-Rustc codegen produces a leased generated tree. A scheduler-owned planning
-action captures rustc's linker invocation and precisely selected file
-operands, including driver-wrapped options. Rustc's private generated files
-are recreated during the final link action; the caller does not search for
-them. COFF targets such as UEFI use the selected linker's case-insensitive
+With caller-authorized unstable options, rustc codegen produces a leased
+generated tree. Stable rustc instead executes one complete source action:
+the compiler waits at a live linker relay while the origin resolves the
+exact native dependency closure. The worker stages only additional verified
+CAS inputs, executes the linker against the existing generated objects,
+and resumes rustc for its post-link processing. No second code generation,
+unstable flags or bootstrap override are needed.
+Internal compiler introspection may use unstable print-only options to
+discover crate types, target properties and output names. Source dependency
+discovery retains the caller's compiler permission.
+For split linking, a scheduler-owned planning action captures the linker
+invocation without redoing codegen. For whole-source linking, the live relay
+captures it in the original compiler namespace. Discovery records precisely
+selected operands, including driver-wrapped options. Private generated files
+remain worker-owned; the caller does not search for them. The driver's print-only planning query represents
+verified worker-generated operands with private, existence-only placeholders;
+a query that reads their contents is rejected, and the reported operands
+are mapped back into the worker namespace before closure discovery. COFF targets such as UEFI use the selected linker's case-insensitive
 slash/dash option grammar and response-file quoting, not GNU ld path
 heuristics. Explicit search paths, input files, and output operands are
 classified separately; original linker arguments are retained.
-The final link action consumes the codegen result and declared native
-linker inputs through the same CAS, and publishes only the requested outputs.
-Codegen, link planning and linking each have independently reported action
-identities. Statistics count actions, not just compiler invocations.
+The split final link action consumes the leased codegen result; a whole
+action consumes the original compiler inputs. Both include the discovered
+native linker closure through the same CAS and publish only requested outputs.
+A live continuation publishes a discovery receipt containing only linker
+invocation metadata and a separate final result under the fully resolved
+input identity. A warm discovery is re-resolved against the current origin
+before admitting the final result. Split codegen, link planning and linking
+have independently reported action identities; a whole-source continuation
+reports a single distributed compilation. Statistics count actions, not just
+compiler invocations.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).

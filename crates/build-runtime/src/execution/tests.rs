@@ -48,6 +48,10 @@ fn add_parents(entries: &mut BTreeMap<TreePath, TreeEntry>, path: &[u8]) -> Resu
 }
 
 fn shell_root(store: &NativeStore) -> Result<crate::TreeId> {
+    shell_root_with_tools(store, &["/bin/sh"])
+}
+
+fn shell_root_with_tools(store: &NativeStore, tools: &[&str]) -> Result<crate::TreeId> {
     let mut entries = BTreeMap::new();
     for path in [
         b"bin".as_slice(),
@@ -64,19 +68,25 @@ fn shell_root(store: &NativeStore) -> Result<crate::TreeId> {
             TreeEntry::Directory(metadata(0o755)),
         );
     }
-    let mut paths = BTreeMap::from([(PathBuf::from("/bin/sh"), PathBuf::from("bin/sh"))]);
-    let dependencies = Command::new("ldd").arg("/bin/sh").output()?;
-    ensure!(
-        dependencies.status.success(),
-        "cannot determine shell dependencies"
-    );
-    let dependencies = std::str::from_utf8(&dependencies.stdout)?;
-    for line in dependencies.lines() {
-        if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
-            paths.insert(
-                PathBuf::from(path),
-                PathBuf::from(path.strip_prefix('/').context("library path")?),
-            );
+    let mut paths = BTreeMap::new();
+    for tool in tools {
+        paths.insert(
+            PathBuf::from(tool),
+            PathBuf::from(tool.strip_prefix('/').context("tool path")?),
+        );
+        let dependencies = Command::new("ldd").arg(tool).output()?;
+        ensure!(
+            dependencies.status.success(),
+            "cannot determine tool dependencies"
+        );
+        let dependencies = std::str::from_utf8(&dependencies.stdout)?;
+        for line in dependencies.lines() {
+            if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
+                paths.insert(
+                    PathBuf::from(path),
+                    PathBuf::from(path.strip_prefix('/').context("library path")?),
+                );
+            }
         }
     }
     let mut staged = BTreeMap::new();
@@ -199,6 +209,7 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        late_link: None,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -438,6 +449,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        late_link: None,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -667,6 +679,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        late_link: None,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
@@ -727,6 +740,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        late_link: None,
         rust_argument_offset: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
@@ -1945,5 +1959,159 @@ async fn incremental_clippy_replays_only_current_diagnostics() -> Result<()> {
     assert!(diagnostics.contains("return 17"));
     assert!(!diagnostics.contains("return 42"));
     assert_ne!(warm.diagnostics(), first.diagnostics());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the complete live compiler and linker lifecycle in one isolated execution"
+)]
+fn live_linker_preserves_codegen_and_post_link_processing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root_with_tools(
+        &store,
+        &[
+            "/bin/sh",
+            "/usr/bin/mkdir",
+            "/usr/bin/mkfifo",
+            "/usr/bin/cat",
+        ],
+    )?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"live-link"),
+        br#"set -eu
+printf 'codegen\n' > /tmp/generated
+/usr/bin/mkdir /other/invocation-0
+cd /other/invocation-0
+printf '2\0/tmp/generated\0/out/nested/object\0' > argv
+printf '/src\n' > cwd
+: > environment
+printf '/tmp/generated\0' > existing-paths
+printf '/tmp/generated\0' > resolved-paths
+/usr/bin/mkfifo reply
+exec 3<>reply
+: > complete
+printf '0\n' > /other/requests
+IFS=' ' read -r kind status <&3
+exec 3>&-
+/usr/bin/cat stdout
+/usr/bin/cat stderr >&2
+test "$kind" = exit
+test "$status" = 0
+test -f /out/nested/late.a
+test ! -e /src/late.a
+printf 'post-link\n' >> /out/nested/object
+"#,
+    )?;
+    let control = BuildPath::new(b"/other".to_vec())?;
+    spec.scratch.insert(control.clone());
+    spec.outputs.insert(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/nested".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    let inputs = acquire_execution_inputs(&spec, &store)?;
+    let immutable = store.stage(&b"immutable\n"[..])?;
+    let writable = store.stage(&b"writable\n"[..])?;
+    let mut entries = BTreeMap::new();
+    for (name, blob) in [
+        (b"src/late.a".as_slice(), immutable.reference()),
+        (b"out/nested/late.a".as_slice(), writable.reference()),
+    ] {
+        add_parents(&mut entries, name)?;
+        entries.insert(
+            TreePath::new(name.to_vec())?,
+            TreeEntry::File {
+                blob,
+                metadata: metadata(0o644),
+            },
+        );
+    }
+    let late = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries,
+        },
+        vec![immutable, writable],
+    )?;
+    let late_lease = Arc::new(store.lookup_tree(late)?.context("missing late tree")?);
+    let mut extended_inputs = inputs.clone();
+    extended_inputs.push(late_lease);
+    let recipe = TreeRecipe::union(metadata(0o755), [root, late]);
+    let extended_root = ExecutionRoot {
+        id: store.lease_recipe(&recipe)?.id(),
+        recipe,
+    };
+    let mut count = 0;
+    let mut resolve = |request: &LinkRequest,
+                       execution: &LinkExecution<'_>,
+                       check: &mut Checkpoint<'_>| {
+        count += 1;
+        assert_eq!(
+            request.arguments,
+            [b"/tmp/generated".to_vec(), b"/out/nested/object".to_vec()]
+        );
+        execution.run_extended(&CommandSpec {
+            executable: BuildPath::new(b"/bin/sh".to_vec())?,
+            arguments: vec![b"-c".to_vec(), b"/usr/bin/cat /tmp/generated /src/late.a /out/nested/late.a > /out/nested/object; printf 'linked'; printf 'diagnostic' >&2".to_vec()],
+            cwd: request.cwd.clone(),
+            environment: request.environment.clone(),
+            stdin: None,
+            umask: 0o022,
+        }, &extended_root, &extended_inputs, check)
+    };
+    let execution = execute_with_linker(
+        &spec,
+        &store,
+        &policy,
+        &inputs,
+        None,
+        || Ok(()),
+        ExecutionObserver {
+            phase: |_| {},
+            early: None,
+        },
+        &mut LiveLinker {
+            control,
+            metadata_limit: 4096,
+            max_requests: 1,
+            resolve: &mut resolve,
+        },
+    )?;
+    assert_eq!(count, 1);
+    let result = execution
+        .successful_result()
+        .context("live compiler failed")?;
+    let mut bytes = Vec::new();
+    execution
+        .open_blob(result.outputs["object"].test_file_blob().id)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"codegen\nimmutable\nwritable\npost-link\n");
+    let Artifact::GeneratedFiles(generated) = &result.outputs["generated"] else {
+        anyhow::bail!("missing generated files");
+    };
+    assert!(
+        generated.entries.is_empty(),
+        "late input leaked into generated outputs"
+    );
+    let (stdout, stderr) = execution.diagnostics();
+    for (diagnostic, expected) in [
+        (stdout, b"linked".as_slice()),
+        (stderr, b"diagnostic".as_slice()),
+    ] {
+        let mut actual = Vec::new();
+        execution
+            .open_blob(diagnostic.context("missing linker diagnostic")?.id)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }

@@ -246,7 +246,11 @@ impl NativeSessions {
                 // Owner discovery already verified the full immutable
                 // manifest and its closure. Only the request's contract and
                 // session resource limits remain to be checked here.
-                request.validate_output_contract(lease.manifest())?;
+                if request.late_link.is_some() {
+                    crate::wire::LinkDiscovery::reference(lease.manifest())?;
+                } else {
+                    request.validate_output_contract(lease.manifest())?;
+                }
                 let logical_bytes = self.validate_result_limits(lease.manifest(), lease.blobs())?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 let owner = AdmissionOwnerEvidence::Hit {
@@ -468,6 +472,10 @@ fn pending_action(
     recompute: Option<RecomputeConstraint>,
 ) -> Phase {
     Phase::Pending(Box::new(PendingAction {
+        link: request
+            .late_link
+            .as_ref()
+            .map(|_| super::link::LinkState::default()),
         recompute,
         request,
         permit,

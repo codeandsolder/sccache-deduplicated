@@ -77,7 +77,7 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker state updates advertise native execution capacity. Protocol 21 includes
+Worker state updates advertise native execution capacity. Protocol 22 includes
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by the
 node's complete authenticated connection set. Losing one interface does not
@@ -345,7 +345,7 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 21 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 22 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
 authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
@@ -405,7 +405,7 @@ authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 21 changes the enrollment registry and leaf names. During the
+Protocol 22 changes the enrollment registry and leaf names. During the
 coordinated, drained cutover, stop all old services and retain a consistent
 backup of the registry, configurations, keys and leaves. Use the candidate
 binary, not a running older scheduler:

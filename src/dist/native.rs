@@ -831,7 +831,7 @@ impl NativeCacheClient {
                     (acquired, packages, updated),
                 )
                 .await?;
-            Ok(tree)
+            Ok::<_, anyhow::Error>(tree)
         };
         let tree = tokio::select! {
             biased;
@@ -931,7 +931,7 @@ impl NativeCacheClient {
                     reserved,
                 )
                 .await?;
-            Ok(Some(tree))
+            Ok::<_, anyhow::Error>(Some(tree))
         };
         let tree = tokio::select! {
             biased;
@@ -1780,6 +1780,8 @@ mod client;
 pub use crate::compiler::CoverageDelivery;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) use client::OriginLinkResolver;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

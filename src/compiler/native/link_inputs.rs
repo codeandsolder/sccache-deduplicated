@@ -221,6 +221,7 @@ pub(super) struct ProjectionRequest {
 }
 
 pub(super) struct CapturedInputs {
+    pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
@@ -382,6 +383,11 @@ impl LinkInputs {
                 .environment
                 .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());
         }
+        self.configure_link_alias(command);
+        Ok(())
+    }
+
+    pub(super) fn configure_link_alias(&self, command: &mut crate::build_runtime::CommandSpec) {
         if let Some(argument) = &self.linker_alias {
             let position = command
                 .arguments
@@ -390,9 +396,8 @@ impl LinkInputs {
                 .unwrap_or(command.arguments.len());
             command
                 .arguments
-                .insert(position, argument.as_bytes().to_vec());
+                .insert(position, argument.as_encoded_bytes().to_vec());
         }
-        Ok(())
     }
 
     fn query(&self, executable: &Path, args: &[&OsStr]) -> Result<String> {
@@ -401,6 +406,8 @@ impl LinkInputs {
             .current_dir(&self.cwd)
             .env_clear()
             .envs(self.environment.iter().cloned())
+            // Target specification introspection only; no source is compiled.
+            .env("RUSTC_BOOTSTRAP", "1")
             .output()
             .with_context(|| format!("query linker toolchain {}", executable.display()))?;
         ensure!(
@@ -513,6 +520,44 @@ impl LinkInputs {
         )))
     }
 
+    pub(super) fn live_command(
+        &self,
+        capture: &super::link_capture::CapturedInvocation,
+        original: &crate::build_runtime::CommandSpec,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> Result<crate::build_runtime::CommandSpec> {
+        use std::os::unix::ffi::OsStrExt;
+        let (options, spec) = self.target_spec()?;
+        let (name, _) = selected_linker(&options, &spec)?;
+        let cwd = self.physical(&capture.cwd)?;
+        let env = driver::environment(self, capture)?;
+        let path = driver::locate(name, &cwd, &env, self)?;
+        let executable = self
+            .transformer
+            .logical_absolute_path(&path)
+            .context("linker has no logical path")?;
+        Ok(crate::build_runtime::CommandSpec {
+            executable: crate::build_runtime::BuildPath::new(executable.into_bytes())?,
+            arguments: capture
+                .arguments
+                .iter()
+                .map(|arg| arg.as_os_str().as_bytes().to_vec())
+                .collect(),
+            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
+            environment: environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_os_str().as_bytes().to_vec(),
+                        value.as_os_str().as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+            stdin: None,
+            umask: original.umask,
+        })
+    }
+
     pub(super) fn prepare_captured(
         &self,
         capture: &super::link_capture::CapturedInvocation,
@@ -521,12 +566,13 @@ impl LinkInputs {
         native: Option<&super::NativePreparation>,
         projection: ProjectionRequest,
     ) -> Result<CapturedInputs> {
-        let driver = driver::DriverPlan::discover(self, capture)?;
+        let driver = driver::DriverPlan::discover(self, capture, generated_paths)?;
         let DirectDriverPlan {
             tools,
             inputs,
             metadata_projection,
             archive_projection,
+            environment,
             ..
         } = self.prepare_mappings(driver, capture, generated_paths, true, false, projection)?;
         let inputs = if let Some(native) = native {
@@ -540,6 +586,7 @@ impl LinkInputs {
             tools.mapping.prepare_with_cache(cache, None)?
         };
         Ok(CapturedInputs {
+            environment,
             trees: vec![tools, inputs],
             metadata_projection,
             archive_projection,

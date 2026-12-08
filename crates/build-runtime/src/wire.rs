@@ -13,6 +13,12 @@ use crate::{
     RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
+mod link;
+pub use link::{
+    LINK_DISCOVERY_OUTPUT, LinkContinuation, LinkDemand, LinkDiscovery, LinkRequest,
+    LinkResolution, LinkSupply,
+};
+
 /// Correlation only; never included in an action fingerprint or execution spec.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceContext {
@@ -283,6 +289,7 @@ pub enum Publisher {
 /// The output contract is a mandatory component of either result identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
+    pub(crate) late_link: Option<LinkContinuation>,
     pub incremental: Option<crate::IncrementalIdentity>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
@@ -343,6 +350,23 @@ impl ActionRequest {
                 .is_none(),
             "reserved output-contract component"
         );
+        if let Some(continuation) = &self.late_link {
+            continuation.validate()?;
+            ensure!(
+                self.result_fingerprint.is_none(),
+                "late link requires exact action identity"
+            );
+            ensure!(
+                fingerprint
+                    .components
+                    .insert(
+                        "native/link-discovery".into(),
+                        ContentId(typed_digest(b"native-link-discovery-v1\0", continuation)?),
+                    )
+                    .is_none(),
+                "reserved linker discovery component"
+            );
+        }
         self.root.recipe.validate()?;
         ensure!(
             self.root
@@ -362,6 +386,16 @@ impl ActionRequest {
             );
         }
         Ok(fingerprint)
+    }
+
+    /// Complete a late-bound action under its fully resolved root.
+    /// # Errors
+    /// The action has no continuation declaration.
+    pub fn resolved_link(&self) -> Result<Self> {
+        ensure!(self.late_link.is_some(), "not a late-bound linker action");
+        let mut final_request = self.clone();
+        final_request.late_link = None;
+        Ok(final_request)
     }
 
     /// Verify a successful result's outputs against the original declaration.
@@ -518,11 +552,21 @@ pub struct InputDemand {
 }
 
 pub const MESH_WAIT_INPUT: u16 = 5;
+pub const MESH_WAIT_LINK: u16 = 18;
+
+/// Observe an already registered, sequence-bound linker request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkWatch {
+    pub ticket: Ticket,
+    pub job: u64,
+    pub sequence: u32,
+}
 
 /// Input observation ends as soon as the executor has pinned every input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
+    Link(Box<LinkDemand>),
     Demand {
         input: InputDemand,
         offer: Box<RoutedTreeOffer>,

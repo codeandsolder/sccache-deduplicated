@@ -204,7 +204,7 @@ pub(super) fn environment(
     Ok(result)
 }
 
-fn locate(
+pub(super) fn locate(
     name: &OsStr,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
@@ -426,8 +426,98 @@ fn collect2_linker(
 
 #[derive(Clone, Copy)]
 enum DriverMode<'a> {
-    CapturedLink,
-    Direct { stdin: Option<&'a [u8]> },
+    CapturedLink {
+        generated: &'a BTreeSet<PathBuf>,
+        logical_cwd: &'a Path,
+    },
+    Direct {
+        stdin: Option<&'a [u8]>,
+    },
+}
+
+/// A print-only driver needs the names and existence of generated operands,
+/// not a copy of the compiler's transient codegen data. Keep scratch out of
+/// both the immutable closure and the final argument namespace.
+#[derive(Default)]
+struct DriverProbeOperands {
+    scratch: Option<tempfile::TempDir>,
+    original: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl DriverProbeOperands {
+    fn prepare(
+        &mut self,
+        input: &LinkInputs,
+        args: &[OsString],
+        mode: DriverMode<'_>,
+    ) -> Result<Vec<OsString>> {
+        args.iter()
+            .map(|arg| {
+                if let DriverMode::CapturedLink {
+                    generated,
+                    logical_cwd,
+                } = mode
+                    && !arg.as_bytes().starts_with(b"-")
+                    && generated.contains(&logical_cwd.join(arg))
+                {
+                    return self.placeholder(logical_cwd.join(arg));
+                }
+                translate_argument(arg, &|path| input.physical(path))
+            })
+            .collect()
+    }
+
+    fn placeholder(&mut self, logical: PathBuf) -> Result<OsString> {
+        if self.scratch.is_none() {
+            self.scratch = Some(
+                tempfile::Builder::new()
+                    .prefix("sccache-driver-generated-")
+                    .tempdir()?,
+            );
+        }
+        let root = self
+            .scratch
+            .as_ref()
+            .context("missing driver scratch")?
+            .path()
+            .canonicalize()?;
+        let directory = root.join(self.original.len().to_string());
+        std::fs::create_dir(&directory)?;
+        let placeholder = directory.join(logical.file_name().context("generated input basename")?);
+        std::fs::File::create(&placeholder)?;
+        self.original.insert(placeholder.clone(), logical);
+        Ok(placeholder.into_os_string())
+    }
+
+    fn verify(&self, discovery: &mut DiscoveryPaths) -> Result<()> {
+        if let Some(scratch) = &self.scratch {
+            let root = scratch.path().canonicalize()?;
+            ensure!(
+                !discovery
+                    .opened_files
+                    .iter()
+                    .any(|path| path.starts_with(&root)
+                        || path
+                            .canonicalize()
+                            .is_ok_and(|path| path.starts_with(&root))),
+                "driver planning query reads generated input contents"
+            );
+            discovery.exclude_scratch(scratch.path());
+        }
+        Ok(())
+    }
+
+    fn logical(&self, input: &LinkInputs, path: &Path) -> Result<PathBuf> {
+        if let Some(logical) = self.original.get(path) {
+            return Ok(logical.clone());
+        }
+        Ok(PathBuf::from(
+            input
+                .transformer
+                .logical_absolute_path(path)
+                .context("driver path has no native mapping")?,
+        ))
+    }
 }
 
 fn resolve_driver(
@@ -446,15 +536,14 @@ fn resolve_driver(
     let (linker, arguments) = if flavor.ends_with("-cc") {
         let driver = locate(linker_name, cwd, environment, input)?;
         tools.insert(driver.clone());
-        let arguments = expanded
-            .iter()
-            .map(|arg| translate_argument(arg, &|path| input.physical(path)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut operands = DriverProbeOperands::default();
+        let arguments = operands.prepare(input, &expanded, mode)?;
         let private = tempfile::Builder::new()
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
         (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
+        operands.verify(&mut discovery)?;
         let (link, stages) = dry_commands(&output.stderr)?;
         if let DriverMode::Direct { stdin } = mode {
             let stages = stages
@@ -511,14 +600,7 @@ fn resolve_driver(
         } else {
             program
         };
-        let logical = |path: &Path| -> Result<PathBuf> {
-            Ok(PathBuf::from(
-                input
-                    .transformer
-                    .logical_absolute_path(path)
-                    .context("driver path has no native mapping")?,
-            ))
-        };
+        let logical = |path: &Path| operands.logical(input, path);
         let arguments = command
             .iter()
             .map(|arg| translate_argument(arg, &logical))
@@ -574,7 +656,11 @@ fn native_arch(arch: &str) -> bool {
 }
 
 impl DriverPlan {
-    pub(super) fn discover(input: &LinkInputs, capture: &CapturedInvocation) -> Result<Self> {
+    pub(super) fn discover(
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        generated: &BTreeSet<PathBuf>,
+    ) -> Result<Self> {
         let (options, spec) = input.target_spec()?;
         let (linker_name, flavor) = super::selected_linker(&options, &spec)?;
         let environment = environment(input, capture)?;
@@ -593,7 +679,10 @@ impl DriverPlan {
                     .get("arch")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(native_arch),
-            DriverMode::CapturedLink,
+            DriverMode::CapturedLink {
+                generated,
+                logical_cwd: &capture.cwd,
+            },
         )
     }
 
@@ -787,6 +876,70 @@ mod tests {
             Path::new("rust-lld"),
             &["-flavor", "wasm"].map(OsString::from)
         ));
+    }
+
+    #[test]
+    #[ignore = "requires Clang and Linux filesystem tracing"]
+    fn clang_driver_plans_worker_generated_objects() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let cwd = scratch.path().canonicalize()?;
+        let clang = which::which("clang")?;
+        let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
+        let transformer = crate::dist::PathTransformer::new();
+        let input = LinkInputs::new(
+            clang.clone(),
+            cwd.clone(),
+            environment.clone().into_iter().collect(),
+            &transformer,
+            Vec::new(),
+            1,
+        );
+        let object = cwd.join("worker-only/symbols.o");
+        let relative = PathBuf::from("worker-only/unit.rcgu.o");
+        let args = vec![
+            "-o".into(),
+            "out".into(),
+            object.clone().into_os_string(),
+            relative.clone().into_os_string(),
+        ];
+        let generated = BTreeSet::from([object.clone(), cwd.join(&relative)]);
+        let plan = resolve_driver(
+            &input,
+            "gnu-cc",
+            clang.as_os_str(),
+            &cwd,
+            &environment,
+            args.clone(),
+            DriverMode::CapturedLink {
+                generated: &generated,
+                logical_cwd: &cwd,
+            },
+        )?;
+        assert!(plan.linker.is_some());
+        assert!(plan.arguments.contains(&object.clone().into_os_string()));
+        assert!(
+            plan.arguments
+                .contains(&cwd.join(&relative).into_os_string())
+        );
+        assert!(!object.exists());
+        assert!(!cwd.join(relative).exists());
+        assert!(!cwd.join("out").exists());
+        assert!(
+            resolve_driver(
+                &input,
+                "gnu-cc",
+                clang.as_os_str(),
+                &cwd,
+                &environment,
+                args,
+                DriverMode::CapturedLink {
+                    generated: &BTreeSet::new(),
+                    logical_cwd: &cwd
+                },
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

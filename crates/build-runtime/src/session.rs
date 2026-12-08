@@ -216,7 +216,10 @@ impl ManifestCatalog {
     }
 }
 
+mod link;
+
 struct PendingAction {
+    link: Option<link::LinkState>,
     recompute: Option<RecomputeConstraint>,
     request: ActionRequest,
     permit: OwnerCompilePermit,
@@ -230,12 +233,24 @@ struct PendingAction {
 }
 
 impl PendingAction {
-    async fn publish(self, publisher: Publisher) -> Result<Ready> {
+    async fn publish(self, publisher: Publisher, timeout: Duration) -> Result<Ready> {
         let Publisher::Worker { peer, .. } = publisher else {
             bail!("action publication requires an assigned worker");
         };
         let manifest = self.result.context("missing result declaration")?;
-        let lease = self.permit.publish(peer, manifest).await?;
+        let lease = if let Some(link) = self.link {
+            self.permit
+                .publish_link(
+                    peer,
+                    link.discovery.context("missing linker discovery")?,
+                    self.request.resolved_link()?.action_fingerprint()?,
+                    manifest,
+                    timeout,
+                )
+                .await?
+        } else {
+            self.permit.publish(peer, manifest).await?
+        };
         Ok(Ready::Result(Arc::new(lease)))
     }
 }
@@ -329,6 +344,7 @@ impl Backfill {
 }
 
 enum InputSelection {
+    Link(Box<crate::wire::LinkDemand>),
     Complete,
     Waiting,
     Claimed {
@@ -430,7 +446,7 @@ impl Session {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
-            Phase::Pending(action) => action.result.as_ref(),
+            Phase::Pending(action) if action.link.is_none() => action.result.as_ref(),
             Phase::Publishing(manifest) => manifest.as_ref(),
             _ => None,
         }
@@ -1395,6 +1411,12 @@ impl NativeSessions {
             Phase::Pending(pending) => {
                 let action = &mut **pending;
                 action.request.validate_output_contract(&manifest)?;
+                if let Some(link) = &action.link {
+                    ensure!(
+                        link.discovery.is_some() && action.inputs_staged,
+                        "link continuation has not completed"
+                    );
+                }
                 action.early.validate_result(&manifest)?;
                 if let Some(previous) = &action.result {
                     ensure!(
@@ -1904,7 +1926,9 @@ impl NativeSessions {
             match start {
                 CommitStart::Ready(reply) => Ok(reply),
                 CommitStart::Pending { session, pending } => {
-                    let result = pending.publish(publisher).await;
+                    let result = pending
+                        .publish(publisher, sessions.limits.idle_timeout)
+                        .await;
                     tokio::task::spawn_blocking(move || sessions.finish_commit(&session, result))
                         .await?
                 }
@@ -2330,6 +2354,13 @@ impl NativeSessions {
         };
         let action = &**pending;
         if action.inputs_staged {
+            if let Some(link) = &action.link {
+                return Ok(link
+                    .pending_demand()
+                    .map_or(InputSelection::Waiting, |demand| {
+                        InputSelection::Link(Box::new(demand.clone()))
+                    }));
+            }
             return Ok(InputSelection::Complete);
         }
         let now = Instant::now();
@@ -2395,6 +2426,7 @@ impl NativeSessions {
             let selected = self.select_input(ticket, sender)?;
             match selected {
                 InputSelection::Complete => return Ok(InputPoll::Complete),
+                InputSelection::Link(demand) => return Ok(InputPoll::Link(demand)),
                 InputSelection::Waiting => return Ok(InputPoll::Waiting),
                 InputSelection::Claimed {
                     demand,
