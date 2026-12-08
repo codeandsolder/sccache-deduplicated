@@ -1159,6 +1159,50 @@ fn garbage_candidates_are_rechecked_after_resurrection_and_new_reservations() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn refreshed_upload_keeps_old_and_new_content_pinned_until_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let foreign = NativeStore::open(&dir.path().join("foreign"))?;
+    let mut keys = Vec::new();
+    let mut refs = Vec::new();
+    for bytes in [b"old".as_slice(), b"new", b"later"] {
+        refs.push(BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        });
+    }
+    let publish = |name, blob: BlobRef, bytes: &[u8]| -> Result<ActionKey> {
+        Ok(store
+            .publish(
+                &action(name),
+                &result(blob),
+                vec![store.stage_expected(blob, bytes)?],
+                ActionMode::Reuse,
+            )?
+            .action)
+    };
+    keys.push(publish("old", refs[0], b"old")?);
+    let closure = refs.iter().map(|blob| (blob.id, blob.size)).collect();
+    let reservation = store.reserve_blobs(&closure)?;
+    assert_eq!(reservation.missing().len(), 2);
+    assert!(matches!(store.evict(keys[0])?, Eviction::Removed { .. }));
+    keys.push(publish("new", refs[1], b"new")?);
+    let reservation = store.refresh_upload(reservation).await?;
+    assert_eq!(reservation.missing(), &[refs[2]]);
+    assert!(matches!(store.evict(keys[1])?, Eviction::Removed { .. }));
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    keys.push(publish("later", refs[2], b"later")?);
+    let reservation = store.refresh_upload(reservation).await?;
+    assert!(reservation.missing().is_empty());
+    assert!(matches!(store.evict(keys[2])?, Eviction::Removed { .. }));
+    let reservation = store.refresh_upload(reservation).await?;
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    assert!(foreign.refresh_upload(reservation).await.is_err());
+    assert_eq!(store.collect_garbage(8)?.blobs, 3);
+    Ok(())
+}
+
 #[test]
 fn root_eviction_claim_excludes_only_its_target_and_releases_on_abort() -> Result<()> {
     let dir = tempfile::tempdir()?;

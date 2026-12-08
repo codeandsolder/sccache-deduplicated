@@ -1808,6 +1808,39 @@ impl NativeStore {
         Ok(reservation)
     }
 
+    /// Recheck only the missing members of a live upload reservation.
+    /// Previously acquired immutable content remains pinned throughout.
+    ///
+    /// # Errors
+    /// Foreign reservation, inconsistent lengths or storage failure.
+    pub async fn refresh_upload(
+        &self,
+        mut reservation: UploadReservation,
+    ) -> Result<UploadReservation> {
+        ensure!(
+            Arc::ptr_eq(&self.inner, &reservation.inner),
+            "reservation store mismatch"
+        );
+        if reservation.missing.is_empty() {
+            return Ok(reservation);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let candidates = reservation
+                .missing
+                .iter()
+                .map(|blob| (blob.id, blob.size))
+                .collect();
+            let mut newly_resident = store.reserve_blobs(&candidates)?;
+            // The candidates were disjoint from the existing pins. Transfer
+            // their ownership without repinning, sorting or scanning that set.
+            reservation.reserved.append(&mut newly_resident.reserved);
+            reservation.missing = std::mem::take(&mut newly_resident.missing);
+            Ok(reservation)
+        })
+        .await?
+    }
+
     fn reserve_indexed_blobs(
         &self,
         blobs: &BTreeMap<ContentId, u64>,
