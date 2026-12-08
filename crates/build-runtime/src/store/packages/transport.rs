@@ -8,8 +8,8 @@ use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 use super::{PackageArchiveLease, PackageRecord};
 use crate::store::{BLOB_PACKAGES, PACKAGE_ORIGINS, PACKAGES, encoding};
 use crate::{
-    BlobRef, ContentId, NativeStore, PackageCatalog, PackageOrigin, PackageRoute,
-    PackageRouteEstimates, PackageTransferCost,
+    BlobRef, ContentId, NativeStore, PackageCatalog, PackageRoute, PackageRouteEstimates,
+    PackageTransferCost,
     package::{Candidate, MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE},
 };
 
@@ -51,16 +51,9 @@ impl NativeStore {
                     }
                     let record = packages.get(&key.0)?.context("missing indexed package")?;
                     let record: PackageRecord = encoding().deserialize(record.value())?;
-                    let locations: BTreeSet<PackageOrigin> = origins
-                        .get(&key.0)?
-                        .map(|entry| encoding().deserialize(entry.value()))
-                        .transpose()?
-                        .unwrap_or_default();
-                    for origin in &locations {
-                        origin.validate()?;
-                    }
+                    let locations = super::index::load_origins(&origins, key)?;
                     ensure!(
-                        record.archive.is_some() || !locations.is_empty(),
+                        record.has_delivery(&locations),
                         "missing indexed package delivery source"
                     );
                     if record.source.size <= max_archive_bytes {
@@ -151,6 +144,7 @@ impl NativeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PackageOrigin;
     use crate::{
         ArchiveLength, PackageCompression, PackageDecoder, PackageIdentity, PackagePolicy,
     };
@@ -285,6 +279,29 @@ mod tests {
         assert_eq!(offers[0].package.tree, tree);
         assert_eq!(offers[0].package.source, source);
         assert_eq!(offers[0].route, PackageRoute::Origin(location));
+        // A second source for an already covered package must preserve its
+        // origin and one coverage relation through repeated publication.
+        let retained_policy = PackagePolicy {
+            retain_original: true,
+            ..policy
+        };
+        for _ in 0..2 {
+            let retained = store.import_package(
+                source.identity,
+                ArchiveLength::Exact(source.size),
+                retained_policy,
+                &original[..],
+                PackageDecoder::InProcess,
+            )?;
+            assert_eq!(retained.tree().id(), tree);
+            assert_eq!(store.package_origins(&retained)?.len(), 1);
+        }
+        let delivery = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(delivery.len(), 1);
+        let mut delivered = Vec::new();
+        delivery[0].open_file()?.read_to_end(&mut delivered)?;
+        assert_eq!(delivered, original);
+        drop(delivery);
         assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
         drop(package);
         assert!(matches!(
