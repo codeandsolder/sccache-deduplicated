@@ -58,8 +58,9 @@ fn finish(path: &Path, durability: Durability) -> Result<()> {
     Ok(())
 }
 
-/// Replace a destination with a complete file. Readers see either the old
-/// inode or the complete replacement. A failed writer leaves the old name
+/// Replace a destination with a complete file.
+///
+/// Readers see either the old inode or the complete replacement. A failed writer leaves the old name
 /// untouched. A directory-sync failure occurs after visibility changed.
 ///
 /// # Errors
