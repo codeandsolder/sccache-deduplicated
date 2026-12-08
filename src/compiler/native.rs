@@ -3676,7 +3676,7 @@ mod tests {
         ensure!(oracle.status.success(), "reference link failed");
         compare_fixture_outputs(&left, &left_result, &process::Command::new(&compiler))?;
 
-        // Absolute object spelling and side outputs remain literal.
+        // A literal external absolute operand is still independently planned.
         for base in [&first, &second] {
             let absolute_args = [
                 base.join("lib/main.o").into_os_string(),
@@ -3689,14 +3689,40 @@ mod tests {
                 physical.spec.command.cwd.as_bytes(),
                 base.join("build").as_os_str().as_bytes()
             );
-            let map_args =
-                ["../lib/main.o", "-Wl,-Map,program.map", "-o", "program"].map(OsString::from);
-            let physical = plan(base, &map_args)?;
-            assert_eq!(
-                physical.spec.command.cwd.as_bytes(),
-                base.join("build").as_os_str().as_bytes()
-            );
         }
+        verify_relative_link_map(&plan, [&first, &second], &store, &root)
+    }
+
+    fn verify_relative_link_map(
+        plan: &impl Fn(&Path, &[OsString]) -> Result<CompilerPlan>,
+        roots: [&Path; 2],
+        store: &NativeStore,
+        scratch: &Path,
+    ) -> Result<()> {
+        let args = ["../lib/main.o", "-Wl,-Map,program.map", "-o", "program"].map(OsString::from);
+        let left = plan(roots[0], &args)?;
+        let right = plan(roots[1], &args)?;
+        assert_eq!(
+            left.spec.action_request()?.action_fingerprint()?,
+            right.spec.action_request()?.action_fingerprint()?,
+            "equivalent link maps must reuse the result across build roots"
+        );
+        let first = execute_fixture_plan(&left, store, scratch)?;
+        let second = execute_fixture_plan(&right, store, scratch)?;
+        let manifest = first.successful_result().context("first link failed")?;
+        assert_eq!(Some(manifest), second.successful_result());
+        let (name, _) = left
+            .destinations
+            .iter()
+            .find(|(_, path)| path.ends_with("program.map"))
+            .context("missing declared link map")?;
+        let Artifact::File { blob, .. } = manifest.outputs.get(name).context("missing link map")?
+        else {
+            anyhow::bail!("link map is not a file");
+        };
+        let mut report = String::new();
+        first.open_blob(blob.id)?.read_to_string(&mut report)?;
+        assert!(report.contains("../lib/main.o"), "{report}");
         Ok(())
     }
 

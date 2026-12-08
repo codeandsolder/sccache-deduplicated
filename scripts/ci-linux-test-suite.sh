@@ -41,6 +41,8 @@ case "$tier" in
       compiler::discovery::tests::trace_observes_metadata_only_files_and_actual_caller_environment
       compiler::dynamic_dependencies::tests::loader_uses_embedded_interpreter_and_relative_needed_path
       compiler::native::link_inputs::driver::tests::clang_driver_plans_worker_generated_objects
+      compiler::native::tests::native_relative_link_namespace_is_relocatable
+      execution::tests::live_linker_preserves_codegen_and_post_link_processing
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
       compiler::native::link_inputs::compile::tests::universal_driver_discovers_both_architecture_headers
