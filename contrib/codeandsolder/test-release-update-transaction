@@ -57,6 +57,11 @@ case "$1" in
     --version) echo fixture ;;
     --capabilities) printf 'peer\nscheduler-config-v3\nworker-config-v2\ndashboard-embedded-v1\nnode-config-v1\nnode-compiler-cgroup-v2\nnode-ready-notify-v1\nnode-storage-plan-v1\nnode-reclaim-worker-mounts-v1\npeer-log-filter-v1\ndirect-metrics\n' ;;
     --show-stats)
+        if [[ -n "${TEST_DELAY_CLIENT_STATS:-}" && -f "$TEST_DELAY_CLIENT_STATS" ]]; then
+            rm "$TEST_DELAY_CLIENT_STATS"
+            echo "Connection refused (fixture)" >&2
+            exit 1
+        fi
         if [[ -n "${TEST_EXPECT_CLIENT_PORT:-}" ]]; then
             [[ ${SCCACHE_SERVER_PORT:-} == "$TEST_EXPECT_CLIENT_PORT" && ! -v SCCACHE_SERVER_UDS && ${SCCACHE_START_SERVER:-} == 0 ]]
         fi
@@ -423,7 +428,9 @@ chmod +x "$root/build-attempt"
 build_pid=$!
 for _ in {1..100}; do [[ -e "$root/build-running" ]] && break; sleep .02; done
 [[ -e "$root/build-running" ]]
-run_update > "$root/success.log" 2>&1
+touch "$root/delayed-client"
+TEST_DELAY_CLIENT_STATS="$root/delayed-client" run_update > "$root/success.log" 2>&1
+[[ ! -e "$root/delayed-client" ]]
 wait "$build_pid"
 [[ $(wc -l < "$root/build-attempts") == 2 && $(<"$root/build-resumed") == 'resumed bytes' ]]
 echo 'Active build interrupted by actual updater and automatically resumed'

@@ -103,12 +103,13 @@ echo 'Same-protocol plan succeeds without consulting scheduler activity or local
     manifest=$(sha256sum SHA256SUMS | cut -d' ' -f1)
     jq -n --arg source "$new_sha" --arg previous "$old_sha" --arg manifest "$manifest" \
         '{schema:1,source_sha:$source,previous_source_sha:$previous,manifest_sha256:$manifest,approved_at:"2026-01-01T00:00:00Z"}' > offline-approval.json
+    mkdir -p "$root/offline-etc"
     offline_check() {
         if (( EUID == 0 )); then
             "$updater" --check-offline "$tag"
         else
             bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
-                --ro-bind / / --bind "$root" "$root" --tmpfs /etc/sccache --proc /proc --dev /dev \
+                --ro-bind / / --bind "$root" "$root" --ro-bind "$root/offline-etc" /etc --proc /proc --dev /dev \
                 "$updater" --check-offline "$tag"
         fi
     }
