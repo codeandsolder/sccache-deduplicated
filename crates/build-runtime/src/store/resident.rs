@@ -12,7 +12,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
     NativeStore, UploadReservation,
-    space::UsageRoot,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
 use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};

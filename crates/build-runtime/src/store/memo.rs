@@ -104,7 +104,7 @@ mod tests {
         drop(active);
         assert_eq!(
             *memo
-                .slot(1)?
+                .weak_slot(1)?
                 .lock()
                 .expect("value slot")
                 .upgrade()

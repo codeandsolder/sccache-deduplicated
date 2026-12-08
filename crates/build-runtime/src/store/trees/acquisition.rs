@@ -40,6 +40,7 @@ impl TreeSlot {
         }
         let flight = Arc::new(Flight::new());
         *slot = Arc::downgrade(&flight);
+        drop(slot);
         Ok(flight)
     }
 
@@ -57,6 +58,7 @@ impl TreeSlot {
         if let Some(lease) = &lease {
             *slot = Arc::downgrade(lease);
         }
+        drop(slot);
         Ok(lease)
     }
 
@@ -79,6 +81,7 @@ impl TreeSlot {
         }
         let lease = Arc::new(lease);
         *slot = Arc::downgrade(&lease);
+        drop(slot);
         Ok(lease)
     }
 }
