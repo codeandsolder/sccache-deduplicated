@@ -616,7 +616,7 @@ fn phase_rank(job: &Job) -> (bool, Option<NativeJobPhase>) {
     (phase.is_none(), phase)
 }
 
-fn job_phase(job: &Job) -> &str {
+const fn job_phase(job: &Job) -> &str {
     match job.native_phase {
         Some(phase) => phase_label(phase),
         None => job.state.as_str(),
