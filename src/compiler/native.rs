@@ -2706,7 +2706,7 @@ pub(super) async fn compile(
 ) -> Result<(CompileResult, process::Output)> {
     let client = &invocation.client;
     let start = Instant::now();
-    let physical_replay = compilation.native_physical_replay();
+    let physical_replay = compilation.native_exact_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
@@ -2766,10 +2766,12 @@ pub(super) async fn compile(
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
-        if let Some(replay) = physical_replay
+        if let Some((replay, original_key)) = physical_replay
             && requires_physical_replay(&result)
         {
-            let key = if relocate_split_dwarf {
+            let key = if let Some(original_key) = original_key {
+                original_key
+            } else if relocate_split_dwarf {
                 split_dwarf_replay_key(key, &cwd, replay.as_ref())
             } else {
                 key

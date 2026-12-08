@@ -887,6 +887,28 @@ fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool 
 // A genuine GNU linemarker is a directive, not a textual occurrence of
 // a filename. In particular a C++ raw string may contain a complete line
 // which looks exactly like one.
+/// A preprocessed source containing only genuine line markers and whitespace
+/// has no declaration, expression, pragma or assembly for the frontend to
+/// lower. In particular, do not treat arbitrary preprocessor directives as
+/// empty input.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn tokenless_translation_unit(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == b'\n').all(|line| {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return true;
+        }
+        linemarker_filename(line).is_some_and(|(_, end)| {
+            let suffix = &line[end + 1..];
+            suffix.is_empty()
+                || (suffix.first().is_some_and(u8::is_ascii_whitespace)
+                    && suffix
+                        .split(u8::is_ascii_whitespace)
+                        .filter(|flag| !flag.is_empty())
+                        .all(|flag| matches!(flag, b"1" | b"2" | b"3" | b"4")))
+        })
+    })
+}
+
 /// Remove source locations only when the complete assembler input consists of
 /// line markers and non-emitting section switches. Retain the section
 /// declarations themselves: an empty section still changes the ELF object.

@@ -7861,6 +7861,62 @@ fn native_elf_output_destination_reuses_result() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        let first = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wall",
+                "-Wno-unused-command-line-argument",
+                "-fno-strict-overflow",
+                "-fstack-protector-strong",
+                "-fno-builtin-wcslen",
+                "-fmacro-prefix-map=/first=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "first.o",
+            ],
+            None,
+        )?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(cwd.join("first.o"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(
+            cc,
+            &[
+                "-Werror",
+                "-Wextra",
+                "-Wno-unused-command-line-argument",
+                "-fno-stack-protector",
+                "-fstrict-overflow",
+                "-fmacro-prefix-map=/second=/logical",
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "second.o",
+            ],
+            None,
+        )?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        assert_eq!(artifact, fs::read(cwd.join("second.o"))?);
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        Ok(())
+    })
+}
+
 fn verify_linker_literal_runtime_path(
     fixture: &DirectCompilerFixture<'_>,
     cc: &Path,

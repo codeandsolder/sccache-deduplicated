@@ -550,10 +550,11 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Replan a projected source action in the caller's original namespace
-    /// when its diagnostics cannot be delivered from the canonical action.
+    /// Replan a canonical action with the original execution contract when
+    /// its result cannot be delivered. A semantic replay can supply the
+    /// original key; coordinate-only replays retain the normal key policy.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
         None
     }
 
