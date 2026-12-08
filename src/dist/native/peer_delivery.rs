@@ -1418,6 +1418,7 @@ mod tests {
                 Ok(Some(Arc::clone(&service)))
             })),
             None,
+            None,
         );
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
