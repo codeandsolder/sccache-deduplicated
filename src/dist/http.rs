@@ -2308,7 +2308,7 @@ mod server {
             let local_content = {
                 let worker = Arc::downgrade(&handler);
                 let authorizer = Arc::clone(&job_authorizer);
-                let run_authorizer = Arc::clone(&authorizer);
+                let job_authorizer = Arc::clone(&authorizer);
                 let revocations = Arc::clone(&revocations);
                 let worker_identity = Arc::clone(&peer);
                 let admit = Arc::new(move |client| {
@@ -2321,7 +2321,17 @@ mod server {
                 });
                 let ingress = Arc::clone(&admit);
                 let package = Arc::clone(&admit);
-                let run = Arc::clone(&admit);
+                let admit_job = Arc::new({
+                    let admit = Arc::clone(&admit);
+                    move |client, allocation: &crate::build_runtime::wire::WorkerAllocation| {
+                        let worker = admit(client)?
+                            .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                        let job = JobId(allocation.job);
+                        job_authorizer.verify_token(job, &allocation.auth)?;
+                        Ok::<_, anyhow::Error>((worker, job))
+                    }
+                });
+                let run = Arc::clone(&admit_job);
                 crate::dist::native::LocalContent::new(
                     credentials.id()?,
                     move |blob, recipient, token| {
@@ -2344,11 +2354,12 @@ mod server {
                         Ok(package(client)?.and_then(|worker| worker.package_service()))
                     })),
                     Some(Box::new(move |client, allocation, operation| {
-                        let worker = run(client)?
-                            .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
-                        let job = JobId(allocation.job);
-                        run_authorizer.verify_token(job, &allocation.auth)?;
+                        let (worker, job) = run(client, allocation)?;
                         worker.handle_run_native_job(job, operation)
+                    })),
+                    Some(Box::new(move |client, allocation| {
+                        let (worker, job) = admit_job(client, allocation)?;
+                        worker.watch_native_job(job)
                     })),
                 )
             };

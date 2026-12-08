@@ -5,8 +5,8 @@ use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, NativeLeaseRejected, PeerId, TreeIngress,
         wire::{
-            BlobRecipient, BlobSource, NativeRunRequest, NativeRunResult, RoutedTreeOffer,
-            WorkerAllocation,
+            BlobRecipient, BlobSource, NativeJobPhase, NativeRunRequest, NativeRunResult,
+            RoutedTreeOffer, WorkerAllocation,
         },
     },
     dist::{WorkerBlobSource, http::PackageService},
@@ -21,11 +21,16 @@ type OpenPackage = dyn Fn(PeerId) -> Result<Option<Arc<PackageService>>> + Send 
 type RunJob =
     dyn Fn(PeerId, &WorkerAllocation, NativeRunRequest) -> Result<NativeRunResult> + Send + Sync;
 
+type WatchJob = dyn Fn(PeerId, &WorkerAllocation) -> Result<Option<tokio::sync::watch::Receiver<NativeJobPhase>>>
+    + Send
+    + Sync;
+
 struct Services {
     open: Box<OpenContent>,
     ingress: Option<Box<OpenIngress>>,
     package: Option<Box<OpenPackage>>,
     run: Option<Box<RunJob>>,
+    watch: Option<Box<WatchJob>>,
 }
 
 #[derive(Clone)]
@@ -44,6 +49,7 @@ impl LocalContent {
         ingress: Option<Box<OpenIngress>>,
         package: Option<Box<OpenPackage>>,
         run: Option<Box<RunJob>>,
+        watch: Option<Box<WatchJob>>,
     ) -> Self {
         Self {
             peer,
@@ -52,6 +58,7 @@ impl LocalContent {
                 ingress,
                 package,
                 run,
+                watch,
             }))),
         }
     }
@@ -125,6 +132,28 @@ impl LocalContent {
             .and_then(|services| services.run.as_ref())
             .ok_or(NativeLeaseRejected::Expired)?;
         let result = run(sender, allocation, operation);
+        drop(services);
+        result
+    }
+
+    pub(super) fn watch(
+        &self,
+        sender: PeerId,
+        allocation: &WorkerAllocation,
+    ) -> Result<Option<tokio::sync::watch::Receiver<NativeJobPhase>>> {
+        anyhow::ensure!(
+            self.owns_peer(allocation.peer),
+            NativeLeaseRejected::Unauthorized
+        );
+        let services = self
+            .open
+            .read()
+            .map_err(|_| anyhow::anyhow!("local worker content admission poisoned"))?;
+        let watch = services
+            .as_ref()
+            .and_then(|services| services.watch.as_ref())
+            .ok_or(NativeLeaseRejected::Expired)?;
+        let result = watch(sender, allocation);
         drop(services);
         result
     }
