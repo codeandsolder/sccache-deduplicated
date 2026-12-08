@@ -276,7 +276,6 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<(Option<R>, Vec<PackageWorker>)> {
-        use futures::StreamExt;
         // A verified local hit does not need scheduler roster discovery or
         // earlier remote probes. A cold import still uses the cluster roster
         // and rendezvous order, not an unconditional local preference.
@@ -303,17 +302,32 @@ impl NativeCacheClient {
         // Remote probes are independent; an unreachable owner cannot delay
         // every other lookup by a full request timeout. Keep a bounded fanout
         // and cancel outstanding queries as soon as a verified hit returns.
-        let mut pending =
-            futures::stream::iter(workers.iter().filter(|(peer, _)| Some(*peer) != local))
-                .map(|worker| async move {
+        let mut remaining = workers
+            .iter()
+            .filter(|(peer, _)| Some(*peer) != local)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut pending = tokio::task::JoinSet::new();
+        loop {
+            while pending.len() < 4 {
+                let Some(worker) = remaining.next() else {
+                    break;
+                };
+                let client = self.clone();
+                pending.spawn(async move {
                     (
                         worker.0,
-                        self.package_control::<_, Option<R>>(worker, R::LOOKUP, &identity)
+                        client
+                            .package_control::<_, Option<R>>(&worker, R::LOOKUP, &identity)
                             .await,
                     )
-                })
-                .buffer_unordered(4);
-        while let Some((peer, result)) = pending.next().await {
+                });
+            }
+            let Some(result) = pending.join_next().await else {
+                break;
+            };
+            let (peer, result) = result?;
             match result {
                 Ok(Some(value)) => return Ok((Some(value), Vec::new())),
                 Ok(None) => {
@@ -325,7 +339,6 @@ impl NativeCacheClient {
                 }
             }
         }
-        drop(pending);
         let available: Vec<_> = workers
             .into_iter()
             .filter(|(peer, _)| available.contains(peer))
