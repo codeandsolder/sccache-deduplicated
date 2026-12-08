@@ -2,27 +2,14 @@
 //! result reuse. Tree identity is independent of where its bytes are held.
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::build_runtime::{BlobRef, ContentId, OpenedBlob, PreparedTree, TreeId};
+use crate::build_runtime::{BlobRef, OpenedBlob, PreparedTree, TreeId};
 use anyhow::{Context, Result, ensure};
 
 #[derive(Default)]
 pub(super) struct InputSources {
-    // Stable indices keep the common one-owner content record compact.
-    trees: Vec<Vec<PreparedTree>>,
-    by_id: BTreeMap<TreeId, usize>,
-    blobs: BTreeMap<ContentId, BlobSources>,
-}
-
-struct BlobSources {
-    size: u64,
-    first: usize,
-    others: Vec<usize>,
-}
-
-impl BlobSources {
-    fn owners(&self) -> impl Iterator<Item = usize> + '_ {
-        std::iter::once(self.first).chain(self.others.iter().copied())
-    }
+    // Each prepared tree already owns its verified content index. Admission
+    // only registers roots; look up the requested digest when needed.
+    trees: BTreeMap<TreeId, Vec<PreparedTree>>,
 }
 
 impl InputSources {
@@ -32,80 +19,47 @@ impl InputSources {
             sources.insert(tree.clone())?;
         }
         ensure!(
-            sources.by_id.keys().copied().eq(expected.iter().copied()),
+            sources.trees.keys().copied().eq(expected.iter().copied()),
             "prepared native inputs differ from the action declaration"
         );
         Ok(sources)
     }
 
     pub(super) fn insert(&mut self, tree: PreparedTree) -> Result<()> {
-        if let Some(&index) = self.by_id.get(&tree.id()) {
-            let variants = &mut self.trees[index];
+        let variants = self.trees.entry(tree.id()).or_default();
+        if let Some(first) = variants.first() {
             ensure!(
-                variants[0].manifest() == tree.manifest(),
+                first.manifest() == tree.manifest(),
                 "conflicting prepared tree identity"
             );
-            variants.push(tree);
-            return Ok(());
         }
-        let blobs = tree.manifest().blobs()?;
-        for (id, &size) in &blobs {
-            ensure!(
-                self.blobs
-                    .get(id)
-                    .is_none_or(|sources| sources.size == size),
-                "conflicting declared blob lengths"
-            );
-        }
-        let index = self.trees.len();
-        self.by_id.insert(tree.id(), index);
-        self.trees.push(vec![tree]);
-        for (id, size) in blobs {
-            match self.blobs.entry(id) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(BlobSources {
-                        size,
-                        first: index,
-                        others: Vec::new(),
-                    });
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().others.push(index);
-                }
-            }
-        }
+        variants.push(tree);
         Ok(())
     }
 
     pub(super) fn tree(&self, id: TreeId) -> Result<&PreparedTree> {
-        let index = self
-            .by_id
+        self.trees
             .get(&id)
-            .context("scheduler requested undeclared input tree")?;
-        self.trees[*index]
-            .first()
-            .context("missing prepared tree source")
+            .and_then(|variants| variants.first())
+            .context("scheduler requested undeclared input tree")
     }
 
     fn candidates(
         &self,
         blob: BlobRef,
-        preferred: Option<usize>,
+        preferred: Option<TreeId>,
     ) -> impl Iterator<Item = &PreparedTree> {
-        let sources = self
-            .blobs
-            .get(&blob.id)
-            .filter(|sources| sources.size == blob.size);
-        sources
+        preferred
+            .and_then(|id| self.trees.get(&id))
             .into_iter()
-            .flat_map(move |sources| {
-                preferred.into_iter().chain(
-                    sources
-                        .owners()
-                        .filter(move |index| Some(*index) != preferred),
-                )
-            })
-            .flat_map(|index| &self.trees[index])
+            .chain(
+                self.trees
+                    .iter()
+                    .filter(move |(id, _)| Some(**id) != preferred)
+                    .map(|(_, variants)| variants),
+            )
+            .flatten()
+            .filter(move |tree| tree.contains_blob(blob))
     }
 
     pub(super) fn local(&self, blob: BlobRef) -> impl Iterator<Item = OpenedBlob> + '_ {
@@ -114,25 +68,18 @@ impl InputSources {
     }
 
     pub(super) fn open(&self, tree: TreeId, blob: BlobRef) -> Result<Option<OpenedBlob>> {
-        let &index = self
-            .by_id
-            .get(&tree)
-            .context("scheduler requested undeclared input tree")?;
         ensure!(
-            self.blobs
-                .get(&blob.id)
-                .is_some_and(|sources| sources.size == blob.size
-                    && sources.owners().any(|owner| owner == index)),
+            self.tree(tree)?.contains_blob(blob),
             "undeclared native input blob"
         );
         // Prefer the requested tree, but don't fetch remote bytes when an
         // independently declared input already has the exact local content.
-        for candidate in self.candidates(blob, Some(index)) {
+        for candidate in self.candidates(blob, Some(tree)) {
             if let Ok(reader) = candidate.open_local_source(blob.id) {
                 return Ok(Some(reader));
             }
         }
-        for candidate in self.candidates(blob, Some(index)) {
+        for candidate in self.candidates(blob, Some(tree)) {
             match candidate.open_reference_source(blob.id) {
                 Ok(Some(reader)) => return Ok(Some(reader)),
                 Ok(None) => (),
@@ -147,7 +94,7 @@ impl InputSources {
 mod tests {
     use super::*;
     use crate::build_runtime::{
-        MappedMetadata, MappedTree, ReferenceBlobProvider, TreeMetadata, TreePath,
+        ContentId, MappedMetadata, MappedTree, ReferenceBlobProvider, TreeMetadata, TreePath,
     };
     use std::{
         io::Read,

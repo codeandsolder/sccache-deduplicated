@@ -314,8 +314,7 @@ impl MappedTree {
         check()?;
         self.add_parents()?;
         let mut entries = BTreeMap::new();
-        let mut sources = BTreeMap::new();
-        let mut references = BTreeMap::new();
+        let mut sources = ContentSources::default();
         let mut cached_files = Vec::new();
         for (path, source) in self.entries {
             check()?;
@@ -327,18 +326,7 @@ impl MappedTree {
                         id: ContentId::of(&data),
                         size: u64::try_from(data.len())?,
                     };
-                    // Generated immutable bytes supersede file locators: they
-                    // are always available and cannot change after preparation.
-                    match sources.entry(blob.id) {
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(PreparedSource::Bytes(data.into()));
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut entry) => {
-                            if matches!(entry.get(), PreparedSource::File { .. }) {
-                                entry.insert(PreparedSource::Bytes(data.into()));
-                            }
-                        }
-                    }
+                    sources.add_bytes(blob, data.into())?;
                     TreeEntry::File { blob, metadata }
                 }
                 Source::Reference {
@@ -346,7 +334,7 @@ impl MappedTree {
                     metadata,
                     provider,
                 } => {
-                    add_reference(&mut references, blob, provider)?;
+                    sources.add_reference(blob, provider)?;
                     TreeEntry::File { blob, metadata }
                 }
                 Source::File {
@@ -366,15 +354,7 @@ impl MappedTree {
                         }
                         continue;
                     }
-                    prepare_file(
-                        source,
-                        policy,
-                        resolver,
-                        observed,
-                        &mut sources,
-                        &mut references,
-                        check,
-                    )?
+                    prepare_file(source, policy, resolver, observed, &mut sources, check)?
                 }
             };
             entries.insert(path, entry);
@@ -393,11 +373,11 @@ impl MappedTree {
             root: self.directories,
             entries,
         };
-        let id = manifest.id()?;
+        let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(PreparedTree {
             id,
             manifest: Arc::new(manifest),
-            content: PreparedContent::new(sources, references),
+            content: sources.finish(&blobs)?,
         })
     }
 }
@@ -409,7 +389,7 @@ fn prepare_cached_files(
     observed: Option<&InvocationDigests>,
     pending: &mut Vec<CachedFile>,
     entries: &mut BTreeMap<TreePath, TreeEntry>,
-    sources: &mut BTreeMap<ContentId, PreparedSource>,
+    sources: &mut ContentSources,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
@@ -419,31 +399,21 @@ fn prepare_cached_files(
         .map(|(destination, path, policy)| {
             let (file, stat) = open_source(&path)?;
             let mature = crate::source::version_is_mature(&stat);
-            Ok((
-                destination,
-                policy,
-                PreparedFile {
-                    path,
-                    root: None,
-                    stat,
-                    mature,
-                },
-                file,
-            ))
+            Ok((destination, policy, path, stat, mature, file))
         })
         .collect::<Result<Vec<_>>>()?;
     let inputs = opened
         .iter()
-        .map(|(_, _, source, file)| DigestInput {
-            path: &source.path,
+        .map(|(_, _, path, stat, _, file)| DigestInput {
+            path,
             file,
-            version: &source.stat,
+            version: stat,
         })
         .collect::<Vec<_>>();
     let blobs = cache.digest_installed(&inputs, observed)?;
-    for ((destination, policy, source, _), blob) in opened.into_iter().zip(blobs) {
-        let metadata = mapped_file_metadata(&source.stat, policy)?;
-        add_file_source(sources, blob, source);
+    for ((destination, policy, path, stat, mature, _), blob) in opened.into_iter().zip(blobs) {
+        let metadata = mapped_file_metadata(&stat, policy)?;
+        sources.add_file(blob, PreparedFile::path(path, None, stat, mature))?;
         entries.insert(destination, TreeEntry::File { blob, metadata });
     }
     Ok(())
@@ -454,8 +424,7 @@ fn prepare_file(
     policy: MappedMetadata,
     resolver: Option<&ReferenceResolver<'_>>,
     observed: Option<&InvocationDigests>,
-    sources: &mut BTreeMap<ContentId, PreparedSource>,
-    references: &mut References,
+    sources: &mut ContentSources,
     check: &mut crate::Checkpoint<'_>,
 ) -> Result<TreeEntry> {
     let input = if resolver.is_some() {
@@ -470,7 +439,7 @@ fn prepare_file(
     let blob = if let Some((blob, provider)) = &reference {
         ensure!(blob.size == input.size()?, "referenced file length changed");
         input.verify()?;
-        add_reference(references, *blob, provider.clone())?;
+        sources.add_reference(*blob, provider.clone())?;
         *blob
     } else if let Some(memo) = observed {
         memo.digest_input(&input)?
@@ -490,60 +459,9 @@ fn prepare_file(
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
-        add_file_source(
-            sources,
-            blob,
-            PreparedFile {
-                path,
-                root: None,
-                stat,
-                mature,
-            },
-        );
+        sources.add_file(blob, PreparedFile::path(path, None, stat, mature))?;
     }
     Ok(TreeEntry::File { blob, metadata })
-}
-
-fn add_file_source(
-    sources: &mut BTreeMap<ContentId, PreparedSource>,
-    blob: BlobRef,
-    file: PreparedFile,
-) {
-    match sources.entry(blob.id) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(PreparedSource::File {
-                primary: file,
-                alternatives: Vec::new(),
-            });
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            if let PreparedSource::File {
-                primary,
-                alternatives,
-            } = entry.get_mut()
-                && !primary.same_location(&file)
-            {
-                alternatives.push(file);
-            }
-        }
-    }
-}
-
-type References = BTreeMap<ContentId, (u64, Vec<ReferenceBlobProvider>)>;
-
-fn add_reference(
-    references: &mut References,
-    blob: BlobRef,
-    provider: ReferenceBlobProvider,
-) -> Result<()> {
-    let (size, providers) = references
-        .entry(blob.id)
-        .or_insert_with(|| (blob.size, Vec::new()));
-    ensure!(*size == blob.size, "conflicting reference content lengths");
-    if !providers.contains(&provider) {
-        providers.push(provider);
-    }
-    Ok(())
 }
 
 fn mapped_file_metadata(stat: &Stat, policy: MappedMetadata) -> Result<TreeMetadata> {
@@ -662,38 +580,85 @@ fn hash_source(file: &File, stat: &Stat, reader: impl Read) -> Result<BlobRef> {
 }
 
 #[derive(Clone)]
+enum FileLocator {
+    Path {
+        path: PathBuf,
+        root: Option<Arc<File>>,
+    },
+    Pinned(Arc<File>),
+}
+
+#[derive(Clone)]
 struct PreparedFile {
-    path: PathBuf,
-    // One shared root descriptor, not one held descriptor per file.
-    root: Option<Arc<File>>,
+    locator: FileLocator,
     stat: Stat,
     mature: bool,
 }
 
 impl PreparedFile {
+    fn path(path: PathBuf, root: Option<Arc<File>>, stat: Stat, mature: bool) -> Self {
+        Self {
+            locator: FileLocator::Path { path, root },
+            stat,
+            mature,
+        }
+    }
+
+    fn pinned(input: PinnedInput) -> Self {
+        Self {
+            locator: FileLocator::Pinned(Arc::new(input.file)),
+            stat: input.version,
+            mature: input.mature,
+        }
+    }
+
+    fn installation_path(&self) -> Option<&Path> {
+        match &self.locator {
+            FileLocator::Path { path, root: None } if self.mature => Some(path),
+            _ => None,
+        }
+    }
+
     fn same_location(&self, other: &Self) -> bool {
-        self.path == other.path
-            && match (&self.root, &other.root) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
+        if !crate::source::same_version(&self.stat, &other.stat) {
+            return false;
+        }
+        match (&self.locator, &other.locator) {
+            (FileLocator::Pinned(a), FileLocator::Pinned(b)) => Arc::ptr_eq(a, b),
+            (FileLocator::Path { path: a, root: ar }, FileLocator::Path { path: b, root: br }) => {
+                a == b
+                    && match (ar, br) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    }
             }
+            _ => false,
+        }
     }
 
     fn open(&self) -> Result<File> {
-        if let Some(root) = &self.root {
-            let pinned = File::from(openat2(
-                root.as_ref(),
-                &self.path,
-                OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-            )?);
-            return crate::source::open_pinned_data(&pinned, &self.stat);
+        match &self.locator {
+            FileLocator::Pinned(file) => crate::source::open_pinned_data(file, &self.stat),
+            FileLocator::Path {
+                path,
+                root: Some(root),
+            } => {
+                let pinned = File::from(openat2(
+                    root.as_ref(),
+                    path,
+                    OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                )?);
+                crate::source::open_pinned_data(&pinned, &self.stat)
+            }
+            FileLocator::Path { path, root: None } => {
+                let (file, current) = open_source(path)?;
+                unchanged(&self.stat, &current)?;
+                Ok(file)
+            }
         }
-        let (file, current) = open_source(&self.path)?;
-        unchanged(&self.stat, &current)?;
-        Ok(file)
     }
 }
 
@@ -713,11 +678,22 @@ fn open_prepared_file(primary: &PreparedFile, alternatives: &[PreparedFile]) -> 
 
 #[derive(Clone)]
 enum PreparedSource {
-    File {
-        primary: PreparedFile,
-        alternatives: Vec<PreparedFile>,
-    },
+    File(Arc<PreparedFiles>),
     Bytes(Arc<[u8]>),
+}
+
+// Keep the digest index compact even when most blobs have only a retained
+// provider. Projections share the immutable locators instead of cloning paths.
+#[derive(Clone)]
+struct PreparedFiles {
+    primary: PreparedFile,
+    alternatives: Vec<PreparedFile>,
+}
+
+impl PreparedFiles {
+    fn open(&self) -> Result<File> {
+        open_prepared_file(&self.primary, &self.alternatives)
+    }
 }
 
 /// An opened source for verified blob transfer. File-backed sources retain
@@ -769,10 +745,78 @@ pub struct PreparedTree {
 }
 
 #[derive(Clone)]
-struct PreparedContent {
-    sources: Arc<BTreeMap<ContentId, PreparedSource>>,
-    references: Arc<References>,
+struct PreparedBlob {
+    size: u64,
+    local: Option<PreparedSource>,
+    references: Vec<ReferenceBlobProvider>,
 }
+
+#[derive(Default)]
+struct ContentSources(BTreeMap<ContentId, PreparedBlob>);
+
+impl ContentSources {
+    fn entry(&mut self, blob: BlobRef) -> Result<&mut PreparedBlob> {
+        let source = self.0.entry(blob.id).or_insert_with(|| PreparedBlob {
+            size: blob.size,
+            local: None,
+            references: Vec::new(),
+        });
+        ensure!(
+            source.size == blob.size,
+            "conflicting prepared content lengths"
+        );
+        Ok(source)
+    }
+
+    fn add_file(&mut self, blob: BlobRef, file: PreparedFile) -> Result<()> {
+        let source = self.entry(blob)?;
+        match &mut source.local {
+            None => {
+                source.local = Some(PreparedSource::File(Arc::new(PreparedFiles {
+                    primary: file,
+                    alternatives: Vec::new(),
+                })))
+            }
+            Some(PreparedSource::File(files)) => {
+                if !files.primary.same_location(&file) {
+                    Arc::make_mut(files).alternatives.push(file);
+                }
+            }
+            Some(PreparedSource::Bytes(_)) => {}
+        }
+        Ok(())
+    }
+
+    fn add_bytes(&mut self, blob: BlobRef, bytes: Arc<[u8]>) -> Result<()> {
+        let source = self.entry(blob)?;
+        if !matches!(source.local, Some(PreparedSource::Bytes(_))) {
+            source.local = Some(PreparedSource::Bytes(bytes));
+        }
+        Ok(())
+    }
+
+    fn add_reference(&mut self, blob: BlobRef, provider: ReferenceBlobProvider) -> Result<()> {
+        let references = &mut self.entry(blob)?.references;
+        if !references.contains(&provider) {
+            references.push(provider);
+        }
+        Ok(())
+    }
+
+    fn finish(self, blobs: &BTreeMap<ContentId, u64>) -> Result<PreparedContent> {
+        ensure!(
+            self.0
+                .iter()
+                .map(|(id, source)| (id, &source.size))
+                .eq(blobs.iter()),
+            "prepared sources differ from the declared content closure"
+        );
+        Ok(PreparedContent(Arc::new(self.0)))
+    }
+}
+
+#[derive(Clone)]
+struct PreparedContent(Arc<BTreeMap<ContentId, PreparedBlob>>);
 
 impl PreparedTree {
     /// Capture the exact topology and metadata of a quiescent directory.
@@ -791,8 +835,10 @@ impl PreparedTree {
         check: &mut crate::Checkpoint<'_>,
         resolve: impl FnMut(&PinnedInput, &TreePath) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
     ) -> Result<Self> {
-        let (manifest, content) = PreparedContent::capture_directory(directory, check, resolve)?;
-        let id = manifest.id()?;
+        let mut sources = ContentSources::default();
+        let manifest = sources.capture_directory(directory, check, resolve)?;
+        let (id, blobs) = manifest.identity_and_blobs()?;
+        let content = sources.finish(&blobs)?;
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
@@ -832,14 +878,25 @@ impl PreparedTree {
         provider: &ReferenceBlobProvider,
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
-        let references = blobs
-            .into_iter()
-            .map(|(id, size)| (id, (size, vec![provider.clone()])))
-            .collect();
+        let sources = ContentSources(
+            blobs
+                .iter()
+                .map(|(&id, &size)| {
+                    (
+                        id,
+                        PreparedBlob {
+                            size,
+                            local: None,
+                            references: vec![provider.clone()],
+                        },
+                    )
+                })
+                .collect(),
+        );
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
-            content: PreparedContent::new(BTreeMap::new(), references),
+            content: sources.finish(&blobs)?,
         })
     }
 
@@ -924,32 +981,33 @@ impl PreparedTree {
         additional: impl IntoIterator<Item = (BlobRef, ReferenceBlobProvider)>,
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
-        let sources = self
-            .content
-            .sources
-            .iter()
-            .filter(|(id, _)| blobs.contains_key(id))
-            .map(|(id, source)| (*id, source.clone()))
-            .collect();
-        let mut references = self
-            .content
-            .references
-            .iter()
-            .filter(|(id, _)| blobs.contains_key(id))
-            .map(|(id, source)| (*id, source.clone()))
-            .collect();
+        let mut sources = ContentSources(
+            blobs
+                .keys()
+                .filter_map(|id| self.content.0.get(id).map(|source| (*id, source.clone())))
+                .collect(),
+        );
         for (blob, provider) in additional {
             ensure!(
                 blobs.get(&blob.id) == Some(&blob.size),
                 "undeclared replacement source"
             );
-            add_reference(&mut references, blob, provider)?;
+            sources.add_reference(blob, provider)?;
         }
         Ok(Self {
             id,
             manifest: Arc::new(manifest),
-            content: PreparedContent::new(sources, references),
+            content: sources.finish(&blobs)?,
         })
+    }
+
+    /// Test membership in the verified content closure without walking the manifest.
+    #[must_use = "membership authorizes an exact blob request"]
+    pub fn contains_blob(&self, blob: BlobRef) -> bool {
+        self.content
+            .0
+            .get(&blob.id)
+            .is_some_and(|source| source.size == blob.size)
     }
 
     /// Reopen only an advertised source blob. The receiver must verify the
@@ -1000,72 +1058,71 @@ impl PreparedTree {
     }
 }
 
-impl PreparedContent {
-    fn new(sources: BTreeMap<ContentId, PreparedSource>, references: References) -> Self {
-        Self {
-            sources: Arc::new(sources),
-            references: Arc::new(references),
-        }
-    }
-
+impl ContentSources {
     fn capture_directory(
+        &mut self,
         directory: &File,
         check: &mut crate::Checkpoint<'_>,
         mut resolve: impl FnMut(
             &PinnedInput,
             &TreePath,
         ) -> Result<Option<(BlobRef, ReferenceBlobProvider)>>,
-    ) -> Result<(TreeManifest, Self)> {
+    ) -> Result<TreeManifest> {
         let root = Arc::new(directory.try_clone()?);
-        let mut sources = BTreeMap::new();
-        let mut references = BTreeMap::new();
-        let manifest =
-            crate::source::capture_tree(root.as_ref(), check, |path, file, stat, check| {
-                let input = PinnedInput::from_observation(file, *stat);
-                if let Some((blob, provider)) = resolve(&input, path)? {
-                    ensure!(blob.size == input.size()?, "referenced file length changed");
-                    input.verify()?;
-                    add_reference(&mut references, blob, provider)?;
-                    Ok(blob)
-                } else {
-                    let data = input.open_data()?;
-                    let blob = hash_source(
-                        &data,
-                        stat,
-                        crate::checkpoint::CheckedReader::new(&data, check),
-                    )?;
-                    add_file_source(
-                        &mut sources,
-                        blob,
-                        PreparedFile {
-                            path: PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
-                            root: Some(Arc::clone(&root)),
-                            stat: *stat,
-                            mature: input.mature,
-                        },
-                    );
-                    Ok(blob)
-                }
-            })?;
-        Ok((manifest, Self::new(sources, references)))
-    }
-
-    fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
-        self.references.iter().map(|(id, (size, _))| BlobRef {
-            id: *id,
-            size: *size,
+        crate::source::capture_tree(root.as_ref(), check, |path, file, stat, check| {
+            let input = PinnedInput::from_observation(file, *stat);
+            if let Some((blob, provider)) = resolve(&input, path)? {
+                ensure!(blob.size == input.size()?, "referenced file length changed");
+                input.verify()?;
+                self.add_reference(blob, provider)?;
+                Ok(blob)
+            } else {
+                let data = input.open_data()?;
+                let blob = hash_source(
+                    &data,
+                    stat,
+                    crate::checkpoint::CheckedReader::new(&data, check),
+                )?;
+                self.add_file(
+                    blob,
+                    PreparedFile::path(
+                        PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
+                        Some(Arc::clone(&root)),
+                        *stat,
+                        input.mature,
+                    ),
+                )?;
+                Ok(blob)
+            }
         })
+    }
+}
+
+impl PreparedContent {
+    fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, source)| !source.references.is_empty())
+            .map(|(&id, source)| BlobRef {
+                id,
+                size: source.size,
+            })
     }
 
     /// Candidate retained sessions for this exact content and length.
     /// No local bytes are opened and no remote authority is inferred from
     /// ordinary providers. Multiple independent owners may supply a blob.
     fn retained_sessions(&self, blob: BlobRef) -> impl Iterator<Item = crate::wire::Ticket> + '_ {
-        self.references
+        self.0
             .get(&blob.id)
             .into_iter()
-            .filter(move |(size, _)| *size == blob.size)
-            .flat_map(|(_, providers)| providers.iter().filter_map(|provider| provider.session))
+            .filter(move |source| source.size == blob.size)
+            .flat_map(|source| {
+                source
+                    .references
+                    .iter()
+                    .filter_map(|provider| provider.session)
+            })
     }
 
     fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
@@ -1074,10 +1131,13 @@ impl PreparedContent {
     }
 
     fn open_reference_source(&self, id: ContentId) -> Result<Option<OpenedBlob>> {
-        if let Some((size, providers)) = self.references.get(&id) {
+        if let Some(source) = self.0.get(&id) {
             let mut last = None;
-            for provider in providers {
-                match provider.open(BlobRef { id, size: *size }) {
+            for provider in &source.references {
+                match provider.open(BlobRef {
+                    id,
+                    size: source.size,
+                }) {
                     Ok(reader) => return Ok(Some(OpenedBlob::Reader(reader))),
                     Err(error) => last = Some(error),
                 }
@@ -1094,11 +1154,13 @@ impl PreparedContent {
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
     fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
-        match self.sources.get(&id).context("undeclared mapped content")? {
-            PreparedSource::File {
-                primary,
-                alternatives,
-            } => open_prepared_file(primary, alternatives).map(OpenedBlob::File),
+        match self
+            .0
+            .get(&id)
+            .and_then(|source| source.local.as_ref())
+            .context("no local source for declared content")?
+        {
+            PreparedSource::File(files) => files.open().map(OpenedBlob::File),
             PreparedSource::Bytes(bytes) => {
                 Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
             }
