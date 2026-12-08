@@ -1116,6 +1116,63 @@ fn eviction_counts_retained_package_archive_even_when_tree_files_are_shared() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn late_duplicate_upload_only_admits_new_physical_content() -> Result<()> {
+    use crate::{BlobEncoding, transfer::Transfer};
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let payloads = [
+        "already resident",
+        "independently published",
+        "new transfer",
+    ];
+    let closure = payloads
+        .iter()
+        .map(|text| (ContentId::of(text.as_bytes()), text.len() as u64))
+        .collect();
+    let footprint = payloads.iter().try_fold(0_u64, |sum, text| {
+        Ok::<_, anyhow::Error>(sum + allocation_for(temp.path(), text.as_bytes())?)
+    })?;
+    let additional = allocation_for(temp.path(), payloads[2].as_bytes())?;
+    let mut limit = policy();
+    limit.max_resident_bytes = Some(footprint);
+    limit.target_resident_bytes = Some(footprint);
+    let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
+    let old = publish(&store, payloads[0])?;
+    let manifest = NativeStore::replica_retention_manifest(&closure)?;
+    let mut transfer = Transfer::new(&store, store.reserve_blobs(&closure)?)?;
+    assert_eq!(transfer.missing().len(), 2);
+    for text in &payloads[1..] {
+        let bytes = text.as_bytes();
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        transfer.start(blob, 2)?;
+        let mut stage =
+            store.prepare_physical_reserved(blob, BlobEncoding::Raw, transfer.budget())?;
+        stage.read_from(bytes)?;
+        transfer.attach(&store, stage.finish()?)?;
+    }
+    let late = publish(&store, payloads[1])?;
+    transfer.admit(&store)?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(additional));
+    store.evict(old)?;
+    store.evict(late)?;
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    let lease = transfer.publish_async(&store, manifest).await?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    assert_eq!(store.stats()?.blobs, 3);
+    for text in payloads {
+        let mut actual = Vec::new();
+        std::io::Read::read_to_end(
+            &mut lease.open_blob(ContentId::of(text.as_bytes()))?,
+            &mut actual,
+        )?;
+        assert_eq!(actual, text.as_bytes());
+    }
+    Ok(())
+}
+
 #[test]
 fn output_headroom_survives_other_staging_and_converts_without_double_charge() -> Result<()> {
     let temp = crate::store::immediate_allocation_tempdir()?;
