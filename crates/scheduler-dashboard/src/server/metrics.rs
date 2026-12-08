@@ -326,16 +326,13 @@ async fn get_json<T: serde::de::DeserializeOwned>(source: &Source, url: url::Url
         .send()
         .await?
         .error_for_status()?;
-    let mut bytes = Vec::new();
-    let mut body = std::pin::pin!(response.bytes_stream());
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
-            "metrics response too large"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    use futures::TryStreamExt as _;
+    let bytes = sccache_bounded_io::collect(
+        response.bytes_stream().map_err(anyhow::Error::from),
+        MAX_RESPONSE_BYTES,
+        || anyhow::anyhow!("metrics response too large"),
+    )
+    .await?;
     let response: QueryResponse<T> = serde_json::from_slice(&bytes)?;
     ensure!(response.status == "success", "metrics query failed");
     response.data.context("metrics result missing")

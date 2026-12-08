@@ -6,13 +6,12 @@ use super::{
     history::MAX_WORKERS,
     overhead::{OverheadHistory, TimedMean},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -277,16 +276,8 @@ fn load(path: &Path, listener: SocketAddr, now: Instant, wall: u64) -> Result<Co
         }
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        file.metadata()?.len() <= LIMIT,
-        "action cost checkpoint exceeds limit"
-    );
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= LIMIT,
-        "action cost checkpoint exceeds limit"
-    );
+    let bytes =
+        sccache_bounded_io::read_file(file, LIMIT).context("read action cost checkpoint")?;
     let snapshot: Snapshot = codec().deserialize(&bytes)?;
     snapshot.restore(listener, now, wall)
 }

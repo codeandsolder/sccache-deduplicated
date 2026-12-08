@@ -2,7 +2,6 @@
 //! or backend URL is forwarded to the trace database.
 
 use anyhow::{Context, Result, ensure};
-use futures::StreamExt as _;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Semaphore;
 
@@ -267,16 +266,13 @@ impl Source {
                 .is_none_or(|length| length <= MAX_RESPONSE as u64),
             "trace response exceeds byte budget"
         );
-        let mut stream = std::pin::pin!(response.bytes_stream());
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            ensure!(
-                body.len().saturating_add(chunk.len()) <= MAX_RESPONSE,
-                "trace response exceeds byte budget"
-            );
-            body.extend_from_slice(&chunk);
-        }
+        use futures::TryStreamExt as _;
+        let body = sccache_bounded_io::collect(
+            response.bytes_stream().map_err(anyhow::Error::from),
+            MAX_RESPONSE,
+            || anyhow::anyhow!("trace response exceeds byte budget"),
+        )
+        .await?;
         let mut rows = Vec::new();
         for line in body
             .split(|&byte| byte == b'\n')

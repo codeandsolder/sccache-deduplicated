@@ -5,7 +5,7 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -159,14 +159,8 @@ impl ProvenanceJournal {
             object_exists(&path, self.limit)?,
             "missing provenance object"
         );
-        let mut bytes = Vec::new();
-        File::open(&path)?
-            .take(self.limit + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            u64::try_from(bytes.len())? <= self.limit,
-            "provenance object exceeds metadata limit"
-        );
+        let bytes = sccache_bounded_io::read_file(File::open(&path)?, self.limit)
+            .context("read provenance object")?;
         Ok(encoding().with_limit(self.limit).deserialize(&bytes)?)
     }
 }
