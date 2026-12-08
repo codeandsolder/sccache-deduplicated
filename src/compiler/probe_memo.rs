@@ -275,7 +275,8 @@ impl ProbeMemo {
     /// preparation use exactly the same verified transaction as detection.
     pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
         // An initial PATH search occurs before the tracer attaches.
-        // Opaque scripts may also reenter the managed daemon. Neither
+        // Opaque scripts may also reenter the managed daemon. Host-sensitive
+        // queries depend on state a filesystem witness cannot verify. None
         // can hold a reusable query slot while executing.
         if invocation.host_sensitive || !invocation.witnessable() {
             return invocation

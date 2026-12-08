@@ -14,6 +14,7 @@
 
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
+use super::rust_query::RustQuery;
 use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
@@ -2008,17 +2009,7 @@ enum CpuQueryKind {
     Features,
 }
 
-/// One query path for both Rust CPU observations. Deterministic queries
-/// participate in the ordinary verified compiler-probe memo. Native CPU
-/// selection observes host state that a filesystem witness cannot verify.
-struct CpuQueries<'a> {
-    executable: &'a Path,
-    cwd: &'a Path,
-    environment: &'a [(OsString, OsString)],
-    pool: &'a tokio::runtime::Handle,
-}
-
-impl CpuQueries<'_> {
+impl RustQuery<'_> {
     async fn profile<T: CommandCreatorSync>(
         &self,
         creator: T,
@@ -2039,7 +2030,7 @@ impl CpuQueries<'_> {
 
     async fn query<T: CommandCreatorSync>(
         &self,
-        mut creator: T,
+        creator: T,
         cpu: Option<&str>,
         kind: CpuQueryKind,
     ) -> Result<String> {
@@ -2063,36 +2054,14 @@ impl CpuQueries<'_> {
         if let Some(cpu) = cpu {
             arguments.extend(["-C".into(), format!("target-cpu={cpu}").into()]);
         }
-        #[cfg(all(
-            feature = "dist-client",
-            target_os = "linux",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        if let Some(memo) = super::preparation::probe_memo() {
-            use super::probe_memo::{Invocation, ProbeInput};
-            let invocation = Invocation::new(
-                self.executable,
-                self.cwd,
-                self.environment,
+        let output = self
+            .run(
+                creator,
                 arguments,
-                source.map(|source| ProbeInput::Stdin(source.to_vec())),
+                source.map(<[u8]>::to_vec),
+                cpu == Some("native"),
             )
-            .host_sensitive(cpu == Some("native"));
-            let output = memo.run(invocation, self.pool).await?;
-            if !output.status.success() {
-                return Err(crate::errors::ProcessError(output).into());
-            }
-            return String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8");
-        }
-        let _ = self.pool;
-        let mut command = creator.new_command_sync(self.executable);
-        command
-            .args(&arguments)
-            .env_clear()
-            .envs(self.environment.to_vec())
-            .current_dir(self.cwd);
-        let output = run_input_output(command, source.map(<[u8]>::to_vec)).await?;
+            .await?;
         String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
     }
 }
@@ -3602,11 +3571,13 @@ where
             });
             super::rust_target::TargetQuery {
                 creator,
-                executable: &self.executable,
+                query: RustQuery {
+                    executable: &self.executable,
+                    cwd: &cwd,
+                    environment: &env_vars,
+                    pool,
+                },
                 target: &target,
-                compiler_digests: &compiler_shlibs_digests,
-                cwd: &cwd,
-                environment: &env_vars,
                 sysroot: explicit_sysroot.as_deref(),
                 crate_name: &self.parsed_args.crate_name,
                 unstable_options,
@@ -3664,7 +3635,7 @@ where
             }
         };
 
-        let cpu_queries = CpuQueries {
+        let cpu_queries = RustQuery {
             executable: &self.executable,
             cwd: &cwd,
             environment: &env_vars,
@@ -6947,7 +6918,7 @@ mod test {
         let fixture = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
-        let query = CpuQueries {
+        let query = RustQuery {
             executable: Path::new("rustc"),
             cwd: fixture.tempdir.path(),
             environment: &[],
