@@ -435,6 +435,15 @@ impl NativeCacheClient {
             .copied()
             .filter(|blob| {
                 plans.get(&blob.id).is_none_or(|plan| {
+                    if plan
+                        .sources
+                        .iter()
+                        .any(|source| self.is_own_worker(source.peer))
+                    {
+                        // The delivery path first pins or projects the local producer.
+                        // A failed local acquisition requests backfill itself.
+                        return false;
+                    }
                     #[cfg(all(feature = "dist-client", feature = "dist-server"))]
                     if plan
                         .sources
