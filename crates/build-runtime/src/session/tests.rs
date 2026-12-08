@@ -1293,6 +1293,7 @@ fn verify_delivery_receipt(
     let delivered = ClientDeliveryObservation {
         selected_bytes: 6,
         direct_bytes: 6,
+        local_bytes: 0,
         unique_blobs: 1,
         staging_nanoseconds: 0,
     };

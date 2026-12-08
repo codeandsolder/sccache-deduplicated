@@ -103,6 +103,7 @@ struct StagingTimeline<'a> {
     // Unique logical bytes consume one aggregate worker delivery resource.
     // Request setup can overlap with the next independent byte transfer.
     wire_free: Duration,
+    local_free: Duration,
     rates: DeliveryRates,
     direct: Option<&'a DirectInputs>,
     cost: PackageTransferCost,
@@ -119,7 +120,16 @@ impl StagingTimeline<'_> {
         progress: Option<&NativeJobProgress>,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
+        local_origin: bool,
     ) -> Duration {
+        let mut rates = self.rates;
+        if local_origin {
+            if let Some(rate) = rates.local {
+                rates.raw = rate;
+            }
+        } else {
+            rates.local = None;
+        }
         let start = self.slots.available();
         let mut dependency = start;
         let mut bytes = 0_u128;
@@ -159,13 +169,13 @@ impl StagingTimeline<'_> {
                 catalog,
                 self.limits,
                 self.cost,
-                self.rates,
+                rates,
                 self.direct,
             )
         } else {
             // Progress counts cannot identify which digests remain. Do not
             // invent a smaller package cover for this partial closure.
-            Delivery::raw(bytes, requests, self.cost, self.rates)
+            Delivery::raw(bytes, requests, self.cost, rates)
         };
         self.traffic.extend(delivery.traffic);
         let wire_done = if delivery.traffic.wire_bytes == 0
@@ -183,6 +193,15 @@ impl StagingTimeline<'_> {
                 .saturating_add(delivery.traffic.direct_time);
             self.wire_free
         };
+        let local_done = if delivery.traffic.local_bytes == 0 {
+            start
+        } else {
+            self.local_free = self
+                .local_free
+                .max(start)
+                .saturating_add(delivery.traffic.local_time);
+            self.local_free
+        };
         let setup = if bytes == 0
             && progress.is_some_and(|progress| progress.phase == NativeJobPhase::Staging)
         {
@@ -191,7 +210,11 @@ impl StagingTimeline<'_> {
             overhead
         };
         let ready = dependency
-            .max(wire_done.saturating_add(delivery.processing))
+            .max(
+                wire_done
+                    .max(local_done)
+                    .saturating_add(delivery.processing),
+            )
             .saturating_add(setup);
         for id in new.into_keys() {
             self.future.insert(id, ready);
@@ -414,6 +437,7 @@ pub(super) fn publication_forecast(
     let mut timeline = StagingTimeline {
         slots: Slots::new(placement.queue.staging_slots, jobs),
         wire_free: Duration::ZERO,
+        local_free: Duration::ZERO,
         rates,
         direct,
         cost: placement.timing.transfer,
@@ -432,13 +456,20 @@ pub(super) fn publication_forecast(
                 .unwrap_or(cost)
                 .phase
                 .staging(),
+            false,
         );
         let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
         pipeline
             .ready
             .push((ready, false, job.id, execution, output));
     }
-    let ready = timeline.stage(Some(requested.iter()), None, catalog, cost.phase.staging());
+    let ready = timeline.stage(
+        Some(requested.iter()),
+        None,
+        catalog,
+        cost.phase.staging(),
+        true,
+    );
     let (execution, output) = pipeline.service(Some(cost));
     PipelineForecast {
         inputs_ready_at: ready.as_secs_f64(),

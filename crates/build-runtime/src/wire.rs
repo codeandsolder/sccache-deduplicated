@@ -991,10 +991,27 @@ impl InterfaceTraffic {
     }
 }
 
+/// In-process CAS service, never a network path. None means unmeasured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCasRates {
+    pub read_bytes_per_second: Option<u64>,
+    pub write_bytes_per_second: Option<u64>,
+}
+
+impl LocalCasRates {
+    fn valid(self) -> bool {
+        [self.read_bytes_per_second, self.write_bytes_per_second]
+            .into_iter()
+            .flatten()
+            .all(|rate| (1..=1_000_000_000_000).contains(&rate))
+    }
+}
+
 /// Fresh receiver-side service estimates for result delivery. The client
 /// principal is established by the scheduler's authenticated connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDeliveryRates {
+    pub local_cas: Option<LocalCasRates>,
     pub scheduler: Option<CachePathRate>,
     pub peers: Vec<PeerTransferRate>,
     pub uploads: Vec<PeerTransferRate>,
@@ -1009,6 +1026,7 @@ impl ClientDeliveryRates {
             upload: None,
         }
         .valid()
+            && self.local_cas.is_none_or(LocalCasRates::valid)
             && peer_transfer_rates_valid(&self.peers)
             && peer_transfer_rates_valid(&self.uploads)
             && self.interfaces.valid()
@@ -1046,7 +1064,10 @@ impl DeliverySelection {
 pub struct ClientDeliveryObservation {
     /// Unique logical closure selected by the receiver, including local reuse.
     pub selected_bytes: u64,
+    /// Verified logical bytes received over a peer network route.
     pub direct_bytes: u64,
+    /// Verified logical bytes read from the receiver's own CAS.
+    pub local_bytes: u64,
     pub unique_blobs: u64,
     pub staging_nanoseconds: u64,
 }

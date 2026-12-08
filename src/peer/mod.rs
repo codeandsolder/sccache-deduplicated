@@ -1537,7 +1537,7 @@ fn native_capacity_failure(
 
 struct ForecastCosts {
     learned: BTreeMap<ServerId, placement::ActionCost>,
-    delivery_fractions: BTreeMap<ServerId, u64>,
+    delivery_fractions: BTreeMap<ServerId, placement::DeliveryMix>,
     estimated_result_bytes: Option<u64>,
 }
 
@@ -1685,17 +1685,26 @@ impl Scheduler {
         let delivery_fractions = learned
             .keys()
             .map(|&producer| {
+                let local = assignment
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|(requester, rates)| {
+                        *requester == producer && rates.local_cas.is_some()
+                    });
                 let fraction = assignment.recompute.map_or_else(
                     || {
+                        let prior = placement::DeliveryMix::for_candidate(1_000_000, local);
                         assignment
                             .receiver
                             .as_ref()
                             .zip(assignment.delivery_profile)
-                            .map_or(1_000_000, |((requester, _), profile)| {
-                                book.delivery_fraction(*requester, producer, profile, now)
+                            .map_or(prior, |((requester, _), profile)| {
+                                book.delivery_mix(*requester, producer, profile, prior, now)
                             })
                     },
-                    |constraint| constraint.remote_fraction,
+                    |constraint| {
+                        placement::DeliveryMix::for_candidate(constraint.remote_fraction, local)
+                    },
                 );
                 (producer, fraction)
             })

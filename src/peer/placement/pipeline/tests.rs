@@ -29,6 +29,7 @@ fn publication_start(
                 .archive_download_bytes_per_second,
             wire_per_mille: 1000,
             contention,
+            local: None,
         },
         None,
     )
@@ -396,6 +397,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             archive: 100,
             wire_per_mille: 1000,
             contention: 1.0,
+            local: None,
         },
         None,
     );
@@ -427,6 +429,7 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
         archive: 1000,
         wire_per_mille: 1000,
         contention: 2.0,
+        local: None,
     };
     let direct = DirectInputs::from([(direct_id, 10_000)]);
     let result = publication_forecast(forecast, &requested, None, rates, Some(&direct));
@@ -437,4 +440,43 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
     let baseline = publication_forecast(forecast, &requested, None, rates, None);
     assert_eq!(baseline.traffic.wire_bytes, 2000);
     assert!(result.inputs_ready_at < baseline.inputs_ready_at);
+}
+
+#[test]
+fn local_origin_staging_does_not_consume_network_capacity() {
+    let placement = placement();
+    let assigned = Assignments::default();
+    let recent = RecentResidency::default();
+    let requested = NativeInputBlobs::from([(ContentId::of(b"cold input"), 1000)]);
+    let forecast = super::super::WorkerForecast {
+        capacity: 4.0,
+        assigned: &assigned,
+        placement: &placement,
+        recent: &recent,
+        cost: ActionCost::baseline(&placement),
+    };
+    let rates = DeliveryRates {
+        raw: 100,
+        archive: 100,
+        wire_per_mille: 1000,
+        contention: 3.0,
+        local: Some(1000),
+    };
+    let local = publication_forecast(forecast, &requested, None, rates, None);
+    assert_eq!(local.traffic.local_bytes, 1000);
+    assert_eq!(local.traffic.local_time, Duration::from_secs(1));
+    assert_eq!(local.traffic.wire_bytes, 0);
+    let remote = publication_forecast(
+        forecast,
+        &requested,
+        None,
+        DeliveryRates {
+            local: None,
+            ..rates
+        },
+        None,
+    );
+    assert_eq!(remote.traffic.wire_bytes, 1000);
+    assert_eq!(remote.traffic.local_bytes, 0);
+    assert!(local.inputs_ready_at < remote.inputs_ready_at);
 }

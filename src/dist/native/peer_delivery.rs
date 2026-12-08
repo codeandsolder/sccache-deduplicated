@@ -43,7 +43,7 @@ pub(super) struct PeerDownloadStats {
     )>,
     #[cfg(feature = "dist-client")]
     wire_bytes: Option<u64>,
-    #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(feature = "dist-client")]
     local_bytes: u64,
 }
 
@@ -847,10 +847,11 @@ impl<'a> ResultDelivery<'a> {
         }
     }
 
-    fn record(&mut self, blob: BlobRef) {
+    fn record(&mut self, blob: BlobRef, local: u64) {
         if self.delivered.insert(blob.id) {
             self.observation.unique_blobs += 1;
-            self.observation.direct_bytes += blob.size;
+            self.observation.local_bytes += local;
+            self.observation.direct_bytes += blob.size - local;
         }
     }
 
@@ -911,6 +912,7 @@ impl<'a> ResultDelivery<'a> {
                         download_file(client, ticket, blob, plan, publication, file, &mut stats)
                             .await;
                     let elapsed = started.elapsed();
+                    let local = stats.peer.local_bytes;
                     if let Some(parent) = trace
                         && (result.is_err()
                             || elapsed >= Duration::from_millis(100)
@@ -921,13 +923,13 @@ impl<'a> ResultDelivery<'a> {
                     }
                     result?;
                     check()?;
-                    Ok(blob)
+                    Ok((blob, local))
                 }
             },
         )))?;
         self.publication_deadline = publication.into_inner();
-        for blob in completed {
-            self.record(blob);
+        for (blob, local) in completed {
+            self.record(blob, local);
         }
         Ok(())
     }
@@ -1020,6 +1022,7 @@ impl NativeCacheClient {
                 return Ok(None);
             };
             let cpu = thread_cpu_ns();
+            let started = Instant::now();
             match content {
                 WorkerBlobSource::Physical(file, encoding) => {
                     verify_into(file, encoding, blob, &destination)?;
@@ -1028,6 +1031,7 @@ impl NativeCacheClient {
                     verify_into(reader, BlobEncoding::Raw, blob, &destination)?;
                 }
             }
+            local.observe_read(blob.size, started.elapsed());
             Ok(Some(DecodeTiming {
                 queue,
                 cpu_ns: thread_cpu_ns().saturating_sub(cpu),
