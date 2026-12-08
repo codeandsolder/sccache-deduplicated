@@ -412,7 +412,7 @@ impl MissingContent {
         let sources = paths
             .iter()
             .filter_map(|path| path.as_deref().and_then(|path| existing_source(path, blob)))
-            .chain(inputs.matching_sources(blob.id));
+            .chain(inputs.matching_sources(blob));
         let mut targets = files.into_iter();
         let primary = targets.next().context("empty content group")?;
         let mut file = primary.open(plan, true)?;
