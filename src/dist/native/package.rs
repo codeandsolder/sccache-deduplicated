@@ -194,18 +194,7 @@ impl NativeCacheClient {
     async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
         let workers: BTreeMap<PeerId, RouteSet> =
             self.admission_control_async("package_workers", &()).await?;
-        let mut workers: Vec<_> = workers
-            .into_iter()
-            .filter(|(_, routes)| routes.valid())
-            .collect();
-        // Rendezvous ordering assigns the same cold package to the same worker
-        // for independent clients while allowing membership changes.
-        workers.sort_unstable_by_key(|(peer, _)| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(&identity.sha256);
-            hash.update(peer.to_string().as_bytes());
-            *hash.finalize().as_bytes()
-        });
+        let workers = crate::build_runtime::ranked_worker_routes(workers, &identity.sha256);
         ensure!(
             !workers.is_empty(),
             "no worker available for package provisioning"
