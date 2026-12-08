@@ -5444,7 +5444,7 @@ fn native_rust_kbuild_host_link_contract() -> Result<()> {
             fs::create_dir(cwd.join("scripts"))?;
             fs::write(
                 cwd.join("scripts/generate_rust_target.rs"),
-                r#"fn main() { println!("bootstrap={:?}", option_env!("RUSTC_BOOTSTRAP")); }"#,
+                include_str!("fixtures/kbuild-host-link.rs"),
             )?;
             let clang = which::which("clang")?;
             let linker = format!("-Clinker={}", clang.display());
