@@ -833,6 +833,67 @@ async fn concurrent_tree_acquisition_shares_transfer_and_resident_lease() -> Res
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blob_acquisition_shares_one_producer_and_reuses_other_resident_roots() -> Result<()> {
+    use crate::BlobAcquisition;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = b"common acquisition";
+    let blob = BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    };
+    let transfers = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let fetch = || async {
+        transfers.fetch_add(1, Ordering::Relaxed);
+        Ok(BlobAcquisition::staged(
+            store.stage_expected(blob, &data[..])?,
+        ))
+    };
+    let (a, b, c) = tokio::join!(
+        store.acquire_blob(blob, deadline, std::future::pending(), fetch),
+        store.acquire_blob(blob, deadline, std::future::pending(), fetch),
+        store.acquire_blob(blob, deadline, std::future::pending(), fetch)
+    );
+    let (a, b, c) = (a?, b?, c?);
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c));
+    let root = sample_tree(blob)?;
+    let alternate = store.publish_tree(&root, Vec::new())?;
+    let id = a.id();
+    drop((a, b, c));
+    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    let lease = store
+        .acquire_blob(blob, deadline, std::future::pending(), fetch)
+        .await?;
+    assert_eq!(lease.id(), id);
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        store.evict_tree(alternate)?,
+        Eviction::Removed { .. }
+    ));
+    assert_eq!(store.collect_garbage(8)?.blobs, 0);
+    let absent = BlobRef {
+        id: ContentId::of(b"not present"),
+        size: 11,
+    };
+    assert!(
+        store
+            .acquire_blob(absent, deadline, std::future::pending(), fetch)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_tree_acquisition_releases_waiters_and_rejects_foreign_leases() -> Result<()> {
     use std::{

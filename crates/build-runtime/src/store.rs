@@ -3041,7 +3041,7 @@ pub use packages::{PackageImport, PackagePreparation};
 mod trees;
 #[cfg(target_os = "linux")]
 pub use trees::MountedTree;
-pub use trees::{TreeLease, TreePin};
+pub use trees::{BlobAcquisition, TreeLease, TreePin};
 
 #[cfg(test)]
 mod tests;

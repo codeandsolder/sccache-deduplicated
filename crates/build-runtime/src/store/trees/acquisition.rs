@@ -13,7 +13,7 @@ use crate::store::{
     memo::{Slots, weak_live},
     space::UsageRoot,
 };
-use crate::{NativeStore, TreeId, TreeLease};
+use crate::{BlobRef, NativeStore, StagedBlob, TreeId, TreeLease, UploadReservation};
 
 type Flight = OnceCell<Arc<TreeLease>>;
 
@@ -86,6 +86,21 @@ impl TreeSlot {
     }
 }
 
+/// A missing blob was either staged or acquired from independently
+/// published content. Both alternatives retain ownership until publication.
+pub enum BlobAcquisition {
+    Staged(Box<StagedBlob>),
+    Resident(Vec<UploadReservation>),
+}
+
+impl BlobAcquisition {
+    /// Transfer one verified staged blob into the acquisition flight.
+    #[must_use = "the staged content must be retained through publication"]
+    pub fn staged(stage: StagedBlob) -> Self {
+        Self::Staged(Box::new(stage))
+    }
+}
+
 impl NativeStore {
     /// Reuse a verified, pinned input lease across admission and acquisition.
     /// No idle lease is owned by the registry. A cold identity is verified
@@ -98,6 +113,60 @@ impl NativeStore {
             .tree_slots
             .slot(id, TreeSlot::is_live)?
             .lookup(self, id)
+    }
+
+    /// Acquire an exact blob through the shared per-content tree flight.
+    ///
+    /// The producer is called only if the content is not already resident.
+    /// Required input, optional seed and replica callers supply their own
+    /// acquisition policy, but use the same pins and durable publication.
+    ///
+    /// # Errors
+    /// Cancellation, timeout, invalid acquisition or storage failure.
+    pub async fn acquire_blob<Fut, Cancel>(
+        &self,
+        blob: BlobRef,
+        deadline: Instant,
+        cancelled: Cancel,
+        fetch: impl FnOnce() -> Fut + Send,
+    ) -> Result<Arc<TreeLease>>
+    where
+        Fut: std::future::Future<Output = Result<BlobAcquisition>> + Send,
+        Cancel: std::future::Future<Output = Result<()>> + Send,
+    {
+        let manifest = Self::blob_retention_manifest(blob)?;
+        let id = manifest.id()?;
+        let (lease, _) = self
+            .acquire_tree(id, deadline, cancelled, || async {
+                let store = self.clone();
+                let reservation = tokio::task::spawn_blocking(move || {
+                    store.reserve_blobs(&std::collections::BTreeMap::from([(blob.id, blob.size)]))
+                })
+                .await??;
+                if reservation.missing().is_empty() {
+                    return self
+                        .publish_tree_pinned_async(manifest, Vec::new(), reservation)
+                        .await;
+                }
+                match fetch().await? {
+                    BlobAcquisition::Staged(stage) => {
+                        ensure!(stage.reference() == blob, "acquired unrelated content");
+                        self.publish_tree_pinned_async(manifest, vec![*stage], reservation)
+                            .await
+                    }
+                    BlobAcquisition::Resident(pins) => {
+                        ensure!(
+                            pins.iter().all(|pin| Arc::ptr_eq(&pin.inner, &self.inner))
+                                && pins.iter().any(|pin| pin.reserved.contains(&blob.id)),
+                            "acquired unrelated or foreign content pins"
+                        );
+                        self.publish_tree_pinned_async(manifest, Vec::new(), (reservation, pins))
+                            .await
+                    }
+                }
+            })
+            .await?;
+        Ok(lease)
     }
 
     /// Resolve an indexed tree with one verification and transfer flight per
