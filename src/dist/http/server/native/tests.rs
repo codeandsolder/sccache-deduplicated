@@ -3448,6 +3448,25 @@ fn replica_fixture_output() -> Vec<u8> {
     output
 }
 
+fn replica_client(
+    endpoint: &TestEndpoint,
+) -> Result<(crate::build_runtime::PeerId, NativeCacheClient)> {
+    let replica = crate::dist::cluster::open_peer(
+        endpoint.replica_config.clone(),
+        &endpoint.url,
+        Role::Worker,
+        || Ok("replica-token".into()),
+    )?;
+    let recipient = replica.current()?.id()?;
+    let client = NativeCacheClient::new(
+        &endpoint.url,
+        crate::dist::cluster::PeerTransport::new(replica),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    Ok((recipient, client))
+}
+
 #[test]
 fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()> {
     use crate::build_runtime::wire::{ReplicaPull, ReplicaReply};
@@ -3473,21 +3492,8 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
             )
         });
         publish_replica_fixture(&endpoint.worker_store, &store, &payloads)?;
-        let replica = crate::dist::cluster::open_peer(
-            endpoint.replica_config.clone(),
-            &endpoint.url,
-            Role::Worker,
-            || Ok("replica-token".into()),
-        )?;
-        let recipient = replica.current()?.id()?;
+        let (recipient, client) = replica_client(endpoint)?;
         let producer = endpoint.worker.current()?.id()?;
-        let transport = crate::dist::cluster::PeerTransport::new(replica);
-        let client = NativeCacheClient::new(
-            &endpoint.url,
-            transport,
-            Duration::from_secs(10),
-            1024 * 1024,
-        )?;
         let receiver = ReplicaReceiver::new(
             store.clone(),
             client,
