@@ -181,5 +181,6 @@ async fn slow_action_publication_obtains_fresh_worker_proof() -> Result<()> {
     assert!(input.committed());
     assert!(input.live());
     assert!(input.renew(Ticket([0; 32])).await.is_err());
+    drop(input);
     Ok(())
 }
