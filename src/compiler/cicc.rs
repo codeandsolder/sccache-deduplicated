@@ -22,7 +22,9 @@ use crate::compiler::{ColorMode, CompilerArguments, Language};
 use crate::dist;
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+#[cfg(test)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -34,13 +36,17 @@ pub struct Cicc {
     pub version: Option<String>,
 }
 
+#[cfg(test)]
 pub const CICC_INPUT_SUFFIX: &str = ".cpp1.ii";
+#[cfg(test)]
 pub const PTXAS_INPUT_SUFFIX: &str = ".ptx";
 
+#[cfg(test)]
 pub fn is_cicc_input(arg: impl AsRef<OsStr>) -> bool {
     arg.as_ref().to_string_lossy().ends_with(CICC_INPUT_SUFFIX)
 }
 
+#[cfg(test)]
 pub fn is_ptxas_input(arg: impl AsRef<OsStr>) -> bool {
     arg.as_ref().to_string_lossy().ends_with(PTXAS_INPUT_SUFFIX)
 }
@@ -109,6 +115,9 @@ where
     S: SearchableArgInfo<ArgData>,
 {
     let mut input = None;
+    // Unknown options can have a separate value or be valueless. Infer an
+    // input only when the one-positional-input contract makes it unique.
+    let mut ambiguous_operands = Vec::new();
     let mut take_next = false;
     let mut outputs = HashMap::new();
     let mut extra_dist_files = vec![];
@@ -126,7 +135,7 @@ where
             }
         };
         let args = match arg.get_data() {
-            Some(PassThrough(_)) => {
+            Some(PassThrough(_) | PassThroughFlag) => {
                 take_next = false;
                 &mut common_args
             }
@@ -172,13 +181,9 @@ where
             }
             None => match arg {
                 Argument::Raw(ref operand) => {
-                    let source_suffix = match language {
-                        Language::Ptx | Language::CudaFE => is_cicc_input(operand),
-                        Language::Cubin => is_ptxas_input(operand),
-                        _ => false,
-                    };
-                    if take_next && !source_suffix {
+                    if take_next {
                         take_next = false;
+                        ambiguous_operands.push(common_args.len());
                         &mut common_args
                     } else {
                         take_next = false;
@@ -216,8 +221,16 @@ where
         }
     }
 
-    let Some(input) = input else {
-        return CompilerArguments::CannotCache("missing compiler input", None);
+    let input = match (input, ambiguous_operands.as_slice()) {
+        (Some(input), _) => input,
+        (None, &[index]) => PathBuf::from(common_args.remove(index)),
+        (None, []) => return CompilerArguments::CannotCache("missing compiler input", None),
+        (None, _) => {
+            return CompilerArguments::CannotCache(
+                "ambiguous compiler input after unknown CUDA options",
+                None,
+            );
+        }
     };
 
     if !outputs.contains_key("obj") {
@@ -332,6 +345,7 @@ pub fn generate_native_command(
 ArgData! { pub
     Output(PathBuf),
     PassThrough(OsString),
+    PassThroughFlag,
     GenModuleIdFileFlag,
     ModuleIdFileName(PathBuf),
     UnhashedPassThrough(OsString),
@@ -339,10 +353,12 @@ ArgData! { pub
 }
 
 use self::ArgData::{
-    GenModuleIdFileFlag, ModuleIdFileName, Output, PassThrough, UnhashedOutput, UnhashedPassThrough,
+    GenModuleIdFileFlag, ModuleIdFileName, Output, PassThrough, PassThroughFlag, UnhashedOutput,
+    UnhashedPassThrough,
 };
 
 pub static ARGS: &[ArgInfo<ArgData>] = &[
+    flag!("--device-c", PassThroughFlag),
     take_arg!("--gen_c_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("--gen_device_file_name", PathBuf, Separated, UnhashedOutput),
     flag!("--gen_module_id_file", GenModuleIdFileFlag),
@@ -353,7 +369,9 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
         Separated,
         ModuleIdFileName
     ),
+    flag!("--simt-only", PassThroughFlag),
     take_arg!("--stub_file_name", PathBuf, Separated, UnhashedOutput),
+    take_arg!("-arch", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-o", PathBuf, Separated, Output),
 ];
 
@@ -418,9 +436,10 @@ mod test {
             &[
                 "--module_id_file_name",
                 "kernel.module_id",
-                "kernel.cpp1.ii",
+                "--simt-only",
+                "kernel.cpp4.ii",
             ],
-            "kernel.cpp1.ii",
+            "kernel.cpp4.ii",
             "kernel.module_id",
         );
         verify(
@@ -595,6 +614,38 @@ mod test {
             assert_eq!(parsed.input, Path::new(source));
             assert_eq!(parsed.outputs["obj"].path, Path::new(".").join(output));
         }
+        // Filename suffixes are not authoritative for an unknown option's
+        // value, and a unique positional operand need not have an extension.
+        for arguments in [
+            os_strings(&["--vendor-flag", "input", "-o=output.cubin"]),
+            os_strings(&[
+                "--vendor-option",
+                "not-the-source.ptx",
+                "input",
+                "-o=output.cubin",
+            ]),
+        ] {
+            let CompilerArguments::Ok(parsed) =
+                parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS)
+            else {
+                panic!("uniquely determined input rejected: {arguments:?}");
+            };
+            assert_eq!(parsed.input, Path::new("input"));
+        }
+        let ambiguous = os_strings(&[
+            "--unknown-a",
+            "value",
+            "--unknown-b",
+            "kernel.ptx",
+            "-o=output.cubin",
+        ]);
+        assert!(matches!(
+            parse_arguments(&ambiguous, Path::new("."), Language::Cubin, ptxas::ARGS),
+            CompilerArguments::CannotCache(
+                "ambiguous compiler input after unknown CUDA options",
+                None
+            )
+        ));
         let arguments = os_strings(&["--vendor-option", "-o", "out.cubin"]);
         assert!(matches!(
             parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS),
