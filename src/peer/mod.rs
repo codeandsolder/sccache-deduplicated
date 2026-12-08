@@ -176,23 +176,6 @@ fn check_jwt_server_token(
         .ok()
 }
 
-/// Install metadata as one atomic file. Readers always see either the
-/// complete old or complete new document, never a partial catalog.
-fn write_installation_metadata(
-    path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
-) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
-}
-
 fn package_client(client_config: &Path) -> Result<sccache::dist::native::NativeCacheClient> {
     use sccache::{
         config::{DistAuth, FileConfig, try_read_config_file},
@@ -253,7 +236,9 @@ fn provision_rust_package(
         )
     };
     if let Some(path) = manifest_output {
-        write_installation_metadata(path, |file| manifest.write(file))?;
+        sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+            manifest.write(file.as_file_mut())
+        })?;
     }
     println!(
         "{}",
@@ -572,7 +557,9 @@ fn import_rust_package(
     let before = store.stats()?;
     let manifest = store.publish_rust_installer(&package, policy.directory)?;
     if let Some(path) = manifest_output {
-        write_installation_metadata(&path, |file| manifest.write(file))?;
+        sccache_atomic_file::replace(&path, sccache_atomic_file::Durability::File, |file| {
+            manifest.write(file.as_file_mut())
+        })?;
     }
     let after = store.stats()?;
     anyhow::ensure!(
@@ -597,7 +584,9 @@ fn attest_installation(
     use sccache::build_runtime::{InstallationCatalog, InstallationManifest, InstallationRecipe};
     if !local_paths.is_empty() {
         let (catalog, report) = local_installation(root, local_paths, Some(output))?;
-        write_installation_metadata(output, |file| catalog.write(file))?;
+        sccache_atomic_file::replace(output, sccache_atomic_file::Durability::File, |file| {
+            catalog.write(file.as_file_mut())
+        })?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
     }
@@ -610,7 +599,9 @@ fn attest_installation(
             .collect::<Result<Vec<_>>>()?
     };
     let (catalog, report) = InstallationCatalog::attest(root, &manifests, Some(output))?;
-    write_installation_metadata(output, |file| catalog.write(file))?;
+    sccache_atomic_file::replace(output, sccache_atomic_file::Durability::File, |file| {
+        catalog.write(file.as_file_mut())
+    })?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)
 }

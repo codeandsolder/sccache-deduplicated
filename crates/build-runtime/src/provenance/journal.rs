@@ -12,7 +12,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
-use tempfile::NamedTempFile;
 
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
 use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest, identity::encoding};
@@ -128,30 +127,30 @@ impl ProvenanceJournal {
         if object_exists(&path, self.limit)? {
             return Ok(());
         }
-        let parent = path.parent().context("provenance object has no parent")?;
-        let mut temporary = NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temporary.as_file_mut());
-            encoding()
-                .with_limit(self.limit)
-                .serialize_into(&mut writer, value)?;
-            writer.flush()?;
-        }
-        ensure!(
-            temporary.as_file().metadata()?.len() <= self.limit,
-            "provenance object exceeds metadata limit"
-        );
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let created = sccache_atomic_file::create_if_absent(
+            &path,
+            sccache_atomic_file::Durability::Atomic,
+            |temporary| {
+                let mut writer = BufWriter::new(temporary.as_file_mut());
+                encoding()
+                    .with_limit(self.limit)
+                    .serialize_into(&mut writer, value)?;
+                writer.flush()?;
+                drop(writer);
                 ensure!(
-                    object_exists(&path, self.limit)?,
-                    "provenance object disappeared"
+                    temporary.as_file().metadata()?.len() <= self.limit,
+                    "provenance object exceeds metadata limit"
                 );
                 Ok(())
-            }
-            Err(error) => Err(error.into()),
+            },
+        )?;
+        if !created {
+            ensure!(
+                object_exists(&path, self.limit)?,
+                "provenance object disappeared"
+            );
         }
+        Ok(())
     }
 
     fn read<T: DeserializeOwned>(&self, kind: &str, id: ContentId) -> Result<T> {

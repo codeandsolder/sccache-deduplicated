@@ -9,6 +9,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+sccache-atomic-file = { path = "../atomic-file" }
 sccache-peer-identity = { path = "../peer-identity" }
 sccache-timing = { path = "../timing" }
 anyhow = "1"

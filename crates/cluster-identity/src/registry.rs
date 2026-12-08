@@ -32,15 +32,10 @@ fn codec() -> impl Options {
 }
 
 fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let bytes = codec().serialize(&updated)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        Ok(file.write_all(&bytes)?)
+    })?;
     // Readers see the previous committed state until the in-memory publication.
     // Once renamed, install the new state even if the directory sync fails.
     let previous = {
@@ -50,8 +45,7 @@ fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<(
         std::mem::replace(&mut *current, updated)
     };
     drop(previous);
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    sccache_atomic_file::sync_parent(path)?;
     Ok(())
 }
 

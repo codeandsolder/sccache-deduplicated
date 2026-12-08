@@ -48,16 +48,14 @@ fn save(path: &Path, listener: SocketAddr, meter: &NetworkMeter) -> Result<()> {
     let Some(model) = meter.checkpoint() else {
         return Ok(());
     };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, &SavedNetwork { listener, model })?;
-    anyhow::ensure!(
-        file.as_file().metadata()?.len() <= CHECKPOINT_LIMIT,
-        "native network checkpoint exceeds limit"
-    );
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        serde_json::to_writer(&mut *file, &SavedNetwork { listener, model })?;
+        anyhow::ensure!(
+            file.as_file().metadata()?.len() <= CHECKPOINT_LIMIT,
+            "native network checkpoint exceeds limit"
+        );
+        Ok(())
+    })
 }
 
 pub(super) fn start(meter: &Arc<NetworkMeter>, path: PathBuf, listener: SocketAddr) -> Result<()> {

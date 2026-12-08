@@ -329,18 +329,21 @@ fn run(path: &Path) -> Result<i32> {
             .manifest
             .context("successful action without verified result")?;
         if let Some(path) = receipt {
-            let mut file =
-                tempfile::NamedTempFile::new_in(path.parent().context("missing receipt parent")?)?;
-            serde_json::to_writer(
-                file.as_file_mut(),
-                &serde_json::json!({
-                    "action": blake3::Hash::from_bytes(key.0).to_hex().as_str(),
-                    "result": blake3::Hash::from_bytes(manifest.id()?.0).to_hex().as_str(),
-                    "cache_hit": result.source == NativeBuildSource::Hit,
-                }),
+            sccache_atomic_file::create_new(
+                &path,
+                sccache_atomic_file::Durability::File,
+                |file| {
+                    serde_json::to_writer(
+                        file.as_file_mut(),
+                        &serde_json::json!({
+                            "action": blake3::Hash::from_bytes(key.0).to_hex().as_str(),
+                            "result": blake3::Hash::from_bytes(manifest.id()?.0).to_hex().as_str(),
+                            "cache_hit": result.source == NativeBuildSource::Hit,
+                        }),
+                    )?;
+                    Ok(())
+                },
             )?;
-            file.as_file_mut().sync_all()?;
-            file.persist_noclobber(path)?;
         }
     }
     Ok(result

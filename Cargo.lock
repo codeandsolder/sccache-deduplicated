@@ -3103,6 +3103,7 @@ dependencies = [
  "rayon-core",
  "regex",
  "rustix",
+ "sccache-atomic-file",
  "sccache-build",
  "sccache-cluster-identity",
  "sccache-dashboard",
@@ -3140,6 +3141,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sccache-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+]
+
+[[package]]
 name = "sccache-build"
 version = "0.1.0"
 dependencies = [
@@ -3161,6 +3170,7 @@ dependencies = [
  "rand 0.10.4",
  "redb",
  "rustix",
+ "sccache-atomic-file",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3186,6 +3196,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "sccache-atomic-file",
  "sccache-peer-identity",
  "sccache-timing",
  "serde",
@@ -3248,6 +3259,7 @@ dependencies = [
  "cargo-util-schemas",
  "glob",
  "jiff 1.1.0",
+ "sccache-atomic-file",
  "sccache-build",
  "semver",
  "serde",
