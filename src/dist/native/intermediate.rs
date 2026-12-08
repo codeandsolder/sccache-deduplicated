@@ -188,7 +188,7 @@ struct RetainedReader {
 }
 
 impl RetainedReader {
-    fn started(connection: ServerConnection, remaining: u64) -> Self {
+    const fn started(connection: ServerConnection, remaining: u64) -> Self {
         Self {
             connection,
             remaining,

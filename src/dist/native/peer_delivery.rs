@@ -1239,13 +1239,12 @@ impl NativeCacheClient {
                         }
                         return Ok(file);
                     }
-                    let file = match &destination {
-                        Some(file) => std::sync::Arc::clone(file),
-                        None => {
-                            let file = std::sync::Arc::new(tempfile::tempfile()?);
-                            destination = Some(std::sync::Arc::clone(&file));
-                            file
-                        }
+                    let file = if let Some(file) = &destination {
+                        std::sync::Arc::clone(file)
+                    } else {
+                        let file = std::sync::Arc::new(tempfile::tempfile()?);
+                        destination = Some(std::sync::Arc::clone(&file));
+                        file
                     };
                     if let Some(timing) = self
                         .try_result_file(
