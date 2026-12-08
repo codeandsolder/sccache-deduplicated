@@ -77,7 +77,9 @@ pub use plan::{
     ArtifactPublication, PLAN_JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode,
     ScriptCompletion, ScriptOutputs,
 };
+mod blob_digest;
 mod identity;
+pub use blob_digest::copy_verified;
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,
