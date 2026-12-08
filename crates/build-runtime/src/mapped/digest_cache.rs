@@ -429,24 +429,23 @@ impl SourceDigestCache {
     }
 
     fn resolve_misses(&self, pending: &[&DigestInput<'_>]) -> Result<Vec<BlobRef>> {
-        if let Some(provider) = &self.descriptor_provider {
-            let files = pending
-                .iter()
-                .map(|input| (input.path, input.file))
-                .collect::<Vec<_>>();
-            provider(&files, &mut |index| {
-                // The caller's actual descriptor is the only byte authority.
-                let input = pending
-                    .get(index)
-                    .context("descriptor miss index out of bounds")?;
-                hash_open_source(input.file, input.version)
-            })
-        } else {
-            pending
+        let Some(provider) = &self.descriptor_provider else {
+            return pending
                 .iter()
                 .map(|input| hash_open_source(input.file, input.version))
-                .collect()
-        }
+                .collect();
+        };
+        let files = pending
+            .iter()
+            .map(|input| (input.path, input.file))
+            .collect::<Vec<_>>();
+        provider(&files, &mut |index| {
+            // The caller's actual descriptor is the only byte authority.
+            let input = pending
+                .get(index)
+                .context("descriptor miss index out of bounds")?;
+            hash_open_source(input.file, input.version)
+        })
     }
 }
 
