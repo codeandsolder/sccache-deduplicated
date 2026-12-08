@@ -953,8 +953,7 @@ impl NativeCompilerClient {
                     Some(&native),
                     link_inputs::ProjectionRequest::default(),
                 )?;
-                let command =
-                    inputs.live_command(&capture, &current.spec.command, &prepared.environment)?;
+                let command = prepared.live_command(&capture, &current.spec.command)?;
                 let count = current.inputs.len();
                 current.extend_inputs(prepared.trees)?;
                 let mut completed = current.clone();
@@ -2122,14 +2121,13 @@ fn rust_link_inputs(
         cwd.to_owned(),
         layout.environment.clone(),
         transformer,
-        remote
-            .arguments
-            .iter()
-            .map(std::ffi::OsString::from)
-            .collect(),
-        layout.external_linkers,
     );
-    inputs.resolve_aliases(aliases)?;
+    let arguments = remote
+        .arguments
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    inputs.prepare_rust_target(&arguments, layout.external_linkers, aliases)?;
     Ok(Arc::new(inputs))
 }
 
@@ -2721,23 +2719,23 @@ pub(super) async fn compile(
     } else {
         requested_mode
     };
-    let mut split = None;
-    let (mut outputs, layout, packagers) = prepare_dispatch(
-        compilation,
-        &mut remote,
-        transformer,
-        &cwd,
-        &mut split,
-        &client.aliases,
-    )?;
-    let direct_link =
-        packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
-    let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let directory = cwd.clone();
     let early_metadata = !delivery.1.is_empty();
-    let (mut plan, split, stdout_artifact) = preparation
+    let (mut plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
+            let mut split = None;
+            let (mut outputs, layout, packagers) = prepare_dispatch(
+                compilation,
+                &mut remote,
+                transformer,
+                &directory,
+                &mut split,
+                &native.client.aliases,
+            )?;
+            let direct_link =
+                packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
+            let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &directory,
@@ -2750,7 +2748,7 @@ pub(super) async fn compile(
             plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.gcov_delivery = gcov_delivery;
             plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
-            Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
+            Ok::<_, anyhow::Error>((plan, split, stdout_artifact, direct_link))
         }))
         .await??;
     drop(preparation);

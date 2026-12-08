@@ -39,6 +39,8 @@ mod process_capture;
     )
 ))]
 pub use process_capture::QueryControl;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use process_capture::capture_command;
 
 /// Which information a native compiler discovery query needs.
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]

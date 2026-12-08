@@ -163,6 +163,11 @@ impl Drop for RunningChild {
     }
 }
 
+/// Capture a directly owned metadata query under the shared deadline,
+/// cancellation, and combined stream-size limits.
+///
+/// # Errors
+/// Returns process creation, I/O, deadline, cancellation or output-limit errors.
 #[cfg(feature = "mapping")]
 pub fn capture_command(
     mut command: std::process::Command,
