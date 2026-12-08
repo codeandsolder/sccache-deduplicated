@@ -1109,6 +1109,8 @@ mod tests {
         fs::create_dir(&dir)?;
         let path = dir.join("tool");
         fs::write(&path, b"original")?;
+        let alternate = dir.join("private-tool");
+        fs::write(&alternate, b"private!")?;
         Ok(move || {
             let metadata = TreeMetadata {
                 mode: 0o755,
@@ -1145,13 +1147,15 @@ mod tests {
             let cold_cache = SourceDigestCache::default()
                 .with_catalogs(vec![catalog_path])
                 .with_descriptor_provider(Some(cold));
-            let (mut file, version) = open_source(&path)?;
-            assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
+            // The caller's filesystem view can name a different inode at
+            // the installation catalog path. Resolve the actual descriptor,
+            // not the supervisor's pathname or its recorded digest.
+            let (mut file, version) = open_source(&alternate)?;
             assert_eq!(
-                file.stream_position()?,
-                8,
-                "provider misses must read bytes, not namespace catalog paths"
+                cold_cache.digest(&path, &file, &version)?.id,
+                ContentId::of(b"private!")
             );
+            assert_eq!(file.stream_position()?, 0);
             assert!(cold_cache.attested.get().is_none());
             assert_eq!(cold_cache.catalog_hits(), (0, 0));
             fs::write(&path, b"changed!")?;
