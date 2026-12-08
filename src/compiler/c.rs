@@ -1914,8 +1914,12 @@ where
             )?;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
-            super::c_reproducibility::normalize_tuning(
+        if native_identity
+            && self.compiler.kind() == CCompilerKind::Gcc
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+        {
+            super::c_reproducibility::normalize_gcc_cpu(
                 creator,
                 &self.executable,
                 &mut parsed_args,
