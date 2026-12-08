@@ -1633,6 +1633,7 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     };
     let mut inputs = 0;
     let mut architecture = None;
+    let mut implicit_language = true;
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
         (gcc::ARGS, clang::ARGS),
@@ -1650,7 +1651,18 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
                 }
                 architecture = Some(arch.clone());
             }
-            Argument::Raw(path) if path != "--" => inputs += 1,
+            Argument::Raw(path) if path != "--" => {
+                inputs += 1;
+                // Clang's IR inputs are compiler stages, not C source.
+                // Keep the actual driver plan and its exact input closure.
+                if implicit_language
+                    && Path::new(path)
+                        .extension()
+                        .is_some_and(|ext| ext == "bc" || ext == "ll")
+                {
+                    return true;
+                }
+            }
             Argument::Flag(_, ArgData::StdinInput) => inputs += 1,
             Argument::WithValue(_, ArgData::Output(path), _) if path == Path::new("-") => {
                 return true;
@@ -1658,10 +1670,14 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
             Argument::WithValue(_, ArgData::Language(language), _)
                 if inputs != 0
                     || language == "none"
+                    || language == "ir"
                     || language == "cpp-output"
                     || language.as_encoded_bytes().ends_with(b"-cpp-output") =>
             {
                 return true;
+            }
+            Argument::WithValue(_, ArgData::Language(_), _) => {
+                implicit_language = false;
             }
             _ => {}
         }

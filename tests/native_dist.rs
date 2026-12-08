@@ -7861,6 +7861,57 @@ fn native_elf_output_destination_reuses_result() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_clang_ir_stage_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 7; }\n")?;
+        let emit = [
+            "-O2",
+            "-emit-llvm",
+            "-Xclang",
+            "-disable-llvm-passes",
+            "-c",
+            "main.c",
+            "-o",
+            "main.bc",
+        ];
+        let front = fixture.run(cc, &emit, None)?;
+        assert_eq!(action_report(&front)?.1, "worker");
+        let ir = fs::read(cwd.join("main.bc"))?;
+        assert_eq!(&ir[..4], b"BC\xc0\xde");
+        let back = ["-O2", "-x", "ir", "-c", "main.bc", "-o", "main.o"];
+        let first = fixture.run(cc, &back, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(cwd.join("main.o"))?;
+        fs::remove_file(cwd.join("main.o"))?;
+        let before = fixture.service.stats()?;
+        let second = fixture.run(cc, &back, None)?;
+        assert_eq!(action_report(&second)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(cwd.join("main.o"))?, object);
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        fixture.run(cc, &["main.o", "-o", "program"], None)?;
+        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(7));
+        // Implicit IR input selection must be accepted as well.
+        fixture.run(cc, &["-O2", "-c", "main.bc", "-o", "implicit.o"], None)?;
+        assert_eq!(fs::read(cwd.join("implicit.o"))?, object);
+        fs::write(cwd.join("main.c"), b"int main(void) { return 9; }\n")?;
+        fixture.run(cc, &emit, None)?;
+        let changed = fixture.run(cc, &back, None)?;
+        let (changed_key, origin) = action_report(&changed)?;
+        assert_eq!(origin, "worker");
+        assert_ne!(changed_key, key);
+        fixture.run(cc, &["main.o", "-o", "program"], None)?;
+        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(9));
+        Ok(())
+    })
+}
+
 fn gcc_default_cpu_option(cc: &Path, name: &str) -> Result<String> {
     let output = Command::new(cc).args(["-Q", "--help=target"]).output()?;
     assert!(output.status.success());
