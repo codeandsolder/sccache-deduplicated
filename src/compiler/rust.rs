@@ -1675,7 +1675,7 @@ impl NativeCpuField {
                 && self
                     .option(data)
                     .is_some_and(|option| option.value.as_deref() == Some("native"))
-                && let (CodeGen(option) | Unstable(option)) = data
+                && let CodeGen(option) | Unstable(option) = data
             {
                 option.value = Some(cpu.to_owned());
                 last = Some(index);
