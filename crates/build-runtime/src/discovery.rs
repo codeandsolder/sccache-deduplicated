@@ -1912,6 +1912,33 @@ pub fn query(
     })
 }
 
+fn configure_tracer(command: &mut Command, mode: DiscoveryMode) -> Result<()> {
+    let rules = filter(mode)?;
+    let count = u16::try_from(rules.len())?;
+    // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
+    // storage is inherited by fork and remains live through installation.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: count,
+                filter: rules.as_ptr().cast_mut(),
+            };
+            ptrace::traceme().map_err(io::Error::from)?;
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 fn query_on_tracer(
     mut command: Command,
     private: &Path,
@@ -1945,29 +1972,7 @@ fn query_on_tracer(
         }
         witness
     });
-    let rules = filter(mode)?;
-    let count = u16::try_from(rules.len())?;
-    // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
-    // storage is inherited by fork and remains live through installation.
-    unsafe {
-        command.pre_exec(move || {
-            let program = libc::sock_fprog {
-                len: count,
-                filter: rules.as_ptr().cast_mut(),
-            };
-            ptrace::traceme().map_err(io::Error::from)?;
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    &raw const program,
-                ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    configure_tracer(&mut command, mode)?;
     control.check()?;
     let mut child = command
         .stdout(Stdio::piped())
