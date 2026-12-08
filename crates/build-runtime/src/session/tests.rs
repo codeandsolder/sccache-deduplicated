@@ -1739,21 +1739,15 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         peer: test_peer(2),
         job: 17,
     };
-    let ticket = service.register(
-        Kind::Tree,
-        receiver,
-        Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-            incremental: None,
-            action: Ticket([0; 32]),
-            origin: test_peer(3),
-            id,
-            input: InputManifest::new(manifest)?,
-            packages: BTreeMap::new(),
-            package_offers: BTreeMap::new(),
-        }))),
-        None,
-        None,
-    )?;
+    let ticket = service
+        .register_tree_delivery(
+            Ticket([0; 32]),
+            receiver,
+            test_peer(3),
+            InputManifest::new(manifest)?,
+            None,
+        )?
+        .ticket;
     let archive = BlobRef {
         id: ContentId::of(&archive_bytes),
         size: u64::try_from(archive_bytes.len())?,
@@ -1956,7 +1950,14 @@ fn verify_worker_tree_fetch(
         vec![],
     )?;
     assert!(service.open_tree(unrelated, worker, ticket).is_err());
-    assert!(service.open_tree(id, Publisher::Client, ticket).is_err());
+    let Publisher::Worker { peer, job } = worker else {
+        bail!("expected assigned worker")
+    };
+    for wrong in [Publisher::Client, Publisher::Worker { peer, job: job + 1 }] {
+        assert!(service.open_tree(id, wrong, ticket).is_err());
+        assert!(service.inputs_staged(ticket, wrong).is_err());
+        assert!(run(service.incremental_predecessors(ticket, wrong)).is_err());
+    }
     let read = service.open_tree(id, worker, ticket)?;
     verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
@@ -3274,7 +3275,20 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     };
     assert!(run(service.open_incremental(ticket, worker)).is_err());
     service.inputs_staged(ticket, worker)?;
-    assert!(run(service.open_incremental(ticket, Publisher::Client)).is_err());
+    for wrong in [
+        Publisher::Client,
+        Publisher::Worker {
+            peer: test_peer(2),
+            job: 43,
+        },
+        Publisher::Worker {
+            peer: test_peer(3),
+            job: 42,
+        },
+    ] {
+        assert!(run(service.open_incremental(ticket, wrong)).is_err());
+        assert!(run(service.incremental_predecessors(ticket, wrong)).is_err());
+    }
     let read = run(service.open_incremental(ticket, worker))?.context("missing remote seed")?;
     assert_eq!(read.manifest.id()?, id);
     assert_eq!(
