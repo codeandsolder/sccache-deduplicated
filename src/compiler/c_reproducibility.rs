@@ -929,6 +929,38 @@ mod target {
         (result != arguments).then_some(result)
     }
 
+    /// Instrumentation and module extensions can synthesize functions even
+    /// when the preprocessor produces no source tokens.
+    fn empty_stage_observes_module(flag: &[u8]) -> bool {
+        [
+            b"-fsanitize".as_slice(),
+            b"-fprofile",
+            b"-fcoverage-mapping",
+            b"-fcoverage-mcdc",
+            b"-fembed-bitcode",
+            b"-finstrument",
+            b"-fxray",
+            b"-fopenmp",
+            b"-fmodules-cache-path",
+            b"-fmodules-codegen",
+            b"-fmodules-debuginfo",
+            b"-fobjc",
+            b"-mllvm",
+            b"-fpass-plugin",
+        ]
+        .iter()
+        .any(|prefix| flag.starts_with(prefix))
+            || matches!(
+                flag,
+                b"-pg"
+                    | b"-mfentry"
+                    | b"-mcount"
+                    | b"-fmodules"
+                    | b"-fcxx-modules"
+                    | b"-fimplicit-modules"
+            )
+    }
+
     /// Remove only compiler-expanded fields proved inactive by tokenless
     /// source. The rest of the real cc1 command, including target, module
     /// metadata, backend options, assembler and output policy, is exact.
@@ -940,36 +972,7 @@ mod target {
         let mut iter = arguments.iter();
         while let Some(arg) = iter.next() {
             let flag = arg.as_encoded_bytes();
-            // Some instrumentation can synthesize functions even for empty
-            // input. Do not remove function-level policy from such a module.
-            if [
-                b"-fsanitize".as_slice(),
-                b"-fprofile",
-                b"-fcoverage-mapping",
-                b"-fcoverage-mcdc",
-                b"-fembed-bitcode",
-                b"-finstrument",
-                b"-fxray",
-                b"-fopenmp",
-                b"-fmodules-cache-path",
-                b"-fmodules-codegen",
-                b"-fmodules-debuginfo",
-                b"-fobjc",
-                b"-mllvm",
-                b"-fpass-plugin",
-            ]
-            .iter()
-            .any(|prefix| flag.starts_with(prefix))
-                || matches!(
-                    flag,
-                    b"-pg"
-                        | b"-mfentry"
-                        | b"-mcount"
-                        | b"-fmodules"
-                        | b"-fcxx-modules"
-                        | b"-fimplicit-modules"
-                )
-            {
+            if empty_stage_observes_module(flag) {
                 return None;
             }
             if kind == super::CCompilerKind::Gcc {
@@ -1160,13 +1163,47 @@ mod target {
             Some(vec![stage])
         }
 
+        async fn gcc_syntax(&self, args: &ParsedArguments) -> Option<std::process::Output> {
+            // Validate through the driver as it can reject options that
+            // never reach cc1, including target-specific driver settings.
+            let mut syntax = self.command(args)?;
+            let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
+            *action = "-fsyntax-only".into();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                syntax,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            (output.status.success() && output.stdout.is_empty()).then_some(output)
+        }
+
+        async fn validate_gcc(&self) -> Option<Vec<u8>> {
+            let (original, candidate) = tokio::join!(
+                self.gcc_syntax(self.original),
+                self.gcc_syntax(self.candidate),
+            );
+            let (original, candidate) = (original?, candidate?);
+            // The independently proven codegen/assembler identity is above.
+            // Here the *delivery contract* must also agree: GCC driver
+            // warnings (e.g. missing STAGING_DIR in OpenWrt) are already
+            // returned by the shared worker action. Do not duplicate them
+            // or silently substitute different request-specific diagnostics.
+            (original.stderr == candidate.stderr).then(Vec::new)
+        }
+
         /// The actual frontend validates the request's options and warning
         /// policy without generating an object. The dry-run stage is parsed
         /// structurally; neither diagnostic wording nor equality of stderr
         /// strings is an artifact identity test.
         pub async fn validate(&self) -> Option<Vec<u8>> {
-            let original = self.stages(self.original).await?;
-            let candidate = self.stages(self.candidate).await?;
+            let (original, candidate) =
+                tokio::join!(self.stages(self.original), self.stages(self.candidate),);
+            let (original, candidate) = (original?, candidate?);
             let ((program, original), other_stages) = original.split_first()?;
             let ((candidate_program, candidate), candidate_stages) = candidate.split_first()?;
             let original_identity = empty_cc1_identity(self.kind, original)?;
@@ -1181,27 +1218,7 @@ mod target {
                 return None;
             }
             if self.kind == super::CCompilerKind::Gcc {
-                // The driver performs additional option validation and can
-                // diagnose an option that never reaches cc1. Do not copy
-                // driver diagnostics into a shared result; a non-silent
-                // validation retains the original invocation.
-                let mut syntax = self.command(self.original)?;
-                let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
-                *action = "-fsyntax-only".into();
-                let output = run_query(
-                    self.creator,
-                    self.executable,
-                    self.cwd,
-                    self.environment,
-                    syntax,
-                    self.pool,
-                )
-                .await
-                .ok()?;
-                return (output.status.success()
-                    && output.stdout.is_empty()
-                    && output.stderr.is_empty())
-                .then(Vec::new);
+                return self.validate_gcc().await;
             }
             let mut syntax = Vec::new();
             let mut iter = original.iter().cloned();
