@@ -37,6 +37,25 @@ impl BodyLength {
     }
 }
 
+/// Apply the same deadline and action cancellation to in-process ingestion.
+#[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+struct LocalReader<R> {
+    reader: R,
+    deadline: RequestDeadline,
+    action: Option<super::action::ActionControl>,
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+impl<R: Read> Read for LocalReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.deadline.remaining().map_err(io::Error::other)?;
+        if let Some(action) = &self.action {
+            action.check().map_err(io::Error::other)?;
+        }
+        self.reader.read(out)
+    }
+}
+
 /// A caller-owned reader stays on its IPC thread. The encoded frame is
 /// generated only when HTTP asks for it; at most one frame is retained.
 struct WireReader<R> {
@@ -92,7 +111,6 @@ impl<R: Read> Read for WireReader<R> {
 
 /// Only a proven local route bypasses compression; an unknown source does
 /// not imply locality (in particular, a tailnet address may be remote).
-#[cfg(all(unix, feature = "native-store"))]
 fn local_route(
     address: super::super::cluster_routes::Route,
     source: Option<std::net::IpAddr>,
@@ -448,6 +466,20 @@ impl NativeCacheClient {
         blob: BlobRef,
         reader: impl Read + Send + 'static,
     ) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(offer.worker)? {
+            ensure!(
+                offer.routes.valid() && offer.missing.contains(&blob),
+                "invalid or undeclared tree upload"
+            );
+            return local.upload(
+                offer,
+                sender,
+                blob,
+                BlobEncoding::Raw,
+                self.local_reader(reader)?,
+            );
+        }
         let mut encoded = tempfile::tempfile()?;
         let reference =
             crate::build_runtime::encode_native_blob(reader, &mut encoded, Some(blob.size))?;
@@ -503,6 +535,15 @@ impl NativeCacheClient {
         self.send_reader(offer, blob, BlobEncoding::Raw, blob.size, reader)
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn local_reader<R: Read>(&self, reader: R) -> Result<LocalReader<R>> {
+        Ok(LocalReader {
+            reader,
+            deadline: RequestDeadline::new(self.action_timeout(self.timeout)?)?,
+            action: self.action.clone(),
+        })
+    }
+
     fn send_reader(
         &self,
         offer: &RoutedTreeOffer,
@@ -511,36 +552,44 @@ impl NativeCacheClient {
         size: u64,
         mut reader: impl Read,
     ) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(offer.worker)? {
+            return local.upload(offer, sender, blob, encoding, self.local_reader(reader)?);
+        }
         let target = UploadTarget::tree(offer);
         let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
-        let framed = encoding == BlobEncoding::Raw;
-        let wire = if framed {
-            BlobEncoding::ZstdChunks
-        } else {
-            encoding
+        let header_for = |encoding: BlobEncoding| -> Result<Vec<u8>> {
+            Ok(codec()
+                .with_limit(self.metadata_limit)
+                .serialize(&UploadHeader {
+                    ticket: offer.ticket,
+                    blob,
+                    encoding: encoding as u8,
+                })?)
         };
-        let header = codec()
-            .with_limit(self.metadata_limit)
-            .serialize(&UploadHeader {
-                ticket: offer.ticket,
-                blob,
-                encoding: wire as u8,
-            })?;
-        let length = BodyLength::new(
-            size.checked_add(header.len() as u64)
-                .context("native upload length overflow")?,
-            framed,
-        );
+        let raw_header = header_for(encoding)?;
+        let framed_header = (encoding == BlobEncoding::Raw)
+            .then(|| header_for(BlobEncoding::ZstdChunks))
+            .transpose()?;
+        let estimated = size
+            .checked_add(raw_header.len() as u64)
+            .context("native upload length overflow")?;
         let mut last_error = None;
-        let transfer = if framed {
+        let transfer = if framed_header.is_some() {
             Transfer::UploadCas(blob.size)
         } else {
-            Transfer::UploadWire(length.estimate)
+            Transfer::UploadWire(estimated)
         };
         for address in target.routes(self, transfer) {
             let remaining = deadline.remaining()?;
             let local = self.routes.local_source(peer, role, address);
+            let framed = framed_header.is_some() && !local_route(address, local);
+            let header = framed_header
+                .as_ref()
+                .filter(|_| framed)
+                .unwrap_or(&raw_header);
+            let length = BodyLength::new(estimated, framed);
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let activity = |reader| {
@@ -560,7 +609,7 @@ impl NativeCacheClient {
             } else {
                 &mut reader
             };
-            let tracked = activity(Cursor::new(&header).chain(source));
+            let tracked = activity(Cursor::new(header).chain(source));
             let evidence = tracked.evidence();
             let attempt = send(
                 request,
@@ -677,6 +726,17 @@ impl NativeCacheClient {
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+        if let Some((local, sender)) = self.local_worker(offer.worker)? {
+            let local = local.clone();
+            let offer = offer.clone();
+            let mut reader = self.local_reader(file)?;
+            return tokio::task::spawn_blocking(move || {
+                reader.reader.rewind()?;
+                local.upload(&offer, sender, blob, encoding, reader)
+            })
+            .await?;
+        }
         let serialize = |encoding: BlobEncoding| -> Result<Bytes> {
             Ok(Bytes::from(
                 codec()
