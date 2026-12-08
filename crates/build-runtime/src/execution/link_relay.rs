@@ -86,6 +86,10 @@ impl LinkRequest {
     pub fn read(dir: &File, limit: u64) -> Result<Self> {
         let mut budget = limit;
         let remaining = &mut budget;
+        ensure!(
+            regular_file(dir, "duplicate")?.is_none(),
+            "ambiguous linker capture"
+        );
         let marker = read_required(dir, "complete", remaining)?;
         ensure!(marker.is_empty(), "invalid completion marker");
         let raw = read_required(dir, "argv", remaining)?;
@@ -145,13 +149,15 @@ impl LinkRequest {
                 );
             }
         }
-        Ok(Self {
+        let request = Self {
             arguments,
             cwd,
             environment,
             responses,
             existing_paths,
-        })
+        };
+        request.validate()?;
+        Ok(request)
     }
 }
 
