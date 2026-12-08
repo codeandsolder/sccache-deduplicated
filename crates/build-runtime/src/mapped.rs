@@ -975,6 +975,16 @@ impl PreparedTree {
         self.content.open_local_source(id)
     }
 
+    /// Open an explicitly retained or generated reference, without
+    /// reopening local files. A caller that has several prepared trees
+    /// can try all local sources before requesting any reference.
+    ///
+    /// # Errors
+    /// Returns an error if every declared reference is unavailable.
+    pub fn open_reference_source(&self, id: ContentId) -> Result<Option<OpenedBlob>> {
+        self.content.open_reference_source(id)
+    }
+
     /// Import the prepared mapping into an explicitly selected local store.
     /// Existing blobs are negotiated and no redundant staging is performed.
     /// # Errors
@@ -1059,15 +1069,16 @@ impl PreparedContent {
     }
 
     fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
-        let local = self.open_local_source(id);
-        if local.is_ok() {
-            return local;
-        }
+        self.open_local_source(id)
+            .or_else(|local| self.open_reference_source(id)?.ok_or(local))
+    }
+
+    fn open_reference_source(&self, id: ContentId) -> Result<Option<OpenedBlob>> {
         if let Some((size, providers)) = self.references.get(&id) {
             let mut last = None;
             for provider in providers {
                 match provider.open(BlobRef { id, size: *size }) {
-                    Ok(reader) => return Ok(OpenedBlob::Reader(reader)),
+                    Ok(reader) => return Ok(Some(OpenedBlob::Reader(reader))),
                     Err(error) => last = Some(error),
                 }
             }
@@ -1075,7 +1086,7 @@ impl PreparedContent {
                 return Err(error.context("all leased content sources unavailable"));
             }
         }
-        local
+        Ok(None)
     }
 
     /// Inspect already-local bytes only. In particular, a result restore
