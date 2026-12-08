@@ -351,7 +351,7 @@ mod tests {
                 None,
                 None,
                 Some(Sample {
-                    admission: Some(crate::AdmissionCounts {
+                    admission: Some(crate::AdmissionStats {
                         hits,
                         ..Default::default()
                     }),

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek},
@@ -8,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::packages::{PackagePublication, PackageRecord, record_origin};
 use super::{
@@ -55,6 +56,74 @@ impl Drop for FlightOwner {
         self.0.wake.notify_all();
         self.0.async_wake.notify_waiters();
     }
+}
+
+pub(super) struct PreparedTree<'a> {
+    id: TreeId,
+    manifest: Cow<'a, TreeManifest>,
+    blobs: BTreeMap<ContentId, u64>,
+    staged: BTreeMap<ContentId, StagedBlob>,
+}
+
+impl<'a> PreparedTree<'a> {
+    pub(super) fn new(
+        store: &NativeStore,
+        manifest: Cow<'a, TreeManifest>,
+        staged: Vec<StagedBlob>,
+    ) -> Result<Self> {
+        let id = manifest.id()?;
+        let blobs = manifest.blobs()?;
+        let staged = store.prepare_staging(&blobs, staged)?;
+        Ok(Self {
+            id,
+            manifest,
+            blobs,
+            staged,
+        })
+    }
+
+    // Reject malformed/incomplete requests before mutating the shared
+    // transaction. A valid request must independently supply missing bytes;
+    // another queued request is not its implicit source of content.
+    pub(super) fn preflight(&self, store: &NativeStore, read: &ReadTransaction) -> Result<bool> {
+        let trees = read.open_table(TREES)?;
+        let exists = tree_exists(&trees, self.id, &self.manifest)?;
+        let complete = store.preflight_blobs(read, &self.blobs, &self.staged, exists)?;
+        Ok(exists && complete)
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        store: &NativeStore,
+        write: &WriteTransaction,
+        publication: &mut Publication,
+    ) -> Result<()> {
+        store.attach_tree(
+            write,
+            self.id,
+            &self.manifest,
+            &self.blobs,
+            std::mem::take(&mut self.staged),
+            publication,
+        )
+    }
+
+    pub(super) fn lease(self, store: &NativeStore) -> Result<TreeLease> {
+        store.lease_prepared_tree(self.id, self.manifest.into_owned(), self.blobs)
+    }
+}
+
+fn tree_exists(
+    trees: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    id: TreeId,
+    manifest: &TreeManifest,
+) -> Result<bool> {
+    let Some(stored) = trees.get(&id.0)? else {
+        return Ok(false);
+    };
+    let stored: TreeManifest = encoding().deserialize(stored.value())?;
+    ensure!(stored == *manifest, "conflicting native tree");
+    Ok(true)
 }
 
 impl NativeStore {
@@ -363,24 +432,17 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         package: Option<PackagePublication>,
     ) -> Result<TreeId> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
-        let staged = self.prepare_staging(&blobs, staged)?;
-        if package.is_none() {
-            let read = self.inner.db.begin_read()?;
-            let trees = read.open_table(TREES)?;
-            if let Some(stored) = trees.get(&id.0)? {
-                let stored: TreeManifest = encoding().deserialize(stored.value())?;
-                ensure!(stored == *manifest, "conflicting native tree");
-                if self.blobs_present(&blobs)? {
-                    self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-                    return Ok(id);
-                }
-            }
+        let mut prepared = PreparedTree::new(self, Cow::Borrowed(manifest), staged)?;
+        let id = prepared.id;
+        let complete = prepared.preflight(self, &self.inner.db.begin_read()?)?;
+        if package.is_none() && complete {
+            self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+            return Ok(id);
         }
         let write = self.inner.db.begin_write()?;
         let mut publication = Publication::default();
-        self.attach_tree(&write, id, manifest, &blobs, staged, &mut publication)?;
+        prepared.attach(self, &write, &mut publication)?;
+        let blobs = &prepared.blobs;
         {
             if let Some(PackagePublication {
                 key: package,
@@ -431,7 +493,7 @@ impl NativeStore {
                             &write,
                             package,
                             original,
-                            &blobs,
+                            blobs,
                             &mut publication,
                         )?;
                     }
@@ -440,12 +502,12 @@ impl NativeStore {
                         &write,
                         package,
                         original,
-                        &blobs,
+                        blobs,
                         &mut publication,
                     )?;
                 }
                 if let Some(origin) = origin {
-                    record_origin(&write, package, &record, &blobs, origin)?;
+                    record_origin(&write, package, &record, blobs, origin)?;
                 }
                 packages.insert(&package.0, encoding().serialize(&record)?.as_slice())?;
                 write
@@ -468,13 +530,7 @@ impl NativeStore {
         publication: &mut Publication,
     ) -> Result<()> {
         let mut trees = write.open_table(TREES)?;
-        let exists = if let Some(stored) = trees.get(&id.0)? {
-            let stored: TreeManifest = encoding().deserialize(stored.value())?;
-            ensure!(stored == *manifest, "conflicting native tree");
-            true
-        } else {
-            false
-        };
+        let exists = tree_exists(&trees, id, manifest)?;
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
             trees.insert(&id.0, encoding().serialize(manifest)?.as_slice())?;

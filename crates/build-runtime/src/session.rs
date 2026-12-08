@@ -2564,7 +2564,7 @@ mod early;
 mod live;
 mod retention;
 mod telemetry;
-pub use telemetry::{AdmissionReason, AdmissionStats, ManifestStatus, SessionStatus, TicketStatus};
+pub use telemetry::AdmissionReason;
 
 #[cfg(test)]
 mod tests;

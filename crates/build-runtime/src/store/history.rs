@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
 use crate::{
-    ActionFingerprint, ActionKey, ActionMode, PeerId, ResultId, ResultManifest,
+    ActionFingerprint, ActionKey, ActionMode, PeerId, ResultCatalogStats, ResultId, ResultManifest,
     VerifiedOwnerManifest,
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
@@ -353,15 +353,6 @@ impl TryFrom<Receipt> for ResultReceipt {
             producer: receipt.producer.context("missing result producer")?,
         })
     }
-}
-
-/// Scheduler metadata allocation is separate from worker CAS residency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResultCatalogStats {
-    pub entries: u64,
-    pub metadata_bytes: u64,
-    pub allocated_bytes: u64,
-    pub metadata_limit: u64,
 }
 
 /// The scheduler's authoritative mapping from action keys to exact result

@@ -40,6 +40,9 @@ pub enum DiscoveryMode {
 pub mod executable;
 
 pub mod analytics;
+pub use analytics::{
+    AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
+};
 #[cfg(feature = "archive")]
 pub mod archive;
 mod graph;
@@ -156,10 +159,10 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, AdmissionStats, DeliveryReceipt,
-    MaintenanceLeases, ManifestStatus, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
-    NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation,
-    SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, DeliveryReceipt, MaintenanceLeases,
+    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
+    ScheduleReservation, SessionLimits,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
@@ -168,8 +171,8 @@ pub use store::{
     CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, EvictionObservation,
     EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore, PackageArchiveLease,
     PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy, PackagePreparation,
-    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultCatalogStats, ResultLease,
-    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    PackageSlot, PhysicalStager, Published, ResultCatalog, ResultLease, ResultReceipt,
+    SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
     StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
     decode_package_process,
 };

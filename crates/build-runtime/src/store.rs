@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
 use redb::{
-    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
+    Database, MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
@@ -2182,15 +2182,48 @@ impl NativeStore {
                 || staged.iter().all(|blob| blob.reservation.is_admitted()),
             "staged content has no resident admission"
         );
-        let staged: BTreeMap<_, _> = staged
+        // Validate every supplied descriptor even if the root is already resident.
+        // A malformed request must not poison an unrelated queued publication.
+        for blob in &staged {
+            let reference = blob.reference();
+            ensure!(
+                blobs.get(&reference.id) == Some(&reference.size),
+                "unreferenced staged content or content length mismatch"
+            );
+            blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
+        }
+        let staged = staged
             .into_iter()
             .map(|blob| (blob.reference.id, blob))
             .collect();
-        ensure!(
-            staged.keys().all(|id| blobs.contains_key(id)),
-            "unreferenced staged content"
-        );
         Ok(staged)
+    }
+
+    fn preflight_blobs(
+        &self,
+        read: &ReadTransaction,
+        blobs: &BTreeMap<ContentId, u64>,
+        staged: &BTreeMap<ContentId, StagedBlob>,
+        existing_root: bool,
+    ) -> Result<bool> {
+        let live = read.open_table(BLOBS)?;
+        let pending = read.open_table(PENDING_DELETIONS)?;
+        let layouts = read.open_table(BLOB_LAYOUTS)?;
+        let index = BlobIndex {
+            live: &live,
+            pending: &pending,
+            layouts: &layouts,
+        };
+        let mut complete = true;
+        for (&id, &size) in blobs {
+            complete &= index.inspect(
+                &self.inner,
+                BlobRef { id, size },
+                existing_root,
+                staged.get(&id),
+            )? == Attachment::Live;
+        }
+        Ok(complete)
     }
 
     fn attach_blobs(
@@ -3044,7 +3077,7 @@ mod history;
 #[cfg(target_os = "linux")]
 mod incremental;
 pub use history::Retirement;
-pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
+pub use history::{ResultCatalog, ResultReceipt};
 mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
