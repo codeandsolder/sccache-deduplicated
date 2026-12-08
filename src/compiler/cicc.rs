@@ -49,7 +49,7 @@ pub fn is_ptxas_input(arg: impl AsRef<OsStr>) -> bool {
 // Only their compiler kind, input syntax and output style differ. Keep the
 // complete lifecycle in one place rather than duplicating trait impls.
 macro_rules! impl_cuda_stage_compiler {
-    ($stage:ident, $kind:expr, $language:expr, $args:expr, $offset:expr, $style:expr $(,)?) => {
+    ($stage:ident, $kind:expr, $language:expr, $args:expr, $style:expr $(,)?) => {
         #[async_trait::async_trait]
         impl crate::compiler::c::CCompilerImpl for $stage {
             fn kind(&self) -> crate::compiler::c::CCompilerKind {
@@ -67,7 +67,7 @@ macro_rules! impl_cuda_stage_compiler {
                 cwd: &std::path::Path,
                 _env_vars: &[(std::ffi::OsString, std::ffi::OsString)],
             ) -> crate::compiler::CompilerArguments<crate::compiler::c::ParsedArguments> {
-                crate::compiler::cicc::parse_arguments(arguments, cwd, $language, $args, $offset)
+                crate::compiler::cicc::parse_arguments(arguments, cwd, $language, $args)
             }
             async fn preprocess<T>(
                 &self,
@@ -92,7 +92,6 @@ impl_cuda_stage_compiler!(
     CCompilerKind::Cicc,
     Language::Ptx,
     ARGS,
-    3,
     OutputStyle::ObjectFile,
 );
 
@@ -105,33 +104,11 @@ pub fn parse_arguments<S>(
     cwd: &Path,
     language: Language,
     arg_info: S,
-    input_arg_offset_from_end: usize,
 ) -> CompilerArguments<ParsedArguments>
 where
     S: SearchableArgInfo<ArgData>,
 {
-    let input_loc = match language {
-        Language::Ptx => arguments.iter().position(is_cicc_input),
-        Language::Cubin => arguments.iter().position(is_ptxas_input),
-        _ => None,
-    }
-    // The expected trailing position is a fallback, not a precondition:
-    // explicit PTX/CICC inputs may occur even in shorter argument lists.
-    // `unwrap_or` would evaluate a potentially underflowing subtraction
-    // even when an input suffix had already been located.
-    .or_else(|| arguments.len().checked_sub(input_arg_offset_from_end));
-    let Some((input_loc, input)) =
-        input_loc.and_then(|index| arguments.get(index).map(|input| (index, input)))
-    else {
-        return CompilerArguments::CannotCache("missing compiler input", None);
-    };
-
-    // Borrow the source and parse the remaining options directly instead of
-    // allocating a temporary Vec and cloning every option twice.
-    let args = arguments[..input_loc]
-        .iter()
-        .chain(arguments[input_loc + 1..].iter())
-        .cloned();
+    let mut input = None;
     let mut take_next = false;
     let mut outputs = HashMap::new();
     let mut extra_dist_files = vec![];
@@ -141,7 +118,7 @@ where
     let mut common_args = vec![];
     let mut unhashed_args = vec![];
 
-    for arg in ArgsIter::new(args, arg_info) {
+    for arg in ArgsIter::new(arguments.iter().cloned(), arg_info) {
         let arg = match arg {
             Ok(arg) => arg,
             Err(error) => {
@@ -195,22 +172,28 @@ where
             }
             None => match arg {
                 Argument::Raw(ref operand) => {
-                    if take_next {
+                    let source_suffix = match language {
+                        Language::Ptx | Language::CudaFE => is_cicc_input(operand),
+                        Language::Cubin => is_ptxas_input(operand),
+                        _ => false,
+                    };
+                    if take_next && !source_suffix {
                         take_next = false;
                         &mut common_args
                     } else {
-                        // Device compilation handles exactly one positional
-                        // input. Dropping another would change both the
-                        // executed argv and the input-dependent cache key.
-                        return CompilerArguments::CannotCache(
-                            "unexpected positional compiler argument",
-                            Some(operand.to_string_lossy().into_owned()),
-                        );
+                        take_next = false;
+                        if input.replace(PathBuf::from(operand)).is_some() {
+                            return CompilerArguments::CannotCache(
+                                "unexpected positional compiler argument",
+                                Some(operand.to_string_lossy().into_owned()),
+                            );
+                        }
+                        continue;
                     }
                 }
                 Argument::UnknownFlag(ref p) => {
                     let s = p.to_string_lossy();
-                    take_next = s.starts_with('-');
+                    take_next = !s.contains('=');
                     &mut common_args
                 }
                 _ => unreachable!(),
@@ -233,12 +216,16 @@ where
         }
     }
 
+    let Some(input) = input else {
+        return CompilerArguments::CannotCache("missing compiler input", None);
+    };
+
     if !outputs.contains_key("obj") {
         return CompilerArguments::CannotCache("missing compiler output", None);
     }
 
     CompilerArguments::Ok(ParsedArguments {
-        input: input.clone().into(),
+        input,
         outputs,
         double_dash_input: false,
         language,
@@ -487,7 +474,7 @@ mod test {
             "kernel.ptx",
         ]);
 
-        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, ARGS, 3) {
+        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, ARGS) {
             CompilerArguments::Ok(parsed) => parsed,
             other => panic!("Got unexpected parse result: {other:?}"),
         };
@@ -513,8 +500,7 @@ mod test {
             let mut args = os_strings(&["-arch=sm_80", "kernel.ptx", "--some-new-flag"]);
             args.extend(os_strings(&output_args));
 
-            let parsed = match parse_arguments(&args, ".".as_ref(), Language::Cubin, ptxas::ARGS, 3)
-            {
+            let parsed = match parse_arguments(&args, ".".as_ref(), Language::Cubin, ptxas::ARGS) {
                 CompilerArguments::Ok(parsed) => parsed,
                 other => panic!("Got unexpected parse result: {other:?}"),
             };
@@ -532,18 +518,17 @@ mod test {
 
     #[test]
     fn truncated_cuda_arguments_never_select_invalid_input() {
-        for (arguments, language, arg_info, offset) in [
-            (os_strings(&[]), Language::Ptx, ARGS, 3),
-            (os_strings(&["-arch"]), Language::Cubin, ptxas::ARGS, 3),
+        for (arguments, language, arg_info) in [
+            (os_strings(&[]), Language::Ptx, ARGS),
+            (os_strings(&["-arch"]), Language::Cubin, ptxas::ARGS),
             (
-                os_strings(&["--output-file=kernel.cubin", "not-a-source"]),
+                os_strings(&["--output-file=kernel.cubin"]),
                 Language::Cubin,
                 ptxas::ARGS,
-                3,
             ),
-            (os_strings(&[]), Language::CudaFE, ARGS, 1),
+            (os_strings(&[]), Language::CudaFE, ARGS),
         ] {
-            let parsed = parse_arguments(&arguments, Path::new("."), language, arg_info, offset);
+            let parsed = parse_arguments(&arguments, Path::new("."), language, arg_info);
             assert!(
                 matches!(parsed, CompilerArguments::CannotCache(_, _)),
                 "truncated argument list unexpectedly cacheable: {arguments:?} -> {parsed:?}"
@@ -552,11 +537,9 @@ mod test {
     }
 
     #[test]
-    fn suffix_selected_before_fallback_even_for_short_invocations() {
-        // The input suffix is authoritative; a fixed-position fallback must
-        // not be evaluated eagerly when the source is already known.
+    fn short_cuda_invocation_selects_the_positional_input() {
         let arguments = os_strings(&["kernel.ptx", "-o=kernel.cubin"]);
-        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("short valid PTX invocation was rejected: {parsed:?}");
         };
@@ -571,6 +554,55 @@ mod test {
     }
 
     #[test]
+    fn cuda_input_is_a_positional_operand_not_an_output_or_flag_value() {
+        for (arguments, language, arg_info, source, output) in [
+            (
+                os_strings(&["-o", "output.ptx", "-arch=sm_80", "input"]),
+                Language::Cubin,
+                ptxas::ARGS,
+                "input",
+                "output.ptx",
+            ),
+            (
+                os_strings(&[
+                    "--include_file_name",
+                    "header.cpp1.ii",
+                    "-o",
+                    "out.ptx",
+                    "actual.cpp1.ii",
+                ]),
+                Language::Ptx,
+                ARGS,
+                "actual.cpp1.ii",
+                "out.ptx",
+            ),
+            (
+                os_strings(&[
+                    "--output-file=output.cubin",
+                    "--vendor-option=value",
+                    "input",
+                ]),
+                Language::Cubin,
+                ptxas::ARGS,
+                "input",
+                "output.cubin",
+            ),
+        ] {
+            let parsed = parse_arguments(&arguments, Path::new("."), language, arg_info);
+            let CompilerArguments::Ok(parsed) = parsed else {
+                panic!("valid CUDA input was rejected: {parsed:?}");
+            };
+            assert_eq!(parsed.input, Path::new(source));
+            assert_eq!(parsed.outputs["obj"].path, Path::new(".").join(output));
+        }
+        let arguments = os_strings(&["--vendor-option", "-o", "out.cubin"]);
+        assert!(matches!(
+            parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS),
+            CompilerArguments::CannotCache("missing compiler input", None)
+        ));
+    }
+
+    #[test]
     fn malformed_cuda_flags_and_missing_outputs_are_not_cacheable() {
         let trailing_missing_value =
             os_strings(&["kernel.ptx", "--output-file=kernel.cubin", "-arch"]);
@@ -579,23 +611,21 @@ mod test {
                 &trailing_missing_value,
                 Path::new("."),
                 Language::Cubin,
-                ptxas::ARGS,
-                3
+                ptxas::ARGS
             ),
             CompilerArguments::CannotCache("argument parse", Some(_))
         ));
 
-        for (arguments, language, arg_info, offset) in [
-            (os_strings(&["kernel.ptx"]), Language::Cubin, ptxas::ARGS, 3),
+        for (arguments, language, arg_info) in [
+            (os_strings(&["kernel.ptx"]), Language::Cubin, ptxas::ARGS),
             (
                 os_strings(&["kernel.cpp1.ii", "--gen_module_id_file"]),
                 Language::Ptx,
                 ARGS,
-                3,
             ),
         ] {
             assert!(matches!(
-                parse_arguments(&arguments, Path::new("."), language, arg_info, offset),
+                parse_arguments(&arguments, Path::new("."), language, arg_info),
                 CompilerArguments::CannotCache("missing compiler output", None)
             ));
         }
@@ -622,7 +652,7 @@ mod test {
         ] {
             assert!(
                 matches!(
-                    parse_arguments(&arguments, Path::new("."), language, arg_info, 3),
+                    parse_arguments(&arguments, Path::new("."), language, arg_info),
                     CompilerArguments::CannotCache(
                         "unexpected positional compiler argument",
                         Some(_)
@@ -640,7 +670,7 @@ mod test {
             "kernel.ptx",
             "-o=kernel.cubin",
         ]);
-        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("flag value incorrectly classified as a second input: {parsed:?}");
         };

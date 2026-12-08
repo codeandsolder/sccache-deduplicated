@@ -3977,7 +3977,7 @@ where
             };
             if let Some(path) = invalid_known_path {
                 warn!(
-                    "canonical Rust path mapping does not safely cover {}; falling back to ordinary sccache for this compilation",
+                    "canonical Rust path mapping does not safely cover {}; using the physical native path layout",
                     path.display()
                 );
                 canonical_paths = None;
@@ -4780,7 +4780,7 @@ where
                 })
         {
             warn!(
-                "canonical Rust path mapping does not cover {}; falling back to ordinary sccache for this compilation",
+                "canonical Rust path mapping does not cover {}; using the physical native path layout",
                 path.display()
             );
             canonical_paths = None;
@@ -11060,7 +11060,7 @@ const _: () = {{
             arguments
                 .windows(2)
                 .any(|pair| pair[0] == "--emit" && pair[1] == "link,dep-info"),
-            "ordinary fallback did not preserve the caller's dep-info emission"
+            "physical native layout did not preserve the caller's dep-info emission"
         );
 
         Ok(())

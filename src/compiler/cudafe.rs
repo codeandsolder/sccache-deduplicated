@@ -31,7 +31,6 @@ impl_cuda_stage_compiler!(
     CCompilerKind::CudaFE,
     Language::CudaFE,
     ARGS,
-    1,
     cicc::OutputStyle::ModuleIdFile,
 );
 
