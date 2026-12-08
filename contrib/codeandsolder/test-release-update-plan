@@ -82,7 +82,7 @@ export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=4
 export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
 export SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=1
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=""
-updater=$(dirname -- "$0")/sccache-release-update
+updater=$(realpath "$(dirname -- "$0")/sccache-release-update")
 cp "$root/live" "$root/original-live"
 cp "$root/state/release.json" "$root/original-state"
 result=$("$updater" --plan-only)
@@ -90,6 +90,48 @@ result=$("$updater" --plan-only)
 cmp "$root/live" "$root/original-live"
 cmp "$root/state/release.json" "$root/original-state"
 echo 'Same-protocol plan succeeds without consulting scheduler activity or local connections'
+
+# Locally staged offline releases never contact GitHub. Map the test user's
+# files to root in an isolated user namespace; do not touch live settings.
+(
+    cd "$release"
+    cp sccache-linux-x86_64-v2 original-binary
+    cp build.txt original-build
+    sed -i "s/echo sccache-test/echo 'sccache-test ($new_sha)'/g" sccache-linux-x86_64-v2
+    printf 'qualification=operator-authorized-offline\n' >> build.txt
+    checksum
+    manifest=$(sha256sum SHA256SUMS | cut -d' ' -f1)
+    jq -n --arg source "$new_sha" --arg previous "$old_sha" --arg manifest "$manifest" \
+        '{schema:1,source_sha:$source,previous_source_sha:$previous,manifest_sha256:$manifest,approved_at:"2026-01-01T00:00:00Z"}' > offline-approval.json
+    offline_check() {
+        if (( EUID == 0 )); then
+            "$updater" --check-offline "$tag"
+        else
+            bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
+                --ro-bind / / --bind "$root" "$root" --tmpfs /etc/sccache --proc /proc --dev /dev \
+                "$updater" --check-offline "$tag"
+        fi
+    }
+    : > "$root/curl.log"
+    offline_check
+    [[ ! -s "$root/curl.log" ]]
+    cp offline-approval.json original-approval
+    jq '.previous_source_sha = .source_sha' original-approval > offline-approval.json
+    if offline_check; then exit 1; fi
+    mv original-approval offline-approval.json
+    chmod 0666 offline-approval.json
+    if offline_check; then exit 1; fi
+    chmod 0644 offline-approval.json
+    mv build.txt missing-build
+    if offline_check; then exit 1; fi
+    mv missing-build build.txt
+    [[ ! -s "$root/curl.log" ]]
+    mv original-binary sccache-linux-x86_64-v2
+    mv original-build build.txt
+    rm offline-approval.json
+    checksum
+)
+echo 'Offline approval binds the exact bundle and predecessor without network requests'
 
 printf 'github_request_seconds=7\n' > "$root/update-timeouts.conf"
 : > "$root/curl.log"

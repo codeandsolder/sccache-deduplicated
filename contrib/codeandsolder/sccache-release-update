@@ -47,6 +47,8 @@ fleet_decision=
 protocol_transition=
 participant_uncertain=0
 selected_tag=
+offline_required=0
+offline_approval=
 NATIVE_BUNDLE_ROOT="${SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT:-}"
 EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2026-11-20}"
 EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
@@ -252,6 +254,12 @@ wait_ready() {
 case "${1:-}" in
     "") ;;
     --check-only) MODE=check ;;
+    --check-offline)
+        [[ $# == 2 && $EUID == 0 && "$2" =~ ^sccache-ci-[a-f0-9]{40}$ ]] || exit 2
+        MODE=check
+        selected_tag=$2
+        offline_required=1
+        ;;
     --plan-only) MODE=plan ;;
     --fleet-participant)
         [[ ( $# == 3 || $# == 4 || $# == 5 ) && ( "$2" == scheduler || "$2" == origin ) && "$3" =~ ^[0-9a-f-]{36}$ ]] || exit 2
@@ -283,10 +291,10 @@ case "${1:-}" in
         verify_metrics_heartbeat "$2"
         exit $?
         ;;
-    *) echo "usage: $0 [--timeouts FILE] [--check-only|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--timeouts FILE] [--check-only|--check-offline TAG|--plan-only|--fleet-participant ROLE TRANSACTION [TAG [FROM:TO]]|--fleet-quiesce TRANSACTION abort|--fleet-recover TRANSACTION DECISION|--fleet-open TRANSACTION DECISION|--verify-running-metrics TIMESTAMP]" >&2; exit 2 ;;
 esac
 
-if [[ "$MODE" == check ]]; then
+if [[ "$MODE" == check && "$offline_required" == 0 ]]; then
     [[ -n "${SCCACHE_AUTOUPDATE_STATE_DIR+x}" ]] || STATE_DIR="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/state"
     [[ -n "${SCCACHE_AUTOUPDATE_CACHE_DIR+x}" ]] || CACHE_DIR="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/cache"
     [[ -n "${SCCACHE_AUTOUPDATE_LOCK+x}" ]] || LOCK="${TMPDIR:-/tmp}/sccache-autoupdate-check-$UID/lock"
@@ -914,6 +922,44 @@ fi
 
 release_dir="$CACHE_DIR/$tag"
 mkdir -p "$release_dir"
+# An explicitly selected, locally staged release may carry an operator's
+# root-owned offline approval. Never use it for automatic release discovery.
+# Bind the approval to the exact predecessor and complete checksum manifest.
+if [[ -n "$selected_tag" && ( -e "$release_dir/offline-approval.json" || -L "$release_dir/offline-approval.json" || "$offline_required" == 1 ) ]]; then
+    offline_approval="$release_dir/offline-approval.json"
+    [[ $EUID == 0 && "$tag" =~ ^sccache-ci-[a-f0-9]{40}$ && -z "$NATIVE_BUNDLE_ROOT" &&
+       -d "$release_dir" && ! -L "$release_dir" &&
+       $(stat -c '%u:%a' "$release_dir") =~ ^0:(700|755)$ &&
+       -d "$CACHE_DIR" && ! -L "$CACHE_DIR" &&
+       $(stat -c '%u:%a' "$CACHE_DIR") =~ ^0:(700|755)$ ]] || {
+        echo 'sccache-release-update: offline release requires a protected portable cache directory' >&2
+        exit 1
+    }
+    for file in "$offline_approval" "$release_dir/SHA256SUMS" "$release_dir/build.txt" "$release_dir/sccache-linux-x86_64-v2"; do
+        [[ -s "$file" && -f "$file" && ! -L "$file" &&
+           $(stat -c '%u:%a' "$file") =~ ^0:(400|444|600|644|500|555|700|755)$ ]] || {
+            echo "sccache-release-update: missing or unprotected offline file $file" >&2
+            exit 1
+        }
+    done
+    # The approval is deliberately local publication metadata, not a
+    # fabricated GitHub response. The operator validates ancestry before
+    # staging it and explicitly authorizes this exact predecessor.
+    approved_predecessor=$(state_read source_sha)
+    approved_manifest=$(sha256sum "$release_dir/SHA256SUMS" | awk '{print $1}')
+    published_at=$(jq -er --arg source "${tag#sccache-ci-}" --arg previous "$approved_predecessor" --arg manifest "$approved_manifest" '
+        select(.schema == 1 and .source_sha == $source and .previous_source_sha == $previous and .manifest_sha256 == $manifest)
+        | .approved_at | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+    ' "$offline_approval") || {
+        echo 'sccache-release-update: offline approval does not match the candidate and installed predecessor' >&2
+        exit 1
+    }
+    [[ $(state_read binary_sha256) == "$(sha256sum "$LIVE" | awk '{print $1}')" ]] || {
+        echo 'sccache-release-update: installed binary differs from predecessor receipt' >&2
+        exit 1
+    }
+    echo "sccache-release-update: explicitly approved local bundle $tag"
+fi
 base="https://github.com/$REPO/releases/download/$tag"
 download_asset() {
     local asset="$1"
@@ -929,9 +975,20 @@ download_asset() {
     mv -f "$partial" "$final"
 }
 
-for asset in sccache-linux-x86_64-v2 SHA256SUMS build.txt; do
-    download_asset "$asset"
-done
+if [[ -z "$offline_approval" ]]; then
+    for asset in sccache-linux-x86_64-v2 SHA256SUMS build.txt; do
+        download_asset "$asset"
+    done
+else
+    # In offline mode the manifest must cover both exact assets, once each.
+    # Do not accept a checksum manifest with alternate paths or omissions.
+    [[ $(wc -l < "$release_dir/SHA256SUMS") == 2 ]] &&
+    [[ $(rg -c '^[a-f0-9]{64}  sccache-linux-x86_64-v2$' "$release_dir/SHA256SUMS") == 1 ]] &&
+    [[ $(rg -c '^[a-f0-9]{64}  build.txt$' "$release_dir/SHA256SUMS") == 1 ]] || {
+        echo 'sccache-release-update: invalid offline bundle checksum manifest' >&2
+        exit 1
+    }
+fi
 
 if ! (
     cd "$release_dir"
@@ -1004,6 +1061,13 @@ else
     ln -sfn "sccache-linux-x86_64-v2" "$release_dir/sccache"
 fi
 version="$("$release_dir/sccache" --version)"
+if [[ -n "$offline_approval" ]]; then
+    [[ "$source_sha" == "${tag#sccache-ci-}" && "$version" == *"($source_sha)"* &&
+       $(sed -n 's/^qualification=//p' "$release_dir/build.txt") == operator-authorized-offline ]] || {
+        echo 'sccache-release-update: offline binary revision or qualification metadata mismatch' >&2
+        exit 1
+    }
+fi
 [[ "$("$release_dir/sccache" --peer --version)" == "$version" ]]
 [[ "$("$release_dir/sccache" --peer verify-dashboard)" == "$dashboard_generation" ]] || {
     echo "sccache-release-update: executable resource generation mismatch" >&2
@@ -1036,7 +1100,7 @@ if [[ -z "$published_at" ]]; then
     )"
 fi
 
-if [[ -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
+if [[ -z "$offline_approval" && -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
     compare="$(
         curl -fsSL --retry 3 --connect-timeout "${update_timeouts[github_connect_seconds]}" --max-time "${update_timeouts[github_request_seconds]}" \
             -H "Accept: application/vnd.github+json" -H "User-Agent: $ua" \
