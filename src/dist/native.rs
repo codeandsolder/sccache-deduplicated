@@ -90,7 +90,7 @@ type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 enum AcquiredInput {
     Resident(crate::build_runtime::UploadReservation),
-    Staged(crate::build_runtime::StagedBlob),
+    Staged(Vec<crate::build_runtime::StagedBlob>),
 }
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -109,19 +109,23 @@ impl AcquiredInput {
         drop(pins);
         owners
             .open_projected(blob)?
-            .map(|reader| store.stage_expected(blob, reader).map(Self::Staged))
+            .map(|reader| store.stage_expected(blob, reader).map(Self::staged))
             .transpose()
+    }
+
+    fn staged(blob: crate::build_runtime::StagedBlob) -> Self {
+        Self::Staged(vec![blob])
     }
 
     fn into_parts(
         self,
     ) -> (
-        Option<crate::build_runtime::StagedBlob>,
+        Vec<crate::build_runtime::StagedBlob>,
         Option<crate::build_runtime::UploadReservation>,
     ) {
         match self {
-            Self::Resident(pins) => (None, Some(pins)),
-            Self::Staged(staged) => (Some(staged), None),
+            Self::Resident(pins) => (Vec::new(), Some(pins)),
+            Self::Staged(staged) => (staged, None),
         }
     }
 
@@ -133,7 +137,7 @@ impl AcquiredInput {
     ) -> Result<crate::build_runtime::TreeLease> {
         let (staged, pins) = self.into_parts();
         store
-            .publish_tree_pinned_async(manifest, staged.into_iter().collect(), (reservation, pins))
+            .publish_tree_pinned_async(manifest, staged, (reservation, pins))
             .await
     }
 }
@@ -412,7 +416,7 @@ impl NativeCacheClient {
             matches!(self.role, Role::Client) && !credentials.renewal_due(Duration::ZERO),
             crate::build_runtime::NativeLeaseRejected::Unauthorized
         );
-        Ok(Some((local, credentials.id()?)))
+        Ok(Some((local, self.identity)))
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -1197,7 +1201,7 @@ impl NativeCacheClient {
             .fetch_peer_staged(blob, plan, store, transport, deadline)
             .await;
         drop(slot);
-        Ok(result.map(AcquiredInput::Staged))
+        Ok(result.map(AcquiredInput::staged))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]

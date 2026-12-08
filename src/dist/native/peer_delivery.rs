@@ -1077,21 +1077,16 @@ impl NativeCacheClient {
         destination: std::sync::Arc<std::fs::File>,
     ) -> Option<DecodeTiming> {
         use crate::{build_runtime::wire::BlobRecipient, dist::WorkerBlobSource};
-        let local = self.local_content.as_ref()?;
         let source = plan
             .sources
             .iter()
-            .find(|source| local.owns(source))?
+            .find(|source| self.has_local_worker(source.peer))?
             .clone();
-        let credentials = self.peer.current().ok()?;
-        if !matches!(self.role, super::Role::Client)
-            || credentials.renewal_due(Duration::ZERO)
-            || Instant::now() >= deadline
-            || self.check_action().is_err()
-        {
+        if Instant::now() >= deadline {
             return None;
         }
-        let recipient = BlobRecipient::Client(credentials.id().ok()?);
+        let (local, sender) = self.local_worker(source.peer).ok()??;
+        let recipient = BlobRecipient::Client(sender);
         let local = local.clone();
         let blob = plan.blob;
         let queued = Instant::now();
