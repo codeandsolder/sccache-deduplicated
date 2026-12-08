@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
-    TreeManifest,
+    TreeManifest, copy_verified,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer, ScheduleReply,
         Ticket, TreeRead,
@@ -1766,39 +1766,6 @@ async fn late_resident_input_survives_eviction_without_staging_a_duplicate() -> 
     let mut actual = Vec::new();
     lease.open_blob(blob.id)?.read_to_end(&mut actual)?;
     assert_eq!(actual, bytes);
-    Ok(())
-}
-
-fn copy_verified(reader: impl Read, blob: BlobRef, mut destination: impl Write) -> Result<()> {
-    let limit = blob
-        .size
-        .checked_add(1)
-        .context("native download size overflow")?;
-    let mut reader = reader.take(limit);
-    let mut hash = blake3::Hasher::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    let mut received = 0_u64;
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        received = received
-            .checked_add(u64::try_from(count)?)
-            .context("native download length overflow")?;
-        ensure!(
-            received <= blob.size,
-            "native download exceeds declared length"
-        );
-        hash.update(&buffer[..count]);
-        destination.write_all(&buffer[..count])?;
-    }
-    ensure!(
-        received == blob.size && ContentId(*hash.finalize().as_bytes()) == blob.id,
-        "native download digest or length mismatch"
-    );
     Ok(())
 }
 

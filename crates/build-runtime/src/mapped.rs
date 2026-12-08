@@ -451,11 +451,7 @@ fn prepare_file(
         } else {
             input.file()
         };
-        hash_source(
-            data,
-            &stat,
-            crate::checkpoint::CheckedReader::new(data, check),
-        )?
+        crate::source::hash_file(data, &stat, check)?
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
@@ -563,20 +559,7 @@ fn open_source(path: &Path) -> Result<(File, Stat)> {
 }
 
 fn hash_open_source(file: &File, stat: &Stat) -> Result<BlobRef> {
-    hash_source(file, stat, file)
-}
-
-fn hash_source(file: &File, stat: &Stat, reader: impl Read) -> Result<BlobRef> {
-    let size = u64::try_from(stat.st_size)?;
-    let mut reader = reader.take(size.checked_add(1).context("mapped file length overflow")?);
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(&mut reader)?;
-    ensure!(reader.limit() == 1, "file size changed during capture");
-    unchanged(stat, &fstat(file)?)?;
-    Ok(BlobRef {
-        id: ContentId(*hash.finalize().as_bytes()),
-        size,
-    })
+    crate::source::hash_file(file, stat, &mut || Ok(()))
 }
 
 #[derive(Clone)]
@@ -1078,11 +1061,7 @@ impl ContentSources {
                 Ok(blob)
             } else {
                 let data = input.open_data()?;
-                let blob = hash_source(
-                    &data,
-                    stat,
-                    crate::checkpoint::CheckedReader::new(&data, check),
-                )?;
+                let blob = crate::source::hash_file(&data, stat, check)?;
                 self.add_file(
                     blob,
                     PreparedFile::path(

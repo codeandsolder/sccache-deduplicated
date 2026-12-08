@@ -4,7 +4,7 @@
 
 use super::{
     ContentSources, OpenedBlob, PinnedInput, PreparedContent, PreparedFile, ReferenceBlobProvider,
-    hash_source, regular_source_stat,
+    regular_source_stat,
 };
 use crate::{Artifact, BlobRef, Checkpoint, ContentId, ResultManifest, ScriptCompletion, TreePath};
 use anyhow::{Context, Result};
@@ -90,14 +90,9 @@ fn capture_diagnostic(
         input.verify()?;
         return Ok(None);
     }
-    // A caller may already have read part of a diagnostic stream. Use an
-    // independent open-file description, always starting at byte zero.
-    let data = input.open_data()?;
-    let blob = hash_source(
-        &data,
-        &stat,
-        crate::checkpoint::CheckedReader::new(&data, check),
-    )?;
+    // Diagnostics are already readable descriptors; positional hashing
+    // neither reopens their path nor changes their shared file offset.
+    let blob = crate::source::hash_file(input.file(), &stat, check)?;
     check()?;
     sources.add_file(blob, PreparedFile::pinned(input))?;
     Ok(Some(blob))

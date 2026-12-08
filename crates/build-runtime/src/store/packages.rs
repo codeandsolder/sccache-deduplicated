@@ -631,7 +631,7 @@ struct ArchiveStager {
     identity: PackageIdentity,
     length: ArchiveLength,
     sha: Sha256,
-    digest: crate::blob_codec::BlobDigest,
+    digest: crate::blob_digest::BlobDigest,
     synced: bool,
 }
 
@@ -650,7 +650,7 @@ impl ArchiveStager {
             identity,
             length,
             sha: Sha256::new(),
-            digest: crate::blob_codec::BlobDigest::new(Some(length.maximum())),
+            digest: crate::blob_digest::BlobDigest::new(Some(length.maximum())),
             synced: false,
         })
     }
@@ -667,7 +667,7 @@ impl ArchiveStager {
     fn read_from(&mut self, input: impl Read) -> Result<()> {
         // Read at most one byte beyond the declared bound to detect excess.
         let remaining = self.length.maximum() - self.digest.size();
-        crate::blob_codec::read_blocks(input.take(remaining.saturating_add(1)), |bytes| {
+        crate::blob_digest::read_blocks(input.take(remaining.saturating_add(1)), |bytes| {
             let offset = self.record(bytes)?;
             self.file.write_all_at(bytes, offset)?;
             Ok(())
