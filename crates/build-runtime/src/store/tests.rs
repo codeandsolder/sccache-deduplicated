@@ -1194,7 +1194,7 @@ async fn refreshed_upload_keeps_old_and_new_content_pinned_until_publication() -
     assert_eq!(store.collect_garbage(8)?.blobs, 0);
     keys.push(publish("later", refs[2], b"later")?);
     let reservation = store.refresh_upload(reservation).await?;
-    assert!(reservation.missing().is_empty());
+    assert_eq!(reservation.missing(), []);
     assert!(matches!(store.evict(keys[2])?, Eviction::Removed { .. }));
     let reservation = store.refresh_upload(reservation).await?;
     assert_eq!(store.collect_garbage(8)?.blobs, 0);
