@@ -50,6 +50,7 @@ mod cudafe;
 mod diab;
 #[cfg(target_os = "linux")]
 pub mod dynamic_dependencies;
+mod embedded_c;
 mod gcc;
 mod input_evidence;
 mod msvc;

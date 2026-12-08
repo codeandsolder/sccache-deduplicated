@@ -22,7 +22,7 @@ use crate::compiler::c::{CCompiler, CCompilerKind};
 use crate::compiler::cicc::Cicc;
 use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
-use crate::compiler::diab::Diab;
+use crate::compiler::embedded_c::EmbeddedC;
 use crate::compiler::gcc::Gcc;
 use crate::compiler::msvc;
 use crate::compiler::msvc::Msvc;
@@ -31,7 +31,6 @@ use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot, is_clippy_driver};
-use crate::compiler::tasking_vx::TaskingVX;
 use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
@@ -1574,7 +1573,7 @@ compiler_version=__VERSION__
             "diab" => {
                 debug!("Found diab");
                 return CCompiler::new(
-                    Diab {
+                    EmbeddedC::Diab {
                         version: version.clone(),
                     },
                     executable,
@@ -1671,7 +1670,7 @@ compiler_version=__VERSION__
             }
             "tasking_vx" => {
                 debug!("Found Tasking VX");
-                return CCompiler::new(TaskingVX, executable, &pool, discovery)
+                return CCompiler::new(EmbeddedC::TaskingVx, executable, &pool, discovery)
                     .await
                     .map(|c| Box::new(c) as Box<dyn Compiler<T>>);
             }
