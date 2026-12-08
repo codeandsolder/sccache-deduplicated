@@ -1068,15 +1068,48 @@ async fn verify_file(
     .await?
 }
 
+#[cfg(all(feature = "dist-client", feature = "dist-server"))]
+fn local_verified_content(
+    content: crate::dist::WorkerBlobSource,
+    blob: BlobRef,
+    destination: Option<std::sync::Arc<std::fs::File>>,
+) -> Result<std::sync::Arc<std::fs::File>> {
+    use crate::dist::WorkerBlobSource;
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use std::{io::Seek, sync::Arc};
+    let content = match content {
+        WorkerBlobSource::Physical(mut file, BlobEncoding::Raw)
+            if destination.is_none() && fcntl_getfl(&file)? & OFlags::ACCMODE == OFlags::RDONLY =>
+        {
+            // Return the same immutable inode that we verified, not a second
+            // materialization. The open descriptor survives CAS unlink/eviction.
+            file.rewind()?;
+            super::copy_verified(&mut file, blob, std::io::sink())?;
+            file.rewind()?;
+            return Ok(Arc::new(file));
+        }
+        content => content,
+    };
+    let file = match destination {
+        Some(file) => file,
+        None => Arc::new(tempfile::tempfile()?),
+    };
+    match content {
+        WorkerBlobSource::Physical(reader, encoding) => verify_into(reader, encoding, blob, &file)?,
+        WorkerBlobSource::Logical(reader) => verify_into(reader, BlobEncoding::Raw, blob, &file)?,
+    }
+    Ok(file)
+}
+
 impl NativeCacheClient {
     #[cfg(all(feature = "dist-client", feature = "dist-server"))]
-    async fn try_local_file(
+    async fn try_local_content(
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        destination: std::sync::Arc<std::fs::File>,
-    ) -> Option<DecodeTiming> {
-        use crate::{build_runtime::wire::BlobRecipient, dist::WorkerBlobSource};
+        destination: Option<std::sync::Arc<std::fs::File>>,
+    ) -> Option<(DecodeTiming, std::sync::Arc<std::fs::File>)> {
+        use crate::build_runtime::wire::BlobRecipient;
         let source = plan
             .sources
             .iter()
@@ -1090,28 +1123,26 @@ impl NativeCacheClient {
         let local = local.clone();
         let blob = plan.blob;
         let queued = Instant::now();
-        let result = tokio::task::spawn_blocking(move || -> Result<Option<DecodeTiming>> {
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            let queue = queued.elapsed();
-            let Some(content) = local.open(&source, blob, recipient)? else {
-                return Ok(None);
-            };
-            let cpu = thread_cpu_ns();
-            match content {
-                WorkerBlobSource::Physical(file, encoding) => {
-                    verify_into(file, encoding, blob, &destination)?;
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<Option<(DecodeTiming, std::sync::Arc<std::fs::File>)>> {
+                if Instant::now() >= deadline {
+                    return Ok(None);
                 }
-                WorkerBlobSource::Logical(reader) => {
-                    verify_into(reader, BlobEncoding::Raw, blob, &destination)?;
-                }
-            }
-            Ok(Some(DecodeTiming {
-                queue,
-                cpu_ns: thread_cpu_ns().saturating_sub(cpu),
-            }))
-        })
+                let queue = queued.elapsed();
+                let Some(content) = local.open(&source, blob, recipient)? else {
+                    return Ok(None);
+                };
+                let cpu = thread_cpu_ns();
+                let file = local_verified_content(content, blob, destination)?;
+                Ok(Some((
+                    DecodeTiming {
+                        queue,
+                        cpu_ns: thread_cpu_ns().saturating_sub(cpu),
+                    },
+                    file,
+                )))
+            },
+        )
         .await;
         match result {
             Ok(Ok(timing)) => timing,
@@ -1134,8 +1165,8 @@ impl NativeCacheClient {
         stats: Option<&mut PeerDownloadStats>,
     ) -> Option<DecodeTiming> {
         #[cfg(all(feature = "dist-client", feature = "dist-server"))]
-        if let Some(timing) = self
-            .try_local_file(plan, deadline, std::sync::Arc::clone(&destination))
+        if let Some((timing, _)) = self
+            .try_local_content(plan, deadline, Some(std::sync::Arc::clone(&destination)))
             .await
         {
             if let Some(stats) = stats {
@@ -1156,15 +1187,15 @@ impl NativeCacheClient {
 
     /// Recover exact owner grants without relaying payloads through the
     /// scheduler. Verification writes into the caller's private descriptor.
-    pub(super) async fn download_owner_into(
+    pub(super) async fn download_owner_file(
         &self,
         operation: &str,
         ticket: Ticket,
         blob: BlobRef,
-        destination: std::sync::Arc<std::fs::File>,
+        mut destination: Option<std::sync::Arc<std::fs::File>>,
         deadline: Instant,
         mut stats: Option<&mut BlobDeliveryStats>,
-    ) -> Result<()> {
+    ) -> Result<std::sync::Arc<std::fs::File>> {
         let mut delay = Duration::from_millis(10);
         loop {
             self.check_action()?;
@@ -1197,11 +1228,29 @@ impl NativeCacheClient {
                             && plan.sources.iter().all(|source| source.routes.valid()),
                         "invalid worker-owned content source reply"
                     );
+                    #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+                    if destination.is_none()
+                        && let Some((timing, file)) =
+                            self.try_local_content(plan, deadline, None).await
+                    {
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.decode = timing;
+                            stats.peer.local_bytes = blob.size;
+                        }
+                        return Ok(file);
+                    }
+                    let file = if let Some(file) = &destination {
+                        std::sync::Arc::clone(file)
+                    } else {
+                        let file = std::sync::Arc::new(tempfile::tempfile()?);
+                        destination = Some(std::sync::Arc::clone(&file));
+                        file
+                    };
                     if let Some(timing) = self
                         .try_result_file(
                             plan,
                             deadline,
-                            std::sync::Arc::clone(&destination),
+                            std::sync::Arc::clone(&file),
                             stats.as_deref_mut().map(|stats| &mut stats.peer),
                         )
                         .await
@@ -1209,7 +1258,7 @@ impl NativeCacheClient {
                         if let Some(stats) = stats.as_deref_mut() {
                             stats.decode = timing;
                         }
-                        return Ok(());
+                        return Ok(file);
                     }
                 }
                 Err(error) if super::retryable_transport_error(&error) => {
@@ -1269,15 +1318,16 @@ async fn download_file(
     }
     stats.publication_wait += started.elapsed();
     client
-        .download_owner_into(
+        .download_owner_file(
             "blob_sources",
             ticket,
             blob,
-            destination,
+            Some(destination),
             Instant::now() + client.timeout,
             Some(stats),
         )
         .await
+        .map(|_| ())
 }
 
 #[cfg(all(test, feature = "dist-client"))]
@@ -1327,6 +1377,44 @@ mod tests {
             .await?,
         );
         Ok((root, unavailable, address, peer, client_id))
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[test]
+    fn retained_raw_content_preserves_verified_read_only_inode() -> Result<()> {
+        use crate::dist::WorkerBlobSource;
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("resident");
+        let bytes = b"resident immutable content";
+        std::fs::write(&path, bytes)?;
+        let file = std::fs::File::open(&path)?;
+        let expected = file.metadata()?;
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let file = local_verified_content(
+            WorkerBlobSource::Physical(file, BlobEncoding::Raw),
+            blob,
+            None,
+        )?;
+        assert_eq!(file.metadata()?.ino(), expected.ino());
+        assert_eq!(file.metadata()?.dev(), expected.dev());
+        std::fs::remove_file(&path)?;
+        let mut received = Vec::new();
+        (&*file).read_to_end(&mut received)?;
+        assert_eq!(received, bytes);
+        std::fs::write(&path, b"corrupt immutable content")?;
+        assert!(
+            local_verified_content(
+                WorkerBlobSource::Physical(std::fs::File::open(path)?, BlobEncoding::Raw),
+                blob,
+                None
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[cfg(feature = "dist-server")]
@@ -1524,10 +1612,10 @@ mod tests {
             destination = Arc::new(tempfile::tempfile()?);
             assert!(
                 client
-                    .try_local_file(
+                    .try_local_content(
                         &plan(grant),
                         Instant::now() + Duration::from_secs(2),
-                        Arc::clone(&destination)
+                        Some(Arc::clone(&destination))
                     )
                     .await
                     .is_none()
@@ -1536,10 +1624,10 @@ mod tests {
         local.close();
         assert!(
             client
-                .try_local_file(
+                .try_local_content(
                     &plan("physical"),
                     Instant::now() + Duration::from_secs(2),
-                    Arc::clone(&destination),
+                    Some(Arc::clone(&destination)),
                 )
                 .await
                 .is_none(),

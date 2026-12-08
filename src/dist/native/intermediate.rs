@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Seek, SeekFrom, Write},
+    io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -106,16 +106,11 @@ impl Content {
         let Some(length) = length else {
             return Ok(false);
         };
-        let mut file = tempfile::tempfile()?;
-        read_stream(&mut connection, length, &mut file)?;
-        file.rewind()?;
+        let mut reader = RetainedReader::started(connection, length);
         let package: RetainedPackage = sccache_binary_codec::encoding()
             .with_limit(length)
-            .deserialize_from(&mut file)?;
-        ensure!(
-            file.stream_position()? == length,
-            "trailing package tree metadata"
-        );
+            .deserialize_from(&mut reader)?;
+        ensure!(reader.unread() == 0, "trailing package tree metadata");
         ensure!(
             locator
                 .expected_size
@@ -185,42 +180,75 @@ impl IntermediateContent for Content {
     }
 }
 
-fn read_stream(
-    connection: &mut ServerConnection,
-    mut remaining: u64,
-    destination: &mut dyn Write,
-) -> Result<()> {
-    while remaining > 0 {
-        let TransferReply::Chunk(chunk) =
-            connection.transfer(TransferRequest::IntermediateChunk)?
+struct RetainedReader {
+    connection: ServerConnection,
+    remaining: u64,
+    chunk: Cursor<Vec<u8>>,
+}
+
+impl RetainedReader {
+    const fn started(connection: ServerConnection, remaining: u64) -> Self {
+        Self {
+            connection,
+            remaining,
+            chunk: Cursor::new(Vec::new()),
+        }
+    }
+
+    const fn unread(&self) -> u64 {
+        self.remaining + (self.chunk.get_ref().len() as u64 - self.chunk.position())
+    }
+
+    fn open(reference: IntermediateReference) -> Result<Self> {
+        let mut connection = connection()?;
+        let TransferReply::ReadStarted(Some(remaining)) =
+            connection.transfer(TransferRequest::IntermediateRead {
+                session: reference.session,
+                blob: reference.blob,
+            })?
         else {
-            anyhow::bail!("unexpected retained chunk response");
+            anyhow::bail!("unexpected retained content response");
         };
         ensure!(
-            !chunk.is_empty() && chunk.len() as u64 <= remaining,
-            "invalid retained chunk size"
+            remaining == reference.blob.size,
+            "retained content length mismatch"
         );
-        destination.write_all(&chunk)?;
-        remaining -= chunk.len() as u64;
+        Ok(Self::started(connection, remaining))
     }
-    Ok(())
+}
+
+impl Read for RetainedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.chunk.position() == self.chunk.get_ref().len() as u64 && self.remaining != 0 {
+            let reply = self
+                .connection
+                .transfer(TransferRequest::IntermediateChunk)
+                .map_err(io::Error::other)?;
+            let TransferReply::Chunk(chunk) = reply else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected retained chunk response",
+                ));
+            };
+            if chunk.is_empty() || chunk.len() as u64 > self.remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid retained chunk size",
+                ));
+            }
+            self.remaining -= chunk.len() as u64;
+            self.chunk = Cursor::new(chunk);
+        }
+        self.chunk.read(buf)
+    }
 }
 
 fn fetch_retained(reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
-    let mut connection = connection()?;
-    let TransferReply::ReadStarted(Some(remaining)) =
-        connection.transfer(TransferRequest::IntermediateRead {
-            session: reference.session,
-            blob: reference.blob,
-        })?
-    else {
-        anyhow::bail!("unexpected retained content response");
-    };
-    ensure!(
-        remaining == reference.blob.size,
-        "retained content length mismatch"
-    );
-    read_stream(&mut connection, remaining, destination)
+    io::copy(&mut RetainedReader::open(reference)?, destination)?;
+    Ok(())
 }
 
 /// Open the daemon connection that owns the build's retention lease.
@@ -243,10 +271,9 @@ pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider 
             reference.blob == blob,
             "different requested retained content"
         );
-        let mut file = tempfile::tempfile()?;
-        fetch_retained(reference, &mut file)?;
-        file.seek(SeekFrom::Start(0))?;
-        Ok(Box::new(file))
+        // The input consumer verifies the exact digest while reading. Keep a
+        // bounded chunk reader instead of writing another private spool.
+        Ok(Box::new(RetainedReader::open(reference)?))
     })
 }
 
@@ -458,6 +485,41 @@ mod tests {
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn retained_reader_streams_only_requested_chunks() -> Result<()> {
+        use crate::protocol::{Request, Response};
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair()?;
+        let mut reader = RetainedReader::started(ServerConnection::new(Box::new(client))?, 5);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                for chunk in [b"abc".as_slice(), b"de".as_slice()] {
+                    assert!(matches!(
+                        crate::ipc::read_sync::<Request>(&mut server)?,
+                        Request::Transfer(TransferRequest::IntermediateChunk)
+                    ));
+                    crate::util::write_length_prefixed_bincode(
+                        &mut server,
+                        Response::Transfer(Ok(TransferReply::Chunk(chunk.to_vec()))),
+                    )?;
+                }
+                Ok(())
+            });
+            let mut first = [0];
+            reader.read_exact(&mut first)?;
+            assert_eq!(first, *b"a");
+            assert_eq!(reader.unread(), 4);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest)?;
+            assert_eq!(rest, b"bcde");
+            assert_eq!(reader.unread(), 0);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("stream fixture panicked"))??;
+            Ok(())
+        })
+    }
 
     struct RetainedContent {
         reference: IntermediateReference,
