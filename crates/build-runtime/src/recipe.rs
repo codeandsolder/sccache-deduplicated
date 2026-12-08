@@ -173,9 +173,11 @@ impl TreeRecipe {
         // Select path mappings first, so forward hardlinks are handled just
         // like backward ones. A selected subtree can reference an inode whose
         // original regular-file entry is outside that subtree.
-        let place = |relative: &[u8]| match &layer.destination {
-            Some(destination) => destination.join(relative),
-            None => TreePath::new(relative.to_vec()),
+        let place = |relative: &[u8]| {
+            layer.destination.as_ref().map_or_else(
+                || TreePath::new(relative.to_vec()),
+                |destination| destination.join(relative),
+            )
         };
         let mut selected = BTreeMap::new();
         if let Some(source) = &layer.source {
