@@ -88,15 +88,16 @@ impl Catalogs {
                 }
             })
             .unzip();
-        if let Some(snapshot) = current.as_ref()
-            && snapshot.versions == versions
-        {
-            return Ok(Arc::clone(&snapshot.cache));
-        }
         // A newly published catalog can still be rewritten within the same
         // timestamp tick. Never admit such a generation into the persistent
         // metadata memo, even if a later observation would make it mature.
         let reusable = versions.iter().all(|version| version.inode.is_mature());
+        if reusable
+            && let Some(snapshot) = current.as_ref()
+            && snapshot.versions == versions
+        {
+            return Ok(Arc::clone(&snapshot.cache));
+        }
         let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
         *current = reusable.then(|| CatalogSnapshot {
             versions,
