@@ -17,6 +17,7 @@ pub fn rank_workers<T>(workers: &mut [T], key: &[u8; 32], peer: impl Fn(&T) -> P
 }
 
 /// Select valid advertised routes in deterministic content-affinity order.
+///
 /// Adding or removing a worker preserves the relative ordering of survivors.
 /// A rank is independent of route changes; actual transfers still authorize
 /// the selected worker and validate residency.
