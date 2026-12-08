@@ -224,14 +224,13 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
     fs::write(&linker, bytes)?;
     fs::set_permissions(&linker, fs::Permissions::from_mode(0o755))?;
     let aliases = CompilerAliases(
-        [(
+        std::iter::once((
             alias.clone(),
             CompilerAlias {
                 compiler: linker.clone(),
                 blake3: blake3::hash(bytes).to_hex().to_string(),
             },
-        )]
-        .into_iter()
+        ))
         .collect(),
     );
     let transformer = PathTransformer::new();
