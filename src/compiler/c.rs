@@ -2973,7 +2973,7 @@ where
                         Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
                     )
             })
-            && !parsed_args.common_args.iter().any(|arg| {
+            && !self.original_arguments.iter().any(|arg| {
                 let flag = arg.as_encoded_bytes();
                 flag.starts_with(b"-Xclang")
                     || flag.starts_with(b"-frecord-")

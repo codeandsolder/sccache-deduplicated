@@ -946,14 +946,24 @@ mod target {
                 b"-finstrument",
                 b"-fxray",
                 b"-fopenmp",
-                b"-fmodules",
+                b"-fmodules-cache-path",
+                b"-fmodules-codegen",
+                b"-fmodules-debuginfo",
                 b"-fobjc",
                 b"-mllvm",
                 b"-fpass-plugin",
             ]
             .iter()
             .any(|prefix| flag.starts_with(prefix))
-                || matches!(flag, b"-pg" | b"-mfentry" | b"-mcount")
+                || matches!(
+                    flag,
+                    b"-pg"
+                        | b"-mfentry"
+                        | b"-mcount"
+                        | b"-fmodules"
+                        | b"-fcxx-modules"
+                        | b"-fimplicit-modules"
+                )
             {
                 return None;
             }
