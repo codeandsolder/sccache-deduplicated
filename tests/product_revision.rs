@@ -51,7 +51,9 @@ fn dirty_product_revision_covers_every_production_crate_and_new_sources() -> Res
         fs::write(file, "original")?;
     }
     for file in &source_files {
-        fs::write(root.join(file), "original")?;
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().context("missing crate fixture parent")?)?;
+        fs::write(path, "original")?;
     }
     fs::write(root.join("source-revision"), "$Format:%H$")?;
     git(&root, &["init", "-q"])?;
@@ -85,6 +87,14 @@ fn dirty_product_revision_covers_every_production_crate_and_new_sources() -> Res
     fs::write(&added, "new")?;
     assert!(product_revision::revision(&root)?.starts_with(&format!("{clean}-dirty-")));
     fs::remove_file(added)?;
+    let new_crate = root.join("crates/new-production-crate");
+    fs::create_dir(&new_crate)?;
+    fs::write(
+        new_crate.join("Cargo.toml"),
+        "[package]\nname = \"new-crate\"\n",
+    )?;
+    assert!(product_revision::revision(&root)?.starts_with(&format!("{clean}-dirty-")));
+    fs::remove_dir_all(new_crate)?;
     assert_eq!(product_revision::revision(&root)?, clean);
     Ok(())
 }
