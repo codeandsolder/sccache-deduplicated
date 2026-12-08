@@ -213,8 +213,9 @@ impl TreeRecipe {
     }
 }
 
-/// Membership lookup over immutable prepared input layers. A validated
-/// recipe's path set is their union, including synthesized destination
+/// Membership lookup over immutable prepared input layers.
+///
+/// A validated recipe's path set is their union, including synthesized destination
 /// directories. This is not a new composition proof or root identity.
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub struct PreparedPathLookup<'a> {
