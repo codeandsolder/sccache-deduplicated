@@ -16,6 +16,7 @@ use crate::ContentId;
 use crate::{
     BlobRef,
     blob_digest::{BlobDigest, read_blocks},
+    physical_io::{seek_target, transfer_at},
 };
 
 const MAGIC: [u8; 16] = *b"SC-CAS-ZSTD-0002";
@@ -84,29 +85,6 @@ pub struct BlobReader {
     position: u64,
     current: Option<(usize, Vec<u8>)>,
     deferred_error: Option<io::Error>,
-}
-
-fn transfer_at(
-    length: usize,
-    mut offset: u64,
-    short: io::ErrorKind,
-    mut transfer: impl FnMut(usize, u64) -> io::Result<usize>,
-) -> io::Result<()> {
-    let mut done = 0;
-    while done < length {
-        match transfer(done, offset) {
-            Ok(0) => return Err(short.into()),
-            Ok(n) => {
-                done += n;
-                offset = offset
-                    .checked_add(n as u64)
-                    .ok_or(io::ErrorKind::InvalidInput)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -359,13 +337,7 @@ impl Read for BlobReader {
 
 impl Seek for BlobReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::End(n) => i128::from(self.plain_len) + i128::from(n),
-            SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
-        };
-        let target = u64::try_from(target)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid CAS offset"))?;
+        let target = seek_target(self.position, self.plain_len, pos)?;
         if target != self.position {
             self.deferred_error = None;
             self.position = target;
