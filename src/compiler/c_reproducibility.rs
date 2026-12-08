@@ -922,7 +922,7 @@ mod target {
                 "-Wno-empty-translation-unit".into(),
             ]),
             super::CCompilerKind::Gcc => {
-                result.extend(["-Wall".into(), "-Wextra".into(), "-Werror".into()])
+                result.extend(["-Wall".into(), "-Wextra".into(), "-Werror".into()]);
             }
             _ => return None,
         }
