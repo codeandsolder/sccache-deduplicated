@@ -1,11 +1,11 @@
 //! Receiver-local reuse and selection history. This history is advisory and
 //! deliberately expires sooner than compiler service times.
-use super::{CostBook, history::blend, smooth};
+use super::{CostBook, bounded, history::blend, smooth};
 use sccache::{
     build_runtime::{ContentId, DeliveryReceipt},
     dist::ServerId,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 pub(super) const SCALE: u64 = 1_000_000;
 pub(super) const LIMIT: usize = 4096;
@@ -26,9 +26,15 @@ impl Sample {
     }
 }
 
+impl bounded::Observation for Sample {
+    fn seen(&self) -> Instant {
+        self.seen
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct DeliveryHistory {
-    pub(super) samples: BTreeMap<Key, Sample>,
+    pub(super) samples: bounded::History<Key, Sample, LIMIT>,
 }
 
 fn fraction(bytes: u64, full: u64) -> u64 {
@@ -51,41 +57,30 @@ impl DeliveryHistory {
             count: 1,
             seen: now,
         };
-        if let Some(sample) = self.samples.get_mut(&key) {
-            *sample = if now.saturating_duration_since(sample.seen)
-                >= sccache_timing::timeouts().scheduler_delivery_sample_lifetime()
-            {
-                measured
-            } else {
-                Sample {
-                    selected: smooth(sample.selected, measured.selected),
-                    remote: smooth(sample.remote, measured.remote),
-                    count: sample.count.saturating_add(1),
-                    seen: now,
-                }
-            };
-            return true;
-        }
-        if self.samples.len() >= LIMIT
-            && let Some(oldest) = self
-                .samples
-                .iter()
-                .min_by_key(|(_, sample)| sample.seen)
-                .map(|(&key, _)| key)
-        {
-            self.samples.remove(&oldest);
-        }
-        self.samples.insert(key, measured);
+        let sample = self
+            .samples
+            .fresh(
+                key,
+                now,
+                sccache_timing::timeouts().scheduler_delivery_sample_lifetime(),
+            )
+            .map_or(measured, |sample| Sample {
+                selected: smooth(sample.selected, measured.selected),
+                remote: smooth(sample.remote, measured.remote),
+                count: sample.count.saturating_add(1),
+                seen: now,
+            });
+        self.samples.insert(key, sample);
         true
     }
 
     fn predict(&self, key: Key, now: Instant) -> u64 {
         self.samples
-            .get(&key)
-            .filter(|sample| {
-                now.saturating_duration_since(sample.seen)
-                    < sccache_timing::timeouts().scheduler_delivery_sample_lifetime()
-            })
+            .fresh(
+                key,
+                now,
+                sccache_timing::timeouts().scheduler_delivery_sample_lifetime(),
+            )
             .map_or(SCALE, |sample| {
                 blend(SCALE, sample.remote, sample.count.min(4))
             })
