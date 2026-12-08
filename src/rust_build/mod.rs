@@ -888,15 +888,9 @@ fn write_handoff(
     compiler_version: &str,
     inputs: WorkspaceInputs,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?
-        .write(&mut file)?;
-    file.persist_noclobber(path)?;
-    Ok(())
+    sccache_atomic_file::create_new(path, sccache_atomic_file::Durability::Atomic, |file| {
+        ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?.write(file)
+    })
 }
 
 fn project_package(

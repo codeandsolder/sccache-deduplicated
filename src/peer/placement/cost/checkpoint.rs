@@ -292,12 +292,9 @@ fn load(path: &Path, listener: SocketAddr, now: Instant, wall: u64) -> Result<Co
 }
 
 fn save(path: &Path, snapshot: &Snapshot) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    codec().serialize_into(&mut file, snapshot)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+        Ok(codec().serialize_into(file, snapshot)?)
+    })
 }
 
 pub fn start(book: &Arc<Mutex<CostBook>>, path: PathBuf, listener: SocketAddr) -> Result<()> {

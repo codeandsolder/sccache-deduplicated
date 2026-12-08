@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -563,19 +563,16 @@ impl PlacementCache {
     }
 
     fn save(&self, timing: WorkerTiming) -> Result<()> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            &mut temporary,
-            &SavedTiming {
-                scope: self.scope,
-                observed_at: unix_seconds(),
-                timing,
-            },
-        )?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path)?;
-        Ok(())
+        sccache_atomic_file::replace(&self.path, sccache_atomic_file::Durability::File, |file| {
+            Ok(serde_json::to_writer(
+                file,
+                &SavedTiming {
+                    scope: self.scope,
+                    observed_at: unix_seconds(),
+                    timing,
+                },
+            )?)
+        })
     }
 }
 

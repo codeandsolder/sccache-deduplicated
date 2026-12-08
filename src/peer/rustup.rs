@@ -342,8 +342,14 @@ pub fn sync(
         Inventory::read(&root, full)? == inventory,
         "Rustup installation changed during provisioning"
     );
-    super::write_installation_metadata(recipe_path, |file| recipe.write(file))?;
-    super::write_installation_metadata(catalog_path, |file| catalog.write(file))?;
+    sccache_atomic_file::replace(recipe_path, sccache_atomic_file::Durability::File, |file| {
+        recipe.write(file.as_file_mut())
+    })?;
+    sccache_atomic_file::replace(
+        catalog_path,
+        sccache_atomic_file::Durability::File,
+        |file| catalog.write(file.as_file_mut()),
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
