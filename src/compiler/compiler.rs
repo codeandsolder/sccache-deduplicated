@@ -869,8 +869,13 @@ impl CompilerDiscovery {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(memo) = &self.native_probes {
-            let invocation =
-                super::probe_memo::Invocation::new(executable, cwd, environment, arguments, source);
+            let invocation = super::probe_memo::Invocation::new(
+                executable,
+                cwd,
+                environment,
+                arguments,
+                source.map(super::probe_memo::ProbeInput::SourceFile),
+            );
             return memo.run(invocation, pool).await.map(Some);
         }
         let _ = (executable, cwd, environment, arguments, source, pool);
