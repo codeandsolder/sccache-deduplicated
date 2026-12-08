@@ -8,6 +8,8 @@ use sccache::build_runtime::{
 use sccache::dist::NativeInputBlobs;
 use std::{collections::BTreeMap, time::Duration};
 
+use super::duration;
+
 pub(super) type DirectInputs = BTreeMap<ContentId, u64>;
 
 #[derive(Clone, Copy)]
@@ -43,10 +45,6 @@ impl DeliveryRates {
             contention: 1.0,
         }
     }
-}
-
-fn duration(seconds: f64) -> Duration {
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
 fn nanoseconds(value: u128) -> Duration {
