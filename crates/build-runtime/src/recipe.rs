@@ -297,24 +297,18 @@ pub fn project_entries(
 
 fn map_path(path: &TreePath, layer: &TreeLayer) -> Result<Option<TreePath>> {
     let relative = if let Some(source) = &layer.source {
-        let Some(rest) = path
-            .as_bytes()
-            .strip_prefix(source.as_bytes())
-            .and_then(|rest| rest.strip_prefix(b"/"))
-        else {
+        let Some(rest) = path.relative_to(source) else {
             return Ok(None);
         };
         rest
     } else {
         path.as_bytes()
     };
-    let mut mapped = layer.destination.as_ref().map_or_else(Vec::new, |dest| {
-        let mut bytes = dest.as_bytes().to_vec();
-        bytes.push(b'/');
-        bytes
-    });
-    mapped.extend_from_slice(relative);
-    Ok(Some(TreePath::new(mapped)?))
+    let mapped = match &layer.destination {
+        Some(destination) => destination.join(relative)?,
+        None => TreePath::new(relative.to_vec())?,
+    };
+    Ok(Some(mapped))
 }
 
 fn insert(
