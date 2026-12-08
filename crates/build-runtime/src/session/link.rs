@@ -123,6 +123,7 @@ impl NativeSessions {
         };
         action.request = request;
         action.inputs = inputs;
+        action.prepared_placement = None;
         action.inputs_staged = false;
         *previous = Some(supply.resolution);
         drop(state);

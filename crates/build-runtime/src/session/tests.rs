@@ -1078,6 +1078,55 @@ impl NativeSessions {
 }
 
 #[test]
+fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let first = input_tree(&[("a", b"shared"), ("b", b"other")])?;
+    let second = input_tree(&[("c", b"shared")])?;
+    let first_id = first.id()?;
+    let second_id = second.id()?;
+    let recipe = TreeRecipe::union(first.root, [first_id, second_id]);
+    let root = recipe.compose(&BTreeMap::from([(first_id, &first), (second_id, &second)]))?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id: root.id()?,
+        recipe,
+    };
+    request.input_trees = BTreeSet::from([first_id, second_id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(first_id, first), (second_id, second)]),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let expected = BTreeMap::from([(ContentId::of(b"shared"), 6), (ContentId::of(b"other"), 5)]);
+    for _ in 0..2 {
+        let SchedulePreparation::Dispatch(mut reservation) =
+            service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+        else {
+            bail!("expected placement reservation");
+        };
+        let (blobs, trees) = reservation.placement_inputs();
+        assert_eq!(blobs, expected);
+        assert_eq!(trees.len(), 2);
+        assert!(trees.iter().any(|tree| tree.as_ref() == &expected));
+        assert!(
+            trees
+                .iter()
+                .any(|tree| tree.as_ref() == &BTreeMap::from([(ContentId::of(b"shared"), 6)]))
+        );
+        drop(reservation);
+    }
+    service.close(ticket, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+#[test]
 fn unassigned_origin_cannot_execute_or_publish_an_action() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;

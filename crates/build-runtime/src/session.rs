@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-type ResolvedInputs = BTreeMap<TreeId, Arc<InputManifest>>;
+type ResolvedInputs = Arc<BTreeMap<TreeId, Arc<InputManifest>>>;
 type InputResolution = std::result::Result<ResolvedInputs, BTreeSet<TreeId>>;
 
 /// Exact owner observations at the admission boundary, not wire authority.
@@ -86,7 +86,7 @@ pub struct PreparedRecompute {
     pub blobs: BTreeMap<ContentId, u64>,
     pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
     pub remote_fraction: u64,
-    inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+    inputs: ResolvedInputs,
 }
 
 pub enum RecomputePreparation {
@@ -154,6 +154,30 @@ impl SessionLimits {
 type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
 type InputManifest = VerifiedOwnerManifest<TreeManifest>;
+
+struct PlacementInputs {
+    blobs: BTreeMap<ContentId, u64>,
+    trees: Vec<TreeBlobClosure>,
+}
+
+impl PlacementInputs {
+    fn prepare(inputs: &ResolvedInputs) -> Result<Self> {
+        let mut blobs = BTreeMap::new();
+        let mut trees = Vec::with_capacity(inputs.len());
+        for tree in inputs.values() {
+            for (&id, &size) in tree.blobs() {
+                ensure!(
+                    blobs
+                        .insert(id, size)
+                        .is_none_or(|previous| previous == size),
+                    "inconsistent input blob length"
+                );
+            }
+            trees.push(tree.shared_blobs());
+        }
+        Ok(Self { blobs, trees })
+    }
+}
 
 struct CachedManifest {
     input: Arc<InputManifest>,
@@ -223,7 +247,8 @@ struct PendingAction {
     recompute: Option<RecomputeConstraint>,
     request: ActionRequest,
     permit: OwnerCompilePermit,
-    inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+    inputs: ResolvedInputs,
+    prepared_placement: Option<PlacementInputs>,
     inputs_staged: bool,
     demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
@@ -491,7 +516,7 @@ pub struct ScheduleReservation {
     recompute: Option<RecomputeConstraint>,
     claim: AllocationClaim,
     blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<Arc<InputManifest>>,
+    trees: Vec<TreeBlobClosure>,
     allocation_started: Instant,
     idle_timeout: Duration,
 }
@@ -510,7 +535,7 @@ impl ScheduleReservation {
     pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
         (
             std::mem::take(&mut self.blobs),
-            self.trees.iter().map(|tree| tree.shared_blobs()).collect(),
+            std::mem::take(&mut self.trees),
         )
     }
 
@@ -1101,7 +1126,7 @@ impl NativeSessions {
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
-        Ok(Ok(inputs))
+        Ok(Ok(Arc::new(inputs)))
     }
 
     /// Prepare a read-only comparison against a live hit. Exact missing
@@ -1169,18 +1194,7 @@ impl NativeSessions {
                 Ok(inputs) => inputs,
                 Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
             };
-            let mut blobs = BTreeMap::new();
-            for tree in inputs.values() {
-                for (&id, &size) in tree.blobs() {
-                    ensure!(
-                        blobs
-                            .insert(id, size)
-                            .is_none_or(|previous| previous == size),
-                        "inconsistent input blob length"
-                    );
-                }
-            }
-            let trees = inputs.values().map(|tree| tree.shared_blobs()).collect();
+            let PlacementInputs { blobs, trees } = PlacementInputs::prepare(&inputs)?;
             Ok(RecomputePreparation::Ready(PreparedRecompute {
                 witness,
                 blobs,
@@ -1236,10 +1250,10 @@ impl NativeSessions {
             return Err(NativeServiceBusy.into());
         }
         let publisher = state.publisher;
-        let Phase::Pending(pending) = &state.phase else {
+        let Phase::Pending(pending) = &mut state.phase else {
             bail!("native ticket is no longer pending");
         };
-        let action = &**pending;
+        let action = &mut **pending;
         ensure!(
             &action.request == request,
             "allocation declaration differs from admission"
@@ -1262,18 +1276,8 @@ impl NativeSessions {
                 && constraint.profile == selection.profile),
             "recompute allocation differs from comparison"
         );
-        let inputs = action.inputs.clone();
-        let trees = action
-            .request
-            .input_trees
-            .iter()
-            .map(|id| {
-                inputs
-                    .get(id)
-                    .cloned()
-                    .context("missing admitted input manifest")
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let inputs = Arc::clone(&action.inputs);
+        let prepared = action.prepared_placement.take();
         let intent = Arc::new(AllocationIntent {
             declaration,
             requester,
@@ -1285,17 +1289,10 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let mut blobs = BTreeMap::new();
-        for tree in inputs.values() {
-            for (&id, &size) in tree.blobs() {
-                ensure!(
-                    blobs
-                        .insert(id, size)
-                        .is_none_or(|previous| previous == size),
-                    "inconsistent input blob length"
-                );
-            }
-        }
+        let PlacementInputs { blobs, trees } = match prepared {
+            Some(placement) => placement,
+            None => PlacementInputs::prepare(&inputs)?,
+        };
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
             claim,

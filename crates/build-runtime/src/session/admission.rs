@@ -5,8 +5,8 @@
 
 use super::{
     AdmissionDecision, AdmissionOwnerEvidence, AdmissionReason, Kind, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, PendingAction, Phase, Ready, RecomputePreparation,
-    ResolvedInputs, SharedSession,
+    NativeServiceBusy, NativeSessions, PendingAction, Phase, PlacementInputs, Ready,
+    RecomputePreparation, ResolvedInputs, SharedSession,
 };
 use crate::{
     ActionKey, ActionMode, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
@@ -220,7 +220,7 @@ impl NativeSessions {
                     let resolution = sessions.resolve_action_inputs(&request, declared)?;
                     match resolution {
                         Ok(inputs) => Ok::<_, anyhow::Error>(Ok(pending_action(
-                            request, inputs, *permit, None,
+                            request, inputs, *permit, None, None,
                         ))),
                         Err(trees) => Ok(Err(trees)),
                     }
@@ -392,7 +392,16 @@ impl NativeSessions {
             remote_fraction: prepared.remote_fraction,
         };
         claim.publish(
-            pending_action(request, prepared.inputs, permit, Some(constraint)),
+            pending_action(
+                request,
+                prepared.inputs,
+                permit,
+                Some(constraint),
+                Some(PlacementInputs {
+                    blobs: prepared.blobs,
+                    trees: prepared.trees,
+                }),
+            ),
             None,
             Some(identity),
         )?;
@@ -406,6 +415,7 @@ fn pending_action(
     inputs: ResolvedInputs,
     permit: OwnerCompilePermit,
     recompute: Option<RecomputeConstraint>,
+    prepared_placement: Option<PlacementInputs>,
 ) -> Phase {
     Phase::Pending(Box::new(PendingAction {
         link: request
@@ -416,6 +426,7 @@ fn pending_action(
         request,
         permit,
         inputs,
+        prepared_placement,
         inputs_staged: false,
         demands: BTreeMap::new(),
         unavailable: BTreeSet::new(),
