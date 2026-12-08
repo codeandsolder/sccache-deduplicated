@@ -40,15 +40,18 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 
 fn prepare(
     path: &Path,
-    durability: Durability,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<NamedTempFile> {
     let mut temporary = NamedTempFile::new_in(parent(path))?;
     write(&mut temporary)?;
+    Ok(temporary)
+}
+
+fn sync_file(temporary: &NamedTempFile, durability: Durability) -> Result<()> {
     if durability != Durability::Atomic {
         temporary.as_file().sync_all()?;
     }
-    Ok(temporary)
+    Ok(())
 }
 
 fn finish(path: &Path, durability: Durability) -> Result<()> {
@@ -70,9 +73,9 @@ pub fn replace(
     durability: Durability,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<()> {
-    prepare(path, durability, write)?
-        .persist(path)
-        .map_err(|error| error.error)?;
+    let temporary = prepare(path, write)?;
+    sync_file(&temporary, durability)?;
+    temporary.persist(path).map_err(|error| error.error)?;
     finish(path, durability)
 }
 
@@ -87,7 +90,16 @@ pub fn create_if_absent(
     durability: Durability,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<bool> {
-    match prepare(path, durability, write)?.persist_noclobber(path) {
+    persist_if_absent(path, durability, prepare(path, write)?)
+}
+
+fn persist_if_absent(
+    path: &Path,
+    durability: Durability,
+    temporary: NamedTempFile,
+) -> Result<bool> {
+    sync_file(&temporary, durability)?;
+    match temporary.persist_noclobber(path) {
         Ok(_) => {
             finish(path, durability)?;
             Ok(true)
@@ -107,7 +119,21 @@ pub fn create_new(
     durability: Durability,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<()> {
-    if !create_if_absent(path, durability, write)? {
+    create_new_from(path, durability, prepare(path, write)?)
+}
+
+/// Publish a caller-owned, complete temporary inode without replacing a
+/// destination. The caller must stage it on the destination filesystem.
+/// Useful when a staging name participates in crash recovery.
+///
+/// # Errors
+/// Returns an existing-destination, filesystem or durability error.
+pub fn create_new_from(
+    path: &Path,
+    durability: Durability,
+    temporary: NamedTempFile,
+) -> Result<()> {
+    if !persist_if_absent(path, durability, temporary)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "publication destination exists",
@@ -154,6 +180,24 @@ mod tests {
             assert_eq!(original, b"old");
             assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn caller_owned_staging_name_uses_the_same_no_clobber_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("record");
+        let stage = |bytes: &[u8]| -> Result<NamedTempFile> {
+            let mut file = tempfile::Builder::new()
+                .prefix(".record-pending-")
+                .tempfile_in(directory.path())?;
+            file.write_all(bytes)?;
+            Ok(file)
+        };
+        create_new_from(&path, Durability::File, stage(b"complete")?)?;
+        assert!(create_new_from(&path, Durability::File, stage(b"other")?).is_err());
+        assert_eq!(fs::read(&path)?, b"complete");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         Ok(())
     }
 
