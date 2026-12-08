@@ -124,7 +124,7 @@ mod tree;
 pub mod wire;
 pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    OutputKind, ResultId, ResultManifest,
+    OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
 pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
 
@@ -155,6 +155,8 @@ mod owner_test_support;
 pub use owner_leases::OwnerLeases;
 pub use wire::OwnerProjection;
 
+#[cfg(all(unix, feature = "store"))]
+mod lease_window;
 #[cfg(all(unix, feature = "store"))]
 mod remote_owners;
 #[cfg(all(unix, feature = "store"))]
@@ -230,6 +232,8 @@ pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materiali
 
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
+#[cfg(all(unix, feature = "store"))]
+pub use file_version::FileVersion;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

@@ -121,26 +121,38 @@ impl FileVersion {
     any(feature = "mapping", feature = "normalized-discovery")
 ))]
 pub fn version_is_mature(stat: &Stat) -> bool {
-    const RACY_WINDOW: Duration = Duration::from_secs(3);
-    let Some(cutoff) = SystemTime::now()
-        .checked_sub(RACY_WINDOW)
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| i128::try_from(duration.as_nanos()).ok())
-    else {
-        return false;
-    };
-    [
-        (stat.st_mtime, stat.st_mtime_nsec),
-        (stat.st_ctime, stat.st_ctime_nsec),
-    ]
-    .into_iter()
-    .all(|(secs, nanos)| {
-        (0..1_000_000_000).contains(&nanos)
-            && i128::from(secs)
-                .checked_mul(1_000_000_000)
-                .and_then(|base| base.checked_add(i128::from(nanos)))
-                .is_some_and(|stamp| stamp < cutoff)
-    })
+    FileVersion::from(stat).is_mature()
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+impl FileVersion {
+    /// Whether this observation predates the shared metadata-reuse race window.
+    #[must_use = "fresh metadata cannot authorize cached content"]
+    pub fn is_mature(&self) -> bool {
+        const RACY_WINDOW: Duration = Duration::from_secs(3);
+        let Some(cutoff) = SystemTime::now()
+            .checked_sub(RACY_WINDOW)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| i128::try_from(duration.as_nanos()).ok())
+        else {
+            return false;
+        };
+        [
+            (self.mtime_seconds, self.mtime_nanoseconds),
+            (self.ctime_seconds, self.ctime_nanoseconds),
+        ]
+        .into_iter()
+        .all(|(secs, nanos)| {
+            (0..1_000_000_000).contains(&nanos)
+                && secs
+                    .checked_mul(1_000_000_000)
+                    .and_then(|base| base.checked_add(nanos))
+                    .is_some_and(|stamp| stamp < cutoff)
+        })
+    }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "store"))]

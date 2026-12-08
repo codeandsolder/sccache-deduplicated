@@ -527,6 +527,45 @@ pub struct BlobSourcePlan {
     pub sources: Vec<BlobSource>,
 }
 
+impl BlobSourcePlan {
+    /// Verify the receiver-specific source set before using any grants.
+    /// Each peer contributes one route set, not independently ranked duplicates.
+    ///
+    /// # Errors
+    /// Too many sources, invalid route advertisements, or repeated peers.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.sources.len() <= MAX_BLOB_SOURCES,
+            "too many content sources"
+        );
+        let mut peers = BTreeSet::new();
+        ensure!(
+            self.sources
+                .iter()
+                .all(|source| source.routes.valid() && peers.insert(source.peer)),
+            "invalid or duplicate content source route"
+        );
+        Ok(())
+    }
+
+    /// Check that the entire response corresponds to the exact ordered request.
+    /// Repeated requests are permitted; they still require matching replies.
+    ///
+    /// # Errors
+    /// Missing, unexpected, out-of-order, or invalid plans.
+    pub fn validate_reply(requested: &[BlobRef], plans: &[Self]) -> Result<()> {
+        ensure!(
+            requested.len() == plans.len(),
+            "invalid content source reply count"
+        );
+        for (blob, plan) in requested.iter().zip(plans) {
+            ensure!(*blob == plan.blob, "incorrect content source identity");
+            plan.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// Lifetime and explicit replica-admission capability of a peer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1277,6 +1316,51 @@ mod endpoint_report_tests {
         report.overlaps[0].flows.reverse();
         report.interfaces.pop();
         assert!(!report.valid());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_plan_tests {
+    use super::*;
+    use sccache_peer_identity::RouteSet;
+
+    #[test]
+    fn grants_must_match_complete_ordered_request_and_unique_peers() -> Result<()> {
+        let a = BlobRef {
+            id: ContentId::of(b"a"),
+            size: 1,
+        };
+        let b = BlobRef {
+            id: ContentId::of(b"bb"),
+            size: 2,
+        };
+        let source = BlobSource {
+            peer: crate::PeerId::from_digest([1; 32]),
+            routes: RouteSet::new("100.64.0.1:1234".parse()?, []),
+            token: "grant".into(),
+        };
+        let first = BlobSourcePlan {
+            blob: a,
+            sources: vec![source.clone()],
+        };
+        let second = BlobSourcePlan {
+            blob: b,
+            sources: Vec::new(),
+        };
+        let plans = [first.clone(), second];
+        BlobSourcePlan::validate_reply(&[a, b], &plans)?;
+        BlobSourcePlan::validate_reply(&[a, a], &[first.clone(), first.clone()])?;
+        assert!(BlobSourcePlan::validate_reply(&[b, a], &plans).is_err());
+        assert!(BlobSourcePlan::validate_reply(&[a], &plans).is_err());
+        assert!(BlobSourcePlan::validate_reply(&[a, b], &plans[..1]).is_err());
+        assert!(BlobSourcePlan::validate_reply(&[BlobRef { size: 3, ..a }], &plans[..1]).is_err());
+        let mut duplicate = first;
+        duplicate.sources.push(source);
+        assert!(duplicate.validate().is_err());
+        duplicate.sources.truncate(1);
+        duplicate.sources[0].routes = RouteSet::new("0.0.0.0:0".parse()?, []);
+        assert!(duplicate.validate().is_err());
         Ok(())
     }
 }

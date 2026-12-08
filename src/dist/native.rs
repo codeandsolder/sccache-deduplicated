@@ -745,13 +745,10 @@ impl NativeCacheClient {
         let renewals = renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
         let result = (|| {
             ensure!(offer.id == id, "native tree offer identity mismatch");
-            let mut seen = std::collections::BTreeSet::new();
+            crate::build_runtime::validate_blob_subset(&blobs, &offer.missing)
+                .context("invalid scheduler tree offer content")?;
             for &blob in &offer.missing {
                 renewals.check()?;
-                ensure!(
-                    blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id),
-                    "scheduler requested undeclared or duplicate input content"
-                );
                 upload(&offer, blob)?;
             }
             ensure!(
@@ -814,12 +811,15 @@ impl NativeCacheClient {
 
             let check = &|| { action_check()?; renewals.check() };
             check()?;
-            ensure!(read.manifest.id()? == id, "native tree download identity mismatch");
             let manifest = read.manifest;
             let reserved = {
                 let store = store.clone();
-                let manifest = manifest.clone();
-                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
+                let manifest = std::sync::Arc::clone(&manifest);
+                tokio::task::spawn_blocking(move || {
+                    let (actual, blobs) = manifest.identity_and_blobs()?;
+                    ensure!(actual == id, "native tree download identity mismatch");
+                    store.reserve_blobs(&blobs)
+                }).await??
             };
             let packages = match delivery.package_import {
                 Some(limits) if !reserved.missing().is_empty() => self.reconstruct_packages(
@@ -827,12 +827,7 @@ impl NativeCacheClient {
                 ).await?,
                 _ => Vec::new(),
             };
-            let updated = {
-                let store = store.clone();
-                let manifest = manifest.clone();
-                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
-            };
-            drop(reserved);
+            let updated = store.refresh_upload(reserved).await?;
             let raw_missing = updated.missing();
             let acquired = self.acquire_missing_inputs(ticket, raw_missing, store, delivery, (deadline, check), on_tree).await?;
             if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {

@@ -1750,6 +1750,49 @@ impl NativeStore {
             .stage_expected(expected, reader)
     }
 
+    pub(crate) fn prepare_content_admission<'a>(
+        &self,
+        existing: &'a mut UploadReservation,
+    ) -> Result<ContentAdmission<'a>> {
+        ensure!(
+            Arc::ptr_eq(&existing.inner, &self.inner),
+            "foreign upload reservation"
+        );
+        let candidates = existing
+            .missing
+            .iter()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        let duplicates = self.reserve_blobs(&candidates)?;
+        let ids = || {
+            existing
+                .reserved
+                .iter()
+                .chain(&duplicates.reserved)
+                .copied()
+        };
+        let unsettled = self.inner.has_unsettled(ids())?;
+        // Both sets are disjoint: only previously missing members were
+        // reconsidered. Use one allocation-index snapshot for the closure.
+        let read = self.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        let allocated = ids().try_fold(0_u64, |sum, id| {
+            let bytes = allocations
+                .get(&id.0)?
+                .context("missing pinned allocation")?
+                .value();
+            sum.checked_add(bytes).context("pinned allocation overflow")
+        })?;
+        drop(allocations);
+        drop(read);
+        Ok(ContentAdmission {
+            existing,
+            duplicates,
+            allocated,
+            unsettled,
+        })
+    }
+
     /// Reserve already present content during missing-blob negotiation.
     /// Uploads can wait outside the mutation lock while eviction defers
     /// deletion of their reserved content.
@@ -1806,6 +1849,39 @@ impl NativeStore {
             reservation.missing.sort_unstable_by_key(|blob| blob.id);
         }
         Ok(reservation)
+    }
+
+    /// Recheck only the missing members of a live upload reservation.
+    /// Previously acquired immutable content remains pinned throughout.
+    ///
+    /// # Errors
+    /// Foreign reservation, inconsistent lengths or storage failure.
+    pub async fn refresh_upload(
+        &self,
+        mut reservation: UploadReservation,
+    ) -> Result<UploadReservation> {
+        ensure!(
+            Arc::ptr_eq(&self.inner, &reservation.inner),
+            "reservation store mismatch"
+        );
+        if reservation.missing.is_empty() {
+            return Ok(reservation);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let candidates = reservation
+                .missing
+                .iter()
+                .map(|blob| (blob.id, blob.size))
+                .collect();
+            let mut newly_resident = store.reserve_blobs(&candidates)?;
+            // The candidates were disjoint from the existing pins. Transfer
+            // their ownership without repinning, sorting or scanning that set.
+            reservation.reserved.append(&mut newly_resident.reserved);
+            reservation.missing = std::mem::take(&mut newly_resident.missing);
+            Ok(reservation)
+        })
+        .await?
     }
 
     fn reserve_indexed_blobs(
@@ -2054,7 +2130,6 @@ impl NativeStore {
         let result = self.admit_capture_members(
             existing,
             staged,
-            &candidates,
             !staged.iter().any(|blob| blob.allocation.provisional()),
         );
         if !allocation::is_pressure(&result) || !self.inner.allocation_policy.deferred() {
@@ -2063,7 +2138,7 @@ impl NativeStore {
         if !self.settle_staging_pressure(staged.iter_mut())? {
             return Err(crate::NativeServiceBusy.into());
         }
-        self.admit_capture_members(existing, staged, &candidates, true)
+        self.admit_capture_members(existing, staged, true)
     }
 
     #[cfg(target_os = "linux")]
@@ -2071,16 +2146,10 @@ impl NativeStore {
         &self,
         existing: &mut UploadReservation,
         staged: &[StagedBlob],
-        candidates: &BTreeMap<ContentId, u64>,
         record_pressure: bool,
     ) -> Result<()> {
-        let duplicates = self.reserve_blobs(candidates)?;
-        let missing: BTreeSet<_> = duplicates.missing().iter().map(|blob| blob.id).collect();
-        let unsettled = existing.unsettled_allocations()? || duplicates.unsettled_allocations()?;
-        let already_present = existing
-            .allocated_bytes()?
-            .checked_add(duplicates.allocated_bytes()?)
-            .context("pinned allocation overflow")?;
+        let pending = self.prepare_content_admission(existing)?;
+        let missing: BTreeSet<_> = pending.missing().iter().map(|blob| blob.id).collect();
         let charges = staged
             .iter()
             .map(|blob| {
@@ -2094,20 +2163,11 @@ impl NativeStore {
             .collect::<Vec<_>>();
         let admission = space::StagingReservation::admit_group(
             self,
-            already_present,
+            pending.allocated(),
             &charges,
             record_pressure,
         );
-        if record_pressure
-            && unsettled
-            && admission
-                .as_ref()
-                .is_err_and(anyhow::Error::is::<crate::StageSpaceTooLarge>)
-        {
-            return Err(crate::NativeServiceBusy.into());
-        }
-        admission?;
-        existing.merge_pins(duplicates)
+        pending.finish(admission, record_pressure)
     }
 
     fn prepare_staging(
@@ -2776,29 +2836,41 @@ pub struct UploadReservation {
     missing: Vec<BlobRef>,
 }
 
-impl UploadReservation {
-    // Preserve all resident pins across disjoint or replayed prefetch batches,
-    // with at most one pin per content ID in this delivery.
-    pub(crate) fn merge_pins(&mut self, mut other: Self) -> Result<()> {
-        ensure!(
-            Arc::ptr_eq(&self.inner, &other.inner),
-            "reservation store mismatch"
-        );
-        let mut pins = self.inner.lock_pins()?;
-        self.reserved.append(&mut other.reserved);
-        self.reserved.sort_unstable();
-        self.reserved.dedup_by(|a, b| {
-            if a == b {
-                release_pin(&mut pins.blobs, a);
-                true
-            } else {
-                false
-            }
-        });
-        self.missing.clear();
-        Ok(())
+// A fresh observation owns any newly resident duplicates until the entire
+// staging group is admitted. On refusal those pins are released, while the
+// original reservation remains unchanged and may be retried.
+pub struct ContentAdmission<'a> {
+    existing: &'a mut UploadReservation,
+    duplicates: UploadReservation,
+    allocated: u64,
+    unsettled: bool,
+}
+
+impl ContentAdmission<'_> {
+    pub(crate) const fn allocated(&self) -> u64 {
+        self.allocated
+    }
+    pub(crate) fn missing(&self) -> &[BlobRef] {
+        self.duplicates.missing()
     }
 
+    pub(crate) fn finish(mut self, admission: Result<()>, record_pressure: bool) -> Result<()> {
+        if record_pressure
+            && self.unsettled
+            && admission
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<StageSpaceTooLarge>)
+        {
+            return Err(crate::NativeServiceBusy.into());
+        }
+        admission?;
+        self.existing.reserved.append(&mut self.duplicates.reserved);
+        self.existing.missing.clear();
+        Ok(())
+    }
+}
+
+impl UploadReservation {
     // A group already holds these immutable blobs. Release redundant pins
     // without sorting or traversing its entire accumulated closure.
     pub(crate) fn discard_covered_pins(
@@ -2834,22 +2906,6 @@ impl UploadReservation {
     #[cfg(test)]
     pub(crate) const fn owner_pin_capacity(&self) -> (usize, usize) {
         (self.reserved.len(), self.reserved.capacity())
-    }
-
-    pub(crate) fn unsettled_allocations(&self) -> Result<bool> {
-        self.inner.has_unsettled(self.reserved.iter().copied())
-    }
-
-    pub(crate) fn allocated_bytes(&self) -> Result<u64> {
-        let read = self.inner.db.begin_read()?;
-        let allocations = allocation::allocated(&read)?;
-        self.reserved.iter().try_fold(0_u64, |sum, id| {
-            let bytes = allocations
-                .get(&id.0)?
-                .context("missing pinned allocation")?
-                .value();
-            sum.checked_add(bytes).context("pinned allocation overflow")
-        })
     }
 
     #[must_use = "missing blobs must be uploaded before publication"]

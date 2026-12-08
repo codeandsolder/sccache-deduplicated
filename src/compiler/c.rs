@@ -1914,8 +1914,12 @@ where
             )?;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_identity && self.compiler.kind() == CCompilerKind::Gcc {
-            super::c_reproducibility::normalize_tuning(
+        if native_identity
+            && self.compiler.kind() == CCompilerKind::Gcc
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+        {
+            super::c_reproducibility::normalize_gcc_cpu(
                 creator,
                 &self.executable,
                 &mut parsed_args,
@@ -2953,10 +2957,13 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (key, empty_translation_unit) = if native_source
             && self.stdin.is_none()
-            && self.compiler.kind() == CCompilerKind::Clang
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Clang | CCompilerKind::Gcc
+            )
             && matches!(parsed_args.language, Language::C | Language::Cxx)
             && parsed_args.compilation_flag == "-c"
-            && !parsed_args.uses_external_assembler
+            && (self.compiler.kind() == CCompilerKind::Gcc || !parsed_args.uses_external_assembler)
             && parsed_args.dependency_args.is_empty()
             && relocate_native_object
             && !relocate_split_dwarf
@@ -2990,14 +2997,18 @@ where
             && let Some(replay) = &source_replay
             && replay.prefix_maps.is_some()
             && replay.projection.is_none()
-            && let Some(arguments) =
-                super::c_reproducibility::empty_translation_unit_arguments(&parsed_args.common_args)
-            && let Some(key_arguments) =
-                super::c_reproducibility::empty_translation_unit_arguments(&common_and_arch_args)
-        {
+            && let Some(arguments) = super::c_reproducibility::empty_translation_unit_arguments(
+                self.compiler.kind(),
+                &parsed_args.common_args,
+            )
+            && let Some(key_arguments) = super::c_reproducibility::empty_translation_unit_arguments(
+                self.compiler.kind(),
+                &common_and_arch_args,
+            ) {
             let mut candidate = parsed_args.clone();
             candidate.common_args = arguments;
             let validation = super::c_reproducibility::EmptyTranslationUnitQuery {
+                kind: self.compiler.kind(),
                 creator,
                 executable: &self.executable,
                 original: &parsed_args,
@@ -3014,13 +3025,14 @@ where
             // source closure is unchanged; key the candidate's actual stream
             // (including its line markers), not the request's discarded ones.
             let candidate_input = if validation.is_some() {
+                let kind = self.compiler.kind();
                 let executable = self.executable.clone();
                 let candidate = candidate.clone();
                 let directory = cwd.clone();
                 let environment = env_vars.clone();
                 let observed = super::preparation::blocking(pool, move || {
                     super::gcc::trace_source_preprocessing(
-                        CCompilerKind::Clang,
+                        kind,
                         &executable,
                         &candidate,
                         &directory,

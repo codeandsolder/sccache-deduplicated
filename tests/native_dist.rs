@@ -7861,6 +7861,85 @@ fn native_elf_output_destination_reuses_result() -> Result<()> {
     })
 }
 
+fn gcc_default_cpu_option(cc: &Path, name: &str) -> Result<String> {
+    let output = Command::new(cc).args(["-Q", "--help=target"]).output()?;
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout)?;
+    let value = table
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix(name)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .context("GCC did not report its default CPU selector")?;
+    Ok(format!("{name}{value}"))
+}
+
+fn verify_gcc_effective_cpu_defaults(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    source: &str,
+) -> Result<()> {
+    let default_arch = gcc_default_cpu_option(cc, "-march=")?;
+    let default_tune = gcc_default_cpu_option(cc, "-mtune=")?;
+    let different_arch = if default_arch == "-march=x86-64" {
+        "-march=x86-64-v3"
+    } else {
+        "-march=x86-64"
+    };
+    fs::write(fixture.cwd.join(source), b"#if defined(__AVX2__)\n#define ISA 3\n#elif defined(__SSE4_2__)\n#define ISA 2\n#else\n#define ISA 1\n#endif\nint cpu_contract(void) { return ISA + sizeof(void *); }\n")?;
+    let run = |options: &[&str], refresh| {
+        let mut args = vec!["-c", source, "-O2", "-fPIC", "-o", "cpu.o"];
+        args.extend_from_slice(options);
+        fixture.run_configured(cc, &args, None, |command| {
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&run(&[], false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(fixture.cwd.join("cpu.o"))?;
+    let before = fixture.service.stats()?;
+    for options in [
+        &[default_arch.as_str()][..],
+        &[default_arch.as_str(), default_tune.as_str()][..],
+    ] {
+        assert_eq!(
+            action_report(&run(options, false)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    }
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 2);
+    assert_eq!(
+        action_report(&run(&[&default_arch], true)?)?,
+        (key.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    let (different_key, origin) = action_report(&run(&[different_arch], false)?)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(different_key, key);
+    assert_ne!(fs::read(fixture.cwd.join("cpu.o"))?, bytes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_effective_cpu_defaults_reuse_result() -> Result<()> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(());
+    }
+    direct_compiler_fixture(None, |fixture| {
+        verify_gcc_effective_cpu_defaults(fixture, Path::new("/usr/bin/gcc"), "cpu.c")?;
+        verify_gcc_effective_cpu_defaults(fixture, Path::new("/usr/bin/g++"), "cpu.cc")
+    })
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_empty_translation_unit_reuses_result() -> Result<()> {
@@ -7939,6 +8018,95 @@ fn native_empty_translation_unit_reuses_result() -> Result<()> {
         assert_eq!(after_rejection.cache_hits.all(), after.cache_hits.all());
         verify_tokenless_source_boundary(fixture, cc)
     })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_gcc_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        verify_gcc_tokenless_probe(fixture, cc, &[])?;
+        verify_tokenless_source_boundary(fixture, cc)
+    })
+}
+
+fn verify_gcc_tokenless_probe(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    target_flags: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compile = |flags: &[&str], output: &str| {
+        let arguments = target_flags
+            .iter()
+            .copied()
+            .chain(["-Werror", "-c", "-x", "c", "/dev/null", "-o", output])
+            .chain(flags.iter().copied())
+            .collect::<Vec<_>>();
+        fixture.run(cc, &arguments, None)
+    };
+    let first = compile(
+        &[
+            "-Wall",
+            "-fstack-protector-strong",
+            "-fno-strict-overflow",
+            "-fno-builtin-wcslen",
+            "-fmacro-prefix-map=/first=/logical",
+            "-fpatchable-function-entry=4,2",
+            "-fconserve-stack",
+            "-Wframe-larger-than=2048",
+        ],
+        "first.o",
+    )?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let before = fixture.service.stats()?;
+    let second = compile(
+        &[
+            "-Wextra",
+            "-fno-stack-protector",
+            "-fstrict-overflow",
+            "-fmacro-prefix-map=/second=/logical",
+            "-Wvla-larger-than=1",
+        ],
+        "second.o",
+    )?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(cwd.join("first.o"))?,
+        fs::read(cwd.join("second.o"))?
+    );
+    let after = fixture.service.stats()?;
+    assert_eq!(before.dist_compiles, after.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+    for flag in [
+        "-Wpedantic",
+        "-Wbad-warning-audit",
+        "-fpatchable-function-entry=1,2",
+    ] {
+        let args = target_flags
+            .iter()
+            .copied()
+            .chain([
+                "-Werror",
+                flag,
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "rejected.o",
+            ])
+            .collect::<Vec<_>>();
+        let output = fixture.run_raw(cc, &args, None, |_| {})?;
+        assert!(!output.status.success(), "{flag} unexpectedly succeeded");
+        assert!(!cwd.join("rejected.o").exists());
+    }
+    assert_eq!(
+        fixture.service.stats()?.cache_hits.all(),
+        after.cache_hits.all()
+    );
+    Ok(())
 }
 
 fn verify_tokenless_source_boundary(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {

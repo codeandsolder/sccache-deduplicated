@@ -60,6 +60,71 @@ pub(super) fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<
     Ok((link, stages))
 }
 
+fn stage_output(arguments: &[OsString]) -> Option<usize> {
+    let mut outputs = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| *argument == "-o");
+    let (index, _) = outputs.next()?;
+    (outputs.next().is_none() && arguments.get(index + 1).is_some()).then_some(index + 1)
+}
+
+/// Canonicalize only the actual GCC frontend-to-assembler temporary edge.
+/// The selected programs and all other operands remain exact.
+pub(super) fn gcc_codegen_stages(
+    mut stages: Vec<DriverCommand>,
+    output: &OsStr,
+) -> Option<Vec<DriverCommand>> {
+    let frontend = stages.first()?;
+    if !matches!(
+        frontend.0.file_name()?.to_str()?,
+        "cc1" | "cc1plus" | "cc1obj" | "cc1objplus"
+    ) {
+        return None;
+    }
+    let frontend_output = stage_output(&frontend.1)?;
+    if stages.len() == 1 {
+        return (frontend.1[frontend_output] == output).then_some(stages);
+    }
+    let [frontend, assembler] = stages.as_mut_slice() else {
+        return None;
+    };
+    if !assembler
+        .0
+        .file_name()?
+        .to_str()
+        .is_some_and(|name| name == "as" || name.ends_with("-as"))
+    {
+        return None;
+    }
+    let assembler_output = stage_output(&assembler.1)?;
+    if assembler.1[assembler_output] != output {
+        return None;
+    }
+    // GCC's -pipe plan represents the assembly edge as "-o - |" on
+    // cc1 and implicit stdin on as. Preserve that transport explicitly;
+    // no temporary path needs to be removed in this case.
+    if frontend.1[frontend_output] == "-" {
+        return (frontend_output + 2 == frontend.1.len()
+            && frontend.1.last().is_some_and(|arg| arg == "|"))
+        .then_some(stages);
+    }
+    let scratch = &frontend.1[frontend_output];
+    let input = assembler.1.len().checked_sub(1)?;
+    if input == assembler_output
+        || &assembler.1[input] != scratch
+        || !Path::new(scratch).is_absolute()
+        || Path::new(scratch).extension().is_none_or(|ext| ext != "s")
+        || frontend.1.iter().filter(|arg| *arg == scratch).count() != 1
+        || assembler.1.iter().filter(|arg| *arg == scratch).count() != 1
+    {
+        return None;
+    }
+    frontend.1[frontend_output] = "/out/driver-assembly.s".into();
+    assembler.1[input].clone_from(&frontend.1[frontend_output]);
+    Some(stages)
+}
+
 /// Execute the driver's non-compiling planning query and retain its exact
 /// filesystem observations for later toolchain packaging.
 pub(super) fn query_driver(
