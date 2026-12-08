@@ -17,6 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     BlobRef, NativeLeaseRejected, NativeServiceBusy, OwnerDirectory, PackageCatalog, PeerId,
     RemoteTree, TreeId, TreeManifest, VerifiedOwnerManifest,
+    lease_window::LeaseWindow,
     wire::{
         LeaseRenewal, RoutedTreeOffer, Ticket, TreeIngressReply, TreeIngressRequest, TreeOffer,
     },
@@ -70,7 +71,7 @@ struct Entry {
     remote: RemoteTicket,
     sender: PeerId,
     manifest: Arc<VerifiedOwnerManifest<TreeManifest>>,
-    expires: Mutex<Instant>,
+    window: Mutex<Option<LeaseWindow>>,
     lifetime: Duration,
     committed: AtomicBool,
     _session: OwnedSemaphorePermit,
@@ -79,9 +80,9 @@ struct Entry {
 
 impl Entry {
     fn live(&self) -> bool {
-        self.expires
+        self.window
             .lock()
-            .is_ok_and(|expires| *expires > Instant::now())
+            .is_ok_and(|proof| proof.is_some_and(|window| window.live(Instant::now())))
     }
 
     fn authorize(&self, sender: PeerId) -> Result<()> {
@@ -89,22 +90,29 @@ impl Entry {
         self.check_live()
     }
 
+    fn invalidate(&self) {
+        *self
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     async fn request(&self, request: TreeIngressRequest) -> Result<TreeIngressReply> {
-        self.remote
+        let result = self
+            .remote
             .transport
             .ingress(self.remote.worker, request)
-            .await
+            .await;
+        // A definitive rejection from the worker overrides every previous
+        // positive proof. Transport failures or capacity do not revoke it.
+        if result
+            .as_ref()
+            .is_err_and(anyhow::Error::is::<NativeLeaseRejected>)
+        {
+            self.invalidate();
+        }
+        result
     }
-}
-
-// A worker's advertised lifetime is measured conservatively from the send
-// time, never from receipt. Both kinds of ingress use this exact contract.
-fn confirmed_expiry(sent: Instant, lease: LeaseRenewal, limit: Duration) -> Result<Instant> {
-    let expires = sent
-        .checked_add(lease.valid_for.min(limit))
-        .context("remote ingress expiry overflow")?;
-    ensure!(expires > Instant::now(), NativeLeaseRejected::Expired);
-    Ok(expires)
 }
 
 fn validate_offer(
@@ -156,16 +164,16 @@ impl Entry {
             return Err(anyhow!("unexpected worker input offer reply"));
         };
         validate_offer(&offer, self.remote.ticket, &self.manifest)?;
-        self.confirm_renewal(confirmed_expiry(sent, lease, self.lifetime)?)?;
+        self.confirm_renewal(LeaseWindow::new(sent, lease.valid_for.min(self.lifetime))?)?;
         Ok(offer.missing)
     }
 
-    async fn renew_worker(&self, ticket: Ticket) -> Result<Instant> {
+    async fn renew_worker(&self, ticket: Ticket) -> Result<LeaseWindow> {
         self.check_ticket(ticket)?;
         self.request_renewal().await
     }
 
-    async fn request_renewal(&self) -> Result<Instant> {
+    async fn request_renewal(&self) -> Result<LeaseWindow> {
         let sent = Instant::now();
         let TreeIngressReply::Renewed(lease) = self
             .request(TreeIngressRequest::Renew {
@@ -175,27 +183,28 @@ impl Entry {
         else {
             return Err(anyhow!("unexpected worker ingress renewal"));
         };
-        confirmed_expiry(sent, lease, self.lifetime)
+        LeaseWindow::new(sent, lease.valid_for.min(self.lifetime))
     }
 
     // Only the owning registry/handle may apply a confirmed reply. An older
     // response cannot shorten a newer proof. The worker must have processed
     // the request while the ticket was live; a fresh proof can outlast the
     // previous conservative local deadline.
-    fn confirm_renewal(&self, observed: Instant) -> Result<LeaseRenewal> {
+    fn confirm_renewal(&self, observed: LeaseWindow) -> Result<LeaseRenewal> {
         let mut current = self
-            .expires
+            .window
             .lock()
             .map_err(|_| anyhow!("remote ingress lease poisoned"))?;
         let now = Instant::now();
-        ensure!(observed > now, NativeLeaseRejected::Expired);
-        *current = (*current).max(observed);
-        let valid_for = current.saturating_duration_since(now);
+        let window = LeaseWindow::observe(&mut current, observed, now)
+            .ok_or(NativeLeaseRejected::Expired)?;
         drop(current);
-        Ok(LeaseRenewal { valid_for })
+        Ok(LeaseRenewal {
+            valid_for: window.expires.saturating_duration_since(now),
+        })
     }
 
-    async fn commit_worker(&self, ticket: Ticket) -> Result<Option<Instant>> {
+    async fn commit_worker(&self, ticket: Ticket) -> Result<Option<LeaseWindow>> {
         self.check_ticket(ticket)?;
         let TreeIngressReply::Committed(id) =
             self.request(TreeIngressRequest::Commit { ticket }).await?
@@ -216,7 +225,7 @@ impl Entry {
         }
     }
 
-    fn confirm_commit(&self, renewal: Option<Instant>) -> Result<()> {
+    fn confirm_commit(&self, renewal: Option<LeaseWindow>) -> Result<()> {
         if let Some(expires) = renewal {
             self.confirm_renewal(expires)?;
         }
@@ -882,7 +891,8 @@ impl RemoteTreeOffers {
                 }
             };
             validate_offer(&offer, remote.ticket, &manifest)?;
-            let expires = confirmed_expiry(sent, lease, self.lifetime)?;
+            let window = LeaseWindow::new(sent, lease.valid_for.min(self.lifetime))?;
+            ensure!(window.live(Instant::now()), NativeLeaseRejected::Expired);
             let routed = RoutedTreeOffer {
                 ticket: offer.ticket,
                 id,
@@ -894,7 +904,7 @@ impl RemoteTreeOffers {
                 remote,
                 sender,
                 manifest,
-                expires: Mutex::new(expires),
+                window: Mutex::new(Some(window)),
                 lifetime: self.lifetime,
                 committed: AtomicBool::new(false),
                 _session: session,
@@ -955,6 +965,7 @@ impl RemoteTreeOffers {
         let entry = self.get(ticket, sender)?;
         let removed = self.entries()?.remove(&ticket);
         drop(removed);
+        entry.invalidate();
         let reply = entry
             .request(TreeIngressRequest::Release { ticket })
             .await?;

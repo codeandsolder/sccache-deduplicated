@@ -156,6 +156,8 @@ pub use owner_leases::OwnerLeases;
 pub use wire::OwnerProjection;
 
 #[cfg(all(unix, feature = "store"))]
+mod lease_window;
+#[cfg(all(unix, feature = "store"))]
 mod remote_owners;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_owners::{
