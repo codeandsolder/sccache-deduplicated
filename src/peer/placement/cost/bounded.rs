@@ -58,12 +58,12 @@ impl<K: Ord + Copy, V: Observation, const LIMIT: usize> History<K, V, LIMIT> {
         self.recency.last().map(|(seen, _)| *seen)
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 }
