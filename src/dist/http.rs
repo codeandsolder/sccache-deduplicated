@@ -236,7 +236,6 @@ mod server {
         response::{IntoResponse, Response},
         routing::MethodFilter,
     };
-    use bincode::Options as _;
     use http::{StatusCode, header};
     use sccache_cluster_identity::{
         ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerCredentials, Role,
