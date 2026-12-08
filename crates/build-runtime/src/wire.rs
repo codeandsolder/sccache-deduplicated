@@ -1348,7 +1348,7 @@ mod source_plan_tests {
             blob: b,
             sources: Vec::new(),
         };
-        let plans = [first.clone(), second.clone()];
+        let plans = [first.clone(), second];
         BlobSourcePlan::validate_reply(&[a, b], &plans)?;
         BlobSourcePlan::validate_reply(&[a, a], &[first.clone(), first.clone()])?;
         assert!(BlobSourcePlan::validate_reply(&[b, a], &plans).is_err());
