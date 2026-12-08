@@ -8020,6 +8020,95 @@ fn native_empty_translation_unit_reuses_result() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_gcc_empty_translation_unit_reuses_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        verify_gcc_tokenless_probe(fixture, cc, &[])?;
+        verify_tokenless_source_boundary(fixture, cc)
+    })
+}
+
+fn verify_gcc_tokenless_probe(
+    fixture: &DirectCompilerFixture<'_>,
+    cc: &Path,
+    target_flags: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compile = |flags: &[&str], output: &str| {
+        let arguments = target_flags
+            .iter()
+            .copied()
+            .chain(["-Werror", "-c", "-x", "c", "/dev/null", "-o", output])
+            .chain(flags.iter().copied())
+            .collect::<Vec<_>>();
+        fixture.run(cc, &arguments, None)
+    };
+    let first = compile(
+        &[
+            "-Wall",
+            "-fstack-protector-strong",
+            "-fno-strict-overflow",
+            "-fno-builtin-wcslen",
+            "-fmacro-prefix-map=/first=/logical",
+            "-fpatchable-function-entry=4,2",
+            "-fconserve-stack",
+            "-Wframe-larger-than=2048",
+        ],
+        "first.o",
+    )?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let before = fixture.service.stats()?;
+    let second = compile(
+        &[
+            "-Wextra",
+            "-fno-stack-protector",
+            "-fstrict-overflow",
+            "-fmacro-prefix-map=/second=/logical",
+            "-Wvla-larger-than=1",
+        ],
+        "second.o",
+    )?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(cwd.join("first.o"))?,
+        fs::read(cwd.join("second.o"))?
+    );
+    let after = fixture.service.stats()?;
+    assert_eq!(before.dist_compiles, after.dist_compiles);
+    assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+    for flag in [
+        "-Wpedantic",
+        "-Wbad-warning-audit",
+        "-fpatchable-function-entry=1,2",
+    ] {
+        let args = target_flags
+            .iter()
+            .copied()
+            .chain([
+                "-Werror",
+                flag,
+                "-c",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "rejected.o",
+            ])
+            .collect::<Vec<_>>();
+        let output = fixture.run_raw(cc, &args, None, |_| {})?;
+        assert!(!output.status.success(), "{flag} unexpectedly succeeded");
+        assert!(!cwd.join("rejected.o").exists());
+    }
+    assert_eq!(
+        fixture.service.stats()?.cache_hits.all(),
+        after.cache_hits.all()
+    );
+    Ok(())
+}
+
 fn verify_tokenless_source_boundary(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
     let cwd = fixture.cwd;
     // The same proof applies to regular tokenless source, not only
