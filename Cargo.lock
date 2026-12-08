@@ -3178,6 +3178,7 @@ dependencies = [
  "compio-runtime",
  "flate2",
  "fuser",
+ "futures",
  "gpu-coprocessing",
  "gpu-coprocessing-nvcomp",
  "libc",
