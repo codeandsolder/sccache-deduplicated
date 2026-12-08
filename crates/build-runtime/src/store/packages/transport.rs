@@ -191,6 +191,40 @@ mod tests {
         })
     }
 
+    fn verify_retained_upgrade(
+        store: &NativeStore,
+        source: crate::PackageSource,
+        policy: PackagePolicy,
+        original: &[u8],
+        blob: BlobRef,
+        tree: crate::TreeId,
+    ) -> Result<()> {
+        // A second source for an already covered package must preserve its
+        // origin and one coverage relation through repeated publication.
+        let retained_policy = PackagePolicy {
+            retain_original: true,
+            ..policy
+        };
+        for _ in 0..2 {
+            let retained = store.import_package(
+                source.identity,
+                ArchiveLength::Exact(source.size),
+                retained_policy,
+                original,
+                PackageDecoder::InProcess,
+            )?;
+            assert_eq!(retained.tree().id(), tree);
+            assert_eq!(store.package_origins(&retained)?.len(), 1);
+        }
+        let delivery = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
+        assert_eq!(delivery.len(), 1);
+        let mut delivered = Vec::new();
+        delivery[0].open_file()?.read_to_end(&mut delivered)?;
+        assert_eq!(delivered, original);
+        drop(delivery);
+        Ok(())
+    }
+
     #[test]
     fn verified_origin_only_package_is_discoverable_after_reopen_and_removed_by_eviction()
     -> Result<()> {
@@ -279,29 +313,7 @@ mod tests {
         assert_eq!(offers[0].package.tree, tree);
         assert_eq!(offers[0].package.source, source);
         assert_eq!(offers[0].route, PackageRoute::Origin(location));
-        // A second source for an already covered package must preserve its
-        // origin and one coverage relation through repeated publication.
-        let retained_policy = PackagePolicy {
-            retain_original: true,
-            ..policy
-        };
-        for _ in 0..2 {
-            let retained = store.import_package(
-                source.identity,
-                ArchiveLength::Exact(source.size),
-                retained_policy,
-                &original[..],
-                PackageDecoder::InProcess,
-            )?;
-            assert_eq!(retained.tree().id(), tree);
-            assert_eq!(store.package_origins(&retained)?.len(), 1);
-        }
-        let delivery = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
-        assert_eq!(delivery.len(), 1);
-        let mut delivered = Vec::new();
-        delivery[0].open_file()?.read_to_end(&mut delivered)?;
-        assert_eq!(delivered, original);
-        drop(delivery);
+        verify_retained_upgrade(&store, source, policy, &original, blob, tree)?;
         assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
         drop(package);
         assert!(matches!(
