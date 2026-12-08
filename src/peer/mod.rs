@@ -102,32 +102,10 @@ pub unsafe fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
     init_logging(options.get_one::<String>("log-filter").map(String::as_str));
 
-    let command = match cmdline::parse_command(&options) {
-        Ok(cmd) => cmd,
-        Err(e) => match e.downcast::<clap::error::Error>() {
-            Ok(clap_err) => clap_err.exit(),
-            Err(some_other_err) => {
-                println!("sccache peer: {some_other_err}");
-                for source_err in some_other_err.chain().skip(1) {
-                    println!("sccache peer: caused by: {source_err}");
-                }
-                std::process::exit(1);
-            }
-        },
-    };
-
+    let command =
+        sccache::frontend::parse_or_exit("sccache peer", cmdline::parse_command(&options));
     // SAFETY: only synchronous startup parsing has occurred.
-    std::process::exit(match unsafe { run(command) } {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("sccache peer: error: {e}");
-
-            for e in e.chain().skip(1) {
-                eprintln!("sccache peer: caused by: {e}");
-            }
-            2
-        }
-    });
+    sccache::frontend::exit_command("sccache peer", unsafe { run(command) })
 }
 
 #[cfg(target_os = "linux")]
@@ -981,11 +959,8 @@ fn peer_log_builder(filter: Option<&str>) -> env_logger::Builder {
 
 fn init_logging(explicit_filter: Option<&str>) {
     let inherited_filter = env::var(sccache::LOGGING_ENV).ok();
-    let mut builder = peer_log_builder(explicit_filter.or(inherited_filter.as_deref()));
-    if env::var("SCCACHE_LOG_MILLIS").is_ok() {
-        builder.format_timestamp_millis();
-    }
-    if let Err(error) = builder.try_init() {
+    let builder = peer_log_builder(explicit_filter.or(inherited_filter.as_deref()));
+    if let Err(error) = sccache::frontend::initialize_logging(builder) {
         eprintln!("sccache peer: failed to initialize logging: {error}");
         std::process::exit(2);
     }

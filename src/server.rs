@@ -40,7 +40,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{self, Write};
@@ -2732,10 +2731,8 @@ fn consume_cache_control(env: &mut Vec<(OsString, OsString)>) -> CacheControl {
 }
 
 fn fatal_error_message(err: &anyhow::Error) -> String {
-    let mut message = format!("sccache: encountered fatal error\nsccache: error: {err}\n");
-    for cause in err.chain().skip(1) {
-        let _ = writeln!(message, "sccache: caused by: {cause}");
-    }
+    let mut message = String::from("sccache: encountered fatal error\n");
+    message.push_str(&crate::frontend::error_message("sccache", "error: ", err));
     message
 }
 
