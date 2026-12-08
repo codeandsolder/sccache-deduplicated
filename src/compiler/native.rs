@@ -1705,7 +1705,7 @@ impl CompilerPlan {
                 .as_ref()
                 .is_some_and(|path| self.spec.working_inputs.contains(path))
         });
-        let immutable = recipe.compose_prepared(&self.inputs)?;
+        let immutable = crate::build_runtime::PreparedPathLookup::new(&recipe, &self.inputs)?;
         let roots = self
             .spec
             .outputs
@@ -1726,19 +1726,21 @@ impl CompilerPlan {
             )
             .chain(std::iter::once(Ok(Path::new("/tmp"))))
             .collect::<Result<Vec<_>>>()?;
-        Ok(invocation
-            .existing_paths
-            .iter()
-            .filter(|(_, resolved)| {
-                roots.iter().any(|root| resolved.starts_with(root))
-                    && resolved.strip_prefix("/").is_ok_and(|relative| {
-                        !immutable
-                            .entries
-                            .contains_key(relative.as_os_str().as_bytes())
-                    })
-            })
-            .flat_map(|(operand, resolved)| [operand.clone(), resolved.clone()])
-            .collect())
+        let mut generated = BTreeSet::new();
+        for (operand, resolved) in &invocation.existing_paths {
+            if !roots.iter().any(|root| resolved.starts_with(root)) {
+                continue;
+            }
+            let relative = resolved.strip_prefix("/")?;
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let relative = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+            if !immutable.contains(&relative)? {
+                generated.extend([operand.clone(), resolved.clone()]);
+            }
+        }
+        Ok(generated)
     }
 
     fn complete_link_inputs(
