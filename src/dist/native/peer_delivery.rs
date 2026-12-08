@@ -1402,7 +1402,10 @@ mod tests {
         use crate::build_runtime::wire::{NativeRunRequest, NativeRunResult, WorkerAllocation};
         use std::{
             ops::ControlFlow,
-            sync::atomic::{AtomicBool, Ordering},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
         };
         let (_root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
         let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
