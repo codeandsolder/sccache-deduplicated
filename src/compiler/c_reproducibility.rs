@@ -828,22 +828,35 @@ mod target {
     /// Value-bearing backend diagnostics (e.g. frame-size limits) remain in
     /// the actual cc1 stage and must still match. Forwarded flags are never
     /// mistaken for direct diagnostic options.
-    fn warning_policy(flag: &[u8]) -> bool {
+    fn warning_policy(kind: super::CCompilerKind, flag: &[u8]) -> bool {
         flag.starts_with(b"-W")
             && flag.len() > 2
             && !matches!(flag, b"-Wa" | b"-Wp" | b"-Wl")
             && !flag.contains(&b',')
             && (!flag.contains(&b'=')
                 || flag.starts_with(b"-Werror=")
-                || flag.starts_with(b"-Wno-error="))
+                || flag.starts_with(b"-Wno-error=")
+                || (kind == super::CCompilerKind::Gcc
+                    && [
+                        b"-Wframe-larger-than=".as_slice(),
+                        b"-Wvla-larger-than=",
+                        b"-Walloc-size-larger-than=",
+                        b"-Wimplicit-fallthrough=",
+                        b"-Warray-bounds=",
+                        b"-Wstringop-overflow=",
+                        b"-Wformat-overflow=",
+                        b"-Wformat-truncation=",
+                    ]
+                    .iter()
+                    .any(|prefix| flag.starts_with(prefix))))
     }
 
     /// These driver families affect declarations, expressions, functions or
     /// macro expansions, not the native object of a tokenless translation
     /// unit. This is only a candidate: the compiler's actual cc1 expansion
     /// must also agree on every module-level option before it can be used.
-    fn empty_driver_option(flag: &[u8]) -> bool {
-        if warning_policy(flag) {
+    fn empty_driver_option(kind: super::CCompilerKind, flag: &[u8]) -> bool {
+        if warning_policy(kind, flag) {
             return true;
         }
         let Some(flag) = flag.strip_prefix(b"-f") else {
@@ -874,9 +887,15 @@ mod target {
                 | b"macro-prefix-map"
                 | b"ms-anonymous-structs"
         ) || family.starts_with(b"builtin-")
+            || (kind == super::CCompilerKind::Gcc
+                && matches!(
+                    family,
+                    b"min-function-alignment" | b"patchable-function-entry" | b"conserve-stack"
+                ))
     }
 
     pub(in crate::compiler) fn empty_translation_unit_arguments(
+        kind: super::CCompilerKind,
         arguments: &[OsString],
     ) -> Option<Vec<OsString>> {
         use super::super::args::{ArgsIter, Argument};
@@ -887,7 +906,7 @@ mod target {
         {
             let arg = arg.ok()?;
             if !matches!(arg, Argument::Raw(_))
-                && empty_driver_option(arg.flag_or_raw().as_encoded_bytes())
+                && empty_driver_option(kind, arg.flag_or_raw().as_encoded_bytes())
             {
                 continue;
             }
@@ -896,59 +915,104 @@ mod target {
         // A successful canonical backend action is valid for any of the
         // validated request warning policies. If the strict backend rejects
         // anything, execute the original action under its original key.
-        result.extend([
-            "-Weverything".into(),
-            "-Werror".into(),
-            "-Wno-empty-translation-unit".into(),
-        ]);
+        match kind {
+            super::CCompilerKind::Clang => result.extend([
+                "-Weverything".into(),
+                "-Werror".into(),
+                "-Wno-empty-translation-unit".into(),
+            ]),
+            super::CCompilerKind::Gcc => {
+                result.extend(["-Wall".into(), "-Wextra".into(), "-Werror".into()]);
+            }
+            _ => return None,
+        }
         (result != arguments).then_some(result)
+    }
+
+    /// Instrumentation and module extensions can synthesize functions even
+    /// when the preprocessor produces no source tokens.
+    fn empty_stage_observes_module(flag: &[u8]) -> bool {
+        [
+            b"-fsanitize".as_slice(),
+            b"-fprofile",
+            b"-fcoverage-mapping",
+            b"-fcoverage-mcdc",
+            b"-fembed-bitcode",
+            b"-finstrument",
+            b"-fxray",
+            b"-fopenmp",
+            b"-fmodules-cache-path",
+            b"-fmodules-codegen",
+            b"-fmodules-debuginfo",
+            b"-fobjc",
+            b"-mllvm",
+            b"-fpass-plugin",
+        ]
+        .iter()
+        .any(|prefix| flag.starts_with(prefix))
+            || matches!(
+                flag,
+                b"-pg"
+                    | b"-mfentry"
+                    | b"-mcount"
+                    | b"-fmodules"
+                    | b"-fcxx-modules"
+                    | b"-fimplicit-modules"
+            )
     }
 
     /// Remove only compiler-expanded fields proved inactive by tokenless
     /// source. The rest of the real cc1 command, including target, module
     /// metadata, backend options, assembler and output policy, is exact.
-    fn empty_cc1_identity(arguments: &[OsString]) -> Option<Vec<OsString>> {
+    fn empty_cc1_identity(
+        kind: super::CCompilerKind,
+        arguments: &[OsString],
+    ) -> Option<Vec<OsString>> {
         let mut result = Vec::new();
         let mut iter = arguments.iter();
         while let Some(arg) = iter.next() {
             let flag = arg.as_encoded_bytes();
-            // Some instrumentation can synthesize functions even for empty
-            // input. Do not remove function-level policy from such a module.
-            if [
-                b"-fsanitize".as_slice(),
-                b"-fprofile",
-                b"-fcoverage-mapping",
-                b"-fcoverage-mcdc",
-                b"-fembed-bitcode",
-                b"-finstrument",
-                b"-fxray",
-                b"-fopenmp",
-                b"-fmodules-cache-path",
-                b"-fmodules-codegen",
-                b"-fmodules-debuginfo",
-                b"-fobjc",
-                b"-mllvm",
-                b"-fpass-plugin",
-            ]
-            .iter()
-            .any(|prefix| flag.starts_with(prefix))
-                || matches!(
-                    flag,
-                    b"-pg"
-                        | b"-mfentry"
-                        | b"-mcount"
-                        | b"-fmodules"
-                        | b"-fcxx-modules"
-                        | b"-fimplicit-modules"
-                )
-            {
+            if empty_stage_observes_module(flag) {
                 return None;
+            }
+            if kind == super::CCompilerKind::Gcc {
+                // GCC's frontend accepts the same direct options as the driver.
+                // Keep values of its path- and input-bearing stage operands.
+                if matches!(
+                    flag,
+                    b"-iprefix"
+                        | b"-isystem"
+                        | b"-idirafter"
+                        | b"-iquote"
+                        | b"-I"
+                        | b"-include"
+                        | b"-imacros"
+                        | b"-isysroot"
+                        | b"-dumpbase"
+                        | b"-dumpbase-ext"
+                        | b"-dumpdir"
+                        | b"-auxbase"
+                        | b"-auxbase-strip"
+                        | b"-o"
+                        | b"-D"
+                        | b"-U"
+                        | b"--param"
+                ) {
+                    result.push(arg.clone());
+                    result.push(iter.next()?.clone());
+                    continue;
+                }
+                if empty_driver_option(kind, flag) {
+                    continue;
+                }
+                result.push(arg.clone());
+                continue;
             }
             if matches!(flag, b"-stack-protector" | b"-function-alignment") {
                 iter.next()?;
                 continue;
             }
-            if warning_policy(flag)
+            if warning_policy(kind, flag)
                 || matches!(
                     flag,
                     b"-fwrapv"
@@ -978,7 +1042,10 @@ mod target {
         Some(result)
     }
 
+    type DriverCommand = super::super::driver_plan::DriverCommand;
+
     pub(in crate::compiler) struct EmptyTranslationUnitQuery<'a, T> {
+        pub kind: super::CCompilerKind,
         pub creator: &'a T,
         pub executable: &'a Path,
         pub original: &'a ParsedArguments,
@@ -989,10 +1056,7 @@ mod target {
     }
 
     impl<T: CommandCreatorSync> EmptyTranslationUnitQuery<'_, T> {
-        async fn stage(
-            &self,
-            args: &ParsedArguments,
-        ) -> Option<super::super::driver_plan::DriverCommand> {
+        fn command(&self, args: &ParsedArguments) -> Option<Vec<OsString>> {
             let mut probe = args.clone();
             probe.outputs.get_mut("obj")?.path = "/out/object.o".into();
             let command = super::super::gcc::generate_native_command(
@@ -1005,12 +1069,16 @@ mod target {
                     native_resolution: None,
                     native_source: true,
                 },
-                super::CCompilerKind::Clang,
-                super::super::clang::language_to_clang_arg,
+                self.kind,
+                super::Language::to_gcc_arg,
             )
             .ok()?;
+            Some(command.arguments.into_iter().map(OsString::from).collect())
+        }
+
+        async fn stages(&self, args: &ParsedArguments) -> Option<Vec<DriverCommand>> {
             let arguments = std::iter::once(OsString::from("-###"))
-                .chain(command.arguments.into_iter().map(OsString::from))
+                .chain(self.command(args)?)
                 .collect();
             let output = run_query(
                 self.creator,
@@ -1030,6 +1098,15 @@ mod target {
             else {
                 return None;
             };
+            if self.kind == super::CCompilerKind::Gcc {
+                if stages.len() != 2 {
+                    return None;
+                }
+                return super::super::driver_plan::gcc_codegen_stages(
+                    stages,
+                    std::ffi::OsStr::new("/out/object.o"),
+                );
+            }
             if stages.len() != 1 {
                 return None;
             }
@@ -1044,7 +1121,40 @@ mod target {
             {
                 return None;
             }
-            Some(stage)
+            Some(vec![stage])
+        }
+
+        async fn gcc_syntax(&self, args: &ParsedArguments) -> Option<std::process::Output> {
+            // Validate through the driver as it can reject options that
+            // never reach cc1, including target-specific driver settings.
+            let mut syntax = self.command(args)?;
+            let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
+            *action = "-fsyntax-only".into();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                syntax,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            (output.status.success() && output.stdout.is_empty()).then_some(output)
+        }
+
+        async fn validate_gcc(&self) -> Option<Vec<u8>> {
+            let (original, candidate) = tokio::join!(
+                self.gcc_syntax(self.original),
+                self.gcc_syntax(self.candidate),
+            );
+            let (original, candidate) = (original?, candidate?);
+            // The independently proven codegen/assembler identity is above.
+            // Here the *delivery contract* must also agree: GCC driver
+            // warnings (e.g. missing STAGING_DIR in OpenWrt) are already
+            // returned by the shared worker action. Do not duplicate them
+            // or silently substitute different request-specific diagnostics.
+            (original.stderr == candidate.stderr).then(Vec::new)
         }
 
         /// The actual frontend validates the request's options and warning
@@ -1052,18 +1162,27 @@ mod target {
         /// structurally; neither diagnostic wording nor equality of stderr
         /// strings is an artifact identity test.
         pub async fn validate(&self) -> Option<Vec<u8>> {
-            let (program, original) = self.stage(self.original).await?;
-            let (candidate_program, candidate) = self.stage(self.candidate).await?;
-            let original_identity = empty_cc1_identity(&original)?;
-            let candidate_identity = empty_cc1_identity(&candidate)?;
-            if program != candidate_program || original_identity != candidate_identity {
+            let (original, candidate) =
+                tokio::join!(self.stages(self.original), self.stages(self.candidate),);
+            let (original, candidate) = (original?, candidate?);
+            let ((program, original), other_stages) = original.split_first()?;
+            let ((candidate_program, candidate), candidate_stages) = candidate.split_first()?;
+            let original_identity = empty_cc1_identity(self.kind, original)?;
+            let candidate_identity = empty_cc1_identity(self.kind, candidate)?;
+            if program != candidate_program
+                || original_identity != candidate_identity
+                || other_stages != candidate_stages
+            {
                 log::debug!(
-                    "Tokenless Clang module-level arguments differ: original={original_identity:?}; candidate={candidate_identity:?}"
+                    "Tokenless compiler module-level arguments differ: original={original_identity:?}; candidate={candidate_identity:?}"
                 );
                 return None;
             }
+            if self.kind == super::CCompilerKind::Gcc {
+                return self.validate_gcc().await;
+            }
             let mut syntax = Vec::new();
-            let mut iter = original.into_iter();
+            let mut iter = original.iter().cloned();
             while let Some(arg) = iter.next() {
                 if arg == "-o" {
                     iter.next()?;
@@ -1075,7 +1194,7 @@ mod target {
             }
             let output = run_query(
                 self.creator,
-                &program,
+                program,
                 self.cwd,
                 self.environment,
                 syntax,
