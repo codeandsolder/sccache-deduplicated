@@ -50,7 +50,7 @@ use ArgData::{
 
 fn parse(
     arguments: impl Iterator<Item = OsString>,
-    grammar: &[ArgInfo<ArgData>],
+    grammar: &'static [ArgInfo<ArgData>],
     reject_response_values: bool,
 ) -> CompilerArguments<ParsedArguments> {
     let mut common_args = Vec::new();
