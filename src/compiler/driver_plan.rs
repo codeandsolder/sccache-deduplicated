@@ -101,6 +101,14 @@ pub(super) fn gcc_codegen_stages(
     if assembler.1[assembler_output] != output {
         return None;
     }
+    // GCC's -pipe plan represents the assembly edge as "-o - |" on
+    // cc1 and implicit stdin on as. Preserve that transport explicitly;
+    // no temporary path needs to be removed in this case.
+    if frontend.1[frontend_output] == "-" {
+        return (frontend_output + 2 == frontend.1.len()
+            && frontend.1.last().is_some_and(|arg| arg == "|"))
+        .then_some(stages);
+    }
     let scratch = &frontend.1[frontend_output];
     let input = assembler.1.len().checked_sub(1)?;
     if input == assembler_output
@@ -113,7 +121,7 @@ pub(super) fn gcc_codegen_stages(
         return None;
     }
     frontend.1[frontend_output] = "/out/driver-assembly.s".into();
-    assembler.1[input] = frontend.1[frontend_output].clone();
+    assembler.1[input].clone_from(&frontend.1[frontend_output]);
     Some(stages)
 }
 

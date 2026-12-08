@@ -787,18 +787,6 @@ mod target {
         if families.is_empty() {
             return None;
         }
-        let without = |removed: &BTreeSet<Vec<u8>>| {
-            groups
-                .iter()
-                .filter(|argument| {
-                    argument
-                        .family
-                        .as_ref()
-                        .is_none_or(|family| !removed.contains(family))
-                })
-                .flat_map(|argument| argument.tokens.iter().cloned())
-                .collect::<Vec<_>>()
-        };
         let query = TargetQuery {
             creator,
             executable,
@@ -833,21 +821,7 @@ mod target {
                 true
             }
         };
-        let reduced = without(&families);
-        if matches(reduced.clone()).await {
-            return Some(reduced);
-        }
-        if families.len() == 1 {
-            return None;
-        }
-        let mut removed = BTreeSet::new();
-        for family in families {
-            removed.insert(family.clone());
-            if !matches(without(&removed)).await {
-                removed.remove(&family);
-            }
-        }
-        (!removed.is_empty()).then(|| without(&removed))
+        reduce_target_groups(&groups, families, matches).await
     }
 
     /// Diagnostic controls do not contribute to an empty frontend's code.
@@ -1117,23 +1091,44 @@ mod target {
         matches!(family, b"arch" | b"cpu" | b"tune")
     }
 
-    /// Keep all other target controls (including ABI and ordered feature
-    /// overrides) and all non-target operands. The compiler's effective
-    /// target state will establish whether these selectors are redundant.
-    fn without_gcc_cpu(
+    /// Find a maximal set of redundant target families, always comparing
+    /// the complete candidate to the original witnessed semantics.
+    async fn reduce_target_groups<F, Fut>(
         groups: &[TargetArgument],
-        removed: &std::collections::BTreeSet<Vec<u8>>,
-    ) -> Vec<OsString> {
-        groups
-            .iter()
-            .filter(|argument| {
-                argument
-                    .family
-                    .as_ref()
-                    .is_none_or(|family| !removed.contains(family))
-            })
-            .flat_map(|argument| argument.tokens.iter().cloned())
-            .collect()
+        families: std::collections::BTreeSet<Vec<u8>>,
+        matches: F,
+    ) -> Option<Vec<OsString>>
+    where
+        F: Fn(Vec<OsString>) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let without = |removed: &std::collections::BTreeSet<Vec<u8>>| {
+            groups
+                .iter()
+                .filter(|argument| {
+                    argument
+                        .family
+                        .as_ref()
+                        .is_none_or(|family| !removed.contains(family))
+                })
+                .flat_map(|argument| argument.tokens.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let reduced = without(&families);
+        if matches(reduced.clone()).await {
+            return Some(reduced);
+        }
+        if families.len() == 1 {
+            return None;
+        }
+        let mut removed = std::collections::BTreeSet::new();
+        for family in families {
+            removed.insert(family.clone());
+            if !matches(without(&removed)).await {
+                removed.remove(&family);
+            }
+        }
+        (!removed.is_empty()).then(|| without(&removed))
     }
 
     fn gcc_cpu_plan(output: std::process::Output) -> Option<TargetPlan> {
@@ -1349,23 +1344,8 @@ mod target {
                     && *plan == candidate_plan
             }
         };
-        let reduced = without_gcc_cpu(&groups, &families);
-        if matches(reduced.clone()).await {
+        if let Some(reduced) = reduce_target_groups(&groups, families, matches).await {
             args.common_args = reduced;
-            return;
-        }
-        if families.len() == 1 {
-            return;
-        }
-        let mut removed = BTreeSet::new();
-        for family in families {
-            removed.insert(family.clone());
-            if !matches(without_gcc_cpu(&groups, &removed)).await {
-                removed.remove(&family);
-            }
-        }
-        if !removed.is_empty() {
-            args.common_args = without_gcc_cpu(&groups, &removed);
         }
     }
 }
