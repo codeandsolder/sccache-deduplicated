@@ -28,6 +28,27 @@ fn connection() -> Result<ServerConnection> {
         .context("connect to managed intermediate daemon")
 }
 
+/// Authorize late retained inputs without locking an active action exchange.
+pub(crate) fn authorize_blobs(
+    session: Ticket,
+    blobs: &[crate::build_runtime::BlobRef],
+) -> Result<()> {
+    let mut connection = connection()?;
+    for batch in blobs.chunks(crate::protocol::MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
+        ensure!(
+            matches!(
+                connection.transfer(TransferRequest::IntermediateAuthorize {
+                    session,
+                    blobs: batch.to_vec(),
+                })?,
+                TransferReply::Ack
+            ),
+            "unexpected intermediate authorization response"
+        );
+    }
+    Ok(())
+}
+
 /// Verified content provider for one private build namespace.
 pub struct Content {
     session: Ticket,

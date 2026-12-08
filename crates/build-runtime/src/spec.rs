@@ -236,6 +236,7 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
+/// #         late_link: None,
 /// #         rust_argument_offset: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
@@ -271,6 +272,7 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    pub late_link: Option<crate::wire::LinkContinuation>,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
     /// Required immutable file outputs eligible for verified early delivery.
@@ -335,6 +337,13 @@ impl ExecutionSpec {
             "early delivery requires a declared required file output"
         );
         self.root.recipe.validate()?;
+        if let Some(continuation) = &self.late_link {
+            continuation.validate()?;
+            ensure!(
+                self.scratch.contains(&continuation.control) && self.compiler_result.is_none(),
+                "linker relay requires declared private scratch and exact action identity"
+            );
+        }
         for target in self.mounts.keys() {
             target.validate()?;
             ensure!(
@@ -621,6 +630,7 @@ impl ExecutionSpec {
             }
         });
         Ok(ActionRequest {
+            late_link: self.late_link.clone(),
             incremental: self.rust_incremental_identity()?,
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
@@ -644,6 +654,7 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            late_link: None,
             rust_argument_offset: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,

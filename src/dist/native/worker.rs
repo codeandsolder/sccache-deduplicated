@@ -776,6 +776,50 @@ impl NativeCacheClient {
         .await
     }
 
+    async fn publish_link_discovery(
+        &self,
+        store: &NativeStore,
+        ticket: Ticket,
+        initial: &ActionRequest,
+        link: Option<&(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
+        deadline: Instant,
+        check: &LeaseCheck<'_>,
+    ) -> Result<(
+        crate::build_runtime::ActionFingerprint,
+        Option<crate::build_runtime::ResultLease>,
+    )> {
+        let Some((request, discovery)) = link else {
+            return Ok((initial.action_fingerprint()?, None));
+        };
+        let store = store.clone();
+        let discovery = discovery.clone();
+        let discovery_key = initial.action_fingerprint()?;
+        let (lease, receipt) = tokio::task::spawn_blocking(move || {
+            let bytes = discovery.encode()?;
+            let manifest = discovery.manifest()?;
+            let staged = store.stage(bytes.as_slice())?;
+            let lease = store.publish_pinned(
+                &discovery_key,
+                &manifest,
+                vec![staged],
+                crate::build_runtime::ActionMode::Refresh,
+            )?;
+            Ok::<_, anyhow::Error>((lease, manifest))
+        })
+        .await??;
+        super::retry_publication(deadline, || async {
+            check()?;
+            self.control_with_timeout_async::<_, ()>(
+                "link_begin",
+                &(ticket, &receipt),
+                self.timeout,
+            )
+            .await
+        })
+        .await?;
+        Ok((request.action_fingerprint()?, Some(lease)))
+    }
+
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,
@@ -785,7 +829,11 @@ impl NativeCacheClient {
         check: &LeaseCheck<'_>,
     ) -> Result<CapturedExecution> {
         let ExecutionContext { ticket, .. } = context;
-        let MeasuredExecution { captured, duration } = measured;
+        let MeasuredExecution {
+            captured,
+            duration,
+            link,
+        } = measured;
         check()?;
         let Some(manifest) = captured.successful_result().cloned() else {
             self.control_with_timeout_async::<_, ()>("fail", &ticket, self.timeout)
@@ -805,11 +853,21 @@ impl NativeCacheClient {
                 prepared.inputs.clear();
                 prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
+                let (fingerprint, discovery_lease) = self
+                    .publish_link_discovery(
+                        context.store,
+                        ticket,
+                        &prepared.request,
+                        link.as_ref(),
+                        deadline,
+                        check,
+                    )
+                    .await?;
                 let retained = prepared
                     .grace
                     .publish(
                         context.store.clone(),
-                        prepared.request.action_fingerprint()?,
+                        fingerprint,
                         &mut captured,
                         deadline,
                         check,
@@ -858,10 +916,11 @@ impl NativeCacheClient {
                     })
                     .await?;
                 ensure!(
-                    committed == manifest,
+                    link.is_some() || committed == manifest,
                     "native publication manifest mismatch"
                 );
                 drop(retained.lease);
+                drop(discovery_lease);
                 Ok(captured)
             }),
         )
@@ -936,6 +995,7 @@ fn service_nanoseconds(duration: Duration) -> Option<u64> {
 }
 
 struct MeasuredExecution {
+    link: Option<(ActionRequest, crate::build_runtime::wire::LinkDiscovery)>,
     captured: CapturedExecution,
     duration: Duration,
 }
@@ -947,27 +1007,103 @@ fn compile(
     inputs: &[Arc<TreeLease>],
     check: &LeaseCheck<'_>,
     observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    continuation: (&NativeCacheClient, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
     let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
     // Only actual captured output bytes enter managed CAS admission.
     let budget = Some(context.store.reserve_staging(0)?);
     let started = Instant::now();
-    let captured = execute(
-        context.spec,
-        context.store,
-        context.policy,
-        inputs,
-        budget,
-        check,
-        observer,
-    )?;
+    let (captured, link) = if let Some(config) = &context.spec.late_link {
+        let (client, delivery) = continuation;
+        let spec = context.spec;
+        let mut requests = Vec::new();
+        let mut leases = inputs.to_vec();
+        let deadline = started
+            .checked_add(context.policy.timeout)
+            .context("link deadline overflow")?;
+        let mut root = spec.root.clone();
+        let captured = crate::build_runtime::execute_with_linker(
+            spec,
+            context.store,
+            context.policy,
+            inputs,
+            budget,
+            check,
+            observer,
+            &mut crate::build_runtime::LiveLinker {
+                control: config.control.clone(),
+                metadata_limit: client.metadata_limit,
+                max_requests: usize::try_from(config.max_requests)?,
+                resolve: &mut |request, execution, checkpoint| {
+                    let demand = crate::build_runtime::wire::LinkDemand {
+                        sequence: u32::try_from(requests.len())?,
+                        request: request.clone(),
+                    };
+                    let resolution = crate::http_client::io_runtime()?.block_on(async {
+                        let resolution = loop {
+                            check()?;
+                            ensure!(Instant::now() < deadline, "link resolution deadline exceeded");
+                            match client.control_with_timeout_async::<_, Option<crate::build_runtime::wire::LinkResolution>>("link_request", &(context.ticket, &demand), client.timeout).await {
+                                Ok(Some(resolution)) => break resolution,
+                                Ok(None) => (),
+                                Err(error) if super::retryable_transport_error(&error) => (),
+                                Err(error) => return Err(error),
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        };
+                        resolution.validate(&demand, &root)?;
+                        let existing = leases.iter().map(|lease| lease.id()).collect::<std::collections::BTreeSet<_>>();
+                        let added = resolution.root.recipe.layers.iter().map(|layer| layer.tree).filter(|id| !existing.contains(id)).collect::<std::collections::BTreeSet<_>>();
+                        for id in added {
+                            let cached = context.store.lookup_resident_tree(id)?;
+                            let (lease, hit) = client.acquire_worker_input(context.ticket, (id, cached), context.store, delivery, (deadline, check), &mut |_| {}).await?;
+                            trace_tree_access(id, &lease, hit)?;
+                            leases.push(lease);
+                        }
+                        client.announce_worker_inputs(context.ticket, deadline, check).await?;
+                        Ok::<_, anyhow::Error>(resolution)
+                    })?;
+                    root = resolution.root.clone();
+                    requests.push(demand.request);
+                    execution.run_extended(&resolution.command, &root, &leases, checkpoint)
+                },
+            },
+        )?;
+        let mut final_spec = context.spec.clone();
+        final_spec.root = root;
+        final_spec.late_link = None;
+        (
+            captured,
+            Some((
+                final_spec.action_request()?,
+                crate::build_runtime::wire::LinkDiscovery { requests },
+            )),
+        )
+    } else {
+        (
+            execute(
+                context.spec,
+                context.store,
+                context.policy,
+                inputs,
+                budget,
+                check,
+                observer,
+            )?,
+            None,
+        )
+    };
     let duration = started.elapsed();
     if captured.successful_result().is_some()
         && let Some(transport) = transport
     {
         transport.observe_execution(duration);
     }
-    Ok(MeasuredExecution { captured, duration })
+    Ok(MeasuredExecution {
+        link,
+        captured,
+        duration,
+    })
 }
 
 // The lease owns cancellation and renewal across queue handoffs. Errors
@@ -1182,6 +1318,7 @@ impl PreparedWorker {
                 phase: on_phase,
                 early,
             },
+            (&self.lease.client, delivery),
         );
         // Terminal capture supersedes an unfinished early publication.
         drop(publications);

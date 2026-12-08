@@ -157,6 +157,7 @@ pub struct TestAttempt {
 /// # let source_id = source.id()?;
 /// # let spec = ExecutionSpec {
 /// #     rust_argument_offset: None,
+/// #     late_link: None,
 /// #     early_outputs: std::collections::BTreeSet::new(),
 /// #     compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #     platform: ContentId::of(b"example-runtime-v1"),

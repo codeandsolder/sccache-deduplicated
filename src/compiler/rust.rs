@@ -176,6 +176,13 @@ enum IncrementalMode {
     WorkerPrivate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustLinkMode {
+    None,
+    Split,
+    Whole,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedArguments {
     incremental: IncrementalMode,
@@ -213,7 +220,7 @@ pub struct ParsedArguments {
     emit: HashSet<String>,
     /// Metadata-only invocations produce this file regardless of crate type.
     metadata_only_output: Option<String>,
-    split_link: bool,
+    link_mode: RustLinkMode,
     split_link_metadata: Option<String>,
     /// The value of any `--color` option passed on the commandline.
     color_mode: ColorMode,
@@ -948,7 +955,7 @@ impl ParsedArguments {
             source,
             self.crate_types.rlib,
             self.crate_types.staticlib,
-            self.crate_types.cdylib || self.split_link,
+            self.crate_types.cdylib || self.link_mode != RustLinkMode::None,
         )
     }
 
@@ -1305,9 +1312,9 @@ fn native_unstable_permission<'a>(
         .find(|(name, _)| name == "RUSTC_BOOTSTRAP")
         .and_then(|(_, value)| value.to_str());
     match bootstrap {
-        Some("-1") => NativeLinkPolicy::Unsupported,
+        Some("-1") => NativeLinkPolicy::Whole,
         Some(value) if value.starts_with("-allow-unstable-compiler-flags=") => {
-            NativeLinkPolicy::Unsupported
+            NativeLinkPolicy::Whole
         }
         Some("1") => NativeLinkPolicy::Split,
         _ if version
@@ -1318,8 +1325,22 @@ fn native_unstable_permission<'a>(
             NativeLinkPolicy::Split
         }
         Some(names) => NativeLinkPolicy::Named(names),
-        None => NativeLinkPolicy::Unsupported,
+        None => NativeLinkPolicy::Whole,
     }
+}
+
+/// Internal compiler introspection may use unstable print-only options.
+/// Never pass this environment to source compilation or dependency scanning.
+fn compiler_query_environment(
+    env: &[(OsString, OsString)],
+    unstable: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut query = env.to_vec();
+    if !unstable {
+        query.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
+        query.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
+    }
+    query
 }
 
 fn compiler_execution_environment(
@@ -1375,6 +1396,45 @@ fn compiler_execution_environment(
         result.push(("SOURCE_DATE_EPOCH".into(), epoch));
     }
     effective_environment(result)
+}
+
+const LINK_SEARCH_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "COMPILER_PATH",
+    "LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "LD_RUN_PATH",
+    "GCC_EXEC_PREFIX",
+];
+
+/// Whole-source linking observes the same search environment during
+/// dependency discovery, linker capture and final compilation.
+fn compiler_link_environment(
+    env: &[(OsString, OsString)],
+    observed: &HashSet<OsString>,
+    crate_name: &str,
+    clippy: bool,
+    whole_link: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut execution = compiler_execution_environment(env, observed, crate_name, clippy);
+    if whole_link {
+        execution.retain(|(name, _)| {
+            !LINK_SEARCH_ENVIRONMENT
+                .iter()
+                .any(|key| name.as_os_str() == OsStr::new(key))
+        });
+        execution.extend(
+            env.iter()
+                .filter(|(name, _)| {
+                    LINK_SEARCH_ENVIRONMENT
+                        .iter()
+                        .any(|key| name.as_os_str() == OsStr::new(key))
+                })
+                .cloned(),
+        );
+        execution = effective_environment(execution);
+    }
+    execution
 }
 
 /// Restrict cwd identity to explicit path-remap scopes that deliberately
@@ -2213,7 +2273,7 @@ where
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
     ///
-    /// Native invocations with unstable compiler permission use compiler-derived output discovery.
+    /// Native invocations use compiler-derived output discovery. Unstable permission selects only the split-link execution strategy.
     fn parse_arguments(
         &self,
         arguments: &[OsString],
@@ -2835,6 +2895,7 @@ static ARGS: &[ArgInfo<ArgData>] = &[
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeLinkPolicy<'a> {
     Unsupported,
+    Whole,
     Split,
     Named(&'a str),
 }
@@ -2842,7 +2903,7 @@ enum NativeLinkPolicy<'a> {
 impl NativeLinkPolicy<'_> {
     fn allows(self, crate_name: Option<&str>) -> bool {
         match self {
-            Self::Unsupported => false,
+            Self::Unsupported | Self::Whole => false,
             Self::Split => true,
             Self::Named(names) => crate_name.is_some_and(|name| {
                 !name.is_empty() && names.split(',').any(|allowed| allowed == name)
@@ -3079,10 +3140,11 @@ fn parse_arguments(
         && !crate_types.cdylib
         && other_crate_types.is_empty();
     let native_split = native_link_policy.allows(crate_name.as_deref());
-    if explicit_sysroot && !native_split {
+    let native = native_link_policy != NativeLinkPolicy::Unsupported;
+    if explicit_sysroot && !native {
         cannot_cache!("unsupported compiler option", "--sysroot".to_owned());
     }
-    let exact_outputs = (native_split && implicit_crate_type)
+    let mut exact_outputs = (native && implicit_crate_type)
         || output_file.is_some()
         || explicit_emits
         || explicit_sysroot
@@ -3094,7 +3156,7 @@ fn parse_arguments(
                 .any(|kind| !ALLOWED_EMIT.contains(kind.as_str()))
                 || !kinds.contains("link") && !kinds.contains("metadata")
         });
-    if !native_split {
+    if !native {
         if output_file.is_some() {
             cannot_cache!("unsupported compiler option", "-o".to_owned());
         }
@@ -3139,7 +3201,19 @@ fn parse_arguments(
             .iter()
             .any(|kind| matches!(kind.as_str(), "bin" | "dylib" | "proc-macro"));
     let split_link = native_leaf && emit.contains("link") && !metadata_only && native_split;
-    if emit.contains("link") && !split_link {
+    // The target's own component linker is already part of the selected
+    // immutable Rust toolchain, so it needs no external driver planning.
+    let bundled_component_link = target_name.as_deref() == Some("wasm32-wasip2")
+        && crate_types.cdylib
+        && !crate_types.rlib
+        && !crate_types.staticlib
+        && !has_opaque_linker_args
+        && other_crate_types.is_empty()
+        && !test_harness;
+    let full_link =
+        native_leaf && emit.contains("link") && native && !native_split && !bundled_component_link;
+    exact_outputs |= full_link;
+    if emit.contains("link") && !split_link && !full_link {
         // General linked Rust artifacts remain non-cacheable: their native
         // linker inputs are opaque. A test harness always links an executable,
         // irrespective of an explicit crate type.
@@ -3161,12 +3235,7 @@ fn parse_arguments(
             cannot_cache!("crate-type", "No crate-type passed".to_owned())
         }
         // wasm32-wasip2's component linker ships inside the Rust sysroot.
-        if crate_types.cdylib
-            && (target_name.as_deref() != Some("wasm32-wasip2")
-                || crate_types.rlib
-                || crate_types.staticlib
-                || has_opaque_linker_args)
-        {
+        if crate_types.cdylib && !bundled_component_link {
             cannot_cache!("crate-type", "cdylib".to_owned())
         }
     }
@@ -3226,7 +3295,13 @@ fn parse_arguments(
         gcno: gcno.map(std::convert::Into::into),
         emit,
         metadata_only_output,
-        split_link,
+        link_mode: if split_link {
+            RustLinkMode::Split
+        } else if full_link {
+            RustLinkMode::Whole
+        } else {
+            RustLinkMode::None
+        },
         split_link_metadata,
         color_mode,
         has_json,
@@ -3792,22 +3867,28 @@ where
         let native_backend = false;
         let native_discovery = native_backend && eligibility.is_ready();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let external_linkers = if native_discovery && self.parsed_args.split_link {
-            let types = crate_types::discover(
-                &effective_arguments,
-                self.stdin.as_deref(),
-                creator,
-                &self.executable,
-                &cwd,
-                &env_vars,
-            )
-            .await?;
-            self.parsed_args.crate_types = types.archives();
-            self.parsed_args.split_link = types.requires_split_link();
-            types.external_linkers()
-        } else {
-            0
-        };
+        let external_linkers =
+            if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
+                let unstable = native_unstable_permission(&self.version, &env_vars)
+                    .allows(Some(&self.parsed_args.crate_name));
+                let query_env = compiler_query_environment(&env_vars, unstable);
+                let types = crate_types::discover(
+                    &effective_arguments,
+                    self.stdin.as_deref(),
+                    creator,
+                    &self.executable,
+                    &cwd,
+                    &query_env,
+                )
+                .await?;
+                self.parsed_args.crate_types = types.archives();
+                if !types.requires_split_link() {
+                    self.parsed_args.link_mode = RustLinkMode::None;
+                }
+                types.external_linkers()
+            } else {
+                0
+            };
         let output_dir = cwd.join(&self.parsed_args.output_dir);
         // rustc creates --out-dir even when dep-info is not requested.
         // Establish that output directory before packaging its topology.
@@ -3936,7 +4017,10 @@ where
             .flat_map(|(arg, val)| std::iter::once(arg).chain(val))
             .cloned()
             .collect::<Vec<_>>();
-        if self.parsed_args.exact_outputs {
+        if self.parsed_args.exact_outputs
+            && native_unstable_permission(&self.version, &env_vars)
+                .allows(Some(&self.parsed_args.crate_name))
+        {
             // Dependency selection can vary with the requested codegen
             // kinds. Keep the kinds but never their caller destinations.
             let kinds = self
@@ -3998,7 +4082,7 @@ where
             || (self.parsed_args.crate_types.rlib
                 && !self.parsed_args.crate_types.staticlib
                 && !self.parsed_args.crate_types.cdylib
-                && !self.parsed_args.split_link);
+                && self.parsed_args.link_mode == RustLinkMode::None);
         // Arbitrary codegen backends can inspect explicit operands after
         // the dependency probe. Keep the opaque extension contract for them.
         let custom_backend = effective_arguments.iter().any(|arg| {
@@ -4070,11 +4154,12 @@ where
                 .map(|(name, _)| name.clone())
                 .collect::<HashSet<_>>();
             let execution_environment = |observed: &HashSet<OsString>| {
-                let mut execution = compiler_execution_environment(
+                let mut execution = compiler_link_environment(
                     &env_vars,
                     observed,
                     &self.parsed_args.crate_name,
                     is_clippy_driver(&self.executable),
+                    self.parsed_args.link_mode == RustLinkMode::Whole,
                 );
                 super::rust_target::normalize_search_environment(
                     &mut execution,
@@ -4363,13 +4448,14 @@ where
                 return Ok(None);
             }
             if self.parsed_args.exact_outputs {
+                let query_env = compiler_query_environment(&env_vars, unstable_options);
                 return outputs::discover(
                     &self.parsed_args,
                     self.stdin.as_deref(),
                     creator,
                     &self.executable,
                     &cwd,
-                    &env_vars,
+                    &query_env,
                 )
                 .await
                 .map(Some);
@@ -4474,7 +4560,7 @@ where
             &archive_inputs,
             pool,
             archive_target,
-            native_discovery && !self.parsed_args.split_link,
+            native_discovery && self.parsed_args.link_mode != RustLinkMode::Split,
             &source_files,
         )
         .await?;
@@ -4795,7 +4881,10 @@ where
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         let hash_os_string_arguments = effective_arguments
             .iter()
-            .filter(|argument| !self.parsed_args.split_link || !native_link_only_argument(argument))
+            .filter(|argument| {
+                self.parsed_args.link_mode != RustLinkMode::Split
+                    || !native_link_only_argument(argument)
+            })
             .filter(|argument| !normalize_jobs || !execution_parallelism_argument(argument))
             .map(|argument| {
                 let mut argument = argument.clone();
@@ -4821,9 +4910,7 @@ where
             &abs_externs,
             &extern_hashes,
         )?;
-        let split_link_coordinates = self
-            .parsed_args
-            .split_link
+        let split_link_coordinates = (self.parsed_args.link_mode == RustLinkMode::Split)
             .then(|| {
                 split_link_coordinate_identity(
                     (&source_files, &source_hashes),
@@ -4936,7 +5023,7 @@ where
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         m.audit_field("sccache.key.sources");
         let coverage = native_discovery && native_coverage_enabled(&effective_arguments);
-        if opaque || coverage || self.parsed_args.split_link {
+        if opaque || coverage || self.parsed_args.link_mode == RustLinkMode::Split {
             // These result contracts already bind execution coordinates.
             hash_rust_input_group(
                 &mut m,
@@ -5004,7 +5091,8 @@ where
             .iter()
             .zip(&staticlib_hashes)
             .filter_map(|(request, digest)| {
-                (!self.parsed_args.split_link || request.usage != ArchiveUse::Link)
+                (self.parsed_args.link_mode != RustLinkMode::Split
+                    || request.usage != ArchiveUse::Link)
                     .then_some(digest)
             })
             .collect::<Vec<_>>();
@@ -5027,11 +5115,12 @@ where
         env_deps.sort();
         env_deps.dedup();
         let native_execution = native_discovery.then(|| {
-            compiler_execution_environment(
+            compiler_link_environment(
                 &env_vars,
                 &env_dep_names,
                 &self.parsed_args.crate_name,
                 is_clippy_driver(&self.executable),
+                self.parsed_args.link_mode == RustLinkMode::Whole,
             )
         });
         // Empty sets add no identity. rustc reports unset and empty distinctly;
@@ -5065,7 +5154,8 @@ where
             // The pinned rustc/LLVM compiler does not consume an epoch
             // for ordinary Rust codegen. Keep it when opaque macros or
             // unsplit native linking can actually consume it.
-            let epoch_needed = opaque || (!metadata_inputs_only && !self.parsed_args.split_link);
+            let epoch_needed = opaque
+                || (!metadata_inputs_only && self.parsed_args.link_mode != RustLinkMode::Split);
             if opaque {
                 // Older opaque compiler results could have observed physical
                 // source mtimes or permissions. Do not reuse those results
@@ -5275,7 +5365,18 @@ where
         let key = digest;
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_link = self.parsed_args.split_link.then(|| {
+        let native_link = (self.parsed_args.link_mode != RustLinkMode::None).then(|| {
+            if self.parsed_args.link_mode == RustLinkMode::Whole {
+                return super::rust_link::NativeLinkLayout::new(
+                    None,
+                    env_vars.clone(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    external_linkers,
+                    false,
+                );
+            }
             let mut retained = abs_externs
                 .iter()
                 .zip(&extern_hashes)
@@ -5369,6 +5470,7 @@ where
                 link_metadata,
                 link_archives,
                 external_linkers,
+                true,
             )
         });
         Ok(HashResult {
@@ -7144,7 +7246,7 @@ mod test {
                 panic!("Kbuild invocation rejected");
             };
             assert!(parsed.exact_outputs);
-            assert_eq!(parsed.split_link, split_link);
+            assert_eq!(parsed.link_mode == RustLinkMode::Split, split_link);
             assert!(parsed.dep_info.is_none());
             assert!(parsed.emit.contains("dep-info"));
             if !split_link {
@@ -7301,7 +7403,7 @@ mod test {
         }
         match parse_arguments(&args, Path::new("."), NativeLinkPolicy::Split) {
             CompilerArguments::Ok(parsed) => {
-                assert_eq!(parsed.split_link, expected);
+                assert_eq!(parsed.link_mode == RustLinkMode::Split, expected);
                 if expected {
                     assert_eq!(
                         parsed.split_link_metadata.as_deref(),
@@ -9302,7 +9404,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 dep_info: Some("foo-abc.d".into()),
                 emit,
                 metadata_only_output: None,
-                split_link: false,
+                link_mode: RustLinkMode::None,
                 split_link_metadata: None,
                 color_mode: ColorMode::Auto,
                 has_json: false,
@@ -9482,7 +9584,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 dep_info: None,
                 emit,
                 metadata_only_output: None,
-                split_link: false,
+                link_mode: RustLinkMode::None,
                 split_link_metadata: None,
                 color_mode: ColorMode::Auto,
                 has_json: false,

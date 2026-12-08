@@ -86,6 +86,7 @@ pub struct NativeCompilerClient {
 pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
+    live_link: bool,
 }
 
 impl NativePreparation {
@@ -93,6 +94,7 @@ impl NativePreparation {
         Self {
             client,
             observed: Arc::default(),
+            live_link: false,
         }
     }
 
@@ -107,7 +109,8 @@ impl NativePreparation {
     }
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
-        self.client.prepare_mapping(mapping, &self.observed)
+        self.client
+            .prepare_mapping(mapping, &self.observed, self.live_link)
     }
 }
 
@@ -472,6 +475,14 @@ impl NativeCompilerClient {
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
     ) -> Result<()> {
+        self.authorize_references_with_connection(references, false)
+    }
+
+    fn authorize_references_with_connection(
+        &self,
+        references: impl IntoIterator<Item = IntermediateReference>,
+        live_link: bool,
+    ) -> Result<()> {
         use crate::protocol::{
             MAX_INTERMEDIATE_AUTHORIZATION_BLOBS, TransferReply, TransferRequest,
         };
@@ -494,6 +505,12 @@ impl NativeCompilerClient {
                     for batch in blobs.chunks(MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
                         group.authorize(batch)?;
                     }
+                }
+                Endpoint::Namespace { .. } if live_link => {
+                    // The active action exchange owns the shared connection.
+                    // Authenticate retained inputs on an independent connection,
+                    // just as retained-content fetching already does.
+                    crate::dist::native::intermediate::authorize_blobs(session, &blobs)?;
                 }
                 Endpoint::Namespace { connection, .. } => {
                     let mut connection = connection.blocking_lock();
@@ -568,6 +585,7 @@ impl NativeCompilerClient {
         &self,
         mapping: MappedTree,
         observed: &InvocationDigests,
+        live_link: bool,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
@@ -583,7 +601,7 @@ impl NativeCompilerClient {
             Some(observed),
         )?;
         drop(capture);
-        self.authorize_references(references.into_inner())?;
+        self.authorize_references_with_connection(references.into_inner(), live_link)?;
         Ok(tree)
     }
 }
@@ -909,6 +927,52 @@ impl NativeCompilerClient {
         .await?
     }
 
+    fn link_resolver(
+        self: &Arc<Self>,
+        plan: &CompilerPlan,
+        resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
+    ) -> Option<crate::dist::native::OriginLinkResolver> {
+        plan.live_link_inputs.as_ref().map(|inputs| {
+            let inputs = Arc::clone(inputs);
+            let initial = plan.clone();
+            let mut current = initial.clone();
+            let mut native = NativePreparation::new(Arc::clone(self));
+            native.live_link = true;
+            let resolved = Arc::clone(resolved);
+            Box::new(move |demand: &crate::build_runtime::wire::LinkDemand| {
+                if demand.sequence == 0 {
+                    current = initial.clone();
+                    native.observed = Arc::default();
+                }
+                let capture = link_capture::CapturedInvocation::from_live(&demand.request);
+                let generated = current.generated_paths(&capture)?;
+                let prepared = inputs.prepare_captured(
+                    &capture,
+                    &generated,
+                    &native.client.toolchain_digests,
+                    Some(&native),
+                    link_inputs::ProjectionRequest::default(),
+                )?;
+                let command =
+                    inputs.live_command(&capture, &current.spec.command, &prepared.environment)?;
+                let count = current.inputs.len();
+                current.extend_inputs(prepared.trees)?;
+                let mut completed = current.clone();
+                completed.spec.late_link = None;
+                *resolved
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))? = Some(completed);
+                Ok((
+                    crate::build_runtime::wire::LinkResolution {
+                        root: current.spec.root.clone(),
+                        command,
+                    },
+                    current.inputs[count..].to_vec(),
+                ))
+            }) as crate::dist::native::OriginLinkResolver
+        })
+    }
+
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
@@ -923,20 +987,17 @@ impl NativeCompilerClient {
                 crate::build_runtime::provenance::FrontendEvidence::default()
             }
         });
+        let resolved = Arc::new(std::sync::Mutex::new(None));
+        let link_resolver = self.link_resolver(&plan, &resolved);
         let (fingerprint, key) = crate::server::activity::record_action_fingerprint(&plan.spec)?;
         debug!(
             "native action {key:?}: components={:?}; input trees={:?}",
             fingerprint.components,
             plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
         );
-        let provenance = self.provenance_directory.as_ref().map(|directory| {
-            provenance_capture::Capture::new(
-                directory,
-                &plan,
-                self.policy.max_metadata_bytes,
-                frontend.unwrap_or_default(),
-            )
-        });
+        let provenance_directory = self.provenance_directory.clone();
+        let provenance_limit = self.policy.max_metadata_bytes;
+        let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
                 let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
@@ -963,7 +1024,7 @@ impl NativeCompilerClient {
                                 // SAFETY: geteuid only queries process credentials.
                                 unsafe { libc::geteuid() },
                             ),
-                            retained,
+                            (retained, link_resolver),
                         )
                     }),
                 );
@@ -978,6 +1039,7 @@ impl NativeCompilerClient {
                     *chunk_bytes,
                     self.policy.clone(),
                     broker::ActionSubmission {
+                        link_resolver,
                         spec: plan.spec,
                         mode,
                         inputs: plan.inputs,
@@ -992,15 +1054,48 @@ impl NativeCompilerClient {
             }
         }
         .context(crate::errors::DistributedActionError)?;
-        let result = if let Some(provenance) = provenance
-            && result.output.status.success()
-        {
-            pool.spawn_blocking(move || provenance.record(result))
-                .await??
-        } else {
-            result
-        };
+        let resolved = resolved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
+            .take();
+        let key = resolved.as_ref().map_or(Ok(key), |plan| {
+            plan.spec.action_request()?.action_fingerprint()?.key()
+        })?;
+        let result = record_completed_provenance(
+            result,
+            provenance_directory,
+            resolved.or(provenance_plan),
+            provenance_limit,
+            frontend,
+            pool,
+        )
+        .await?;
         Ok((result, key))
+    }
+}
+
+async fn record_completed_provenance(
+    result: NativeBuildResult,
+    directory: Option<PathBuf>,
+    plan: Option<CompilerPlan>,
+    limit: u64,
+    frontend: Option<crate::build_runtime::provenance::FrontendEvidence>,
+    pool: &tokio::runtime::Handle,
+) -> Result<NativeBuildResult> {
+    if let Some(directory) = directory
+        && result.output.status.success()
+    {
+        let plan = plan.context("missing provenance plan")?;
+        let provenance = provenance_capture::Capture::new(
+            &directory,
+            &plan,
+            limit,
+            frontend.unwrap_or_default(),
+        );
+        pool.spawn_blocking(move || provenance.record(result))
+            .await?
+    } else {
+        Ok(result)
     }
 }
 
@@ -1301,6 +1396,7 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
 
 #[derive(Clone)]
 struct CompilerPlan {
+    live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -1905,6 +2001,7 @@ impl CompilerPlan {
         let compiler_result =
             compiler_result.map(|identity| extend_compiler_identity(identity, additional_identity));
         let spec = ExecutionSpec {
+            late_link: None,
             rust_argument_offset,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
@@ -1918,6 +2015,7 @@ impl CompilerPlan {
         };
         spec.validate()?;
         Ok(Self {
+            live_link_inputs: None,
             spec,
             inputs,
             destinations,
@@ -2007,6 +2105,34 @@ struct NativeLink {
     _scratch: tempfile::TempDir,
 }
 
+enum RustLinkExecution {
+    Split(Box<NativeLink>),
+    Whole(Arc<link_inputs::LinkInputs>),
+}
+
+fn rust_link_inputs(
+    layout: &super::rust_link::NativeLinkLayout,
+    remote: &crate::compiler::NativeCommand,
+    transformer: &dist::PathTransformer,
+    cwd: &Path,
+    aliases: &crate::config::CompilerAliases,
+) -> Result<Arc<link_inputs::LinkInputs>> {
+    let mut inputs = link_inputs::LinkInputs::new(
+        transformer.to_local(&remote.executable)?,
+        cwd.to_owned(),
+        layout.environment.clone(),
+        transformer,
+        remote
+            .arguments
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        layout.external_linkers,
+    );
+    inputs.resolve_aliases(aliases)?;
+    Ok(Arc::new(inputs))
+}
+
 impl NativeLink {
     fn prepare(
         layout: super::rust_link::NativeLinkLayout,
@@ -2024,16 +2150,7 @@ impl NativeLink {
             .map(std::ffi::OsString::from)
             .collect();
         let logical_cwd = PathBuf::from(&remote.cwd);
-        let mut inputs = link_inputs::LinkInputs::new(
-            transformer.to_local(&remote.executable)?,
-            physical_cwd.clone(),
-            layout.environment.clone(),
-            transformer,
-            args.clone(),
-            layout.external_linkers,
-        );
-        inputs.resolve_aliases(aliases)?;
-        let inputs = Arc::new(inputs);
+        let inputs = rust_link_inputs(&layout, remote, transformer, &physical_cwd, aliases)?;
         let stages = RustLinkStages::from_expanded(args, &logical_cwd, |cwd, path| {
             let logical = cwd.join(path);
             let physical = transformer
@@ -2212,7 +2329,7 @@ fn prepare_dispatch(
     remote: &mut crate::compiler::NativeCommand,
     transformer: dist::PathTransformer,
     cwd: &Path,
-    split: &mut Option<NativeLink>,
+    split: &mut Option<RustLinkExecution>,
     aliases: &crate::config::CompilerAliases,
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, NativePackaging)> {
     remote.validate_observed_environment(&compilation.dist_environment_dependencies())?;
@@ -2222,7 +2339,17 @@ fn prepare_dispatch(
         .collect::<Vec<_>>();
     let generated_directories = compilation.native_generated_file_directories();
     let append_files = compilation.native_append_files();
-    let mut outputs = if let Some(layout) = compilation.native_link_layout() {
+    let rust_link = compilation.native_link_layout();
+    if let Some(layout) = rust_link.filter(|layout| !layout.split_codegen) {
+        *split = Some(RustLinkExecution::Whole(rust_link_inputs(
+            layout,
+            remote,
+            &transformer,
+            cwd,
+            aliases,
+        )?));
+    }
+    let mut outputs = if let Some(layout) = rust_link.filter(|layout| layout.split_codegen) {
         let link = NativeLink::prepare(
             layout.clone(),
             remote,
@@ -2232,7 +2359,7 @@ fn prepare_dispatch(
             aliases,
         )?;
         let outputs = link.outputs();
-        *split = Some(link);
+        *split = Some(RustLinkExecution::Split(Box::new(link)));
         outputs
     } else if compilation.native_relocatable_output()
         || compilation.native_relocatable_split_dwarf()
@@ -2476,6 +2603,40 @@ async fn execute_split_link(
     }
 }
 
+async fn prepare_whole_link(
+    invocation: &NativePreparation,
+    mut plan: CompilerPlan,
+    inputs: Arc<link_inputs::LinkInputs>,
+    pool: &tokio::runtime::Handle,
+) -> Result<CompilerPlan> {
+    inputs.configure_link_alias(&mut plan.spec.command);
+    let native = invocation.clone();
+    let admission = invocation.client.acquire_preparation().await?;
+    plan = admission
+        .scope(super::preparation::blocking(pool, move || {
+            if let Some((basename, expected)) = inputs.relay()? {
+                link_capture::configure_live(
+                    &mut plan,
+                    &basename,
+                    expected,
+                    &native.client.toolchain_digests,
+                )?;
+                plan.live_link_inputs = Some(inputs);
+            } else {
+                plan.complete_link_inputs(
+                    &inputs,
+                    Vec::new(),
+                    &native.client.toolchain_digests,
+                    Some(&native),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(plan)
+        }))
+        .await??;
+    drop(admission);
+    Ok(plan)
+}
+
 fn split_dwarf_replay_key(key: ContentId, cwd: &Path, replay: &dyn Compilation) -> ContentId {
     let mut digest = crate::util::CompilerKeyHasher::new();
     digest.delimiter(b"split-dwarf-exact-replay-v1");
@@ -2519,6 +2680,19 @@ fn record_compiler_stage(
     })
 }
 
+fn requires_physical_replay(
+    result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
+) -> bool {
+    match result {
+        Ok((result, _)) => !result.output.status.success(),
+        Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep native dispatch, physical replay, and delivery in one orchestration scope"
+)]
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
@@ -2535,7 +2709,6 @@ pub(super) async fn compile(
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
     let delivery = compilation.native_delivery_messages();
-    let internal_artifacts = !delivery.1.is_empty();
     let (requested_mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
@@ -2554,11 +2727,13 @@ pub(super) async fn compile(
         &mut split,
         &client.aliases,
     )?;
-    let direct_link = packagers.is_direct_link();
+    let direct_link =
+        packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let directory = cwd.clone();
-    let (plan, split, stdout_artifact) = preparation
+    let early_metadata = !delivery.1.is_empty();
+    let (mut plan, split, stdout_artifact) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
@@ -2571,25 +2746,25 @@ pub(super) async fn compile(
             )?;
             plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.gcov_delivery = gcov_delivery;
-            plan.configure_delivery(stdin.as_deref(), internal_artifacts && split.is_none())?;
+            plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact))
         }))
         .await??;
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
-    let mut result = if let Some(link) = split {
-        execute_split_link(&invocation, plan, link, mode, pool, &mut reports).await?
+    let mut result = if let Some(RustLinkExecution::Split(link)) = split {
+        execute_split_link(&invocation, plan, *link, mode, pool, &mut reports).await?
     } else {
+        if let Some(RustLinkExecution::Whole(inputs)) = split {
+            plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
+        }
         let stage_start = Instant::now();
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
         if let Some(replay) = physical_replay
-            && match &result {
-                Ok((result, _)) => !result.output.status.success(),
-                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
-            }
+            && requires_physical_replay(&result)
         {
             let key = if relocate_split_dwarf {
                 split_dwarf_replay_key(key, &cwd, replay.as_ref())
@@ -3517,7 +3692,7 @@ mod tests {
         ensure!(oracle.status.success(), "reference link failed");
         compare_fixture_outputs(&left, &left_result, &process::Command::new(&compiler))?;
 
-        // Absolute object spelling and side outputs remain literal.
+        // A literal external absolute operand is still independently planned.
         for base in [&first, &second] {
             let absolute_args = [
                 base.join("lib/main.o").into_os_string(),
@@ -3530,14 +3705,40 @@ mod tests {
                 physical.spec.command.cwd.as_bytes(),
                 base.join("build").as_os_str().as_bytes()
             );
-            let map_args =
-                ["../lib/main.o", "-Wl,-Map,program.map", "-o", "program"].map(OsString::from);
-            let physical = plan(base, &map_args)?;
-            assert_eq!(
-                physical.spec.command.cwd.as_bytes(),
-                base.join("build").as_os_str().as_bytes()
-            );
         }
+        verify_relative_link_map(&plan, [&first, &second], &store, &root)
+    }
+
+    fn verify_relative_link_map(
+        plan: &impl Fn(&Path, &[OsString]) -> Result<CompilerPlan>,
+        roots: [&Path; 2],
+        store: &NativeStore,
+        scratch: &Path,
+    ) -> Result<()> {
+        let args = ["../lib/main.o", "-Wl,-Map,program.map", "-o", "program"].map(OsString::from);
+        let left = plan(roots[0], &args)?;
+        let right = plan(roots[1], &args)?;
+        assert_eq!(
+            left.spec.action_request()?.action_fingerprint()?,
+            right.spec.action_request()?.action_fingerprint()?,
+            "equivalent link maps must reuse the result across build roots"
+        );
+        let first = execute_fixture_plan(&left, store, scratch)?;
+        let second = execute_fixture_plan(&right, store, scratch)?;
+        let manifest = first.successful_result().context("first link failed")?;
+        assert_eq!(Some(manifest), second.successful_result());
+        let (name, _) = left
+            .destinations
+            .iter()
+            .find(|(_, path)| path.ends_with("program.map"))
+            .context("missing declared link map")?;
+        let Artifact::File { blob, .. } = manifest.outputs.get(name).context("missing link map")?
+        else {
+            anyhow::bail!("link map is not a file");
+        };
+        let mut report = String::new();
+        first.open_blob(blob.id)?.read_to_string(&mut report)?;
+        assert!(report.contains("../lib/main.o"), "{report}");
         Ok(())
     }
 

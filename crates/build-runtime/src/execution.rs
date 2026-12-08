@@ -37,9 +37,12 @@ use crate::{
 };
 
 mod cgroup;
-mod early;
+mod late_inputs;
+mod link_relay;
 mod response;
 pub use cgroup::CompilerCgroup;
+pub use link_relay::{LinkExit, LinkReply, LinkRequest};
+mod early;
 pub use early::{EarlyArtifact, EarlyArtifactObserver};
 use early::{EarlyCapture, MetadataEvents};
 
@@ -498,7 +501,9 @@ struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
-    _views: BTreeMap<BuildPath, MountedTree>,
+    views: BTreeMap<BuildPath, MountedTree>,
+    root: Arc<TreeLease>,
+    writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
 }
 
@@ -693,9 +698,15 @@ fn mount_input_views(
 fn bind_file_overlays(
     plan: &mut SandboxPlan,
     views: &BTreeMap<BuildPath, MountedTree>,
+    extended: Option<&MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<()> {
     for (point, view) in views {
+        let view = if point.as_bytes() == b"/" {
+            extended.unwrap_or(view)
+        } else {
+            view
+        };
         if let Some(stats) = view.overlay_stats() {
             log::debug!(
                 "native CAS action mount {} reused base with {} block clones and {} bytes copied",
@@ -778,12 +789,23 @@ fn sandbox_plan(
     writable: &BTreeSet<BuildPath>,
     check: &mut Checkpoint<'_>,
 ) -> Result<SandboxPlan> {
+    ensure!(root_point.as_bytes() == b"/", "invalid root mount");
+    sandbox_plan_from_root(views, writable, None, check)
+}
+
+fn sandbox_plan_from_root(
+    views: &BTreeMap<BuildPath, MountedTree>,
+    writable: &BTreeSet<BuildPath>,
+    extended: Option<&MountedTree>,
+    check: &mut Checkpoint<'_>,
+) -> Result<SandboxPlan> {
+    let root_point = &BuildPath::new(b"/".to_vec())?;
     let root = views.get(root_point).context("native root view missing")?;
     let root_writable = writable.contains(root_point);
     let root_source = if root_writable {
         root.writable_path(Path::new(""))?.to_owned()
     } else {
-        root.root().to_owned()
+        extended.unwrap_or(root).root().to_owned()
     };
     let mut plan = SandboxPlan::new(
         &root_source,
@@ -827,7 +849,7 @@ fn sandbox_plan(
             MountAccess::Writable,
         )?;
     }
-    bind_file_overlays(&mut plan, views, check)?;
+    bind_file_overlays(&mut plan, views, extended, check)?;
     Ok(plan)
 }
 
@@ -860,16 +882,31 @@ impl PreparedBuild {
         check()?;
         let root = leases.get(&root_point).context("native root unavailable")?;
         spec.root.verify(root.id())?;
+        let root = Arc::clone(root);
         // Never mount through a symlink or a nonexistent parent in the root.
         for path in spec.mounts.keys().map(BuildPath::as_bytes).chain([
             b"/tmp".as_slice(),
             b"/proc",
             b"/dev",
         ]) {
-            require_directory(root, host_path(&path[1..]))?;
+            require_directory(&root, host_path(&path[1..]))?;
         }
-        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, root, check)?;
-        let (physical_root, invocation) = response::lower(spec, store, root, check)?;
+        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
+        // The relay is a worker-side implementation detail. Derive the
+        // incremental family from the original logical command, then lower
+        // the actual relay argv using the same response-file machinery.
+        let mut physical_spec;
+        let invocation_spec = if let Some(link) = &spec.late_link {
+            physical_spec = spec.clone();
+            physical_spec
+                .command
+                .arguments
+                .clone_from(&link.relay_arguments);
+            &physical_spec
+        } else {
+            spec
+        };
+        let (physical_root, invocation) = response::lower(invocation_spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
@@ -901,7 +938,9 @@ impl PreparedBuild {
             plan,
             stdin,
             outputs,
-            _views: views,
+            views,
+            root,
+            writable,
             incremental,
         })
     }
@@ -927,6 +966,22 @@ impl RunningChild {
         early: Option<&mut EarlyCapture<'_, '_>>,
         progress: &mut Checkpoint<'_>,
     ) -> Result<ExitStatus> {
+        self.wait_with(deadline, stderr, early, progress, None, &mut |_, _| {
+            anyhow::bail!("unexpected linker continuation")
+        })
+    }
+
+    fn wait_with(
+        &mut self,
+        deadline: Instant,
+        stderr: &File,
+        early: Option<&mut EarlyCapture<'_, '_>>,
+        progress: &mut Checkpoint<'_>,
+        mut relay: Option<&mut link_relay::LinkRelay>,
+        resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
+    ) -> Result<ExitStatus> {
+        // The unreaped child PID cannot be recycled. Wake on child exit or
+        // linker demand; do not spin or wait a polling interval for a handoff.
         let mut early = early
             .map(|capture| -> Result<_> { Ok((MetadataEvents::new(stderr)?, capture)) })
             .transpose()?;
@@ -943,21 +998,34 @@ impl RunningChild {
             }
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
+            if let Some(relay) = relay.as_deref_mut() {
+                while let Some(pending) = relay.next()? {
+                    progress()?;
+                    let reply = resolve(&pending.request, progress)?;
+                    progress()?;
+                    pending.reply(&reply)?;
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
+            let notifications = relay.as_ref().map(|relay| relay.notifications());
             let mut fds = [
                 PollFd::new(&pidfd, PollFlags::IN),
                 PollFd::new(&pidfd, PollFlags::IN),
+                PollFd::new(&pidfd, PollFlags::IN),
             ];
-            let count = if let Some((events, _)) = &early {
-                fds[1] = PollFd::new(&events.watch, PollFlags::IN);
-                2
-            } else {
-                1
-            };
+            let mut count = 1;
+            if let Some((events, _)) = &early {
+                fds[count] = PollFd::new(&events.watch, PollFlags::IN);
+                count += 1;
+            }
+            if let Some(notifications) = &notifications {
+                fds[count] = PollFd::new(notifications, PollFlags::IN);
+                count += 1;
+            }
             let result = poll(&mut fds[..count], Some(&interval));
-            let changed = count == 2 && !fds[1].revents().is_empty();
+            let changed = early.is_some() && !fds[1].revents().is_empty();
             if changed && let Some((events, capture)) = &mut early {
                 events.drain(stderr, capture, progress)?;
             }
@@ -1047,6 +1115,65 @@ struct ProcessResult {
     stderr: File,
 }
 
+struct ChildExecution {
+    child: RunningChild,
+    stdout: File,
+    stderr: File,
+    sandbox_status: File,
+}
+
+impl ChildExecution {
+    fn start(
+        plan: &SandboxPlan,
+        stdin: Stdio,
+        invocation: &SandboxInvocation,
+        policy: &ExecutionPolicy,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<Self> {
+        let stdout = tempfile::tempfile_in(&policy.scratch)?;
+        let stderr = tempfile::tempfile_in(&policy.scratch)?;
+        let sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
+        check()?;
+        let mut command =
+            plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
+        command
+            .stdin(stdin)
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
+        if let Some(cgroup) = &policy.compiler_cgroup {
+            cgroup.attach(&mut command)?;
+        }
+        let child = RunningChild(command.spawn()?);
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+            sandbox_status,
+        })
+    }
+
+    fn finish(mut self, status: ExitStatus, check: &mut Checkpoint<'_>) -> Result<ProcessResult> {
+        self.sandbox_status.rewind()?;
+        if let Err(error) = crate::sandbox::verify_status(self.sandbox_status, status) {
+            self.stderr.rewind()?;
+            let mut diagnostic = Vec::new();
+            (&mut self.stderr)
+                .take(16 * 1024)
+                .read_to_end(&mut diagnostic)?;
+            return Err(error.context(format!(
+                "Bubblewrap did not complete compiler execution ({status}): {}",
+                String::from_utf8_lossy(&diagnostic)
+            )));
+        }
+        check()?;
+        Ok(ProcessResult {
+            status,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        })
+    }
+}
+
 fn run_child(
     plan: &SandboxPlan,
     stdin: Stdio,
@@ -1056,36 +1183,189 @@ fn run_child(
     check: &mut Checkpoint<'_>,
     early: Option<&mut EarlyCapture<'_, '_>>,
 ) -> Result<ProcessResult> {
-    let stdout = tempfile::tempfile_in(&policy.scratch)?;
-    let mut stderr = tempfile::tempfile_in(&policy.scratch)?;
-    let mut sandbox_status = tempfile::tempfile_in(&policy.scratch)?;
-    check()?;
-    let mut command = plan.command(&policy.bubblewrap, invocation, sandbox_status.try_clone()?)?;
-    command
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
-    if let Some(cgroup) = &policy.compiler_cgroup {
-        cgroup.attach(&mut command)?;
+    let mut execution = ChildExecution::start(plan, stdin, invocation, policy, check)?;
+    let status = execution
+        .child
+        .wait(deadline, &execution.stderr, early, check)?;
+    execution.finish(status, check)
+}
+
+/// Execute the real linker with the compiler's live writable mounts.
+/// The worker, not the compiler or origin, controls the sandbox and deadline.
+pub struct LinkExecution<'a> {
+    build: &'a PreparedBuild,
+    store: &'a NativeStore,
+    late: std::cell::RefCell<late_inputs::LateInputs>,
+    policy: &'a ExecutionPolicy,
+    deadline: Instant,
+    diagnostic_limit: u64,
+}
+
+impl LinkExecution<'_> {
+    /// The original execution plan, including live private writable mounts.
+    #[must_use = "the resolver needs the live compiler namespace"]
+    pub const fn plan(&self) -> &SandboxPlan {
+        &self.build.plan
     }
-    let mut child = RunningChild(command.spawn()?);
-    let status = child.wait(deadline, &stderr, early, check)?;
-    sandbox_status.rewind()?;
-    if let Err(error) = crate::sandbox::verify_status(sandbox_status, status) {
-        stderr.rewind()?;
-        let mut diagnostic = Vec::new();
-        (&mut stderr).take(16 * 1024).read_to_end(&mut diagnostic)?;
-        return Err(error.context(format!(
-            "Bubblewrap did not complete compiler execution ({status}): {}",
-            String::from_utf8_lossy(&diagnostic)
-        )));
+
+    /// Run a resolved linker in the original prepared namespace. The
+    /// caller must have verified the complete immutable input closure.
+    ///
+    /// # Errors
+    /// Sandbox, cancellation, deadline, or diagnostic capture failure.
+    pub fn run(
+        &self,
+        command: &crate::CommandSpec,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        self.run_in_plan(&self.build.plan, command, check)
     }
-    check()?;
-    Ok(ProcessResult {
-        status,
-        stdout,
-        stderr,
-    })
+
+    /// Run with an append-only extension of the original immutable CAS root.
+    /// All input leases must already be authorized and pinned by the caller.
+    /// # Errors
+    /// Invalid or conflicting input closure, sandbox or execution failure.
+    pub fn run_extended(
+        &self,
+        command: &crate::CommandSpec,
+        root: &crate::ExecutionRoot,
+        inputs: &[Arc<TreeLease>],
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        let inputs = inputs
+            .iter()
+            .map(|lease| (lease.id(), Arc::clone(lease)))
+            .collect();
+        let lease = self.store.resident_recipe(root, &inputs, check)?;
+        let protected = self
+            .build
+            .writable
+            .iter()
+            .chain(
+                self.build
+                    .views
+                    .keys()
+                    .filter(|path| path.as_bytes() != b"/"),
+            )
+            .map(|path| host_path(&path.as_bytes()[1..]).to_owned())
+            .chain([PathBuf::from("proc"), PathBuf::from("dev")])
+            .collect::<Vec<_>>();
+        self.late
+            .borrow_mut()
+            .extend(self.build, Arc::clone(&lease), check)?;
+        let view =
+            self.store
+                .mount_tree_protected(lease, &self.policy.scratch, &protected, check)?;
+        let plan = self.build.extended_plan(&view, check)?;
+        self.run_in_plan(&plan, command, check)
+    }
+
+    fn run_in_plan(
+        &self,
+        plan: &SandboxPlan,
+        command: &crate::CommandSpec,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<LinkReply> {
+        ensure!(
+            command.stdin.is_none(),
+            "linker continuation stdin is not supported"
+        );
+        let invocation = SandboxInvocation::from_spec(command)?;
+        let mut result = run_child(
+            plan,
+            Stdio::null(),
+            &invocation,
+            self.policy,
+            self.deadline,
+            check,
+            None,
+        )?;
+        let mut remaining = self.diagnostic_limit;
+        let mut read = |file: &mut File| -> Result<Vec<u8>> {
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            CheckedReader::new(file.take(remaining.saturating_add(1)), check)
+                .read_to_end(&mut bytes)?;
+            let length = u64::try_from(bytes.len())?;
+            ensure!(length <= remaining, "linker diagnostics exceed budget");
+            remaining -= length;
+            Ok(bytes)
+        };
+        let status = if let Some(code) = result.status.code() {
+            LinkExit::Code(u8::try_from(code)?)
+        } else {
+            LinkExit::Signal(u8::try_from(
+                result.status.signal().context("missing linker status")?,
+            )?)
+        };
+        Ok(LinkReply {
+            status,
+            stdout: read(&mut result.stdout)?,
+            stderr: read(&mut result.stderr)?,
+        })
+    }
+}
+
+type LinkResolver<'a> =
+    dyn FnMut(&LinkRequest, &LinkExecution<'_>, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
+
+/// A live compiler/linker handoff.
+///
+/// The resolver may execute the captured
+/// command against the compiler's existing writable mounts and a separately
+/// verified immutable linker closure. It must not publish the parent action
+/// before that closure has been incorporated into its result identity.
+pub struct LiveLinker<'a> {
+    pub control: BuildPath,
+    pub metadata_limit: u64,
+    pub max_requests: usize,
+    pub resolve: &'a mut LinkResolver<'a>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live execution retains its verified CAS store"
+)]
+fn run_live_child(
+    build: &PreparedBuild,
+    store: &NativeStore,
+    stdin: Stdio,
+    invocation: &SandboxInvocation,
+    policy: &ExecutionPolicy,
+    deadline: Instant,
+    check: &mut Checkpoint<'_>,
+    linker: &mut LiveLinker<'_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
+) -> Result<ProcessResult> {
+    // The control directory must be an explicitly writable private mount.
+    // The compiler never receives an executor-owned host path.
+    let (point, view) = backing(&build.views, &linker.control)?;
+    let directory = view.writable_path(relative(&linker.control, point)?)?;
+    let mut relay =
+        link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)?;
+    let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
+    let context = LinkExecution {
+        build,
+        store,
+        late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
+        policy,
+        deadline,
+        diagnostic_limit: linker.metadata_limit,
+    };
+    let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
+        (linker.resolve)(request, &context, check)
+    };
+    let status = execution.child.wait_with(
+        deadline,
+        &execution.stderr,
+        early,
+        check,
+        Some(&mut relay),
+        &mut resolve,
+    )?;
+    let result = execution.finish(status, check)?;
+    context.late.into_inner().finish(check)?;
+    Ok(result)
 }
 
 /// Execution callbacks. Early observation is explicit and requires the
@@ -1116,6 +1396,70 @@ pub fn execute(
     mut progress: impl FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
 ) -> Result<CapturedExecution> {
+    execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        observer,
+        None,
+    )
+}
+
+/// Run one live compiler with an explicit linker continuation resolver.
+///
+/// The caller owns the final verified dependency identity and lease; this
+/// execution primitive does not register a cache receipt itself.
+///
+/// # Errors
+/// Invalid declarations, capture/response failures, cancellation, or
+/// compiler sandbox failures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit continuation configuration"
+)]
+pub fn execute_with_linker(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    budget: Option<StageBudget>,
+    mut progress: impl FnMut() -> Result<()>,
+    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    linker: &mut LiveLinker<'_>,
+) -> Result<CapturedExecution> {
+    ensure!(
+        spec.scratch.contains(&linker.control),
+        "linker control directory is not declared scratch"
+    );
+    execute_inner(
+        spec,
+        store,
+        policy,
+        inputs,
+        budget,
+        &mut progress,
+        observer,
+        Some(linker),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "live linker control is independent of normal execution policy"
+)]
+fn execute_inner(
+    spec: &ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+    inputs: &[Arc<TreeLease>],
+    budget: Option<StageBudget>,
+    progress: &mut dyn FnMut() -> Result<()>,
+    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
+    linker: Option<&mut LiveLinker<'_>>,
+) -> Result<CapturedExecution> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
@@ -1141,11 +1485,11 @@ pub fn execute(
         store,
         deadline,
         last_space: None,
-        progress: &mut progress,
+        progress,
     };
     let mut check = || control.check();
     check()?;
-    let build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
+    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -1162,15 +1506,29 @@ pub fn execute(
     let preparation = started.elapsed();
     let running = Instant::now();
     phase(ExecutionPhase::Process);
-    let process_result = run_child(
-        &build.plan,
-        build.stdin,
-        &build.invocation,
-        policy,
-        deadline,
-        &mut check,
-        early.as_mut(),
-    )?;
+    let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
+    let process_result = match linker {
+        Some(linker) => run_live_child(
+            &build,
+            store,
+            stdin,
+            &build.invocation,
+            policy,
+            deadline,
+            &mut check,
+            linker,
+            early.as_mut(),
+        )?,
+        None => run_child(
+            &build.plan,
+            stdin,
+            &build.invocation,
+            policy,
+            deadline,
+            &mut check,
+            early.as_mut(),
+        )?,
+    };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
     check()?;
@@ -1191,10 +1549,23 @@ pub fn execute(
     )?;
     store.check_execution_space()?;
     check()?;
+    record_timings(&mut result, preparation, process, running.elapsed());
+    if result.status.success() {
+        result.incremental = build.incremental;
+    }
+    Ok(result)
+}
+
+fn record_timings(
+    result: &mut CapturedExecution,
+    preparation: Duration,
+    process: Duration,
+    elapsed: Duration,
+) {
     let timings = ExecutionTimings {
         preparation,
         process,
-        capture: running.elapsed().saturating_sub(process),
+        capture: elapsed.saturating_sub(process),
     };
     log::debug!(
         "native execution phases: preparation={:?} process={:?} capture={:?}",
@@ -1203,10 +1574,6 @@ pub fn execute(
         timings.capture
     );
     result.timings = timings;
-    if result.status.success() {
-        result.incremental = build.incremental;
-    }
-    Ok(result)
 }
 
 fn capture_process_result(

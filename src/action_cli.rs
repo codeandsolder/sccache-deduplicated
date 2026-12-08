@@ -233,6 +233,7 @@ fn prepare(
     let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
     inputs.push(root);
     let spec = ExecutionSpec {
+        late_link: None,
         rust_argument_offset: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
@@ -263,6 +264,7 @@ fn prepare(
     let receipt = validate_delivery(base, declaration.receipt, &destinations, &physical_inputs)?;
     Ok((
         ActionSubmission {
+            link_resolver: None,
             spec,
             mode: ActionMode::Reuse,
             inputs,

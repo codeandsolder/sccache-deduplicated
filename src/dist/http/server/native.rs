@@ -557,7 +557,7 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
         "admission_open" | "admit" | "status" | "poll_input" | "verify" | "input_prefetch"
         | "retain_open" | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer"
         | "tree_open" | "package_discover" | "package_pin" | "package_workers" | "trace_live"
-        | "begin" => AdmissionClass::Metadata,
+        | "begin" | "link_request" | "link_supply" | "link_begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -1926,6 +1926,20 @@ fn dispatch(
         "input_received" if matches!(publisher, Publisher::Worker { .. }) => {
             let (ticket, blob) = metadata(request, limit)?;
             sessions.input_received(ticket, publisher, blob)?;
+            encode(&(), limit)
+        }
+        "link_request" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, demand) = metadata(request, limit)?;
+            encode(&sessions.link_request(ticket, publisher, demand)?, limit)
+        }
+        "link_supply" if publisher == Publisher::Client => {
+            let (ticket, supply) = metadata(request, limit)?;
+            sessions.link_supply(ticket, request.id(), supply)?;
+            encode(&(), limit)
+        }
+        "link_begin" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, manifest) = metadata(request, limit)?;
+            sessions.link_begin(ticket, publisher, manifest)?;
             encode(&(), limit)
         }
         "inputs_staged" if matches!(publisher, Publisher::Worker { .. }) => {

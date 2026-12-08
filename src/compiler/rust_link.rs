@@ -211,6 +211,7 @@ pub struct NativeLinkLayout {
     pub(crate) link_metadata: std::collections::BTreeSet<PathBuf>,
     pub(crate) link_archives: std::collections::BTreeSet<PathBuf>,
     pub(crate) external_linkers: usize,
+    pub(crate) split_codegen: bool,
 }
 
 #[cfg(feature = "dist-client")]
@@ -222,6 +223,7 @@ impl NativeLinkLayout {
         link_metadata: std::collections::BTreeSet<PathBuf>,
         link_archives: std::collections::BTreeSet<PathBuf>,
         external_linkers: usize,
+        split_codegen: bool,
     ) -> Self {
         Self {
             dep_info,
@@ -230,6 +232,7 @@ impl NativeLinkLayout {
             link_metadata,
             link_archives,
             external_linkers,
+            split_codegen,
         }
     }
 }
