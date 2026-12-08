@@ -1122,6 +1122,7 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
         drop(reservation);
     }
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
