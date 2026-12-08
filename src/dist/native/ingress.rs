@@ -8,6 +8,19 @@ use anyhow::{Context, Result, ensure};
 use std::{future::Future, sync::OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// The receiver's local destination failed. Replacing the content owner
+/// cannot repair this failure; retain the underlying diagnostic.
+#[derive(Debug)]
+pub(super) struct LocalDestinationError;
+
+impl std::fmt::Display for LocalDestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native CAS local destination failed")
+    }
+}
+
+impl std::error::Error for LocalDestinationError {}
+
 /// Process-wide CPU executor. Queued tasks are bounded by admitted requests,
 /// and no blocking I/O thread waits for a codec task. Cancellation drops the
 /// returned state if the receiver has gone away.
@@ -221,7 +234,10 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
         } else {
             upload.encode_pending(&buffer[..count])?;
         }
-        upload = upload.flush_pending_async().await?;
+        upload = upload
+            .flush_pending_async()
+            .await
+            .context(LocalDestinationError)?;
         if count < buffer.len() {
             break;
         }
@@ -235,7 +251,10 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
     } else {
         upload.finish_encoding()?;
     }
-    let upload = upload.finish_file_async().await?;
+    let upload = upload
+        .finish_file_async()
+        .await
+        .context(LocalDestinationError)?;
     if let Some(meter) = &mut meter {
         meter.eof();
     }
@@ -250,10 +269,15 @@ pub(in crate::dist) async fn stage_blob(
     input: &mut (impl AsyncRead + Unpin + Send),
     meter: Option<TransferMeter>,
 ) -> Result<StagedBlob> {
-    let staging =
-        tokio::task::spawn_blocking(move || store.prepare_physical(blob, encoding)).await??;
+    let staging = tokio::task::spawn_blocking(move || store.prepare_physical(blob, encoding))
+        .await
+        .context(LocalDestinationError)?
+        .context(LocalDestinationError)?;
     let staging = receive_blob(staging, input, meter, anyhow::Error::from).await?;
-    tokio::task::spawn_blocking(move || staging.finish()).await?
+    tokio::task::spawn_blocking(move || staging.finish())
+        .await
+        .context(LocalDestinationError)?
+        .context(LocalDestinationError)
 }
 
 /// Receive and verify an original archive, then decode it outside the reactor.

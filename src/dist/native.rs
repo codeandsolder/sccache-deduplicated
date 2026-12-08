@@ -1201,7 +1201,7 @@ impl NativeCacheClient {
             .fetch_peer_staged(blob, plan, store, transport, deadline)
             .await;
         drop(slot);
-        Ok(result.map(AcquiredInput::staged))
+        result.map(|input| input.map(AcquiredInput::staged))
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1212,7 +1212,7 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         transport: &worker::PackageTransportTracker,
         deadline: Instant,
-    ) -> Option<crate::build_runtime::StagedBlob> {
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
         let started = Instant::now();
         let direct = Box::pin(self.try_peer_blob_async(
             plan,
@@ -1222,11 +1222,11 @@ impl NativeCacheClient {
                 ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
             },
         ))
-        .await;
+        .await?;
         if direct.is_some() {
             transport.observe_raw(blob.size, started.elapsed());
         }
-        direct
+        Ok(direct)
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]

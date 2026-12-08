@@ -1003,7 +1003,7 @@ fn verify_compressed_download(
                 encoding,
             )?;
             Ok(decoded)
-        })
+        })?
         .context("worker peer response unavailable")?;
     assert_eq!(decoded, bytes);
     Ok(())
@@ -1086,7 +1086,7 @@ fn verify_peer_delivery(
             );
             assert_eq!(
                 direct
-                    .try_peer_blob(&alternate_plan, receive)
+                    .try_peer_blob(&alternate_plan, receive)?
                     .context("direct worker delivery via cold alternate failed")?,
                 bytes
             );
@@ -1099,7 +1099,7 @@ fn verify_peer_delivery(
                 .sum::<u64>();
             assert_eq!(before, after);
             bad.store(true, Ordering::Relaxed);
-            assert!(direct.try_peer_blob(plan, receive).is_none());
+            assert!(direct.try_peer_blob(plan, receive)?.is_none());
             // A corrupt peer is not rescued by a scheduler payload copy.
             assert!(client.download_result(ticket, blob, Vec::new()).is_err());
             Ok(())
@@ -2043,7 +2043,7 @@ fn verify_overlapping_result(
                 payloads[0].0,
                 encoding,
             )
-        })
+        })?
         .context("warmup peer delivery failed")?;
     gate.enabled.store(true, Ordering::Release);
     let root = crate::build_runtime::MappedTree::new(TreeMetadata {

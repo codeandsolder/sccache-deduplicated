@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{BlobSourceRequest, NativeCacheClient, codec};
+use super::{BlobSourceRequest, NativeCacheClient, codec, ingress::LocalDestinationError};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, ContentId,
@@ -468,19 +468,17 @@ impl NativeCacheClient {
             tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
             BlobEncoding,
         ) -> Result<T>,
-    ) -> Option<T> {
-        crate::http_client::io_runtime()
-            .ok()?
-            .block_on(self.try_peer_routes(
-                plan,
-                self.wire_candidates(plan.blob, plan.sources.iter()),
-                Instant::now() + self.timeout,
-                None,
-                |reader, encoding| {
-                    let reader = tokio_util::io::SyncIoBridge::new(reader);
-                    std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
-                },
-            ))
+    ) -> Result<Option<T>> {
+        crate::http_client::io_runtime()?.block_on(self.try_peer_routes(
+            plan,
+            self.wire_candidates(plan.blob, plan.sources.iter()),
+            Instant::now() + self.timeout,
+            None,
+            |reader, encoding| {
+                let reader = tokio_util::io::SyncIoBridge::new(reader);
+                std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
+            },
+        ))
     }
 
     fn prime_sources(&self, plan: &BlobSourcePlan) {
@@ -519,7 +517,7 @@ impl NativeCacheClient {
         deadline: Instant,
         stats: Option<&mut PeerDownloadStats>,
         consume: F,
-    ) -> Option<T>
+    ) -> Result<Option<T>>
     where
         F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -535,7 +533,7 @@ impl NativeCacheClient {
         deadline: Instant,
         mut stats: Option<&mut PeerDownloadStats>,
         mut consume: F,
-    ) -> Option<T>
+    ) -> Result<Option<T>>
     where
         F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -546,6 +544,7 @@ impl NativeCacheClient {
             stats.pass(candidates.is_empty());
         }
         for (route, source) in candidates {
+            self.check_action()?;
             if unavailable.contains(&source.peer) {
                 continue;
             }
@@ -619,12 +618,12 @@ impl NativeCacheClient {
                             // The real request established this path; sample
                             // other advertised routes away from the critical path.
                             self.prime_sources(plan);
-                            return Some(value);
+                            return Ok(Some(value));
                         }
+                        Err(error) if error.is::<LocalDestinationError>() => return Err(error),
                         Err(error) => {
-                            // Transport read errors are already recorded by
-                            // MeasuredReader; a local sink or digest error is
-                            // not a reason to suppress unrelated route traffic.
+                            // A rejected source can be replaced by another
+                            // authenticated owner of the same content.
                             debug!("native peer content rejected: {error:#}");
                         }
                     }
@@ -640,8 +639,9 @@ impl NativeCacheClient {
         }
         // A failed pass, including one where every route is cooling down,
         // should drive bounded authenticated recovery probes.
+        self.check_action()?;
         self.prime_sources(plan);
-        None
+        Ok(None)
     }
 
     /// Receive the original compressed archive, not a secondary CAS
@@ -1030,14 +1030,48 @@ fn thread_cpu_ns() -> u64 {
         .saturating_add(u64::try_from(time.tv_nsec).unwrap_or_default())
 }
 
+// Preserve the original I/O error rather than classifying errors by an
+// errno that might also originate from a source reader.
+struct DestinationWriter<'a> {
+    file: &'a std::fs::File,
+    failed: bool,
+}
+
+impl std::io::Write for DestinationWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write_all(&mut self.file, bytes)
+            .map(|()| bytes.len())
+            .inspect_err(|_| self.failed = true)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.file).inspect_err(|_| self.failed = true)
+    }
+}
+
 fn verify_into(
     reader: impl std::io::Read,
     encoding: BlobEncoding,
     blob: BlobRef,
     file: &std::fs::File,
 ) -> Result<()> {
-    super::reset_file(file)?;
-    crate::build_runtime::transfer_native_blob(reader, std::io::sink(), file, blob, encoding)
+    super::reset_file(file).context(LocalDestinationError)?;
+    let mut writer = DestinationWriter {
+        file,
+        failed: false,
+    };
+    let result = crate::build_runtime::transfer_native_blob(
+        reader,
+        std::io::sink(),
+        &mut writer,
+        blob,
+        encoding,
+    );
+    if writer.failed {
+        result.context(LocalDestinationError)
+    } else {
+        result
+    }
 }
 
 async fn verify_file(
@@ -1065,7 +1099,8 @@ async fn verify_file(
             cpu_ns: thread_cpu_ns().saturating_sub(cpu),
         })
     })
-    .await?
+    .await
+    .context(LocalDestinationError)?
 }
 
 impl NativeCacheClient {
@@ -1075,17 +1110,23 @@ impl NativeCacheClient {
         plan: &BlobSourcePlan,
         deadline: Instant,
         destination: std::sync::Arc<std::fs::File>,
-    ) -> Option<DecodeTiming> {
+    ) -> Result<Option<DecodeTiming>> {
         use crate::{build_runtime::wire::BlobRecipient, dist::WorkerBlobSource};
-        let source = plan
+        self.check_action()?;
+        let Some(source) = plan
             .sources
             .iter()
-            .find(|source| self.has_local_worker(source.peer))?
-            .clone();
+            .find(|source| self.has_local_worker(source.peer))
+            .cloned()
+        else {
+            return Ok(None);
+        };
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
-        let (local, sender) = self.local_worker(source.peer).ok()??;
+        let Some((local, sender)) = self.local_worker(source.peer)? else {
+            return Ok(None);
+        };
         let recipient = BlobRecipient::Client(sender);
         let local = local.clone();
         let blob = plan.blob;
@@ -1114,15 +1155,13 @@ impl NativeCacheClient {
         })
         .await;
         match result {
-            Ok(Ok(timing)) => timing,
+            Ok(Ok(timing)) => Ok(timing),
+            Ok(Err(error)) if error.is::<LocalDestinationError>() => Err(error),
             Ok(Err(error)) => {
                 debug!("local CAS content rejected: {error:#}");
-                None
+                Ok(None)
             }
-            Err(error) => {
-                debug!("local CAS read terminated: {error}");
-                None
-            }
+            Err(error) => Err(error).context(LocalDestinationError),
         }
     }
 
@@ -1132,16 +1171,16 @@ impl NativeCacheClient {
         deadline: Instant,
         destination: std::sync::Arc<std::fs::File>,
         stats: Option<&mut PeerDownloadStats>,
-    ) -> Option<DecodeTiming> {
+    ) -> Result<Option<DecodeTiming>> {
         #[cfg(all(feature = "dist-client", feature = "dist-server"))]
         if let Some(timing) = self
             .try_local_file(plan, deadline, std::sync::Arc::clone(&destination))
-            .await
+            .await?
         {
             if let Some(stats) = stats {
                 stats.local_bytes = stats.local_bytes.saturating_add(plan.blob.size);
             }
-            return Some(timing);
+            return Ok(Some(timing));
         }
         self.try_peer_blob_async(plan, deadline, stats, |reader, encoding| {
             verify_file(
@@ -1204,7 +1243,7 @@ impl NativeCacheClient {
                             std::sync::Arc::clone(&destination),
                             stats.as_deref_mut().map(|stats| &mut stats.peer),
                         )
-                        .await
+                        .await?
                     {
                         if let Some(stats) = stats.as_deref_mut() {
                             stats.decode = timing;
@@ -1252,7 +1291,7 @@ async fn download_file(
                 std::sync::Arc::clone(&destination),
                 Some(&mut stats.peer),
             )
-            .await
+            .await?
     {
         stats.decode = timing;
         return Ok(());
@@ -1337,7 +1376,7 @@ mod tests {
         use crate::build_runtime::wire::BlobRecipient;
         use crate::dist::{WorkerBlobSource, native::LocalContent};
         use std::{io::Write, os::unix::fs::FileExt, sync::Arc};
-        let (_root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
+        let (root, _unavailable, address, peer, client_id) = local_delivery_identity().await?;
         let peer_id = crate::build_runtime::PeerId::from_digest([7; 32]);
         let contents = b"exact worker-owned result bytes";
         let blob = BlobRef {
@@ -1395,7 +1434,7 @@ mod tests {
                     Arc::clone(&destination),
                     Some(&mut stats),
                 )
-                .await;
+                .await?;
             assert!(result.is_some(), "authorized local content did not resolve");
             let mut bytes = vec![0; contents.len()];
             destination.read_exact_at(&mut bytes, 0)?;
@@ -1412,10 +1451,36 @@ mod tests {
                         Instant::now() + Duration::from_secs(2),
                         Arc::clone(&destination)
                     )
-                    .await
+                    .await?
                     .is_none()
             );
         }
+        // An exact local grant is valid, but the result descriptor is not
+        // writable. Changing sources cannot fix it, including a remote owner.
+        let destination_path = root.path().join("read-only-result");
+        std::fs::write(&destination_path, b"unchanged")?;
+        let destination_read_only = Arc::new(std::fs::File::open(&destination_path)?);
+        let mut alternate_plan = plan("physical");
+        alternate_plan.sources.push(BlobSource {
+            peer: crate::build_runtime::PeerId::from_digest([8; 32]),
+            routes: sccache_peer_identity::RouteSet::new(address, []),
+            token: "remote".to_owned(),
+        });
+        let mut stats = PeerDownloadStats::default();
+        let error = client
+            .try_result_file(
+                &alternate_plan,
+                Instant::now() + Duration::from_secs(2),
+                destination_read_only,
+                Some(&mut stats),
+            )
+            .await
+            .err()
+            .context("destination failure was retried as a source failure")?;
+        assert!(error.is::<LocalDestinationError>());
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(stats.attempts, 0);
+        assert_eq!(std::fs::read(destination_path)?, b"unchanged");
         local.close();
         assert!(
             client
@@ -1424,7 +1489,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(2),
                     Arc::clone(&destination),
                 )
-                .await
+                .await?
                 .is_none(),
             "a stale client capability must not reopen worker content after shutdown"
         );

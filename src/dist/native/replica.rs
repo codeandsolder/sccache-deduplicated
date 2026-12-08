@@ -150,7 +150,7 @@ impl ReplicaReceiver {
                     let staged = self
                         .client
                         .fetch_peer_staged(blob, plan, &self.store, &self.transport, deadline)
-                        .await
+                        .await?
                         .context("no authorized replica source available")?;
                     drop(slot);
                     vec![staged]
