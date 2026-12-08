@@ -122,9 +122,10 @@ where
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
     retry_native(timeout, attempt, |error| {
-        error
-            .downcast_ref::<wreq::Error>()
-            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+        error.is::<crate::build_runtime::NativeServiceBusy>()
+            || error
+                .downcast_ref::<wreq::Error>()
+                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
     })
     .await
 }
@@ -324,6 +325,34 @@ impl NativeCacheClient {
     pub(crate) fn with_local_content(mut self, content: Option<LocalContent>) -> Self {
         self.local_content = content;
         self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn has_local_worker(&self, peer: crate::build_runtime::PeerId) -> bool {
+        self.local_content
+            .as_ref()
+            .is_some_and(|local| local.owns_peer(peer))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    fn local_worker(
+        &self,
+        peer: crate::build_runtime::PeerId,
+    ) -> Result<Option<(&LocalContent, crate::build_runtime::PeerId)>> {
+        let Some(local) = self
+            .local_content
+            .as_ref()
+            .filter(|local| local.owns_peer(peer))
+        else {
+            return Ok(None);
+        };
+        self.check_action()?;
+        let credentials = self.peer.current()?;
+        ensure!(
+            matches!(self.role, Role::Client) && !credentials.renewal_due(Duration::ZERO),
+            crate::build_runtime::NativeLeaseRejected::Unauthorized
+        );
+        Ok(Some((local, credentials.id()?)))
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]

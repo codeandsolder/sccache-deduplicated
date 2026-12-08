@@ -347,6 +347,13 @@ impl NativeCacheClient {
         let mut candidates = plan
             .sources
             .iter()
+            .filter(|source| {
+                #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+                if self.has_local_worker(source.peer) {
+                    return false;
+                }
+                true
+            })
             .flat_map(|source| {
                 self.routes
                     .delivery_routes(source.peer, Role::Worker, &source.routes, transfer)
@@ -416,9 +423,17 @@ impl NativeCacheClient {
             .iter()
             .copied()
             .filter(|blob| {
-                plans
-                    .get(&blob.id)
-                    .is_none_or(|plan| self.direct_candidates(plan).is_empty())
+                plans.get(&blob.id).is_none_or(|plan| {
+                    #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+                    if plan
+                        .sources
+                        .iter()
+                        .any(|source| self.has_local_worker(source.peer))
+                    {
+                        return false;
+                    }
+                    self.direct_candidates(plan).is_empty()
+                })
             })
             .collect()
     }
@@ -1294,26 +1309,32 @@ mod tests {
             id: ContentId::of(contents),
             size: u64::try_from(contents.len())?,
         };
-        let local = LocalContent::new(peer_id, move |requested, recipient, grant| {
-            if requested != blob || recipient != BlobRecipient::Client(client_id) {
-                return Ok(None);
-            }
-            match grant {
-                "physical" => {
-                    let mut file = tempfile::tempfile()?;
-                    file.write_all(contents)?;
-                    std::io::Seek::rewind(&mut file)?;
-                    Ok(Some(WorkerBlobSource::Physical(file, BlobEncoding::Raw)))
+        let local = LocalContent::new(
+            peer_id,
+            move |requested, recipient, grant| {
+                if requested != blob || recipient != BlobRecipient::Client(client_id) {
+                    return Ok(None);
                 }
-                "projected" => Ok(Some(WorkerBlobSource::Logical(Box::new(
-                    std::io::Cursor::new(contents),
-                )))),
-                "corrupt" => Ok(Some(WorkerBlobSource::Logical(Box::new(
-                    std::io::Cursor::new(b"wrong"),
-                )))),
-                _ => Ok(None),
-            }
-        });
+                match grant {
+                    "physical" => {
+                        let mut file = tempfile::tempfile()?;
+                        file.write_all(contents)?;
+                        std::io::Seek::rewind(&mut file)?;
+                        Ok(Some(WorkerBlobSource::Physical(file, BlobEncoding::Raw)))
+                    }
+                    "projected" => Ok(Some(WorkerBlobSource::Logical(Box::new(
+                        std::io::Cursor::new(contents),
+                    )))),
+                    "corrupt" => Ok(Some(WorkerBlobSource::Logical(Box::new(
+                        std::io::Cursor::new(b"wrong"),
+                    )))),
+                    _ => Ok(None),
+                }
+            },
+            None,
+            None,
+            None,
+        );
         let client = NativeCacheClient::new(
             &url::Url::parse(&format!("https://{address}"))?,
             peer,
@@ -1372,6 +1393,115 @@ mod tests {
                 .is_none(),
             "a stale client capability must not reopen worker content after shutdown"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn local_ingress_publishes_verified_trees_without_a_network_route() -> Result<()> {
+        use crate::build_runtime::{
+            NativeInputRejected, NativeLeaseRejected, NativeStore, TreeIngress, TreeIngressLimits,
+            wire::{RoutedTreeOffer, Ticket},
+        };
+        use std::{
+            io::{Read, Seek, Write},
+            sync::Arc,
+        };
+        let (root, _unavailable, address, peer, sender) = local_delivery_identity().await?;
+        let worker = crate::build_runtime::PeerId::from_digest([7; 32]);
+        let store = NativeStore::open(&root.path().join("cas"))?;
+        let ingress = Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(30),
+                metadata_bytes: 64 * 1024,
+                concurrent_uploads: 2,
+                uploads_per_tree: 1,
+            },
+        )?);
+        let service = Arc::clone(&ingress);
+        let local = super::super::LocalContent::new(
+            worker,
+            |_, _, _| Ok(None),
+            Some(Box::new(move |_| Ok(Some(Arc::clone(&service))))),
+            None,
+            None,
+        );
+        let client = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{address}"))?,
+            peer,
+            Duration::from_secs(2),
+            64 * 1024,
+        )?
+        .with_local_content(Some(local.clone()));
+        let offer = |bytes: &[u8], owner| -> Result<(RoutedTreeOffer, BlobRef)> {
+            let blob = BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            };
+            let manifest = NativeStore::blob_retention_manifest(blob)?;
+            let tree = ingress.offer(Ticket(rand::random()), owner, manifest)?;
+            Ok((
+                RoutedTreeOffer {
+                    ticket: tree.ticket,
+                    id: tree.id,
+                    missing: tree.missing,
+                    worker,
+                    routes: sccache_peer_identity::RouteSet::new(address, []),
+                },
+                blob,
+            ))
+        };
+        let contents = b"input read directly into the worker CAS";
+        let (routed, blob) = offer(contents, sender)?;
+        let other = crate::build_runtime::PeerId::from_digest([8; 32]);
+        let (wrong_sender, _) = offer(contents, other)?;
+        assert!(
+            client
+                .upload_origin_input(&wrong_sender, blob, &contents[..])
+                .unwrap_err()
+                .is::<NativeLeaseRejected>()
+        );
+        assert!(
+            client
+                .upload_origin_input(&routed, blob, &vec![0; contents.len()][..])
+                .unwrap_err()
+                .is::<NativeInputRejected>()
+        );
+        client.upload_origin_input(&routed, blob, &contents[..])?;
+        // A replay can finish before consuming any bytes, including after commit.
+        client.upload_origin_input(&routed, blob, std::io::empty())?;
+        assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
+        let mut read = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("missing committed blob")?
+            .read_to_end(&mut read)?;
+        assert_eq!(read, contents);
+        let stored = b"raw file descriptor ingress";
+        let (routed, blob) = offer(stored, sender)?;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(stored)?;
+        file.rewind()?;
+        client
+            .upload_stored_file_async(&routed, blob, BlobEncoding::Raw, file)
+            .await?;
+        assert_eq!(ingress.commit(routed.ticket).await?, routed.id);
+        let mut read = Vec::new();
+        store
+            .open_available_blob(blob)?
+            .context("missing committed blob")?
+            .read_to_end(&mut read)?;
+        assert_eq!(read, stored);
+        let (routed, blob) = offer(b"unadmitted after close", sender)?;
+        local.close();
+        assert!(
+            client
+                .upload_origin_input(&routed, blob, &b"unadmitted after close"[..])
+                .unwrap_err()
+                .is::<NativeLeaseRejected>()
+        );
+        assert!(ingress.commit(routed.ticket).await.is_err());
         Ok(())
     }
 

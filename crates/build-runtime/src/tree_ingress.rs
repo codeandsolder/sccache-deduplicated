@@ -329,6 +329,33 @@ impl TreeIngress {
         Ok((claim, stager))
     }
 
+    /// Ingest a caller-owned reader without a wire encoding or network hop.
+    /// Uses the same sender-bound claim and physical verification as remote ingress.
+    /// # Errors
+    /// Invalid lease, sender, content or storage failure.
+    pub fn upload_reader(
+        &self,
+        ticket: Ticket,
+        sender: PeerId,
+        blob: BlobRef,
+        encoding: BlobEncoding,
+        reader: impl std::io::Read,
+    ) -> Result<()> {
+        let (claim, mut stage) = match self.prepare_upload(ticket, sender, blob, encoding) {
+            Ok(prepared) => prepared,
+            Err(error) if error.is::<NativeUploadAlreadyStaged>() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        stage
+            .read_from(reader)
+            .map_err(crate::NativeInputRejected::classify)?;
+        claim.finish(
+            stage
+                .finish()
+                .map_err(crate::NativeInputRejected::classify)?,
+        )
+    }
+
     /// Commit only a fully verified closure. Resident admission is performed
     /// outside the session lock, and retryable pressure preserves all stages.
     /// A disconnected RPC waiter does not cancel the durable transaction.

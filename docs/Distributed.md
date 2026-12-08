@@ -531,8 +531,10 @@ Linux nodes with both roles run the foreground
 `sccache --peer node --config /etc/sccache/node.toml` service. The scheduler
 remains independent. The node retains distinct enrolled submission and worker
 identities and the existing worker CAS and index, rather than copying content
-or enrolling a replacement worker. Authorized local CAS delivery avoids the
-local HTTP path; remote peers retain the same authenticated protocol.
+or enrolling a replacement worker. Co-resident submission and worker use in-process sender-bound tree ingress,
+exact-grant CAS reads, package lookup/acquisition/import, and token-authorized
+job polling and acknowledgement. These operations do not loop back through
+HTTP. Remote peers retain the same authenticated protocol.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
 revokes local content admission, and drains worker dispatch and maintenance
