@@ -617,7 +617,10 @@ fn phase_rank(job: &Job) -> (bool, Option<NativeJobPhase>) {
 }
 
 fn job_phase(job: &Job) -> &str {
-    job.native_phase.map_or(job.state.as_str(), phase_label)
+    match job.native_phase {
+        Some(phase) => phase_label(phase),
+        None => job.state.as_str(),
+    }
 }
 
 fn job_matches(job: &Job, terms: &[&str]) -> bool {
