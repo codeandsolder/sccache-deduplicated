@@ -18,7 +18,6 @@ pub fn rank_workers<T>(workers: &mut [T], key: &[u8; 32], peer: impl Fn(&T) -> P
 
 /// Select valid advertised routes in deterministic content-affinity order.
 /// Adding or removing a worker preserves the relative ordering of survivors.
-/// # Examples
 /// A rank is independent of route changes; actual transfers still authorize
 /// the selected worker and validate residency.
 #[must_use = "use only the validated ranked worker advertisements"]
@@ -66,7 +65,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
-        assert_eq!(selected, peers.into_iter().collect());
+        assert_eq!(selected, peers.into_iter().collect::<BTreeSet<_>>());
     }
 
     #[test]
