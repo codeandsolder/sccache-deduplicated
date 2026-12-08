@@ -1236,6 +1236,7 @@ mod tests {
         assert!((completion - 1.0).abs() < 1e-9);
         assert!(externality.abs() < 1e-9);
         let recovery = PeerRecoveryPlan::new(&network, PeerRecoveryPlan::rates(&network, &workers));
+        drop(workers);
         // Recovery uses the worker send link (20 MB/s) and does not
         // substitute the worker's download rate or the old route's rate.
         assert!((recovery.score(id, 40_000_000) - 2.002).abs() < 1e-9);
