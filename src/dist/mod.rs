@@ -731,7 +731,7 @@ pub struct SchedulerStatusResult {
 }
 
 /// Authenticated process identity and minimum compute registration state.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerIncarnation {
     pub epoch: u64,
@@ -1116,6 +1116,15 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
     /// # Errors
     /// Scheduler state could not be read.
     fn handle_status(&self) -> ExtResult<SchedulerStatusResult, Error>;
+    /// Snapshot of the incarnation and registered compute reachability.
+    /// # Errors
+    /// Scheduler state is unavailable.
+    fn incarnation_state(&self) -> ExtResult<SchedulerIncarnation, Error>;
+    /// Observe the next change, with no recurring RPC while the state is stable.
+    fn watch_incarnation(
+        &self,
+        known: SchedulerIncarnation,
+    ) -> impl std::future::Future<Output = ExtResult<SchedulerIncarnation, Error>> + Send;
     /// Opaque identifier of this scheduler process, not its persistent identity.
     fn incarnation(&self) -> u64;
 

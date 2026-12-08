@@ -453,7 +453,7 @@ impl Fleet {
         })
     }
 
-    fn restart_scheduler(&mut self, root: &Path) -> Result<()> {
+    fn restart_scheduler(&mut self, root: &Path, expected_nodes: usize) -> Result<()> {
         self.scheduler.child.kill()?;
         self.scheduler.child.wait()?;
         let config: scheduler::Config =
@@ -475,7 +475,7 @@ impl Fleet {
             Ok(self
                 .status()
                 .ok()
-                .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
+                .filter(|status| status.num_servers == expected_nodes && status.available_jobs > 0))
         })
         .with_context(|| {
             format!(
@@ -1578,7 +1578,8 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     wait_for(|| Ok((fleet.status()?.in_progress > 0).then_some(())))?;
 
     eprintln!("Killing scheduler while action and retention are live");
-    fleet.restart_scheduler(root)?;
+    // The managed zero-core origin is also a registered cluster member.
+    fleet.restart_scheduler(root, 2)?;
     eprintln!("Surviving worker registered");
     assert_eq!(
         fleet

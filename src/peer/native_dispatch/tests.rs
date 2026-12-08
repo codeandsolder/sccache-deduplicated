@@ -106,17 +106,17 @@ struct RecordingRequester {
 #[async_trait::async_trait]
 impl ServerOutgoing for RecordingRequester {
     async fn watch_receipt_release(&self, claims: Vec<ReceiptClaim>) -> Result<Vec<ReceiptClaim>> {
-        let mut releases = self.releases.clone();
+        let mut changes = self.releases.clone();
         loop {
             let released: Vec<_> = claims
                 .iter()
                 .copied()
-                .filter(|claim| releases.borrow().contains(&JobId(claim.job)))
+                .filter(|claim| changes.borrow().contains(&JobId(claim.job)))
                 .collect();
             if !released.is_empty() {
                 return Ok(released);
             }
-            releases.changed().await?;
+            changes.changed().await?;
         }
     }
 

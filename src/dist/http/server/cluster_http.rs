@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     future::Future,
     io,
@@ -759,32 +759,38 @@ fn track_response(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// Revocation knowledge is owned by a live scheduler subscription. Permanent
-/// tombstones survive reconnects, but authorization fails closed during gaps.
+/// Revocation knowledge is owned by all live scheduler subscriptions.
+/// Permanent tombstones survive reconnects; authorization fails closed
+/// only when no authenticated subscription remains.
 #[derive(Default)]
-pub(super) struct Revocations(
-    RwLock<Option<(tokio_util::sync::CancellationToken, BTreeSet<PeerId>)>>,
-);
+pub(super) struct Revocations(RwLock<RevocationState>);
+
+#[derive(Default)]
+struct RevocationState {
+    active: BTreeMap<[u8; 16], tokio_util::sync::CancellationToken>,
+    revoked: BTreeSet<PeerId>,
+}
 
 impl Revocations {
     pub(super) fn update(
         &self,
+        connection: [u8; 16],
         lifetime: &tokio_util::sync::CancellationToken,
         revoked: Vec<PeerId>,
     ) {
         if let Ok(mut current) = self.0.write() {
-            let (active, entries) =
-                current.get_or_insert_with(|| (lifetime.clone(), BTreeSet::new()));
-            *active = lifetime.clone();
-            entries.extend(revoked);
+            current.active.retain(|_, token| !token.is_cancelled());
+            current.revoked.extend(revoked);
+            if !lifetime.is_cancelled() {
+                current.active.insert(connection, lifetime.clone());
+            }
         }
     }
 
     pub(super) fn permits(&self, peer: PeerId) -> bool {
         self.0.read().is_ok_and(|current| {
-            current
-                .as_ref()
-                .is_some_and(|(active, revoked)| !active.is_cancelled() && !revoked.contains(&peer))
+            !current.revoked.contains(&peer)
+                && current.active.values().any(|token| !token.is_cancelled())
         })
     }
 }
@@ -1118,12 +1124,37 @@ mod revocation_tests {
         let b = PeerId::from_digest([2; 32]);
         assert!(!state.permits(a));
         let connection = tokio_util::sync::CancellationToken::new();
-        state.update(&connection, vec![b]);
+        state.update([1; 16], &connection, vec![b]);
         assert!(state.permits(a));
         assert!(!state.permits(b));
         connection.cancel();
         assert!(!state.permits(a));
-        state.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
+        state.update(
+            [2; 16],
+            &tokio_util::sync::CancellationToken::new(),
+            Vec::new(),
+        );
+        assert!(state.permits(a));
+        assert!(!state.permits(b));
+    }
+
+    #[test]
+    fn losing_one_path_preserves_authorization_and_all_paths_share_tombstones() {
+        let state = Revocations::default();
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let first = tokio_util::sync::CancellationToken::new();
+        let second = tokio_util::sync::CancellationToken::new();
+        state.update([1; 16], &first, Vec::new());
+        state.update([2; 16], &second, vec![b]);
+        first.cancel();
+        assert!(state.permits(a));
+        assert!(!state.permits(b));
+        state.update([1; 16], &first, Vec::new());
+        second.cancel();
+        assert!(!state.permits(a));
+        let replacement = tokio_util::sync::CancellationToken::new();
+        state.update([3; 16], &replacement, Vec::new());
         assert!(state.permits(a));
         assert!(!state.permits(b));
     }

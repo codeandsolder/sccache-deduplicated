@@ -1396,6 +1396,36 @@ impl Scheduler {
         JobId(self.job_id_base.wrapping_add(job_count))
     }
 
+    /// Read the live compute registration and its next possible expiry.
+    /// This is independent of currently free compiler slots.
+    fn incarnation_observation(&self) -> Result<(dist::SchedulerIncarnation, Option<Instant>)> {
+        let now = Instant::now();
+        let expiry = sccache_timing::timeouts().cluster_peer_expiry();
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let deadline = servers
+            .values()
+            .filter(|server| {
+                server.reservation_capacity() != 0
+                    && server.visibility.as_ref().is_none_or(|(id, mesh)| {
+                        mesh.peer_visible(*id, sccache_cluster_identity::Role::Node)
+                    })
+            })
+            .filter_map(|server| server.last_seen.checked_add(expiry))
+            .filter(|&deadline| deadline > now)
+            .max();
+        drop(servers);
+        Ok((
+            dist::SchedulerIncarnation {
+                epoch: self.job_id_base,
+                compute_registered: deadline.is_some(),
+            },
+            deadline,
+        ))
+    }
+
     fn prune_servers(
         servers: &mut MutexGuard<HashMap<ServerId, ServerDetails>>,
         jobs: &mut MutexGuard<BTreeMap<JobId, JobDetail>>,
@@ -2985,6 +3015,33 @@ impl SchedulerIncoming for Scheduler {
         dashboard::snapshot(self)
     }
 
+    fn incarnation_state(&self) -> Result<dist::SchedulerIncarnation> {
+        self.incarnation_observation().map(|(state, _)| state)
+    }
+
+    async fn watch_incarnation(
+        &self,
+        known: dist::SchedulerIncarnation,
+    ) -> Result<dist::SchedulerIncarnation> {
+        loop {
+            let changed = self.queue_changed.notified();
+            tokio::pin!(changed);
+            let _ = changed.as_mut().enable();
+            let (current, deadline) = self.incarnation_observation()?;
+            if current != known {
+                return Ok(current);
+            }
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    () = &mut changed => {},
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
     fn incarnation(&self) -> u64 {
         self.job_id_base
     }
@@ -3225,6 +3282,76 @@ mod scheduler_tests {
                 test_capabilities(),
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn incarnation_watch_waits_for_compute_registration_and_expiry() -> Result<()> {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        let scheduler = Scheduler::with_job_id_base(41);
+        let empty = scheduler.incarnation_state()?;
+        assert_eq!(
+            empty,
+            dist::SchedulerIncarnation {
+                epoch: 41,
+                compute_registered: false
+            }
+        );
+        let mut pending = Box::pin(scheduler.watch_incarnation(empty));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let origin = ServerId::from_digest([3; 32]);
+        scheduler.handle_heartbeat_server(
+            origin,
+            ServerNonce::new(),
+            0.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            dist::WorkerCapabilities {
+                native_platform: None,
+                native_placement: dist::NativePlacement::default(),
+            },
+        )?;
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let compute = ServerId::from_digest([4; 32]);
+        register_test_server(&scheduler, compute, ServerNonce::new());
+        let ready = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+        assert_eq!(
+            ready,
+            dist::SchedulerIncarnation {
+                epoch: 41,
+                compute_registered: true
+            }
+        );
+        let mut pending = Box::pin(scheduler.watch_incarnation(ready));
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        {
+            let mut servers = scheduler.servers.lock().unwrap();
+            servers.get_mut(&compute).unwrap().last_seen = Instant::now()
+                .checked_sub(
+                    sccache_timing::timeouts().cluster_peer_expiry() + Duration::from_secs(1),
+                )
+                .context("fixture monotonic clock")?;
+        }
+        scheduler.handle_topology_changed();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pending).await??,
+            empty
+        );
+        Ok(())
     }
 
     fn assert_no_assigned_jobs(scheduler: &Scheduler, server_id: &ServerId) {

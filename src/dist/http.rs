@@ -44,10 +44,9 @@ mod common {
 pub mod paths {
     use crate::dist::JobId;
 
+    pub const MESH_WATCH_INCARNATION: u16 = 16;
+    pub const MESH_OBSERVE_INCARNATION: u16 = 17;
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
-    pub const SCHEDULER_INCARNATION: &str = "/api/v1/scheduler/incarnation";
-    /// Maximum quiet interval for an authenticated incarnation watch.
-    pub const INCARNATION_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
     pub const SCHEDULER_MAINTENANCE_STATUS: &str = "/api/v1/scheduler/maintenance_status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
     pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
@@ -746,41 +745,45 @@ mod server {
         })
     }
 
+    fn register_incarnation<S: dist::SchedulerIncoming + 'static>(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        handler: &Arc<S>,
+    ) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 2]> {
+        let watcher = Arc::downgrade(handler);
+        let watch = mesh.register(paths::MESH_WATCH_INCARNATION, move |peer, body| {
+            let watcher = watcher.clone();
+            async move {
+                anyhow::ensure!(
+                    peer.role == Role::Node,
+                    "incarnation watch requires node identity"
+                );
+                let known = sccache_cluster_identity::mesh::decode(&body)?;
+                let handler = watcher.upgrade().context("scheduler is shutting down")?;
+                let state = handler.watch_incarnation(known).await?;
+                sccache_cluster_identity::mesh::encode(&state)
+            }
+        })?;
+        let observer = Arc::downgrade(handler);
+        let observe =
+            mesh.register_control(paths::MESH_OBSERVE_INCARNATION, move |peer, body| {
+                let observer = observer.clone();
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Node,
+                        "incarnation observation requires node identity"
+                    );
+                    sccache_cluster_identity::mesh::decode::<()>(&body)?;
+                    let handler = observer.upgrade().context("scheduler is shutting down")?;
+                    let state = handler.incarnation_state()?;
+                    sccache_cluster_identity::mesh::encode(&state)
+                }
+            })?;
+        Ok([watch, observe])
+    }
+
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
-            .route(
-                paths::SCHEDULER_INCARNATION,
-                async_route(
-                    MethodFilter::GET,
-                    AdmissionClass::Watch,
-                    |state: Arc<SchedulerHttp<S>>, request| async move {
-                        if let Some(response) = role_error(&request, Role::Node) {
-                            return response;
-                        }
-                        let incarnation = state.handler.incarnation();
-                        if request
-                            .header("X-Sccache-Incarnation")
-                            .and_then(|value| value.parse::<u64>().ok())
-                            == Some(incarnation)
-                        {
-                            // There is no transition inside this process. A replacement
-                            // closes the transport, waking the observer immediately.
-                            tokio::time::sleep(paths::INCARNATION_WATCH_INTERVAL).await;
-                        }
-                        logged(&state.request_count, &request, |req_id| {
-                            let status = try_or_500_log!(req_id, state.handler.handle_status());
-                            prepare_response(
-                                &request,
-                                &dist::SchedulerIncarnation {
-                                    epoch: incarnation,
-                                    compute_registered: status.max_jobs > 0,
-                                },
-                            )
-                        })
-                    },
-                ),
-            )
             .route(
                 paths::SCHEDULER_STATUS,
                 route(
@@ -1518,6 +1521,7 @@ mod server {
                 }
             })?;
             let _job_state_registration = register_job_state(tls.mesh(), &handler)?;
+            let _incarnation = register_incarnation(tls.mesh(), &handler)?;
             let _worker_reports =
                 worker_report::register(tls.mesh(), &handler, &requester, &sessions)?;
             let _revocations = revocations::register(tls.mesh(), Arc::clone(&enrollment))?;
@@ -2201,7 +2205,7 @@ mod server {
                     )
                 });
             let (revocations, revocation_subscriber) =
-                revocations::Subscriber::new(&requester.routes, &peer, tls.mesh())?;
+                revocations::Subscriber::new(&peer, tls.mesh())?;
             #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
             let local_content = local_content(
                 &handler,

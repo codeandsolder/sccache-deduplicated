@@ -416,34 +416,36 @@ impl NativeCacheClient {
         }
     }
 
-    /// Observe the authenticated scheduler process incarnation. When the
-    /// caller already knows that incarnation the scheduler may hold the
-    /// response until the liveness interval expires or transport closes.
-    ///
+    /// Observe the authenticated scheduler process and compute registration.
+    /// A known snapshot becomes a cancellable mesh subscription.
     /// # Errors
     /// The authenticated scheduler transport or response failed.
     #[cfg(feature = "dist-client")]
     pub async fn scheduler_incarnation(
         &self,
-        known: Option<u64>,
+        known: Option<super::SchedulerIncarnation>,
     ) -> Result<super::SchedulerIncarnation> {
         use super::http::paths;
-        let client = self.routes.endpoint(
-            self.peer.scheduler_id(),
-            sccache_cluster_identity::Role::Scheduler,
-            crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-        )?;
-        let mut request = client
-            .request(http::Method::GET, paths::SCHEDULER_INCARNATION)?
-            .timeout(known.map_or(Duration::from_secs(2), |_| {
-                paths::INCARNATION_WATCH_INTERVAL + Duration::from_secs(5)
-            }));
-        if let Some(known) = known {
-            request = request.header("X-Sccache-Incarnation", known.to_string());
-        }
-        let response = request.send().await?.error_for_status()?;
-        let bytes = crate::http_client::read_bounded_bytes_async(response, 9).await?;
-        Ok(bincode::deserialize(&bytes)?)
+        use sccache_cluster_identity::{
+            Role,
+            mesh::{decode, encode},
+        };
+        let hints = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
+        let link = self
+            .routes
+            .mesh_link(self.peer.scheduler_id(), Role::Scheduler, &hints)
+            .await?;
+        let bytes = if let Some(known) = known {
+            link.call(paths::MESH_WATCH_INCARNATION, encode(&known)?)
+                .await?
+        } else {
+            tokio::time::timeout(
+                sccache_timing::timeouts().cluster_heartbeat_request(),
+                link.call_control(paths::MESH_OBSERVE_INCARNATION, encode(&())?),
+            )
+            .await??
+        };
+        decode(&bytes)
     }
 
     /// Query scheduler status using the same pinned cluster identity as builds.

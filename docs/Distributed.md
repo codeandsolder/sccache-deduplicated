@@ -77,7 +77,7 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Worker state updates advertise native execution capacity. Protocol 19 includes
+Worker state updates advertise native execution capacity. Protocol 21 includes
 an authenticated duplex WebSocket control plane at `/api/v1/cluster/mesh`.
 The scheduler publishes revisioned endpoint advertisements, owned by the
 node's complete authenticated connection set. Losing one interface does not
@@ -99,7 +99,12 @@ deltas immediately (with short coalescing), independently of sampled CPU,
 storage and network statistics. Reconnects or a missing baseline cause a full
 snapshot, and old worker incarnations and stale revisions cannot overwrite
 newer queue state. Revocation subscriptions carry authoritative registry
-changes over the mesh and fail closed if their owning connection is lost.
+changes over independent scheduler paths and fail closed only when all
+authenticated revocation subscriptions are lost. Permanent tombstones are
+shared across all paths. Scheduler incarnation and compute registration
+changes likewise use a cancellable mesh subscription, not periodic HTTP
+requests. Incremental retirement announcements ride worker reports, with
+reconciliation outside the scheduling state lock.
 Control messages up to 16 MiB use bounded 64 KiB fragments; the heartbeat
 lane is independent of data fragments. The client
 resubscribes to the exact producer incarnation, current job phase, publication state or input demand after
@@ -340,7 +345,7 @@ If third parties can see traffic to the servers, source code can be leaked. If t
 parties can modify traffic to and from the servers or the scheduler, they can cause
 the client to receive malicious compiled objects.
 
-Protocol 19 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
+Protocol 21 uses native mutual TLS for scheduler RPCs and all node services. The scheduler acts as the local CA. Bootstrap tokens authorize
 initial enrollment and recovery of expired leaves only; subsequent requests
 authenticate the node-bound leaf. A still-valid persisted identity does not
 require a bootstrap token. Existing clusters refuse to start without their
@@ -393,14 +398,14 @@ forward to the same authenticated service; mTLS peer validation is unchanged.
 For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
 rejects revoked peers and distributes permanent revocations over a mesh
-subscription. Nodes reject new peer requests when the subscription is lost,
+subscription. Nodes reject new peer requests when every revocation subscription is lost,
 without interrupting authorized transfers already in progress.
 `sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
 
 ### Coordinated upgrade from split enrollment
 
-Protocol 19 changes the enrollment registry and leaf names. During the
+Protocol 21 changes the enrollment registry and leaf names. During the
 coordinated, drained cutover, stop all old services and retain a consistent
 backup of the registry, configurations, keys and leaves. Use the candidate
 binary, not a running older scheduler:
@@ -611,9 +616,10 @@ supported.
 
 Linux nodes with both roles run the foreground
 `sccache --peer node --config /etc/sccache/node.toml` service. The scheduler
-remains independent. The node retains distinct enrolled submission and worker
-identities and the existing worker CAS and index, rather than copying content
-or enrolling a replacement worker. Authorized local CAS delivery avoids the
+remains independent. Each managed node has one enrolled identity for
+submission, execution, CAS and mesh; zero execution cores disables only
+execution. The offline migration retains the existing worker key, CAS and
+index and retires the former independent submission identity. Authorized local CAS delivery avoids the
 local HTTP path; remote peers retain the same authenticated protocol.
 The primary service reactor drives both listeners, outbound networking and
 worker dispatch. Shutdown stops listeners, waits for admitted HTTP operations,
@@ -657,7 +663,7 @@ not identical to the former separate top-level worker slice. The service
 fails startup if the requested controllers, weight interfaces or permissions
 are missing.
 For `Type=notify` units the node sends READY only after the submission
-listener is prepared and its worker receives an accepted scheduler heartbeat.
+listener is prepared and its worker receives an accepted scheduler report.
 
 For managed worker+submission hosts, follow the
 [one-time activation procedure](Releasing.md#combined-node-activation)
@@ -684,9 +690,8 @@ and active scheduler transfers have distinct evidence states. The selectable
 host detail exposes all reported interface addresses, nominal wired capacity,
 and total/external RX and TX rates. Directional path rows distinguish encoded
 wire service from verified logical peer delivery. Several addresses belonging
-to one authenticated member do not create several host nodes. Separate
-client and worker identities on one physical machine are not merged without
-evidence. The graph is a logical directed transport graph, not a physical
+to one authenticated member do not create several host nodes. A managed node
+uses one authenticated identity across all its services. The graph is a logical directed transport graph, not a physical
 traceroute reconstruction.
 
 Host and link upserts/removals share the native revisioned SSE stream with

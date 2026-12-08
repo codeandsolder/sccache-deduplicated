@@ -630,7 +630,11 @@ fn fixture_worker_listener(
         move |request| leases.handle(request),
     )?;
     let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
+    revocations.update(
+        [0; 16],
+        &tokio_util::sync::CancellationToken::new(),
+        Vec::new(),
+    );
     let listener = Listener::bind(
         "127.0.0.1:0".parse()?,
         tls,
@@ -1196,7 +1200,11 @@ fn with_peer_sources(
         .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
         .collect::<Result<Vec<_>>>()?;
     let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(&tokio_util::sync::CancellationToken::new(), Vec::new());
+    revocations.update(
+        [0; 16],
+        &tokio_util::sync::CancellationToken::new(),
+        Vec::new(),
+    );
     let router = routes(
         Router::new().route(
             "/api/v3/distserver/native_blob",

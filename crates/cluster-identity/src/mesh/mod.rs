@@ -70,10 +70,14 @@ pub(crate) struct Policy {
 
 impl Default for Policy {
     fn default() -> Self {
+        let timeouts = sccache_timing::timeouts();
+        let heartbeat = timeouts.cluster_heartbeat();
         Self {
-            heartbeat: Duration::from_secs(3),
-            handshake: Duration::from_secs(10),
-            response_ceiling: Duration::from_secs(30),
+            heartbeat,
+            handshake: timeouts.cluster_handshake(),
+            response_ceiling: timeouts
+                .cluster_state_update()
+                .max(heartbeat.saturating_mul(2)),
         }
     }
 }
@@ -286,6 +290,23 @@ impl Mesh {
             });
         drop(links);
         visible
+    }
+
+    /// All current authorized connections to an exact principal.
+    #[must_use = "each path has an independent subscription lifetime"]
+    pub fn links_to(&self, peer: PeerId, role: Role) -> Vec<Arc<Link>> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|link| {
+                !link.closed()
+                    && link.remote.id == peer
+                    && link.remote.role == role
+                    && self.authorized(peer, role)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Select a verified path to this principal, independently of discovery
