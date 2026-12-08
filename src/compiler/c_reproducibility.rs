@@ -847,6 +847,269 @@ mod target {
         (!removed.is_empty()).then(|| without(&removed))
     }
 
+    /// Diagnostic controls do not contribute to an empty frontend's code.
+    /// Value-bearing backend diagnostics (e.g. frame-size limits) remain in
+    /// the actual cc1 stage and must still match. Forwarded flags are never
+    /// mistaken for direct diagnostic options.
+    fn warning_policy(flag: &[u8]) -> bool {
+        flag.starts_with(b"-W")
+            && flag.len() > 2
+            && !matches!(flag, b"-Wa" | b"-Wp" | b"-Wl")
+            && !flag.contains(&b',')
+            && (!flag.contains(&b'=')
+                || flag.starts_with(b"-Werror=")
+                || flag.starts_with(b"-Wno-error="))
+    }
+
+    /// These driver families affect declarations, expressions, functions or
+    /// macro expansions, not the native object of a tokenless translation
+    /// unit. This is only a candidate: the compiler's actual cc1 expansion
+    /// must also agree on every module-level option before it can be used.
+    fn empty_driver_option(flag: &[u8]) -> bool {
+        if warning_policy(flag) {
+            return true;
+        }
+        let Some(flag) = flag.strip_prefix(b"-f") else {
+            return false;
+        };
+        let flag = flag.strip_prefix(b"no-").unwrap_or(flag);
+        let family = flag.split(|byte| *byte == b'=').next().unwrap_or(flag);
+        matches!(
+            family,
+            b"stack-protector"
+                | b"stack-protector-all"
+                | b"stack-protector-strong"
+                | b"stack-protector-explicit"
+                | b"stack-check"
+                | b"stack-clash-protection"
+                | b"strict-overflow"
+                | b"wrapv"
+                | b"wrapv-pointer"
+                | b"strict-aliasing"
+                | b"delete-null-pointer-checks"
+                | b"optimize-sibling-calls"
+                | b"omit-frame-pointer"
+                | b"align-functions"
+                | b"align-loops"
+                | b"trivial-auto-var-init"
+                | b"strict-flex-arrays"
+                | b"builtin"
+                | b"macro-prefix-map"
+                | b"ms-anonymous-structs"
+        ) || family.starts_with(b"builtin-")
+    }
+
+    pub(in crate::compiler) fn empty_translation_unit_arguments(
+        arguments: &[OsString],
+    ) -> Option<Vec<OsString>> {
+        use super::super::args::{ArgsIter, Argument};
+        use super::super::{clang, gcc};
+        let mut result = Vec::new();
+        for arg in
+            ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
+        {
+            let arg = arg.ok()?;
+            if !matches!(arg, Argument::Raw(_))
+                && empty_driver_option(arg.flag_or_raw().as_encoded_bytes())
+            {
+                continue;
+            }
+            result.extend(arg.iter_os_strings());
+        }
+        // A successful canonical backend action is valid for any of the
+        // validated request warning policies. If the strict backend rejects
+        // anything, execute the original action under its original key.
+        result.extend([
+            "-Weverything".into(),
+            "-Werror".into(),
+            "-Wno-empty-translation-unit".into(),
+        ]);
+        (result != arguments).then_some(result)
+    }
+
+    /// Remove only compiler-expanded fields proved inactive by tokenless
+    /// source. The rest of the real cc1 command, including target, module
+    /// metadata, backend options, assembler and output policy, is exact.
+    fn empty_cc1_identity(arguments: &[OsString]) -> Option<Vec<OsString>> {
+        let mut result = Vec::new();
+        let mut iter = arguments.iter();
+        while let Some(arg) = iter.next() {
+            let flag = arg.as_encoded_bytes();
+            // Some instrumentation can synthesize functions even for empty
+            // input. Do not remove function-level policy from such a module.
+            if [
+                b"-fsanitize".as_slice(),
+                b"-fprofile",
+                b"-fcoverage-mapping",
+                b"-fcoverage-mcdc",
+                b"-fembed-bitcode",
+                b"-finstrument",
+                b"-fxray",
+                b"-fopenmp",
+                b"-fmodules-cache-path",
+                b"-fmodules-codegen",
+                b"-fmodules-debuginfo",
+                b"-fobjc",
+                b"-mllvm",
+                b"-fpass-plugin",
+            ]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+                || matches!(
+                    flag,
+                    b"-pg"
+                        | b"-mfentry"
+                        | b"-mcount"
+                        | b"-fmodules"
+                        | b"-fcxx-modules"
+                        | b"-fimplicit-modules"
+                )
+            {
+                return None;
+            }
+            if matches!(flag, b"-stack-protector" | b"-function-alignment") {
+                iter.next()?;
+                continue;
+            }
+            if warning_policy(flag)
+                || matches!(
+                    flag,
+                    b"-fwrapv"
+                        | b"-fwrapv-pointer"
+                        | b"-fstack-clash-protection"
+                        | b"-fno-delete-null-pointer-checks"
+                        | b"-fno-optimize-sibling-calls"
+                        | b"-relaxed-aliasing"
+                        | b"-fms-anonymous-structs"
+                        | b"-fno-builtin"
+                )
+                || [
+                    b"-ftrivial-auto-var-init=".as_slice(),
+                    b"-fstrict-flex-arrays=",
+                    b"-falign-loops=",
+                    b"-mframe-pointer=",
+                    b"-fno-builtin-",
+                    b"-fmacro-prefix-map=",
+                ]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
+            {
+                continue;
+            }
+            result.push(arg.clone());
+        }
+        Some(result)
+    }
+
+    pub(in crate::compiler) struct EmptyTranslationUnitQuery<'a, T> {
+        pub creator: &'a T,
+        pub executable: &'a Path,
+        pub original: &'a ParsedArguments,
+        pub candidate: &'a ParsedArguments,
+        pub cwd: &'a Path,
+        pub environment: &'a [(OsString, OsString)],
+        pub pool: &'a tokio::runtime::Handle,
+    }
+
+    impl<T: CommandCreatorSync> EmptyTranslationUnitQuery<'_, T> {
+        async fn stage(
+            &self,
+            args: &ParsedArguments,
+        ) -> Option<super::super::driver_plan::DriverCommand> {
+            let mut probe = args.clone();
+            probe.outputs.get_mut("obj")?.path = "/out/object.o".into();
+            let command = super::super::gcc::generate_native_command(
+                super::super::c::CCompileContext {
+                    path_transformer: &mut crate::dist::PathTransformer::new(),
+                    executable: self.executable,
+                    parsed_args: &probe,
+                    cwd: self.cwd,
+                    env_vars: self.environment,
+                    native_resolution: None,
+                    native_source: true,
+                },
+                super::CCompilerKind::Clang,
+                super::super::clang::language_to_clang_arg,
+            )
+            .ok()?;
+            let arguments = std::iter::once(OsString::from("-###"))
+                .chain(command.arguments.into_iter().map(OsString::from))
+                .collect();
+            let output = run_query(
+                self.creator,
+                self.executable,
+                self.cwd,
+                self.environment,
+                arguments,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let (None, mut stages) =
+                super::super::driver_plan::dry_commands(&output.stderr).ok()?
+            else {
+                return None;
+            };
+            if stages.len() != 1 {
+                return None;
+            }
+            let stage = stages.pop()?;
+            if stage.1.first().is_none_or(|arg| arg != "-cc1")
+                || stage.1.iter().filter(|arg| *arg == "-emit-obj").count() != 1
+                || stage.1.iter().filter(|arg| *arg == "-o").count() != 1
+                || !stage
+                    .1
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == "/out/object.o")
+            {
+                return None;
+            }
+            Some(stage)
+        }
+
+        /// The actual frontend validates the request's options and warning
+        /// policy without generating an object. The dry-run stage is parsed
+        /// structurally; neither diagnostic wording nor equality of stderr
+        /// strings is an artifact identity test.
+        pub async fn validate(&self) -> Option<Vec<u8>> {
+            let (program, original) = self.stage(self.original).await?;
+            let (candidate_program, candidate) = self.stage(self.candidate).await?;
+            let original_identity = empty_cc1_identity(&original)?;
+            let candidate_identity = empty_cc1_identity(&candidate)?;
+            if program != candidate_program || original_identity != candidate_identity {
+                log::debug!(
+                    "Tokenless Clang module-level arguments differ: original={original_identity:?}; candidate={candidate_identity:?}"
+                );
+                return None;
+            }
+            let mut syntax = Vec::new();
+            let mut iter = original.into_iter();
+            while let Some(arg) = iter.next() {
+                if arg == "-o" {
+                    iter.next()?;
+                } else if arg == "-emit-obj" {
+                    syntax.push("-fsyntax-only".into());
+                } else {
+                    syntax.push(arg);
+                }
+            }
+            let output = run_query(
+                self.creator,
+                &program,
+                self.cwd,
+                self.environment,
+                syntax,
+                self.pool,
+            )
+            .await
+            .ok()?;
+            (output.status.success() && output.stdout.is_empty()).then_some(output.stderr)
+        }
+    }
+
     /// The compiler's own effective target/parameter table is the authority
     /// on whether an explicit tuning request is redundant. A configured
     /// default varies with target, ABI, architecture, and compiler build.
@@ -939,4 +1202,7 @@ mod target {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) use target::{normalize_driver_target, normalize_tuning};
+pub(super) use target::{
+    EmptyTranslationUnitQuery, empty_translation_unit_arguments, normalize_driver_target,
+    normalize_tuning,
+};

@@ -1163,6 +1163,14 @@ impl CSourceInput {
     }
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone)]
+struct EmptyTranslationUnitReplay {
+    original_arguments: Vec<OsString>,
+    original_key: ContentId,
+    diagnostics: Vec<u8>,
+}
+
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 #[derive(Clone)]
 struct CCompilation<I: CCompilerImpl> {
@@ -1179,6 +1187,8 @@ struct CCompilation<I: CCompilerImpl> {
     source: CSourceInput,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     known_executables: Option<HashSet<PathBuf>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    empty_translation_unit: Option<EmptyTranslationUnitReplay>,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -2921,27 +2931,137 @@ where
             extra_hashes.push(identity);
         }
 
-        let key = HashKeyParams::new(
-            compiler_digest,
-            parsed_args.language,
-            &common_and_arch_args,
-            &key_input,
-        )
-        .with_extra_hashes(&extra_hashes)
-        .with_env_vars(&env_vars)
-        .with_plusplus(self.compiler.plusplus())
-        .with_basedirs(basedirs)
-        .with_assembler_digest(assembler_digest)
-        .with_native_output_policy(
-            native_identity.then_some((relocate_native_object, canonical_section_assembly)),
-        )
-        .with_input_file_name(if canonical_section_assembly {
-            None
+        let compute_key = |arguments: &[OsString], input: &[u8]| {
+            HashKeyParams::new(compiler_digest, parsed_args.language, arguments, input)
+                .with_extra_hashes(&extra_hashes)
+                .with_env_vars(&env_vars)
+                .with_plusplus(self.compiler.plusplus())
+                .with_basedirs(basedirs)
+                .with_assembler_digest(assembler_digest)
+                .with_native_output_policy(
+                    native_identity.then_some((relocate_native_object, canonical_section_assembly)),
+                )
+                .with_input_file_name(if canonical_section_assembly {
+                    None
+                } else {
+                    hashed_input_file_name(self.parsed_args.language, &self.parsed_args.input)
+                })
+                .with_debug_compilation_dir(debug_compilation_dir.as_deref())
+                .compute()
+        };
+        let key = compute_key(&common_and_arch_args, &key_input);
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let (key, empty_translation_unit) = if native_source
+            && self.stdin.is_none()
+            && self.compiler.kind() == CCompilerKind::Clang
+            && matches!(parsed_args.language, Language::C | Language::Cxx)
+            && parsed_args.compilation_flag == "-c"
+            && !parsed_args.uses_external_assembler
+            && parsed_args.dependency_args.is_empty()
+            && relocate_native_object
+            && !relocate_split_dwarf
+            && !relocate_gcov
+            && !exact_source_coordinates
+            && debug_compilation_dir.is_none()
+            && native_resolution.is_none()
+            && !super::canonical_native::observes_invocation(&parsed_args)
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && validate_automatic_c_toolchain(&self.executable, &env_vars).is_ok()
+            && !env_vars.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && matches!(
+                        name.to_str(),
+                        Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
+                    )
+            })
+            && !self.original_arguments.iter().any(|arg| {
+                let flag = arg.as_encoded_bytes();
+                flag.starts_with(b"-Xclang")
+                    || flag.starts_with(b"-frecord-")
+                    || flag.starts_with(b"-grecord-")
+                    || flag.starts_with(b"-R")
+                    || flag.starts_with(b"-Wno-error")
+                    || flag.starts_with(b"-mllvm")
+                    || flag.starts_with(b"-fdiagnostics-")
+                    || flag == b"-v"
+            })
+            && parsed_args.common_args.iter().any(|arg| arg == "-Werror")
+            && super::canonical_native::tokenless_translation_unit(&preprocessor_output)
+            && let Some(replay) = &source_replay
+            && replay.prefix_maps.is_some()
+            && replay.projection.is_none()
+            && let Some(arguments) =
+                super::c_reproducibility::empty_translation_unit_arguments(&parsed_args.common_args)
+            && let Some(key_arguments) =
+                super::c_reproducibility::empty_translation_unit_arguments(&common_and_arch_args)
+        {
+            let mut candidate = parsed_args.clone();
+            candidate.common_args = arguments;
+            let validation = super::c_reproducibility::EmptyTranslationUnitQuery {
+                creator,
+                executable: &self.executable,
+                original: &parsed_args,
+                candidate: &candidate,
+                cwd: &cwd,
+                environment: &env_vars,
+                pool,
+            }
+            .validate()
+            .await;
+            // Removed code-generation options can also define preprocessor
+            // macros and consequently change the builtin line counters.
+            // Verify that both streams are tokenless and that the observed
+            // source closure is unchanged; key the candidate's actual stream
+            // (including its line markers), not the request's discarded ones.
+            let candidate_input = if validation.is_some() {
+                let executable = self.executable.clone();
+                let candidate = candidate.clone();
+                let directory = cwd.clone();
+                let environment = env_vars.clone();
+                let observed = super::preparation::blocking(pool, move || {
+                    super::gcc::trace_source_preprocessing(
+                        CCompilerKind::Clang,
+                        &executable,
+                        &candidate,
+                        &directory,
+                        &environment,
+                        None,
+                    )
+                })
+                .await?;
+                observed.ok().and_then(|(output, paths)| {
+                    (output.status.success()
+                        && super::canonical_native::tokenless_translation_unit(&output.stdout)
+                        && paths.files == replay.paths.files
+                        && paths.opened_files == replay.paths.opened_files
+                        && paths.directories == replay.paths.directories
+                        && paths.executed_files == replay.paths.executed_files
+                        && paths.interpreter_files == replay.paths.interpreter_files)
+                        .then_some(output.stdout)
+                })
+            } else {
+                None
+            };
+            if let (Some(diagnostics), Some(input)) = (validation, candidate_input) {
+                let canonical_input =
+                    PreprocessedAnalysis::new(&input, canonical_native.as_ref(), relative);
+                let canonical_key = compute_key(&key_arguments, &canonical_input.key_bytes);
+                let original_arguments =
+                    std::mem::replace(&mut parsed_args.common_args, candidate.common_args);
+                (
+                    canonical_key,
+                    Some(EmptyTranslationUnitReplay {
+                        original_arguments,
+                        original_key: key,
+                        diagnostics,
+                    }),
+                )
+            } else {
+                (key, None)
+            }
         } else {
-            hashed_input_file_name(self.parsed_args.language, &self.parsed_args.input)
-        })
-        .with_debug_compilation_dir(debug_compilation_dir.as_deref())
-        .compute();
+            (key, None)
+        };
 
         // The integrated assembler can checksum its preprocessed input in
         // DWARF. Normalize the actual stream rather than merely its key.
@@ -2980,6 +3100,8 @@ where
                 source,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 known_executables,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                empty_translation_unit,
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
@@ -3822,7 +3944,16 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
 impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_physical_replay(&self) -> Option<Box<dyn Compilation>> {
+    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
+        if let Some(original) = &self.empty_translation_unit {
+            let mut replay = self.clone();
+            replay
+                .parsed_args
+                .common_args
+                .clone_from(&original.original_arguments);
+            replay.empty_translation_unit = None;
+            return Some((Box::new(replay), Some(original.original_key)));
+        }
         if self.source.projection().is_none() && !self.relocate_split_dwarf {
             return None;
         }
@@ -3838,7 +3969,17 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             *projection = None;
             *prefix_maps = None;
         }
-        Some(Box::new(replay))
+        Some((Box::new(replay), None))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_delivery_messages(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.empty_translation_unit
+                .as_ref()
+                .map_or_else(Vec::new, |validation| validation.diagnostics.clone()),
+            Vec::new(),
+        )
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
