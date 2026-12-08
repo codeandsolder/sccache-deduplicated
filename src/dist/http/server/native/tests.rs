@@ -1611,6 +1611,7 @@ fn cancelled_action(
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
         relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     thread::scope(|scope| {
         let (done, completion) = std::sync::mpsc::channel();
@@ -2061,6 +2062,7 @@ fn verify_overlapping_result(
         max_result_bytes: limits().max_result_bytes,
         delivery_umask: None,
         relocate_split_dwarf: false,
+        gcov_delivery: None,
     };
     let output = client.run_action(
         spec,
@@ -2754,6 +2756,7 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
                 max_result_bytes: limits().max_result_bytes,
                 delivery_umask: None,
                 relocate_split_dwarf: false,
+                gcov_delivery: None,
             },
         );
         let Err(error) = result else {

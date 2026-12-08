@@ -77,7 +77,7 @@ impl NativeCacheClient {
                 .admit(test.test, test.spec, test.baseline, test.force_full)?;
         let policy = NativeBuildPolicy {
             mode: decision.action_mode(),
-            ..*policy
+            ..policy.clone()
         };
         let execution = match decision {
             TestDecision::Reuse(expected) => {

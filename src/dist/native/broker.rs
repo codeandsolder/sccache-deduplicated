@@ -119,6 +119,7 @@ impl NativeNamespacePolicy {
             max_result_bytes: self.max_result_bytes,
             delivery_umask: None,
             relocate_split_dwarf: false,
+            gcov_delivery: None,
         }
     }
 
@@ -407,6 +408,8 @@ pub struct ActionSubmission {
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
     pub native_descriptors: Option<Arc<NativeDescriptors>>,
     pub relocate_split_dwarf: bool,
+    pub(crate) gcov_delivery:
+        Option<Arc<crate::compiler::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
 pub async fn run_action(
@@ -423,9 +426,11 @@ pub async fn run_action(
         retained,
         native_descriptors,
         relocate_split_dwarf,
+        gcov_delivery,
     } = submission;
     let mut build_policy = policy.build_policy(mode);
     build_policy.relocate_split_dwarf = relocate_split_dwarf;
+    build_policy.gcov_delivery = gcov_delivery;
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -513,7 +518,7 @@ fn run_inner(
     let destinations = super::intermediate::Destinations::new(
         spec,
         destinations.clone(),
-        build_policy.relocate_split_dwarf,
+        build_policy.artifact_delivery(),
     )?;
     let delivery_umask = crate::util::current_umask();
     send_offer(
@@ -558,7 +563,7 @@ fn run_inner(
                     inputs,
                     policy.max_result_bytes,
                     delivery_umask,
-                    build_policy.relocate_split_dwarf,
+                    build_policy.artifact_delivery(),
                 )?;
                 if source == NativeBuildSource::Hit {
                     let _interval = TraceInterval::new(IntervalKind::ResultComparison);

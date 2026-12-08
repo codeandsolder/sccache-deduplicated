@@ -241,7 +241,7 @@ impl Destinations {
     pub(super) fn new(
         spec: &ExecutionSpec,
         destinations: BTreeMap<String, PathBuf>,
-        relocate_split_dwarf: bool,
+        delivery: super::client::ArtifactDelivery<'_>,
     ) -> Result<Self> {
         let mut result = Self {
             eager: BTreeMap::new(),
@@ -249,8 +249,7 @@ impl Destinations {
             installed: Mutex::default(),
         };
         for (name, path) in destinations {
-            if spec.outputs[&name].kind == OutputKind::AppendFile
-                || (relocate_split_dwarf && matches!(name.as_str(), "obj" | "dwo"))
+            if spec.outputs[&name].kind == OutputKind::AppendFile || delivery.requires_eager(&name)
             {
                 result.eager.insert(name, path);
                 continue;

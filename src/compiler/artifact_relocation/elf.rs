@@ -268,11 +268,77 @@ impl<'a> Editor<'a> {
 
     pub(super) fn append_string(&mut self, index: usize, value: &[u8]) -> Result<usize> {
         ensure!(!value.contains(&0), "NUL in companion filename");
+        let align = usize::try_from(
+            self.file
+                .section_by_index(SectionIndex(index))?
+                .align()
+                .max(1),
+        )?;
+        ensure!(align.is_power_of_two(), "invalid string section alignment");
         let table = self.change(index)?;
-        let offset = table.len();
+        let offset = table
+            .len()
+            .checked_next_multiple_of(align)
+            .context("string table overflow")?;
+        table.resize(offset, 0);
         table.extend_from_slice(value);
         table.push(0);
         Ok(offset)
+    }
+
+    /// Resolve a typed absolute relocation, including an implicit REL
+    /// addend, to the referenced section and offset.
+    pub(super) fn absolute_reference(
+        &self,
+        section: usize,
+        offset: usize,
+        width: usize,
+    ) -> Result<(usize, OffsetReference)> {
+        let data = self.file.section_by_index(SectionIndex(section))?;
+        let mut relocations = data.relocations().filter(|(at, _)| *at == offset as u64);
+        let (_, relocation) = relocations.next().context("missing absolute reference")?;
+        ensure!(
+            relocations.next().is_none()
+                && relocation.kind() == RelocationKind::Absolute
+                && relocation.encoding() == RelocationEncoding::Generic
+                && usize::from(relocation.size()) == width * 8,
+            "unsupported absolute reference"
+        );
+        let (target, symbol_offset) = match relocation.target() {
+            RelocationTarget::Section(index) => (index, 0),
+            RelocationTarget::Symbol(index) => {
+                let symbol = self.file.symbol_by_index(index)?;
+                let target = symbol
+                    .section_index()
+                    .context("absolute reference has no section")?;
+                let base = self.file.section_by_index(target)?.address();
+                (
+                    target,
+                    symbol
+                        .address()
+                        .checked_sub(base)
+                        .context("invalid symbol address")?,
+                )
+            }
+            _ => bail!("unsupported absolute reference target"),
+        };
+        let implicit = if relocation.has_implicit_addend() {
+            self.layout.number(&section_data(&data)?, offset, width)?
+        } else {
+            0
+        };
+        let value = usize::try_from(
+            i128::from(symbol_offset) + i128::from(relocation.addend()) + i128::from(implicit),
+        )?;
+        Ok((
+            target.0,
+            OffsetReference {
+                section,
+                offset,
+                width,
+                value,
+            },
+        ))
     }
 
     fn adjust_rela(&mut self, reference: OffsetReference, delta: i128) -> Result<()> {
