@@ -7861,6 +7861,47 @@ fn native_elf_output_destination_reuses_result() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_elf_unused_search_directories_reuse_result() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 13; }\n")?;
+        fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+        let roots = [cwd.join("first-checkout"), cwd.join("second-checkout")];
+        for root in &roots {
+            fs::create_dir_all(root.join("unused-tools"))?;
+            fs::copy(cwd.join("main.o"), root.join("main.o"))?;
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let link = |root: &Path, output: &str| {
+            let search = std::env::join_paths(
+                std::iter::once(root.join("unused-tools")).chain(std::env::split_paths(&path)),
+            )?;
+            fixture.run_configured(cc, &["main.o", "-o", output], None, |command| {
+                command.current_dir(root).env("PATH", search);
+            })
+        };
+        let first = link(&roots[0], "first-program")?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let before = fixture.service.stats()?;
+        let second = link(&roots[1], "second-program")?;
+        assert_eq!(action_report(&second)?, (key, "hit".into()));
+        let binary = roots[1].join("second-program");
+        assert_eq!(
+            fs::read(roots[0].join("first-program"))?,
+            fs::read(&binary)?
+        );
+        assert_eq!(Command::new(binary).status()?.code(), Some(13));
+        let after = fixture.service.stats()?;
+        assert_eq!(before.dist_compiles, after.dist_compiles);
+        assert_eq!(after.cache_hits.all(), before.cache_hits.all() + 1);
+        Ok(())
+    })
+}
+
 fn verify_linker_literal_runtime_path(
     fixture: &DirectCompilerFixture<'_>,
     cc: &Path,
